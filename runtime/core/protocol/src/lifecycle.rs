@@ -42,6 +42,7 @@ impl Default for Features {
                 WRITE_BOUND.into(),
                 LOCK_EDITS.into(),
                 D52_COMPACT.into(),
+                crate::session::FIRST_VIEW.into(),
             ],
             requires: vec!["base".into()],
         }

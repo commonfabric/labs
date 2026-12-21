@@ -4,7 +4,7 @@ import { join } from "@std/path/join";
 import {
   collectAllPatternFiles,
   collectPatternFiles,
-  collectRowPatternFiles,
+  collectRowFiles,
   isIframeGuestBundle,
   isPatternSource,
   matchesPatternFilter,
@@ -193,13 +193,16 @@ describe("collectPatternFiles", () => {
   it("keeps row modules out of the Cell collector and sorts the native inputs", async () => {
     const root = fromFileUrl(new URL("..", import.meta.url));
     expect(await collectPatternFiles(join(root, PATTERNS_DIR))).toEqual([]);
-    const files = await collectRowPatternFiles(root);
+    const { sources: files, tests, assets } = await collectRowFiles(root);
     expect(files).toContain("patterns/system/home/main.tsx");
     for (const example of ["guest-counter", "guest-list"]) {
       const dir = `patterns/examples/${example}`;
       expect(files).toContain(`${dir}/main.tsx`);
       expect(files).toContain(`${dir}/contract.ts`);
       expect(files).not.toContain(`${dir}/guest.ts`);
+      expect(assets).toContain(`${dir}/guest.ts`);
+      expect(assets).toContain(`${dir}/contract.ts`);
+      expect(tests).toContain(`${dir}/main.test.tsx`);
     }
     expect(files.toSorted()).toEqual(files);
     expect(files.some((file) => /\.test\.tsx?$/.test(file))).toBe(false);

@@ -1832,6 +1832,45 @@ it("discards an untouched preview on exit after opening History from a live view
     await withStuckNet(discard.promise, "History preview discard on page exit");
   }));
 
+it("starts the worker before the first screen and waits to run the pattern", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const room = await install("patterns/examples/counter/main.tsx", "root");
+    await writer(room);
+    const held = Promise.withResolvers<void>();
+    const queued: Array<() => void> = [];
+    let released = false;
+    await page.routeWebSocket("**/*", (socket) => {
+      socket.connectToServer().onMessage((payload) => {
+        if (
+          !released &&
+          (queued.length || typeof payload !== "string" && payload[5] === 4)
+        ) {
+          queued.push(() => socket.send(payload));
+          held.resolve();
+        } else socket.send(payload);
+      });
+    });
+    const started = page.waitForEvent("worker");
+    await open(room);
+    const worker = await withStuckNet(started, "Pattern worker startup");
+    const entries = () =>
+      worker.evaluate(() =>
+        performance.getEntriesByName("row-first-entry").length
+      );
+    const increment = page.getByRole("button", { name: "+ Increment" });
+    try {
+      await withStuckNet(held.promise, "Opening screen");
+      expect(await entries()).toBe(0);
+      expect(await increment.isVisible()).toBe(false);
+    } finally {
+      released = true;
+      for (const send of queued) send();
+    }
+    await increment.click();
+    await page.getByText("Counter is the 1st number").waitFor();
+    expect(await entries()).toBe(1);
+  }, true));
+
 describe("row-assets", () => {
   it("shares one engine session and recovers once when it restarts", () =>
     withPatterns(async ({ page, install, writer, open }) => {
@@ -1955,13 +1994,25 @@ describe("row-assets", () => {
       const clients: string[] = [];
       let homeDid = "";
       const lookups = new Map<string, number>();
+      const requested: (string | undefined)[] = [];
+      const beforeFirst: number[][] = [];
       page.on("websocket", (socket) => {
+        let pending = true;
+        const tags: number[] = [];
+        socket.on("framereceived", ({ payload }) => {
+          if (pending && typeof payload !== "string" && payload[5] === 4) {
+            beforeFirst.push(tags);
+            pending = false;
+          }
+        });
         socket.on("framesent", ({ payload }) => {
           if (typeof payload === "string") return;
+          if (pending) tags.push(payload[5]);
           if (payload[5] === 14) {
             const proof = decodeControl(new Uint8Array(payload));
             if (proof.kind === "open") {
               clients.push(proof.clientKind);
+              requested.push(proof.firstView);
               homeDid = decodeDelegation(proof.chain[0]).issuer;
             }
           }
@@ -2011,7 +2062,9 @@ describe("row-assets", () => {
       await picker.click();
       await listing.waitFor();
       expect(clients).toEqual(["engine"]);
-      expect(lookups.has(did)).toBe(true);
+      expect(requested).toEqual([room, room]);
+      // Both enrollment and reload receive the pattern before any Home request.
+      expect(beforeFirst).toEqual([[14], [14]]);
       expect(homeDid).not.toBe(did);
       expect(lookups.has(homeDid)).toBe(true);
       expect(new Set(lookups.values())).toEqual(new Set([0]));
@@ -2064,6 +2117,58 @@ describe("row-assets", () => {
       await page.getByRole("button", { name: "Remove budget Food" }).click();
       await settled(page);
       await page.getByText("Budgets (0)").waitFor();
+    }));
+
+  it("opens a rootless space after losing the Home registration receipt", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const held = Promise.withResolvers<void>();
+      let submissions = 0;
+      await page.routeWebSocket("**/*", (socket) => {
+        const server = socket.connectToServer();
+        let record: string | undefined;
+        socket.onMessage((payload) => {
+          if (typeof payload !== "string" && payload[5] === 41) {
+            const event = decodeSigned(new Uint8Array(payload));
+            if (
+              event.kind === "event" && event.authority.kind === "export" &&
+              event.target.handler === spaceVerbs.recordDelegation
+            ) {
+              record = event.clientEventId.toHex();
+              submissions++;
+            }
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          if (
+            record && submissions === 1 && typeof payload !== "string" &&
+            payload[5] === 5
+          ) {
+            const frame = decodeServerMessage(new Uint8Array(payload));
+            if (
+              frame.kind === "frame" &&
+              frame.outcomes.some((reply) =>
+                reply.clientEventId === record && reply.kind === "committed"
+              )
+            ) {
+              held.resolve();
+              return;
+            }
+          }
+          socket.send(payload);
+        });
+      });
+      await open(address + "/~root");
+      await held.promise;
+      await page.reload();
+      const heading = page.getByRole("heading", { name: /no root instance/i });
+      await heading.or(page.getByText(/Device registration failed/)).waitFor();
+      expect(await heading.isVisible()).toBe(true);
+      expect(submissions).toBe(2);
+      await page.reload();
+      await heading.waitFor();
+      expect(submissions).toBe(2);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>

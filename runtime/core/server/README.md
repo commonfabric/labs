@@ -130,8 +130,11 @@ strings for paths, addresses and `CF_COMPILE_MODE`, and JSON for numbers,
 booleans, arrays and objects. For example,
 `CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
 `CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
-individual lists. Use `CF_CREATION_FILE` to select a policy file or
-`CF_CREATION` to supply the policy as JSON.
+individual lists. By default, the server requires `base` and offers `base`,
+`acts-for-write-bound`, `lock-edits`, `d52-compact` and `first-view`. Include
+`first-view` in a custom offer list to let an engine request a view during the
+handshake. Use `CF_CREATION_FILE` to select a policy file or `CF_CREATION` to
+supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
@@ -147,7 +150,7 @@ resolves paths from the working directory.
 | `data_dir`     | Required private directory containing `creation.json`.                                                                                               |
 | `listen`       | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
 | `server`       | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
-| `features`     | Arrays named `offers` and `requires`, each defaulting to `["base"]` when the object is omitted. Require `base` and offer every required feature.     |
+| `features`     | Arrays named `offers` and `requires`. Require `base` and offer every required feature.                                                               |
 | `compile`      | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
 | `dev_origins`  | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
 | `host_origins` | Exact origins of pages that serve their own document and open sessions with this server from there, on a listener of any address. Defaults to none.  |

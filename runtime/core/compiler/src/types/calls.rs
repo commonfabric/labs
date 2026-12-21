@@ -1386,8 +1386,19 @@ impl<'a> Checker<'a, '_> {
                 )
             }
         }
+        self.instantiate(&k, f, params, types, s)
+    }
+
+    pub(super) fn instantiate(
+        &mut self,
+        k: &Key,
+        f: &'a Function<'a>,
+        params: &'a TSTypeParameterDeclaration<'a>,
+        types: Vec<Ty>,
+        s: Span,
+    ) -> Result<Ty> {
         self.at(&k.0, |c| {
-            if let Some(uses) = c.instantiations.get(&k) {
+            if let Some(uses) = c.instantiations.get(k) {
                 c.budget.charge(&c.file, uses.len())?;
                 if let Some((_, t)) = uses.iter().find(|(a, _)| a == &types) {
                     return Ok(t.clone());
@@ -1401,6 +1412,17 @@ impl<'a> Checker<'a, '_> {
             let ty = c.function(f)?;
             c.params = prior;
             c.values = values;
+            // Only a local alias can capture these parameters. Recursive
+            // rows first expanded here still need their module declarations.
+            c.budget.charge(&c.file, c.aliases.len())?;
+            let decls = &c.sources[k.0.as_str()].decls;
+            c.aliases.retain(|key, _| {
+                if key.0 == k.0 && f.span.contains_inclusive(decls[&key.1].span()) {
+                    c.alias_attributes.remove(key);
+                    return false;
+                }
+                true
+            });
             c.instantiations
                 .entry(k.clone())
                 .or_default()
@@ -1464,7 +1486,7 @@ fn json_value(t: &Ty) -> bool {
         T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
             json_value(t)
         }
-        _ => t.printable() && !matches!(t, T::Int | T::Text),
+        _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
     }
 }
 

@@ -1095,7 +1095,7 @@ impl Lower<'_, '_> {
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
             Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
             Ty::Bytes => TypeDef::Bytes,
-            Ty::Int => TypeDef::Int,
+            Ty::Int | Ty::IntLiteral(_) => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             Ty::Blob => TypeDef::Blob,
             _ => {

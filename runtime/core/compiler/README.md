@@ -54,6 +54,14 @@ same names would share that lineage.
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
 
+`commonfabric-compiler --check-tests FILE...` compiles each named native test
+and its imported patterns. It reports diagnostics for every failing file or the
+total number of cases on success. It writes no plans and runs no steps. Use
+`bin/cf test patterns/` from the repository root to execute them.
+`deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
+library's `check_types` alone cannot detect errors in lowering or plan
+verification.
+
 ## Module exchange declarations
 
 `check_types` returns subject-independent templates in each defining module's
@@ -100,6 +108,11 @@ precision selects zero. The library truncates numeric precision toward zero and
 raises a range fault outside 0 through 100. It rounds the binary64 value,
 choosing the larger magnitude at a tie. At magnitude `1e21` and above it uses
 the ordinary number string.
+
+When a JSX `map` expands a fixed tuple into children, each child keeps its own
+conditional branches. A button inside a branch displays and submits values from
+the same iteration. The lock names the source branch once. Additional copies use
+private template IDs within the plan.
 
 The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the

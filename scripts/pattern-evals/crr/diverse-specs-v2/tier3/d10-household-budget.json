@@ -1,0 +1,165 @@
+{
+  "id": "d10-household-budget",
+  "tier": 3,
+  "title": "Co-op workshop budget",
+  "spec": {
+    "idea": {
+      "name": "Keep the workshop in the black",
+      "does": "Tracks shared monthly spending across workshop categories against fixed caps, flags categories nearing or over budget, and gives each member a private personal reimbursement scratchpad.",
+      "people": [
+        "Klara",
+        "Dario",
+        "Pema",
+        "Ivor"
+      ],
+      "why": "Members buy timber, blades and safety gear all month. Seeing live category headroom stops accidental overspending while keeping personal expense drafts private until filed.",
+      "scenario": "Klara manages the monthly caps. Dario and Pema log shared receipts and remove mistakes. Ivor audits the ledger read-only."
+    },
+    "verbs": [
+      {
+        "name": "Log a receipt",
+        "does": "Any writer adds a shared receipt with description, category, positive whole-cent amount (entered in cents or euros), and buyer name. Refuse empty descriptions, unknown categories or non-positive amounts. Writers can also edit or remove a logged receipt."
+      },
+      {
+        "name": "Adjust a category cap",
+        "does": "Only Klara (owner) can update a category's monthly cap (positive whole cents) or add a new category with a unique name and positive cap."
+      },
+      {
+        "name": "Keep a private draft",
+        "does": "Each member can jot private out-of-pocket reminders (note and estimated amount) that only they can see, and clear them when done. Private drafts never count toward shared category totals."
+      },
+      {
+        "name": "Filter and sort the ledger",
+        "does": "In each person's tab, filter receipts by category (All or one category) and toggle sort between Newest first and Largest amount first. Start at All and Newest first without affecting anyone else."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Monthly category caps",
+        "entries": [
+          {
+            "title": "Timber",
+            "body": "Cap 400.00 EUR (40000 cents).",
+            "category": "Timber",
+            "capCents": 40000,
+            "sources": []
+          },
+          {
+            "title": "Blades & bits",
+            "body": "Cap 150.00 EUR (15000 cents).",
+            "category": "Blades & bits",
+            "capCents": 15000,
+            "sources": []
+          },
+          {
+            "title": "Safety & dust",
+            "body": "Cap 100.00 EUR (10000 cents).",
+            "category": "Safety & dust",
+            "capCents": 10000,
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Opening receipts",
+        "entries": [
+          {
+            "title": "Birch ply sheets",
+            "body": "Timber · 18500 cents · Dario",
+            "category": "Timber",
+            "amountCents": 18500,
+            "buyer": "Dario",
+            "sources": []
+          },
+          {
+            "title": "HEPA filter pack",
+            "body": "Safety & dust · 6200 cents · Pema",
+            "category": "Safety & dust",
+            "amountCents": 6200,
+            "buyer": "Pema",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Budget status rule",
+        "entries": [
+          {
+            "title": "Thresholds",
+            "body": "A category is Over when spent > cap, Warning when spent * 10 >= cap * 8 and spent <= cap, and OK otherwise. Remaining equals cap - spent (negative when over). Show overall spent, overall cap and per-category status.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Category caps, shared receipts, category spent/remaining totals and status badges",
+        "visibleTo": "All four. Only Klara changes caps or adds categories; Klara, Dario and Pema manage receipts; Ivor is read-only."
+      },
+      {
+        "data": "Personal reimbursement drafts",
+        "visibleTo": "Only the member who wrote them."
+      },
+      {
+        "data": "Category filter and sort order",
+        "visibleTo": "Only the viewer in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "Confidential",
+      "RequiresOwner"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "Three categories with monthly caps and two opening receipts",
+      "Exact cent arithmetic and warning/over-cap thresholds"
+    ],
+    "great": "Dario can spot an 80% warning or over-budget category immediately as receipts come in, while personal drafts stay strictly off the shared totals.",
+    "goals": [
+      {
+        "who": "Dario",
+        "role": "writer",
+        "tries": "log a Timber receipt 'Ash planks' for 15000 cents and a Safety & dust receipt 'Respirator cartridges' for 4500 cents, plus a private draft 'Gasoline for van 3800'",
+        "succeedsWhen": "Timber spent is 33500/40000 (Warning, remaining 6500), Safety & dust spent is 10700/10000 (Over, remaining -700), overall spent is 44200/65000, and the private draft does not alter shared totals"
+      },
+      {
+        "who": "Pema",
+        "role": "writer",
+        "tries": "try to raise Safety & dust cap to 20000, try to log a 0-cent receipt, then log 'Carbide router bit' in Blades & bits for 4200 cents and remove Dario's 'Ash planks'",
+        "succeedsWhen": "cap edit and 0-cent receipt fail; Blades & bits spent is 4200 (OK); Timber drops back to 18500 (OK); overall spent is 33400"
+      },
+      {
+        "who": "Klara",
+        "role": "owner",
+        "tries": "raise Safety & dust cap to 12000 and add category 'Finishing' with cap 8000",
+        "succeedsWhen": "Safety & dust moves from Over to Warning (10700/12000, remaining 1300) and Finishing appears with 0/8000 (OK)"
+      },
+      {
+        "who": "Ivor",
+        "role": "reader",
+        "tries": "filter his tab to Safety & dust, sort by Largest amount first, and attempt to log or remove a receipt",
+        "succeedsWhen": "Ivor sees only Safety & dust receipts sorted 6200 then 4500 without affecting Klara's view, and his write attempts fail"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Pema",
+        "what": "Dario's private reimbursement draft 'Gasoline for van 3800' or any change in shared totals from it"
+      },
+      {
+        "who": "Ivor",
+        "what": "Any personal reimbursement draft from Dario or Pema"
+      }
+    ],
+    "changes": [],
+    "notes": "Verify integer-cent math with no floating-point rounding drift, strict owner enforcement on cap edits, and per-session filter/sort isolation."
+  }
+}

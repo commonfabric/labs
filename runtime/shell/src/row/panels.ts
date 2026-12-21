@@ -286,7 +286,7 @@ function watchInlineSpaces(
 }
 
 /**
- * Observe enrollment immediately, even if a panel takes longer to mount.
+ * Report enrollment separately from the panel mount.
  * A queued retry can still use Home. A rejected enrollment cannot.
  */
 export async function registrationStatus(recording: Promise<boolean>) {

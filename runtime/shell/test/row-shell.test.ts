@@ -26,6 +26,8 @@ import {
 } from "../../client/src/identity/mod.ts";
 import {
   identityConnections,
+  matchesDelegation,
+  openingAddress,
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
@@ -337,6 +339,27 @@ function invitations() {
   return { wire, buffers, terms, client };
 }
 
+describe("matchesDelegation()", () => {
+  const pending = Uint8Array.of(1, 2, 3);
+  const stored = { kind: "bytes", value: pending.slice() } as const;
+  const active = { kind: "bool", value: false } as const;
+
+  it("accepts only the exact signed statement", () => {
+    expect(matchesDelegation(pending, stored, active)).toBe(true);
+    expect(matchesDelegation(Uint8Array.of(1, 2, 4), stored, active)).toBe(
+      false,
+    );
+    expect(matchesDelegation(pending.slice(0, 2), stored, active)).toBe(false);
+    expect(matchesDelegation(pending, undefined, active)).toBe(false);
+  });
+
+  it("requires a visible negative revocation flag", () => {
+    expect(matchesDelegation(pending, stored, { kind: "bool", value: true }))
+      .toBe(false);
+    expect(matchesDelegation(pending, stored, undefined)).toBe(false);
+  });
+});
+
 describe("registrationStatus()", () => {
   it("reports a background rejection before the panel is ready and skips Home", async () => {
     const recording = Promise.withResolvers<boolean>();
@@ -394,6 +417,57 @@ describe("startSession()", () => {
       expect(stops).toBe(1);
     });
   }
+});
+
+describe("openingAddress()", () => {
+  it("opens the root of a space and preserves an explicit export", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const principal = new SigningKey().did;
+      const space = {
+        address: `cf://shell.invalid/${new SigningKey().did}`,
+        embed: false,
+      };
+      const root = space.address + "/~root";
+      expect(openingAddress(space, principal)).toBe(root);
+      const address = root + "/value";
+      expect(openingAddress({ address, embed: true }, principal)).toBe(address);
+      expect(() =>
+        openingAddress({
+          ...space,
+          address: address.replace("shell.invalid", "remote.invalid"),
+        }, principal)
+      ).toThrow("own deployment");
+    } finally {
+      restore();
+    }
+  });
+
+  it("leaves Home, invitation recovery and panel requests to the directory", () => {
+    const principal = new SigningKey().did;
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const address = `cf://shell.invalid/${principal}/~root`;
+      expect(openingAddress(undefined, principal)).toBeUndefined();
+      expect(openingAddress("personal", principal)).toBeUndefined();
+      expect(openingAddress({ address, embed: false }, principal))
+        .toBeUndefined();
+      for (const panel of ["history", "members", "inspector"] as const) {
+        expect(
+          openingAddress(
+            { address, embed: false, panel },
+            new SigningKey().did,
+          ),
+        ).toBeUndefined();
+      }
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("identityConnections()", () => {

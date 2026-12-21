@@ -1867,13 +1867,19 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
     let headers = std::sync::OnceLock::new();
     let batches = std::sync::Mutex::new(Vec::new());
     let (_, loaded) = reader
-        .load_relation(&arena, RELATION, &columns, |batch| match batch {
-            ScanBatch::Headers(ids) => headers.set(ids.collect::<Vec<_>>()).unwrap(),
-            ScanBatch::Rows(rows) => {
-                assert!(headers.get().is_some());
-                batches.lock().unwrap().extend_from_slice(rows);
-            }
-        })
+        .load_relation(
+            &arena,
+            RELATION,
+            &columns,
+            |_| false,
+            |batch| match batch {
+                ScanBatch::Headers(ids) => headers.set(ids.collect::<Vec<_>>()).unwrap(),
+                ScanBatch::Rows(rows) => {
+                    assert!(headers.get().is_some());
+                    batches.lock().unwrap().extend_from_slice(rows);
+                }
+            },
+        )
         .unwrap();
     assert!(
         headers
@@ -1908,7 +1914,7 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
         store
             .relation_reader()
             .unwrap()
-            .load_relation(&arena, RELATION, &columns, |_| {})
+            .load_relation(&arena, RELATION, &columns, |_| false, |_| {})
             .is_err()
     );
     assert!(
@@ -2107,4 +2113,72 @@ fn upgraded_interface_rows_are_visible_at_the_baseline_batch()
     check(&store, collection, Some(&replacement))?;
     check(&store, other, None)?;
     Ok(())
+}
+
+#[test]
+fn external_handles_share_a_snapshot_and_skip_an_empty_mapping() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::instances::ExternalInstance;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    store.prepare_instances().unwrap();
+    let mut reader = store.reader().unwrap();
+    let first = ExternalInstance {
+        space: [5; 32],
+        instance: Id::from_bytes([4; 32]),
+    };
+    let last = ExternalInstance {
+        space: [3; 32],
+        instance: Id::from_bytes([2; 32]),
+    };
+    let mut candidates = vec![first.handle()];
+    for i in 1_u32..1024 {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        candidates.push(Id::from_bytes(id));
+    }
+    candidates.push(last.handle());
+    reader.read(|_| Ok(())).unwrap();
+    reader.take_work();
+    assert!(
+        reader
+            .read(|s| s.external_instances(&candidates))
+            .unwrap()
+            .is_empty()
+    );
+    let work = reader.take_work();
+    assert!(work.rows_read <= 2 && work.read_steps < 100, "{work:?}");
+
+    store
+        .write(|w| {
+            w.bind_external_instance(first)?;
+            w.bind_external_instance(last)
+        })
+        .unwrap();
+    let found = reader.read(|s| s.external_instances(&candidates)).unwrap();
+    assert_eq!(
+        found,
+        [(first.handle(), first), (last.handle(), last)].into()
+    );
+    assert_eq!(
+        reader.read(|s| s.external_instance(last.handle())).unwrap(),
+        Some(last)
+    );
+
+    Connection::open(dir.path().join("space.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE external_instances SET space=zeroblob(32) WHERE handle=?",
+            [last.handle().as_bytes()],
+        )
+        .unwrap();
+    assert!(matches!(
+        reader.read(|s| s.external_instances(&candidates)),
+        Err(Error::Format("Mismatched instance address"))
+    ));
+    assert!(matches!(
+        reader.read(|s| s.external_instance(last.handle())),
+        Err(Error::Format("Mismatched instance address"))
+    ));
 }

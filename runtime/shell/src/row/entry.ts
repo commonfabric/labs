@@ -18,11 +18,13 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  type ResultValue,
   spaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
@@ -35,7 +37,7 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
-import { committed, previewInvitation } from "./members.ts";
+import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
   directoryFor,
@@ -80,6 +82,21 @@ export function sendRowAction(
 function deploymentPin() {
   return document.querySelector<HTMLMetaElement>("meta[name=server]")
     ?.content || undefined;
+}
+
+/** The signed statement includes both principals and the delegation ID. */
+function sameStatement(a: Uint8Array, b: Uint8Array) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+/** Home must show the full statement and explicitly rule out revocation. */
+export function matchesDelegation(
+  pending: Bytes,
+  stored: ResultValue | undefined,
+  revoked: ResultValue | undefined,
+) {
+  return stored?.kind === "bytes" && sameStatement(stored.value, pending) &&
+    revoked?.kind === "bool" && !revoked.value;
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
@@ -150,6 +167,19 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/** Only a direct pattern route can run ahead of Home on this identity. */
+export function openingAddress(
+  route: ReturnType<typeof readLocation> | "personal" | undefined,
+  principal: string,
+) {
+  if (!route || route === "personal" || route.panel) return;
+  const did = localSpace(route.address);
+  if (did === principal) return;
+  return parseAddressStrict(route.address).entity
+    ? route.address
+    : `cf://${location.host}/${did}/~root`;
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
@@ -199,24 +229,28 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
+  const personaKey = "cf.row.persona." + server.identity;
+  const requestedPersona = sessionStorage.getItem(personaKey);
+  // The root session can be needed to select a separate persona.
+  const firstView = (active: { principal: string }) =>
+    openingAddress(route, active.principal);
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
     end,
+    requestedPersona ? undefined : firstView,
   );
-  const personaKey = "cf.row.persona." + server.identity;
   let initial = enrolled;
-  const connectRoot = (did: string) => {
+  const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
     return linked?.socket.readyState === WebSocket.OPEN
       ? Promise.resolve(linked)
-      : connectDevice(server, rootDevice, did, end);
+      : connectDevice(server, rootDevice, did, end, address);
   };
   let device = rootDevice;
-  const requestedPersona = sessionStorage.getItem(personaKey);
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
     let conn: DeviceConnection | undefined;
     try {
@@ -368,8 +402,8 @@ async function browserRuntime(
   const { connect, retire } = identityConnections(
     (did) =>
       device === rootDevice
-        ? connectRoot(did)
-        : connectDevice(server, device, did, end),
+        ? connectRoot(did, firstView(device))
+        : connectDevice(server, device, did, end, firstView(device)),
     () => stopped || ending,
   );
 
@@ -390,22 +424,35 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      committed(
-        await driver.call(
-          verb === "record-delegation"
-            ? spaceVerbs.recordDelegation
-            : spaceVerbs.revokeDelegation,
-          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-          { instance },
-        ),
+      const outcome = await driver.call(
+        verb === "record-delegation"
+          ? spaceVerbs.recordDelegation
+          : spaceVerbs.revokeDelegation,
+        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+        { instance },
       );
+      // Navigation can lose a receipt after Home commits. The guard only
+      // confirms that the ID is taken, so check what Home actually stored.
+      if (
+        verb === "record-delegation" && outcome.kind === "refused" &&
+        outcome.reason.class === "guard"
+      ) {
+        const api = await driver.describe(instance);
+        for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+          if (
+            matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
+          ) return;
+        }
+      }
+      committed(outcome);
     } finally {
       if (owned) conn.socket.close();
     }
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  let registration: ReturnType<typeof registrationStatus> | undefined;
+  const registerPending = () =>
+    registrationStatus(statements.read(statementKey).then(register));
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
@@ -415,9 +462,7 @@ async function browserRuntime(
         await statements.update(
           statementKey,
           (current) =>
-            current instanceof Uint8Array &&
-              current.length === statement.length &&
-              current.every((byte, i) => byte === statement[i])
+            current instanceof Uint8Array && sameStatement(current, statement)
               ? undefined
               : current,
         );
@@ -452,11 +497,8 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        registration = registrationStatus(
-          register(await statements.read(statementKey)),
-        );
         if (!current) {
-          const status = await registration;
+          const status = await registerPending();
           if (!status.ready) throw new Error(status.notice);
           if (status.notice) report(new Error(status.notice));
         }
@@ -476,9 +518,12 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        const recording = registration ??
-          registrationStatus(register(await statements.read(statementKey)));
-        registration = undefined;
+        // Let Home and personas start at the first screen, independently
+        // of how long the worker takes to render it.
+        const screen = primary.engine.firstScreen;
+        const recording = screen
+          ? screen.then(registerPending, registerPending)
+          : registerPending();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
@@ -511,7 +556,7 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
-        if (rootDevice !== device) await recording;
+
         unmount = await displayPanels(
           current,
           device,
