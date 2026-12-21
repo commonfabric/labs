@@ -1380,11 +1380,12 @@ async fn linger_close(mut stream: TcpStream, stopping: &CancellationToken) {
     let mut drained = 0usize;
     let mut scratch = [0u8; 8192];
     while drained < LINGER_MAX_BYTES {
+        let cap = (LINGER_MAX_BYTES - drained).min(scratch.len());
         let step = deadline.min(Instant::now() + LINGER_IDLE_TIMEOUT);
         tokio::select! {
             biased;
             _ = stopping.cancelled() => break,
-            read = timeout_at(step, stream.read(&mut scratch)) => match read {
+            read = timeout_at(step, stream.read(&mut scratch[..cap])) => match read {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => drained = drained.saturating_add(n),
             },

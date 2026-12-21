@@ -24,25 +24,22 @@ const DEV_MAX_PENDING_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const DEV_UPLOAD_LIFETIME_MS: u64 = 300_000;
 const DEV_FILE_RETENTION_MS: u64 = DAY;
 
-/// Populates development upload limits only when no upload policy keys are set,
-/// so explicit overrides (including `max_file_bytes: 0`) remain untouched.
+/// Fills in each missing development upload limit independently while
+/// preserving any explicitly configured value (including `0`).
 fn apply_dev_upload_defaults(creation: &mut serde_json::Map<String, Value>) -> bool {
-    if creation.contains_key("max_file_bytes")
-        || creation.contains_key("max_pending_file_bytes")
-        || creation.contains_key("upload_lifetime_ms")
-    {
-        return false;
+    let mut changed = false;
+    for (key, default) in [
+        ("max_file_bytes", json!(DEV_MAX_FILE_BYTES)),
+        ("max_pending_file_bytes", json!(DEV_MAX_PENDING_FILE_BYTES)),
+        ("upload_lifetime_ms", json!(DEV_UPLOAD_LIFETIME_MS)),
+        ("file_retention_ms", json!(DEV_FILE_RETENTION_MS)),
+    ] {
+        if !creation.contains_key(key) {
+            creation.insert(key.into(), default);
+            changed = true;
+        }
     }
-    creation.insert("max_file_bytes".into(), json!(DEV_MAX_FILE_BYTES));
-    creation.insert(
-        "max_pending_file_bytes".into(),
-        json!(DEV_MAX_PENDING_FILE_BYTES),
-    );
-    creation.insert("upload_lifetime_ms".into(), json!(DEV_UPLOAD_LIFETIME_MS));
-    creation
-        .entry("file_retention_ms")
-        .or_insert_with(|| json!(DEV_FILE_RETENTION_MS));
-    true
+    changed
 }
 
 /// Creates a deployment once without replacing an existing signer.
@@ -396,11 +393,33 @@ mod tests {
     }
 
     #[test]
-    fn dev_upload_defaults_preserve_explicit_zero_override() {
-        let mut custom = json!({"default": 8, "max_file_bytes": 0});
-        assert!(!apply_dev_upload_defaults(custom.as_object_mut().unwrap()));
-        assert_eq!(custom["max_file_bytes"], json!(0));
-        assert!(custom.get("upload_lifetime_ms").is_none());
+    fn dev_upload_defaults_fill_missing_keys_and_preserve_overrides() {
+        let mut disabled = json!({"default": 8, "max_file_bytes": 0});
+        assert!(apply_dev_upload_defaults(disabled.as_object_mut().unwrap()));
+        assert_eq!(disabled["max_file_bytes"], json!(0));
+        assert_eq!(
+            disabled["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(
+            disabled["upload_lifetime_ms"],
+            json!(DEV_UPLOAD_LIFETIME_MS)
+        );
+        assert_eq!(disabled["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+        assert!(!apply_dev_upload_defaults(
+            disabled.as_object_mut().unwrap()
+        ));
+
+        let mut partial = json!({"default": 8, "max_file_bytes": 2048});
+        assert!(apply_dev_upload_defaults(partial.as_object_mut().unwrap()));
+        assert_eq!(partial["max_file_bytes"], json!(2048));
+        assert_eq!(
+            partial["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(partial["upload_lifetime_ms"], json!(DEV_UPLOAD_LIFETIME_MS));
+        assert_eq!(partial["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+        assert!(!apply_dev_upload_defaults(partial.as_object_mut().unwrap()));
 
         let mut legacy = json!({"default": 8, "creators": {}});
         assert!(apply_dev_upload_defaults(legacy.as_object_mut().unwrap()));
