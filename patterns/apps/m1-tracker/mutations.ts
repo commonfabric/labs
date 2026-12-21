@@ -13,6 +13,7 @@ import {
   isSafeHttpUrl,
   parseDecisionStatus,
   parseMilestoneTrack,
+  parsePriorityLevel,
   parsePrUrlOrKey,
   parseStepStatus,
   parseTrackId,
@@ -33,6 +34,7 @@ import type {
   MilestoneTrack,
   PriorityLevel,
   PrState,
+  StepStatus,
   TrackId,
 } from "./types.ts";
 
@@ -52,33 +54,37 @@ export type SetStepStatusEvent = {
 };
 
 export type SnapshotPrInput = {
-  key: string;
-  repo: string;
-  number: number;
-  title: string;
-  url: string;
-  author: string;
-  headRefName: string;
-  baseRefName: string;
-  state: PrState;
-  isDraft: boolean;
-  createdAt: string;
-  updatedAt: string;
-  mergedAt?: string;
-  track: TrackId;
-  mergeable?: string;
-  reviewDecision?: string;
-  checkRollup: CheckRollup;
-  checkTotal: number;
-  failedChecks: string[];
-  pendingCheckCount: number;
-  cubicSignedOff: boolean;
-  cubicUnresolvedThreads: number;
-  cubicLastReviewAt?: string;
-  astraVerdict: AstraVerdict;
+  astraCommitId?: string;
   astraSummary: string;
   astraUpdatedAt?: string;
   astraUrl?: string;
+  astraVerdict: AstraVerdict;
+  author: string;
+  baseRefName: string;
+  checkRollup: CheckRollup;
+  checkTotal: number;
+  createdAt: string;
+  cubicLastReviewAt?: string;
+  cubicSignedOff: boolean;
+  cubicThreadsUnknown?: boolean;
+  cubicUnresolvedThreads: number;
+  failedChecks: string[];
+  headCommittedAt?: string;
+  headRefName: string;
+  headSha?: string;
+  isDraft: boolean;
+  key: string;
+  mergeable?: string;
+  mergedAt?: string;
+  number: number;
+  pendingCheckCount: number;
+  repo: string;
+  reviewDecision?: string;
+  state: PrState;
+  title: string;
+  track: TrackId;
+  updatedAt: string;
+  url: string;
 };
 
 export type PublishGitHubSnapshotEvent = {
@@ -113,8 +119,8 @@ export type RemoveWatchedPrEvent = {
 
 export type AnnotatePrEvent = {
   key: string;
-  priority?: PriorityLevel;
-  note?: string;
+  priority: PriorityLevel;
+  note: string;
 };
 
 export type TopicSnapshotInput = {
@@ -133,8 +139,8 @@ export type PublishTopicsSnapshotEvent = {
 
 export type AddTopicEvent = {
   number: number;
-  label?: string;
-  role?: string;
+  label: string;
+  role: string;
 };
 
 export type RemoveTopicEvent = {
@@ -144,7 +150,7 @@ export type RemoveTopicEvent = {
 export type AddTopicQuestionEvent = {
   topicNumber: number;
   question: string;
-  note?: string;
+  note: string;
 };
 
 export type ToggleTopicQuestionEvent = {
@@ -153,21 +159,37 @@ export type ToggleTopicQuestionEvent = {
 
 export type AddDecisionEvent = {
   title: string;
-  track?: TrackId;
-  context?: string;
-  recommendation?: string;
-  relatedRef?: string;
+  track: TrackId;
+  context: string;
+  recommendation: string;
+  relatedRef: string;
 };
 
 export type UpdateDecisionEvent = {
   decisionId: string;
   status: DecisionStatus;
-  decisionNote?: string;
+  decisionNote: string;
 };
 
-function mintId(prefix: string, time: number, rand: number): string {
+export function mintId(prefix: string, time: number, rand: number): string {
   const suffix = Math.floor(rand * 1_000_000);
   return `${prefix}-${time}-${suffix}`;
+}
+
+export function stepActivityBody(stepId: string, status: StepStatus): string {
+  return `Updated milestone step ${stepId} to ${status}`;
+}
+
+export function decisionActivityBody(
+  id: string,
+  status: DecisionStatus,
+): string {
+  return `Updated decision ${id} to ${status}`;
+}
+
+function isOlderTimestamp(candidate: string, current: string): boolean {
+  if (current === "") return false;
+  return candidate < current;
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +347,7 @@ export const setStepStatusHandler = handler<
       });
     }
     state.activity.push({
-      body: `Updated milestone step ${stepId} to ${parsedStatus}`,
+      body: stepActivityBody(stepId, parsedStatus),
       actor: issuer,
       at: time,
     });
@@ -339,55 +361,60 @@ export const publishGitHubSnapshotHandler = handler<
     "githubGeneratedAt" | "githubSource" | "githubSnapshotPrs" | "activity"
   >
 >(({ generatedAt, source, pullRequests }, state, { issuer, time }) => {
-  const seen = new Set<string>();
-  const rows: SnapshotPrInput[] = [];
-  for (const pr of pullRequests) {
-    const key = pr.key.trim();
-    if (key !== "" && !seen.has(key)) {
-      seen.add(key);
-      rows.push(pr);
-    }
+  const nextGeneratedAt = generatedAt.trim() || new Date(time).toISOString();
+  if (isOlderTimestamp(nextGeneratedAt, state.githubGeneratedAt)) {
+    return;
   }
   for (const existing of state.githubSnapshotPrs) {
     state.githubSnapshotPrs.remove(existing);
   }
-  for (const pr of rows) {
-    const rawAstraUrl = pr.astraUrl ?? "";
-    state.githubSnapshotPrs.push({
-      key: pr.key.trim(),
-      repo: pr.repo.trim(),
-      number: pr.number,
-      title: pr.title,
-      url: isSafeHttpUrl(pr.url) ? pr.url.trim() : "",
-      author: pr.author,
-      headRefName: pr.headRefName,
-      baseRefName: pr.baseRefName,
-      state: pr.state,
-      isDraft: pr.isDraft,
-      createdAt: pr.createdAt,
-      updatedAt: pr.updatedAt,
-      mergedAt: pr.mergedAt ?? "",
-      track: parseTrackId(pr.track) ?? "overlap",
-      mergeable: pr.mergeable ?? "UNKNOWN",
-      reviewDecision: pr.reviewDecision ?? "",
-      checkRollup: pr.checkRollup,
-      checkTotal: pr.checkTotal,
-      failedChecks: pr.failedChecks,
-      pendingCheckCount: pr.pendingCheckCount,
-      cubicSignedOff: pr.cubicSignedOff,
-      cubicUnresolvedThreads: pr.cubicUnresolvedThreads,
-      cubicLastReviewAt: pr.cubicLastReviewAt ?? "",
-      astraVerdict: pr.astraVerdict,
-      astraSummary: pr.astraSummary,
-      astraUpdatedAt: pr.astraUpdatedAt ?? "",
-      astraUrl: isSafeHttpUrl(rawAstraUrl) ? rawAstraUrl.trim() : "",
-    });
+  const seen = new Set<string>();
+  let syncedCount = 0;
+  for (const pr of pullRequests) {
+    const key = pr.key.trim();
+    if (key !== "" && !seen.has(key)) {
+      seen.add(key);
+      syncedCount += 1;
+      const rawAstraUrl = pr.astraUrl ?? "";
+      state.githubSnapshotPrs.push({
+        key,
+        repo: pr.repo.trim(),
+        number: pr.number,
+        title: pr.title,
+        url: isSafeHttpUrl(pr.url) ? pr.url.trim() : "",
+        author: pr.author,
+        headRefName: pr.headRefName,
+        baseRefName: pr.baseRefName,
+        headSha: pr.headSha ?? "",
+        headCommittedAt: pr.headCommittedAt ?? "",
+        state: pr.state,
+        isDraft: pr.isDraft,
+        createdAt: pr.createdAt,
+        updatedAt: pr.updatedAt,
+        mergedAt: pr.mergedAt ?? "",
+        track: parseTrackId(pr.track) ?? "overlap",
+        mergeable: pr.mergeable ?? "UNKNOWN",
+        reviewDecision: pr.reviewDecision ?? "",
+        checkRollup: pr.checkRollup,
+        checkTotal: pr.checkTotal,
+        failedChecks: pr.failedChecks,
+        pendingCheckCount: pr.pendingCheckCount,
+        cubicSignedOff: pr.cubicSignedOff,
+        cubicUnresolvedThreads: pr.cubicUnresolvedThreads,
+        cubicThreadsUnknown: pr.cubicThreadsUnknown ?? false,
+        cubicLastReviewAt: pr.cubicLastReviewAt ?? "",
+        astraVerdict: pr.astraVerdict,
+        astraSummary: pr.astraSummary,
+        astraUpdatedAt: pr.astraUpdatedAt ?? "",
+        astraUrl: isSafeHttpUrl(rawAstraUrl) ? rawAstraUrl.trim() : "",
+        astraCommitId: pr.astraCommitId ?? "",
+      });
+    }
   }
-  state.githubGeneratedAt = generatedAt.trim() ||
-    new Date(time).toISOString();
+  state.githubGeneratedAt = nextGeneratedAt;
   state.githubSource = source.trim() || "sync-m1";
   state.activity.push({
-    body: `Synced GitHub PR snapshot (${rows.length} PRs)`,
+    body: `Synced GitHub PR snapshot (${syncedCount} PRs)`,
     actor: issuer,
     at: time,
   });
@@ -450,27 +477,29 @@ export const addWatchedPrHandler = handler<
   if (parsed === undefined) {
     throw new Error("Enter a GitHub PR URL or shorthand like cfs#12852.");
   }
-  const parsedKey = parsed.key;
-  const parsedRepo = parsed.repo;
-  const parsedNumber = parsed.number;
-  const track: TrackId = parseTrackId(rawTrack ?? "") ?? "overlap";
+  const parsedTrack = rawTrack !== undefined
+    ? parseTrackId(rawTrack)
+    : undefined;
+  if (rawTrack !== undefined && parsedTrack === undefined) {
+    throw new Error("Invalid track.");
+  }
   const reason = (rawReason ?? "").trim();
-  const existing = state.watchedPrs.find((w) => w.key === parsedKey);
+  const existing = state.watchedPrs.find((w) => w.key === parsed.key);
   if (existing !== undefined) {
-    existing.track = track;
+    if (parsedTrack !== undefined) existing.track = parsedTrack;
     if (reason !== "") existing.reason = reason;
   } else {
     state.watchedPrs.push({
-      key: parsedKey,
-      repo: parsedRepo,
-      number: parsedNumber,
-      track,
+      key: parsed.key,
+      repo: parsed.repo,
+      number: parsed.number,
+      track: parsedTrack ?? "overlap",
       reason,
       addedAt: time,
     });
   }
   state.activity.push({
-    body: `Added watched PR ${parsedKey}`,
+    body: `Added watched PR ${parsed.key}`,
     actor: issuer,
     at: time,
   });
@@ -498,17 +527,18 @@ export const annotatePrHandler = handler<
   Pick<M1TrackerState, "prAnnotations" | "activity">
 >(({ key: rawKey, priority, note }, state, { issuer, time }) => {
   const key = rawKey.trim();
-  if (key === "") throw new Error("Missing PR key.");
+  const parsedPriority = parsePriorityLevel(priority);
+  if (key === "" || parsedPriority === undefined) return;
   const existing = state.prAnnotations.find((a) => a.key === key);
   if (existing !== undefined) {
-    if (priority !== undefined) existing.priority = priority;
-    if (note !== undefined) existing.note = note.trim();
+    existing.priority = parsedPriority;
+    existing.note = note.trim();
     existing.updatedAt = time;
   } else {
     state.prAnnotations.push({
       key,
-      priority: priority ?? "normal",
-      note: (note ?? "").trim(),
+      priority: parsedPriority,
+      note: note.trim(),
       updatedAt: time,
     });
   }
@@ -526,6 +556,7 @@ export const publishTopicsSnapshotHandler = handler<
     "topicsSnapshot" | "topicsSnapshotRevision" | "activity"
   >
 >(({ revision, topics }, state, { issuer, time }) => {
+  if (revision < state.topicsSnapshotRevision) return;
   for (const existing of state.topicsSnapshot) {
     state.topicsSnapshot.remove(existing);
   }
@@ -557,12 +588,10 @@ export const addTopicHandler = handler<
   state,
   { issuer, time },
 ) => {
-  if (!Number.isSafeInteger(number) || number < 1) {
-    throw new Error("Topic number must be a positive integer.");
-  }
-  const rawLabel = (rawLabelArg ?? "").trim();
+  if (!Number.isSafeInteger(number) || number < 1) return;
+  const rawLabel = rawLabelArg.trim();
   const label = rawLabel || `top/${number}`;
-  const role = (rawRoleArg ?? "").trim();
+  const role = rawRoleArg.trim();
   const existing = state.trackedTopics.find((t) => t.number === number);
   if (existing !== undefined) {
     if (rawLabel !== "") existing.label = rawLabel;
@@ -601,16 +630,17 @@ export const addTopicQuestionHandler = handler<
   { issuer, time, random },
 ) => {
   const question = rawQuestion.trim();
-  if (!Number.isSafeInteger(topicNumber) || topicNumber < 1) {
-    throw new Error("Invalid topic number.");
+  if (
+    !Number.isSafeInteger(topicNumber) || topicNumber < 1 || question === ""
+  ) {
+    return;
   }
-  if (question === "") throw new Error("Question text is required.");
   state.topicQuestions.push({
     id: mintId("tq", time, random()),
     topicNumber,
     question,
     status: "open",
-    note: (note ?? "").trim(),
+    note: note.trim(),
     createdAt: time,
     updatedAt: time,
   });
@@ -649,17 +679,17 @@ export const addDecisionHandler = handler<
     { issuer, time, random },
   ) => {
     const title = rawTitle.trim();
-    if (title === "") throw new Error("Decision title is required.");
-    const track: TrackId = parseTrackId(rawTrack ?? "") ?? "overlap";
+    const parsedTrack = parseTrackId(rawTrack);
+    if (title === "" || parsedTrack === undefined) return;
     state.decisions.push({
       id: mintId("dec", time, random()),
       title,
-      track,
-      context: (context ?? "").trim(),
-      recommendation: (recommendation ?? "").trim(),
+      track: parsedTrack,
+      context: context.trim(),
+      recommendation: recommendation.trim(),
       status: "open",
       decisionNote: "",
-      relatedRef: (relatedRef ?? "").trim(),
+      relatedRef: relatedRef.trim(),
       createdAt: time,
       updatedAt: time,
     });
@@ -677,25 +707,16 @@ export const updateDecisionHandler = handler<
 >(({ decisionId, status, decisionNote }, state, { issuer, time }) => {
   const id = decisionId.trim();
   const parsedStatus = parseDecisionStatus(status);
-  if (id === "" || parsedStatus === undefined) {
-    throw new Error("Invalid decisionId or status.");
-  }
+  if (id === "" || parsedStatus === undefined) return;
   const existing = state.decisions.find((d) => d.id === id);
   if (existing !== undefined) {
     existing.status = parsedStatus;
-    if (decisionNote !== undefined) existing.decisionNote = decisionNote.trim();
+    existing.decisionNote = decisionNote.trim();
     existing.updatedAt = time;
     state.activity.push({
-      body: `Updated decision ${id} to ${parsedStatus}`,
+      body: decisionActivityBody(id, parsedStatus),
       actor: issuer,
       at: time,
     });
   }
 });
-
-export type { CfInputEvent, SelectChangeEvent } from "./ui-handlers.ts";
-export {
-  selectViewHandler,
-  setSearchQueryHandler,
-  setTrackFilterHandler,
-} from "./ui-handlers.ts";

@@ -1,5 +1,6 @@
 /**
- * Pure domain helpers for the Artifacts M1 Project Tracker (Compiled Row v2).
+ * Pure domain helpers (theme pills, labels, parsers, Topics rollups, decisions)
+ * for the Artifacts M1 Project Tracker (Compiled Row v2).
  */
 
 import type {
@@ -8,15 +9,8 @@ import type {
   DecisionRow,
   DecisionStatus,
   DecisionValue,
-  GithubStorePr,
-  GithubStoreReview,
-  MilestoneStep,
   MilestoneTrack,
-  PrAstraSummary,
-  PrBucket,
-  PrState,
-  PullRequestReadiness,
-  SnapshotPrRow,
+  PriorityLevel,
   StepStatus,
   TopicRollupRow,
   TopicsBoardActivityRow,
@@ -29,27 +23,27 @@ import type {
 export type SemanticTone = "green" | "yellow" | "orange" | "red" | "neutral";
 
 const PILL_BASE =
-  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 9999px; font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;";
+  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: var(--cf-theme-border-radius-full); font-family: var(--cf-theme-font-family); font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;";
 
 export function semanticPillStyle(tone: SemanticTone): string {
   if (tone === "green") {
     return PILL_BASE +
-      "background: #dcfce7; color: #166534; border: 1px solid #86efac;";
+      "background-color: rgba(33, 193, 123, 0.16); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-success);";
   }
   if (tone === "yellow") {
     return PILL_BASE +
-      "background: #fef9c3; color: #854d0e; border: 1px solid #facc15;";
+      "background-color: rgba(229, 161, 38, 0.18); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-warning);";
   }
   if (tone === "orange") {
     return PILL_BASE +
-      "background: #ffedd5; color: #9a3412; border: 1px solid #fb923c;";
+      "background-color: rgba(252, 133, 109, 0.18); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-accent);";
   }
   if (tone === "red") {
     return PILL_BASE +
-      "background: #fee2e2; color: #991b1b; border: 1px solid #f87171;";
+      "background-color: rgba(255, 96, 87, 0.16); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-error);";
   }
   return PILL_BASE +
-    "background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1;";
+    "background-color: var(--cf-theme-color-surface-tertiary); color: var(--cf-theme-color-text-muted); border: 1px solid var(--cf-theme-color-border);";
 }
 
 export function trackLabel(track: TrackId): string {
@@ -96,6 +90,13 @@ export function parseStepStatus(value: string): StepStatus | undefined {
   return undefined;
 }
 
+export function parsePriorityLevel(value: string): PriorityLevel | undefined {
+  if (value === "high") return "high";
+  if (value === "normal") return "normal";
+  if (value === "low") return "low";
+  return undefined;
+}
+
 export function parseDecisionStatus(
   value: string,
 ): DecisionStatus | undefined {
@@ -139,14 +140,11 @@ export function checkRollupPillStyle(rollup: CheckRollup): string {
   return semanticPillStyle("neutral");
 }
 
-export function astraVerdictPillStyle(verdict: AstraVerdict): string {
-  if (verdict === "supports") return semanticPillStyle("green");
-  if (verdict === "holds") return semanticPillStyle("red");
-  if (verdict === "reviewed") return semanticPillStyle("yellow");
-  return semanticPillStyle("neutral");
-}
-
-export function astraVerdictLabel(verdict: AstraVerdict): string {
+export function astraVerdictLabel(
+  verdict: AstraVerdict,
+  stale: boolean,
+): string {
+  if (stale) return "Astra: stale review";
   if (verdict === "supports") return "Astra: supports";
   if (verdict === "holds") return "Astra: holds";
   if (verdict === "reviewed") return "Astra: reviewed";
@@ -157,17 +155,6 @@ export function decisionStatusPillStyle(status: DecisionStatus): string {
   if (status === "decided") return semanticPillStyle("green");
   if (status === "open") return semanticPillStyle("red");
   return semanticPillStyle("neutral");
-}
-
-export function trackProgressPillStyle(
-  passing: number,
-  total: number,
-  blocked: number,
-): string {
-  if (blocked > 0) return semanticPillStyle("red");
-  if (total > 0 && passing === total) return semanticPillStyle("green");
-  if (passing > 0) return semanticPillStyle("yellow");
-  return semanticPillStyle("orange");
 }
 
 export function isSafeHttpUrl(value: string): boolean {
@@ -182,274 +169,12 @@ export function inferTrackFromBranch(
   const lower = headRefName.toLowerCase();
   if (/m1-s1-/.test(lower) || /row-s1/.test(lower)) return "s1";
   if (/m1-s2-/.test(lower) || /row-s2/.test(lower)) return "s2";
-  if (/m1-s3-/.test(lower) || /row-s3/.test(lower)) return "s3";
+  if (
+    /m1-s3-/.test(lower) || /row-s3/.test(lower) ||
+    /row-github-store/.test(lower)
+  ) return "s3";
   if (/(^|\/)m0-/.test(lower) || /row-m0/.test(lower)) return "m0";
   return fallback;
-}
-
-export function classifyPrBucket(pr: PullRequestReadiness): PrBucket {
-  if (pr.state === "merged" || pr.state === "closed") return "merged";
-  const ciGreen = pr.checks.rollup === "success";
-  const astraSupports = pr.astra.verdict === "supports";
-  const cubicClear = pr.cubic.unresolvedThreads === 0;
-  const mergeableOk = pr.mergeable !== "CONFLICTING";
-  if (!pr.isDraft && ciGreen && astraSupports && cubicClear && mergeableOk) {
-    return "ready";
-  }
-  return "in-review";
-}
-
-// ---------------------------------------------------------------------------
-// Reactive Astra Verdict Classifier (Linear-Time RegExp, All 4 M1 Fixes)
-// ---------------------------------------------------------------------------
-
-function matchesSupports(text: string): boolean {
-  return /\b(i\s+support\s+(merging|landing|the\s+merged\s+revision)|i\s+supported\s+merging|i\s+recommend\s+merging|ready\s+to\s+merge|lgtm|approved\s+for\s+merge|looks\s+good\s+to\s+merge)\b/i
-    .test(text);
-}
-
-function matchesHolds(text: string): boolean {
-  return /\b(i\s+would\s+hold|would\s+hold|hold\s+for|hold\s+`?for|do\s+not\s+merge|blocking\s+finding|needs\s+fixes?\s+before\s+merge|p1\s+finding|p2\s+finding)\b/i
-    .test(text);
-}
-
-function matchesAstraMarker(text: string): boolean {
-  return /\b(review\s+by\s+astra|astra\b)/i.test(text);
-}
-
-function classifySingleReview(
-  rev: GithubStoreReview,
-  prUrl: string,
-): PrAstraSummary {
-  const body = rev.bodyExcerpt.replace(/[\u2018\u2019]/g, "'").trim();
-  const nl = body.indexOf("\n");
-  const opening = (nl >= 0 ? body.slice(0, nl) : body).trim();
-  const summary = truncateText(opening || body, 180);
-
-  if (matchesSupports(opening)) {
-    return {
-      verdict: "supports",
-      summary,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (matchesHolds(opening)) {
-    return {
-      verdict: "holds",
-      summary,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (matchesSupports(body)) {
-    return {
-      verdict: "supports",
-      summary,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (matchesHolds(body)) {
-    return {
-      verdict: "holds",
-      summary,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (rev.state === "APPROVED") {
-    return {
-      verdict: "supports",
-      summary: summary || `Approved by ${rev.login}`,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (rev.state === "CHANGES_REQUESTED") {
-    return {
-      verdict: "holds",
-      summary: summary || `Changes requested by ${rev.login}`,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  if (matchesAstraMarker(body)) {
-    return {
-      verdict: "reviewed",
-      summary,
-      updatedAt: rev.submittedAt,
-      url: prUrl,
-    };
-  }
-  return { verdict: "none", summary: "", updatedAt: "", url: "" };
-}
-
-export function classifyAstraFromReviews(
-  reviews: readonly GithubStoreReview[],
-  prUrl: string,
-): PrAstraSummary {
-  const sorted = reviews
-    .filter((r) => !r.isBot && r.bodyExcerpt !== "")
-    .toSorted((a, b) => (a.submittedAt > b.submittedAt ? -1 : 1));
-  const astraHit = sorted.find((r) => matchesAstraMarker(r.bodyExcerpt));
-  const top = astraHit ?? sorted.at(0);
-  if (top === undefined) {
-    return { verdict: "none", summary: "", updatedAt: "", url: "" };
-  }
-  return classifySingleReview(top, prUrl);
-}
-
-function normalizeCheckRollup(raw: string): CheckRollup {
-  const lower = raw.toLowerCase();
-  if (lower === "success") return "success";
-  if (lower === "failure" || lower === "error") return "failure";
-  if (lower === "pending" || lower === "expected") return "pending";
-  return "none";
-}
-
-function normalizePrState(
-  rawState: string,
-  draft: boolean,
-  merged: boolean,
-): PrState {
-  if (merged) return "merged";
-  if (rawState.toLowerCase() === "closed") return "closed";
-  if (draft) return "draft";
-  return "open";
-}
-
-export function adaptGithubStorePr(row: GithubStorePr): PullRequestReadiness {
-  const repo = row.repo || "commonfabric/cfs";
-  const key = `${repo}#${row.number}`;
-  const url = isSafeHttpUrl(row.htmlUrl) ? row.htmlUrl.trim() : "";
-  const state = normalizePrState(row.state, row.draft, row.merged);
-  const astra = classifyAstraFromReviews(row.reviews, url);
-  const reviewDecision = astra.verdict === "holds"
-    ? "CHANGES_REQUESTED"
-    : astra.verdict === "supports"
-    ? "APPROVED"
-    : "";
-
-  return {
-    key,
-    repo,
-    number: row.number,
-    title: row.title,
-    url,
-    author: row.author || "viewer",
-    headRefName: row.headRef,
-    baseRefName: row.baseRef || "main",
-    state,
-    isDraft: row.draft,
-    createdAt: row.updatedAt,
-    updatedAt: row.updatedAt,
-    mergedAt: row.mergedAt,
-    track: inferTrackFromBranch(row.headRef, "overlap"),
-    mergeable: "UNKNOWN",
-    reviewDecision,
-    checks: {
-      rollup: normalizeCheckRollup(row.checkRollup),
-      total: row.checkTotal,
-      failed: row.failedChecks,
-      pendingCount: row.pendingCheckCount,
-    },
-    cubic: {
-      signedOff: row.cubicSignedOff,
-      unresolvedThreads: row.cubicUnresolvedThreads,
-      lastReviewAt: row.cubicLastReviewAt,
-    },
-    astra,
-    source: "store",
-  };
-}
-
-export function snapshotRowToReadiness(
-  row: SnapshotPrRow,
-): PullRequestReadiness {
-  return {
-    key: row.key,
-    repo: row.repo,
-    number: row.number,
-    title: row.title,
-    url: row.url,
-    author: row.author,
-    headRefName: row.headRefName,
-    baseRefName: row.baseRefName,
-    state: row.state,
-    isDraft: row.isDraft,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    mergedAt: row.mergedAt,
-    track: row.track,
-    mergeable: row.mergeable,
-    reviewDecision: row.reviewDecision,
-    checks: {
-      rollup: row.checkRollup,
-      total: row.checkTotal,
-      failed: row.failedChecks,
-      pendingCount: row.pendingCheckCount,
-    },
-    cubic: {
-      signedOff: row.cubicSignedOff,
-      unresolvedThreads: row.cubicUnresolvedThreads,
-      lastReviewAt: row.cubicLastReviewAt,
-    },
-    astra: {
-      verdict: row.astraVerdict,
-      summary: row.astraSummary,
-      updatedAt: row.astraUpdatedAt,
-      url: row.astraUrl,
-    },
-    source: "snapshot",
-  };
-}
-
-export function countReadyPrs(
-  storePrs: readonly GithubStorePr[],
-  snapshotRows: readonly SnapshotPrRow[],
-): number {
-  const readySnap = snapshotRows.filter((r) =>
-    r.state === "open" &&
-    !r.isDraft &&
-    r.checkRollup === "success" &&
-    r.astraVerdict === "supports" &&
-    r.cubicUnresolvedThreads === 0 &&
-    r.mergeable !== "CONFLICTING"
-  ).length;
-  const readyStoreOnly = storePrs.filter((r) =>
-    !r.merged &&
-    !r.draft &&
-    r.state.toLowerCase() === "open" &&
-    r.checkRollup.toLowerCase() === "success" &&
-    r.cubicUnresolvedThreads === 0 &&
-    r.reviews.some((rev) =>
-      !rev.isBot &&
-      (rev.state === "APPROVED" || matchesSupports(rev.bodyExcerpt)) &&
-      !matchesHolds(rev.bodyExcerpt)
-    ) &&
-    !snapshotRows.some((s) =>
-      s.key === `${r.repo || "commonfabric/cfs"}#${r.number}`
-    )
-  ).length;
-  return readySnap + readyStoreOnly;
-}
-
-export function mergePullRequests(
-  storePrs: readonly GithubStorePr[],
-  snapshotRows: readonly SnapshotPrRow[],
-): PullRequestReadiness[] {
-  const snapOnly = snapshotRows
-    .filter((snap) =>
-      !storePrs.some((r) =>
-        `${r.repo || "commonfabric/cfs"}#${r.number}` === snap.key
-      )
-    )
-    .map((row) => snapshotRowToReadiness(row));
-  const live = storePrs.map((row) => adaptGithubStorePr(row));
-  return live.concat(snapOnly).toSorted((a, b) =>
-    a.updatedAt > b.updatedAt ? -1 : a.updatedAt < b.updatedAt ? 1 : 0
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -461,45 +186,62 @@ export function normalizeEpochMs(raw: number): number {
   return raw < 100_000_000_000 ? raw * 1000 : raw;
 }
 
+function firstNonEmpty(
+  a: string,
+  b: string,
+  c: string,
+  fallback: string,
+): string {
+  if (a !== "") return a;
+  if (b !== "") return b;
+  if (c !== "") return c;
+  return fallback;
+}
+
 export function buildSingleTopicRollup(
   entry: TrackedTopicRow,
-  boardConnected: boolean,
   activityRows: readonly TopicsBoardActivityRow[],
   topicRows: readonly TopicsBoardTopicRow[],
   snapshotRows: readonly TopicSnapshotRow[],
 ): TopicRollupRow {
-  const act = boardConnected
-    ? activityRows.find((r) => r.number === entry.number)
-    : undefined;
-  const topic = boardConnected
-    ? topicRows.find((r) => r.number === entry.number)
-    : undefined;
+  const act = activityRows.find((r) => r.number === entry.number);
+  const topic = topicRows.find((r) => r.number === entry.number);
   const snap = snapshotRows.find((r) => r.number === entry.number);
-  const rawBody = topic !== undefined
-    ? topic.body + topic.continuation.join("")
+  const actTitle = act !== undefined ? act.title : "";
+  const actAuthor = act !== undefined ? act.author : "";
+  const topTitle = topic !== undefined ? topic.title : "";
+  const topAuthor = topic !== undefined ? topic.author : "";
+  const topBody = topic !== undefined
+    ? truncateText(topic.body + topic.continuation.join(""), 220)
     : "";
+  const snapTitle = snap !== undefined ? snap.title : "";
+  const snapAuthor = snap !== undefined ? snap.author : "";
+  const snapSnippet = snap !== undefined ? snap.bodySnippet : "";
   return {
     number: entry.number,
     label: entry.label,
     role: entry.role,
-    liveConnected: act !== undefined || topic !== undefined ||
-      snap !== undefined,
-    liveTitle: act?.title || topic?.title || snap?.title ||
+    liveConnected: act !== undefined || topic !== undefined,
+    snapshotAvailable: snap !== undefined,
+    liveTitle: firstNonEmpty(
+      actTitle,
+      topTitle,
+      snapTitle,
       `top/${entry.number}`,
-    liveAuthor: act?.author || topic?.author || snap?.author || "",
-    commentCount: act?.count ?? snap?.commentCount ?? 0,
+    ),
+    liveAuthor: firstNonEmpty(actAuthor, topAuthor, snapAuthor, ""),
+    commentCount: act !== undefined
+      ? act.count
+      : (snap !== undefined ? snap.commentCount : 0),
     lastActivityMs: act !== undefined
       ? normalizeEpochMs(act.activity)
       : (snap !== undefined ? normalizeEpochMs(snap.lastActivityMs) : 0),
-    bodySnippet: rawBody !== ""
-      ? truncateText(rawBody, 220)
-      : (snap?.bodySnippet ?? ""),
+    bodySnippet: topBody !== "" ? topBody : snapSnippet,
   };
 }
 
 export function buildTopicRollups(
   tracked: readonly TrackedTopicRow[],
-  boardConnected: boolean,
   activityRows: readonly TopicsBoardActivityRow[],
   topicRows: readonly TopicsBoardTopicRow[],
   snapshotRows: readonly TopicSnapshotRow[],
@@ -507,7 +249,6 @@ export function buildTopicRollups(
   return tracked.map((entry) =>
     buildSingleTopicRollup(
       entry,
-      boardConnected,
       activityRows,
       topicRows,
       snapshotRows,
@@ -535,29 +276,11 @@ export function sortDecisions(rows: readonly DecisionRow[]): DecisionValue[] {
       createdAt: d.createdAt,
       updatedAt: d.updatedAt,
     }))
-    .toSorted((a, b) =>
-      decisionStatusRank(a.status) !== decisionStatusRank(b.status)
-        ? decisionStatusRank(a.status) - decisionStatusRank(b.status)
-        : b.updatedAt - a.updatedAt
-    );
-}
-
-export function trackSummaryCounts(
-  steps: readonly MilestoneStep[],
-  track: MilestoneTrack,
-): {
-  total: number;
-  passing: number;
-  merged: number;
-  blocked: number;
-} {
-  const mine = steps.filter((s) => s.track === track);
-  return {
-    total: mine.length,
-    passing: mine.filter((s) => s.status === "passing-live").length,
-    merged: mine.filter((s) => s.status === "merged").length,
-    blocked: mine.filter((s) => s.status === "blocked").length,
-  };
+    .toSorted((a, b) => {
+      const ra = decisionStatusRank(a.status);
+      const rb = decisionStatusRank(b.status);
+      return ra !== rb ? ra - rb : b.updatedAt - a.updatedAt;
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +323,7 @@ export function parsePrUrlOrKey(
     lower.startsWith("https://github.com/") ||
     lower.startsWith("http://github.com/")
   ) {
-    const rest = trimmed.slice(trimmed.indexOf("github.com/") + 11);
+    const rest = trimmed.slice(lower.indexOf("github.com/") + 11);
     const parts = rest.split("/");
     const owner = parts.at(0) ?? "";
     const repoName = parts.at(1) ?? "";
@@ -614,7 +337,7 @@ export function parsePrUrlOrKey(
       isAllDigits(rawNum)
     ) {
       const num = Number(rawNum);
-      if (num > 0) {
+      if (Number.isSafeInteger(num) && num > 0) {
         const repo = `${owner}/${repoName}`;
         return { repo, number: num, key: `${repo}#${num}` };
       }
@@ -627,7 +350,7 @@ export function parsePrUrlOrKey(
     const rawNum = trimmed.slice(hashIdx + 1);
     if (!isAllDigits(rawNum)) return undefined;
     const num = Number(rawNum);
-    if (num <= 0) return undefined;
+    if (!Number.isSafeInteger(num) || num <= 0) return undefined;
     const leftLower = left.toLowerCase();
     if (leftLower === "cfs" || leftLower === "labs") {
       const repo = `commonfabric/${leftLower}`;

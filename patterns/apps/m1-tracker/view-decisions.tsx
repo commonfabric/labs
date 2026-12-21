@@ -19,6 +19,7 @@ import {
   parseTrackId,
   trackShortLabel,
 } from "./helpers.ts";
+import type { AddDecisionEvent, UpdateDecisionEvent } from "./mutations.ts";
 import type { DecisionRow, DecisionStatus, TrackId } from "./types.ts";
 import type { CfInputEvent, SelectChangeEvent } from "./ui-handlers.ts";
 import { matchesDecision } from "./view-helpers.ts";
@@ -28,18 +29,8 @@ export interface DecisionsViewInput {
   canEdit: boolean;
   trackFilter: string;
   needle: string;
-  addDecision: Verb<{
-    title: string;
-    track: TrackId;
-    context: string;
-    recommendation: string;
-    relatedRef: string;
-  }>;
-  updateDecision: Verb<{
-    decisionId: string;
-    status: DecisionStatus;
-    decisionNote: string;
-  }>;
+  addDecision: Verb<AddDecisionEvent>;
+  updateDecision: Verb<UpdateDecisionEvent>;
   editingDecisionId: PerSession<Default<string, "">>;
   draftDecisionStatus: PerSession<Default<DecisionStatus, "open">>;
   draftDecisionNote: PerSession<Default<string, "">>;
@@ -138,12 +129,11 @@ export const DecisionsView = pattern((s: PatternState<DecisionsViewInput>) => {
             <cf-vstack gap="3">
               {s.decisions
                 .filter((d) => matchesDecision(d, s.trackFilter, s.needle))
-                .toSorted((a, b) =>
-                  decisionStatusRank(a.status) !== decisionStatusRank(b.status)
-                    ? decisionStatusRank(a.status) -
-                      decisionStatusRank(b.status)
-                    : b.updatedAt - a.updatedAt
-                )
+                .toSorted((a, b) => {
+                  const ra = decisionStatusRank(a.status);
+                  const rb = decisionStatusRank(b.status);
+                  return ra !== rb ? ra - rb : b.updatedAt - a.updatedAt;
+                })
                 .map((d) => {
                   const isEditing = s.editingDecisionId === d.id;
                   return (

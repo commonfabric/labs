@@ -1,9 +1,9 @@
 /** Native Compiled Row Runtime v2 tests for the Artifacts M1 Project Tracker. */
 
 import { button, test } from "@commonfabric/pattern-language/test";
-import { Topics } from "../topics/ui.tsx";
 import { GithubStoreFixture } from "./github-store.fixture.ts";
 import { M1Tracker } from "./main.tsx";
+import { TopicsBoardFixture } from "./topics-board.fixture.ts";
 
 export const milestoneAndReaderAccess = test(
   "tracks milestone steps, scorecards, and reader-safe tab navigation",
@@ -53,10 +53,10 @@ export const milestoneAndReaderAccess = test(
 );
 
 export const liveTopicsBoardComposition = test(
-  "reactively rolls up tracked topics from Watershed's Topics board",
+  "rolls up live Topics board rows vs snapshot fallback without falsifying liveConnected",
   (t) => {
     const owner = t.owner("Gideon");
-    const board = Topics({});
+    const board = TopicsBoardFixture({});
     const app = M1Tracker({ topicsBoard: board });
     return [
       owner.sends(app.seedM1Defaults, undefined),
@@ -76,55 +76,73 @@ export const liveTopicsBoardComposition = test(
           },
         ],
       }),
+      owner.sends(board.recordComment, { number: 1 }),
       owner.sends(app.addTopic, {
         number: 1,
         label: "Watershed Hub",
         role: "Live topic #1",
       }),
-      // Live cross-space InstanceRef tracks Watershed Topics board revision.
+      // Live cross-space InstanceRef tracks Watershed Topics board revision & rows.
       owner.sees(app.topicsLive, true),
-      owner.sees(app.topicsBoardRevision, 1),
-      // Syncing thread rollups populates titles/authors/snippets for tracked topics.
+      owner.sees(app.topicsBoardRevision, 2),
+      // Sync a snapshot for top/4271 (not on the fixture board) and top/1.
       owner.sends(app.publishTopicsSnapshot, {
-        revision: 1,
+        revision: 2,
         topics: [
           {
-            number: 1,
-            title: "Artifacts M1 Watershed Hub",
-            author: "Gideon",
-            commentCount: 2,
+            number: 4271,
+            title: "Snapshot Hub Title",
+            author: "Team",
+            commentCount: 5,
             lastActivityMs: 1_766_200_000_000,
-            bodySnippet: "Coordinating the Compiled Row Runtime v2 cutover.",
+            bodySnippet: "Synced from Watershed Topics.",
           },
         ],
       }),
-      owner.sees(app.topicsSnapshotRevision, 1),
+      owner.sees(app.topicsSnapshotRevision, 2),
+      // Older revision is ignored and does not regress snapshotRevision or rows.
+      owner.sends(app.publishTopicsSnapshot, {
+        revision: 1,
+        topics: [],
+      }),
+      owner.sees(app.topicsSnapshotRevision, 2),
+      // top/4271 uses snapshot fallback (liveConnected: false, snapshotAvailable: true);
+      // top/1 comes from live board rows (liveConnected: true).
       owner.sees(app.topicRollups, [
-        { number: 4271, liveConnected: false },
-        { number: 4554, liveConnected: false },
-        { number: 4480, liveConnected: false },
-        { number: 4616, liveConnected: false },
+        {
+          number: 4271,
+          liveConnected: false,
+          snapshotAvailable: true,
+          liveTitle: "Snapshot Hub Title",
+          commentCount: 5,
+        },
+        { number: 4554, liveConnected: false, snapshotAvailable: false },
+        { number: 4480, liveConnected: false, snapshotAvailable: false },
+        { number: 4616, liveConnected: false, snapshotAvailable: false },
         {
           number: 1,
           label: "Watershed Hub",
           liveConnected: true,
+          snapshotAvailable: false,
           liveTitle: "Artifacts M1 Watershed Hub",
           liveAuthor: "Gideon",
-          commentCount: 2,
+          commentCount: 1,
         },
       ]),
     ];
   },
 );
 
-export const liveGithubStoreAndVerdicts = test(
-  "reactively classifies Astra verdicts, Cubic sign-off, and CI from cf-github-store",
+export const liveGithubStorePrivacyAndClear = test(
+  "enforces cf-github-store PerUser privacy, clear-to-empty, and unavailable fallback",
   (t) => {
     const owner = t.owner("Gideon");
+    const reader = t.reader("Teammate");
     const store = GithubStoreFixture({});
     const app = M1Tracker({ githubStore: store });
     return [
       owner.sees(app.githubStoreLive, false),
+      reader.sees(app.githubStoreLive, false),
       owner.sees(app.readyToMergeCount, 0),
       owner.sends(store.publish, {
         rows: [
@@ -155,6 +173,7 @@ export const liveGithubStoreAndVerdicts = test(
                 // Opening line approves even though body mentions earlier hold.
                 bodyExcerpt:
                   "Review by Astra: I support merging abc1234 now that CI is green.\nPrevious hold on P2 is resolved.",
+                commitId: "abc1234",
                 isBot: false,
                 login: "mathpirate",
                 state: "COMMENTED",
@@ -192,6 +211,7 @@ export const liveGithubStoreAndVerdicts = test(
               {
                 bodyExcerpt:
                   "Review by Astra: I would hold def5678 for one P2 finding.",
+                commitId: "def5678",
                 isBot: false,
                 login: "mathpirate",
                 state: "COMMENTED",
@@ -205,28 +225,47 @@ export const liveGithubStoreAndVerdicts = test(
           },
         ],
       }),
+      // Owner sees both private PRs; reader sees zero private rows.
       owner.sees(app.githubStoreLive, true),
       owner.sees(app.readyToMergeCount, 1),
       owner.sees(app.pullRequests, [
         {
           key: "commonfabric/cfs#13500",
           track: "s1",
-          astra: { verdict: "supports" },
-          cubic: { signedOff: true, unresolvedThreads: 0 },
+          astra: { verdict: "supports", stale: false },
+          cubic: {
+            signedOff: true,
+            unresolvedThreads: 0,
+            threadsUnknown: false,
+          },
         },
         {
           key: "commonfabric/cfs#13501",
           track: "s2",
-          astra: { verdict: "holds" },
-          cubic: { signedOff: false, unresolvedThreads: 2 },
+          astra: { verdict: "holds", stale: false },
+          cubic: {
+            signedOff: false,
+            unresolvedThreads: 2,
+            threadsUnknown: false,
+          },
         },
       ]),
+      reader.sees(app.githubStoreLive, false),
+      reader.sees(app.pullRequests, []),
+      // Publishing empty rows over a 2-PR store clears both store and tracker.
+      owner.sends(store.publish, { rows: [] }),
+      owner.sees(store.pullRequestItems, []),
+      owner.sees(app.pullRequests, []),
+      owner.sees(app.readyToMergeCount, 0),
+      // Withdrawing availability transitions githubStoreLive back to false.
+      owner.sends(store.unavailable, undefined),
+      owner.sees(app.githubStoreLive, false),
     ];
   },
 );
 
-export const decisionsWatchlistAndSnapshot = test(
-  "manages watched PRs, snapshot sync, topic questions, and decisions",
+export const decisionsWatchlistAndSnapshotOrdering = test(
+  "preserves watched PR track on update, rejects older snapshots, and manages decisions",
   (t) => {
     const owner = t.owner("Gideon");
     const app = M1Tracker({});
@@ -234,20 +273,73 @@ export const decisionsWatchlistAndSnapshot = test(
       owner.sends(app.seedM1Defaults, undefined),
       owner.sends(app.addWatchedPr, {
         pr: "labs#10704",
-        track: "overlap",
+        track: "s2",
         reason: "Shell directory session sharing",
       }),
+      // Omitting `track` preserves the existing "s2" track instead of resetting to "overlap".
+      owner.sends(app.addWatchedPr, {
+        pr: "HTTPS://GITHUB.COM/commonfabric/labs/pull/10704",
+        reason: "Updated reason",
+      }),
       owner.sees(app.watchedPrs, [
-        { key: "commonfabric/cfs#12852" },
-        { key: "commonfabric/labs#10704" },
+        { key: "commonfabric/cfs#12852", track: "overlap" },
+        {
+          key: "commonfabric/labs#10704",
+          track: "s2",
+          reason: "Updated reason",
+        },
       ]),
       owner.sends(app.removeWatchedPr, { key: "commonfabric/labs#10704" }),
       owner.sees(app.watchedPrs, [{ key: "commonfabric/cfs#12852" }]),
+      // Newer snapshot is accepted; older snapshot timestamp is rejected without wiping.
+      owner.sends(app.publishGitHubSnapshot, {
+        generatedAt: "2026-12-21T10:00:00Z",
+        source: "sync-m1",
+        pullRequests: [
+          {
+            key: "commonfabric/cfs#13510",
+            repo: "commonfabric/cfs",
+            number: 13510,
+            title: "Project GitHub PR details to Compiled Row v2",
+            url: "https://github.com/commonfabric/cfs/pull/13510",
+            author: "mathpirate",
+            headRefName: "neon/row-github-store",
+            baseRefName: "row-runtime",
+            headSha: "980ab52e57",
+            headCommittedAt: "2026-12-21T07:50:00Z",
+            state: "open",
+            isDraft: false,
+            createdAt: "2026-12-21T07:00:00Z",
+            updatedAt: "2026-12-21T07:55:00Z",
+            track: "s3",
+            checkRollup: "success",
+            checkTotal: 5,
+            failedChecks: [],
+            pendingCheckCount: 0,
+            cubicSignedOff: true,
+            cubicUnresolvedThreads: 0,
+            cubicThreadsUnknown: false,
+            astraVerdict: "supports",
+            astraSummary: "I support merging 980ab52e57 now that CI is green.",
+            astraUpdatedAt: "2026-12-21T08:00:00Z",
+            astraCommitId: "980ab52e57",
+          },
+        ],
+      }),
+      owner.sees(app.readyToMergeCount, 1),
+      owner.sends(app.publishGitHubSnapshot, {
+        generatedAt: "2026-12-21T09:00:00Z",
+        source: "delayed-sync",
+        pullRequests: [],
+      }),
+      owner.sees(app.readyToMergeCount, 1),
       owner.sends(app.addDecision, {
         title: "Cut over M1 tracker to Watershed",
         track: "overlap",
+        context: "",
         recommendation:
           "Deploy compiled-row m1-tracker and bind Watershed Topics.",
+        relatedRef: "",
       }),
       owner.sees(app.openDecisionCount, 5),
       owner.sends(app.updateDecision, {
@@ -287,6 +379,8 @@ export const snapshotSyncAndAllViewsRender = test(
             author: "mathpirate",
             headRefName: "neon/row-github-store",
             baseRefName: "row-runtime",
+            headSha: "980ab52e57",
+            headCommittedAt: "2026-12-21T07:50:00Z",
             state: "open",
             isDraft: false,
             createdAt: "2026-12-21T07:00:00Z",
@@ -298,8 +392,11 @@ export const snapshotSyncAndAllViewsRender = test(
             pendingCheckCount: 0,
             cubicSignedOff: true,
             cubicUnresolvedThreads: 0,
+            cubicThreadsUnknown: false,
             astraVerdict: "supports",
             astraSummary: "I support merging 980ab52e57 now that CI is green.",
+            astraUpdatedAt: "2026-12-21T08:00:00Z",
+            astraCommitId: "980ab52e57",
           },
         ],
       }),

@@ -8,21 +8,18 @@ import {
   type Principal,
   principalOf,
 } from "@commonfabric/pattern-language";
-import { formatEpochDay, isSafeHttpUrl, normalizeEpochMs } from "./helpers.ts";
+import { isSafeHttpUrl } from "./helpers.ts";
 import type {
   ActiveViewId,
   DecisionValue,
   GithubStorePr,
   M1TrackerState,
   MilestoneStep,
-  MilestoneTrack,
   PrAnnotationRow,
-  PrBucket,
   PriorityLevel,
   PullRequestReadiness,
-  RunScorecardRow,
+  TopicQuestionRow,
   TopicRollupRow,
-  TopicsBoardActivityRow,
 } from "./types.ts";
 
 export function tabVariant(
@@ -49,16 +46,6 @@ export function viewerDisplayName(
       principalOf(record.principal, "represents-principal") === viewer
     ? record.displayName
     : "";
-}
-
-export function latestScorecardForTrack(
-  scorecards: readonly RunScorecardRow[],
-  track: MilestoneTrack,
-): RunScorecardRow | undefined {
-  return scorecards
-    .filter((sc) => sc.track === track)
-    .toSorted((a, b) => b.updatedAt - a.updatedAt)
-    .at(0);
 }
 
 export function matchesStep(
@@ -101,6 +88,16 @@ export function matchesTopic(topic: TopicRollupRow, needle: string): boolean {
     .includes(needle);
 }
 
+export function matchesTopicQuestion(
+  q: TopicQuestionRow,
+  needle: string,
+): boolean {
+  if (needle === "") return true;
+  return `top/${q.topicNumber} ${q.question} ${q.note}`
+    .toLowerCase()
+    .includes(needle);
+}
+
 export function matchesDecision(
   d: DecisionValue,
   trackFilter: string,
@@ -113,16 +110,23 @@ export function matchesDecision(
     .includes(needle);
 }
 
+export function escapeMarkdownText(text: string): string {
+  return text
+    .replace(/[\\`*_\[\]\{\}\(\)#+.!\|>~\-]/g, "\\$&")
+    .replace(/\r?\n/g, " ");
+}
+
 export function formatLiveTopicsMarkdown(
-  activity: readonly TopicsBoardActivityRow[],
-  utcDay: number,
+  activityRows: readonly { number: number; title: string; count: number }[],
 ): string {
-  if (activity.length === 0) return "No topics found on bound board.";
-  return activity.slice(0, 12).map((t) =>
-    `- **top/${t.number}** — **${t.title}** · ${t.count} comments · by ${
-      t.author || "team"
-    } · ${formatEpochDay(normalizeEpochMs(t.activity), utcDay)}`
-  ).join("\n");
+  if (activityRows.length === 0) return "";
+  return activityRows
+    .map((a) =>
+      `- **top/${a.number}** — ${
+        escapeMarkdownText(a.title)
+      } · ${a.count} comments`
+    )
+    .join("\n");
 }
 
 export function formatLiveStoreMarkdown(
@@ -132,19 +136,15 @@ export function formatLiveStoreMarkdown(
   return rows.map((r) => {
     const key = `${r.repo || "commonfabric/cfs"}#${r.number}`;
     const ref = isSafeHttpUrl(r.htmlUrl) ? `[${key}](${r.htmlUrl})` : key;
-    const cubic = r.cubicUnresolvedThreads > 0
+    const cubic = r.cubicThreadsUnknown
+      ? "unknown"
+      : r.cubicUnresolvedThreads > 0
       ? `${r.cubicUnresolvedThreads} unresolved`
       : r.cubicSignedOff
       ? "signed off"
       : "0 unresolved";
-    return `- ${ref} — ${r.title} · CI: \`${r.checkRollup}\` · Cubic: ${cubic}`;
+    return `- ${ref} — ${
+      escapeMarkdownText(r.title)
+    } · CI: \`${r.checkRollup}\` · Cubic: ${cubic}`;
   }).join("\n");
-}
-
-export function bucketTitle(bucket: PrBucket): string {
-  if (bucket === "ready") {
-    return "Ready to Merge (CI green + Astra supports + Cubic clear)";
-  }
-  if (bucket === "in-review") return "In Review / Fixing";
-  return "Recently Merged / Closed";
 }

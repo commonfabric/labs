@@ -75,6 +75,7 @@ export interface TopicsBoardView {
 /** Review entry exported by CFS's `cf-github-store` pattern. */
 export type GithubStoreReview = {
   bodyExcerpt: string;
+  commitId: string;
   isBot: boolean;
   login: string;
   state: string;
@@ -114,7 +115,7 @@ export type GithubStorePr = {
 /** Structural interface for a bound `cf-github-store` instance. */
 export interface GithubStoreView {
   available: boolean;
-  pullRequests: GithubStorePr[];
+  pullRequestItems: GithubStorePr[];
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +164,7 @@ export type PrChecksSummary = {
 export type PrCubicSummary = {
   signedOff: boolean;
   unresolvedThreads: number;
+  threadsUnknown: boolean;
   lastReviewAt: string;
 };
 
@@ -171,6 +173,8 @@ export type PrAstraSummary = {
   summary: string;
   updatedAt: string;
   url: string;
+  commitId: string;
+  stale: boolean;
 };
 
 export type PullRequestReadiness = {
@@ -182,6 +186,8 @@ export type PullRequestReadiness = {
   author: string;
   headRefName: string;
   baseRefName: string;
+  headSha: string;
+  headCommittedAt: string;
   state: PrState;
   isDraft: boolean;
   createdAt: string;
@@ -233,6 +239,7 @@ export type TopicRollupRow = {
   label: string;
   role: string;
   liveConnected: boolean;
+  snapshotAvailable: boolean;
   liveTitle: string;
   liveAuthor: string;
   commentCount: number;
@@ -304,6 +311,8 @@ export interface SnapshotPrRow {
   author: string;
   headRefName: string;
   baseRefName: string;
+  headSha: string;
+  headCommittedAt: string;
   state: PrState;
   isDraft: boolean;
   createdAt: string;
@@ -318,11 +327,13 @@ export interface SnapshotPrRow {
   pendingCheckCount: number;
   cubicSignedOff: boolean;
   cubicUnresolvedThreads: number;
+  cubicThreadsUnknown: boolean;
   cubicLastReviewAt: string;
   astraVerdict: AstraVerdict;
   astraSummary: string;
   astraUpdatedAt: string;
   astraUrl: string;
+  astraCommitId: string;
 }
 
 export interface WatchedPrRow {

@@ -19,8 +19,6 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   buildTopicRollups,
-  countReadyPrs,
-  mergePullRequests,
   semanticPillStyle,
   sortDecisions,
 } from "./helpers.ts";
@@ -36,30 +34,32 @@ import {
   removeTopicHandler,
   removeWatchedPrHandler,
   seedM1DefaultsHandler,
-  selectViewHandler,
-  setSearchQueryHandler,
   setStepStatusHandler,
-  setTrackFilterHandler,
   toggleTopicQuestionHandler,
   updateDecisionHandler,
 } from "./mutations.ts";
+import {
+  countReadyPrs,
+  countUniquePrs,
+  mergePullRequests,
+} from "./pr-readiness.ts";
 import type {
+  GithubStorePr,
   M1TrackerState,
   TopicsBoardActivityRow,
   TopicsBoardTopicRow,
 } from "./types.ts";
 import {
   quickUpdateStepHandler,
-  uiAddDecisionHandler,
-  uiAddTopicHandler,
-  uiAddTopicQuestionHandler,
+  selectViewHandler,
+  setSearchQueryHandler,
+  setTrackFilterHandler,
   uiAddWatchedPrHandler,
-  uiAnnotatePrHandler,
-  uiUpdateDecisionHandler,
 } from "./ui-handlers.ts";
 import { DecisionsView } from "./view-decisions.tsx";
 import {
   formatLiveStoreMarkdown,
+  formatLiveTopicsMarkdown,
   tabColor,
   tabVariant,
   viewerDisplayName,
@@ -76,22 +76,19 @@ export const M1Tracker = pattern(
 
     const seedM1Defaults = seedM1DefaultsHandler(state);
     const removeWatchedPr = removeWatchedPrHandler(state);
+    const annotatePr = annotatePrHandler(state);
+    const addTopic = addTopicHandler(state);
     const removeTopic = removeTopicHandler(state);
+    const addTopicQuestion = addTopicQuestionHandler(state);
     const toggleTopicQuestion = toggleTopicQuestionHandler(state);
+    const addDecision = addDecisionHandler(state);
+    const updateDecision = updateDecisionHandler(state);
     const selectView = selectViewHandler(state);
     const setTrackFilter = setTrackFilterHandler(state);
     const setSearchQuery = setSearchQueryHandler(state);
-
     const quickUpdateStep = quickUpdateStepHandler(state);
-    const uiAnnotatePr = uiAnnotatePrHandler(state);
     const uiAddWatchedPr = uiAddWatchedPrHandler(state);
-    const uiAddTopic = uiAddTopicHandler(state);
-    const uiAddTopicQuestion = uiAddTopicQuestionHandler(state);
-    const uiAddDecision = uiAddDecisionHandler(state);
-    const uiUpdateDecision = uiUpdateDecisionHandler(state);
 
-    const emptyAct: TopicsBoardActivityRow[] = [];
-    const emptyTop: TopicsBoardTopicRow[] = [];
     const topicsBoard = state.topicsBoard;
     const topicsLive = topicsBoard !== undefined &&
       !isUnavailable(topicsBoard.revision);
@@ -99,13 +96,17 @@ export const M1Tracker = pattern(
       topicsBoard !== undefined && !isUnavailable(topicsBoard.revision)
         ? topicsBoard.revision
         : 0;
+    const emptyAct: TopicsBoardActivityRow[] = [];
+    const emptyTop: TopicsBoardTopicRow[] = [];
     const liveTopicActivity = (
-      topicsBoard !== undefined && !isUnavailable(topicsBoard.activity)
+      topicsBoard !== undefined && topicsLive &&
+        !isUnavailable(topicsBoard.activity)
         ? topicsBoard.activity
         : undefined
     ) ?? emptyAct;
     const liveTopicBodies = (
-      topicsBoard !== undefined && !isUnavailable(topicsBoard.topics)
+      topicsBoard !== undefined && topicsLive &&
+        !isUnavailable(topicsBoard.topics)
         ? topicsBoard.topics
         : undefined
     ) ?? emptyTop;
@@ -114,13 +115,12 @@ export const M1Tracker = pattern(
     const githubStoreLive = githubStore !== undefined &&
       !isUnavailable(githubStore.available) &&
       githubStore.available === true &&
-      !isUnavailable(githubStore.pullRequests);
+      !isUnavailable(githubStore.pullRequestItems);
+    const emptyStorePrs: GithubStorePr[] = [];
     const liveStorePrs = githubStore !== undefined && githubStoreLive &&
-        !isUnavailable(githubStore.pullRequests)
-      ? githubStore.pullRequests
-      : [];
-
-    const needle = state.searchQuery.trim().toLowerCase();
+        !isUnavailable(githubStore.pullRequestItems)
+      ? githubStore.pullRequestItems
+      : emptyStorePrs;
 
     return {
       [TITLE]: state.title,
@@ -141,7 +141,6 @@ export const M1Tracker = pattern(
       trackedTopics: state.trackedTopics,
       topicRollups: buildTopicRollups(
         state.trackedTopics,
-        topicsLive,
         liveTopicActivity,
         liveTopicBodies,
         state.topicsSnapshot,
@@ -163,13 +162,13 @@ export const M1Tracker = pattern(
       publishRunScorecard: publishRunScorecardHandler(state),
       addWatchedPr: addWatchedPrHandler(state),
       removeWatchedPr,
-      annotatePr: annotatePrHandler(state),
-      addTopic: addTopicHandler(state),
+      annotatePr,
+      addTopic,
       removeTopic,
-      addTopicQuestion: addTopicQuestionHandler(state),
+      addTopicQuestion,
       toggleTopicQuestion,
-      addDecision: addDecisionHandler(state),
-      updateDecision: updateDecisionHandler(state),
+      addDecision,
+      updateDecision,
 
       [UI]: (
         <cf-theme theme={{ density: "comfortable", borderRadius: "8px" }}>
@@ -210,18 +209,11 @@ export const M1Tracker = pattern(
                           .length}/{state.steps.length} passing live
                       </span>
                       <span style={semanticPillStyle("neutral")}>
-                        {state.githubSnapshotPrs.length + liveStorePrs.length}
+                        {countUniquePrs(liveStorePrs, state.githubSnapshotPrs)}
                         {" "}
                         PRs
                       </span>
-                      <span
-                        style={semanticPillStyle(
-                          state.decisions.filter((d) => d.status === "open")
-                              .length > 0
-                            ? "red"
-                            : "green",
-                        )}
-                      >
+                      <span style={semanticPillStyle("orange")}>
                         {state.decisions.filter((d) => d.status === "open")
                           .length} open decisions
                       </span>
@@ -251,8 +243,7 @@ export const M1Tracker = pattern(
                         aria-label="PR Pipeline"
                         onClick={() => selectView({ view: "prs" })}
                       >
-                        PR Pipeline ({state.githubSnapshotPrs.length +
-                          liveStorePrs.length})
+                        PR Pipeline
                       </cf-button>
                       <cf-button
                         size="sm"
@@ -270,9 +261,7 @@ export const M1Tracker = pattern(
                         aria-label="Decision Queue"
                         onClick={() => selectView({ view: "decisions" })}
                       >
-                        Decision Queue ({state.decisions.filter((d) =>
-                          d.status === "open"
-                        ).length})
+                        Decision Queue
                       </cf-button>
                     </cf-hstack>
                     <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
@@ -280,7 +269,7 @@ export const M1Tracker = pattern(
                         aria-label="Filter by track"
                         value={state.trackFilter}
                         onChange={setTrackFilter}
-                        style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;"
+                        style="padding:6px 10px;border-radius:6px;border:1px solid var(--cf-theme-color-border);"
                       >
                         <option value="all">All tracks</option>
                         <option value="s1">Story 1 (Japan)</option>
@@ -307,7 +296,7 @@ export const M1Tracker = pattern(
                   runScorecards={state.runScorecards}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={needle}
+                  needle={state.searchQuery.trim().toLowerCase()}
                   onSaveStep={quickUpdateStep}
                 />
               )}
@@ -324,8 +313,8 @@ export const M1Tracker = pattern(
                   githubSource={state.githubSource}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={needle}
-                  annotatePr={uiAnnotatePr}
+                  needle={state.searchQuery.trim().toLowerCase()}
+                  annotatePr={annotatePr}
                   addWatchedPr={uiAddWatchedPr}
                   removeWatchedPr={removeWatchedPr}
                 />
@@ -336,14 +325,17 @@ export const M1Tracker = pattern(
                   topicsLive={topicsLive}
                   boardRevision={topicsBoardRevision}
                   snapshotRevision={state.topicsSnapshotRevision}
+                  liveTopicsMarkdown={formatLiveTopicsMarkdown(
+                    liveTopicActivity,
+                  )}
                   trackedTopics={state.trackedTopics}
                   topicsSnapshot={state.topicsSnapshot}
                   topicQuestions={state.topicQuestions}
                   canEdit={canEdit}
-                  needle={needle}
-                  addTopic={uiAddTopic}
+                  needle={state.searchQuery.trim().toLowerCase()}
+                  addTopic={addTopic}
                   removeTopic={removeTopic}
-                  addTopicQuestion={uiAddTopicQuestion}
+                  addTopicQuestion={addTopicQuestion}
                   toggleTopicQuestion={toggleTopicQuestion}
                 />
               )}
@@ -353,9 +345,9 @@ export const M1Tracker = pattern(
                   decisions={state.decisions}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={needle}
-                  addDecision={uiAddDecision}
-                  updateDecision={uiUpdateDecision}
+                  needle={state.searchQuery.trim().toLowerCase()}
+                  addDecision={addDecision}
+                  updateDecision={updateDecision}
                 />
               )}
             </cf-vstack>

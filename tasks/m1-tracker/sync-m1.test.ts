@@ -1,11 +1,14 @@
 /**
  * Unit tests for `tasks/m1-tracker/sync-m1.ts` Astra, Cubic, CI check
- * classification, and Compiled Row Runtime v2 lexical record encoding.
+ * classification, head-freshness, operator allowlist, snapshot atomicity,
+ * and Compiled Row Runtime v2 lexical record encoding.
  */
 
 import { test } from "@commonfabric/test-support/test";
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
+  buildAllowedRepos,
+  buildRepoPullRequestsGraphQlQuery,
   classifyAstraFromNodes,
   classifyChecksFromNodes,
   classifyCubicFromNodes,
@@ -14,9 +17,12 @@ import {
   encodePublishTopicsSnapshotArgs,
   extractWindowRecordArray,
   extractWindowSingletonValue,
+  filterWatchedPrsByAllowlist,
   isSessionSelfNote,
   normalizePrNode,
   type RawGraphQlPr,
+  runGitHubSync,
+  runTopicsSync,
 } from "./sync-m1.ts";
 
 test("isSessionSelfNote filters session notes but preserves Astra reviews", () => {
@@ -30,9 +36,13 @@ test("isSessionSelfNote filters session notes but preserves Astra reviews", () =
     isSessionSelfNote("I would hold until the race under store lock is fixed."),
     false,
   );
+  assertEquals(
+    isSessionSelfNote("I do not support merging this revision."),
+    false,
+  );
 });
 
-test("normalizePrNode classifies Astra verdict, Cubic threads, and failed checks", () => {
+test("normalizePrNode classifies Astra verdict, Cubic threads, head identity, and failed checks", () => {
   const raw: RawGraphQlPr = {
     number: 12970,
     title: "Story 3 participant mode",
@@ -80,6 +90,8 @@ test("normalizePrNode classifies Astra verdict, Cubic threads, and failed checks
       ],
     },
     reviewThreads: {
+      totalCount: 2,
+      pageInfo: { hasNextPage: false, hasPreviousPage: false },
       nodes: [
         {
           isResolved: true,
@@ -95,6 +107,7 @@ test("normalizePrNode classifies Astra verdict, Cubic threads, and failed checks
       nodes: [{
         commit: {
           oid: "23694681c3",
+          committedDate: "2026-12-16T19:25:00Z",
           statusCheckRollup: {
             state: "FAILURE",
             contexts: {
@@ -123,6 +136,7 @@ test("normalizePrNode classifies Astra verdict, Cubic threads, and failed checks
   assertEquals(classifyCubicFromNodes(raw), {
     signedOff: false,
     unresolvedThreads: 1,
+    threadsUnknown: false,
     lastReviewAt: "2026-12-16T19:45:00Z",
   });
   assertEquals(classifyChecksFromNodes(raw), {
@@ -135,10 +149,13 @@ test("normalizePrNode classifies Astra verdict, Cubic threads, and failed checks
   const normalized = normalizePrNode("commonfabric/cfs", raw, "mathpirate");
   assertEquals(normalized.track, "s3");
   assertEquals(normalized.astraVerdict, "supports");
+  assertEquals(normalized.headSha, "23694681c3");
+  assertEquals(normalized.headCommittedAt, "2026-12-16T19:25:00Z");
+  assertEquals(normalized.cubicThreadsUnknown, false);
   assertEquals(normalized.failedChecks, ["ci / guards"]);
 });
 
-test("classifyCubicFromNodes strips HTML comment header and recognizes clean follow-ups", () => {
+test("classifyCubicFromNodes strips HTML comment headers and flags truncated or missing thread windows as unknown", () => {
   const base: RawGraphQlPr = {
     number: 12817,
     title: "Table-top contract test",
@@ -149,7 +166,11 @@ test("classifyCubicFromNodes strips HTML comment header and recognizes clean fol
     updatedAt: "2026-12-16T20:00:00Z",
     headRefName: "opus/m1-s1-contract",
     baseRefName: "main",
-    reviewThreads: { nodes: [] },
+    reviewThreads: {
+      totalCount: 0,
+      pageInfo: { hasNextPage: false, hasPreviousPage: false },
+      nodes: [],
+    },
     reviews: {
       nodes: [{
         author: { login: "cubic-dev-ai" },
@@ -160,7 +181,12 @@ test("classifyCubicFromNodes strips HTML comment header and recognizes clean fol
       }],
     },
   };
-  assertEquals(classifyCubicFromNodes(base).signedOff, true);
+  assertEquals(classifyCubicFromNodes(base), {
+    signedOff: true,
+    unresolvedThreads: 0,
+    threadsUnknown: false,
+    lastReviewAt: "2026-12-16T00:29:18Z",
+  });
 
   const followUp: RawGraphQlPr = {
     ...base,
@@ -175,14 +201,46 @@ test("classifyCubicFromNodes strips HTML comment header and recognizes clean fol
     },
   };
   assertEquals(classifyCubicFromNodes(followUp).signedOff, true);
+
+  // Truncated via hasNextPage -> threadsUnknown: true and signedOff: false.
+  const truncatedPage: RawGraphQlPr = {
+    ...base,
+    reviewThreads: {
+      totalCount: 100,
+      pageInfo: { hasNextPage: true, hasPreviousPage: false },
+      nodes: [],
+    },
+  };
+  assertEquals(classifyCubicFromNodes(truncatedPage).threadsUnknown, true);
+  assertEquals(classifyCubicFromNodes(truncatedPage).signedOff, false);
+
+  // Truncated via totalCount > nodes.length -> threadsUnknown: true and signedOff: false.
+  const truncatedCount: RawGraphQlPr = {
+    ...base,
+    reviewThreads: {
+      totalCount: 120,
+      pageInfo: { hasNextPage: false, hasPreviousPage: false },
+      nodes: [],
+    },
+  };
+  assertEquals(classifyCubicFromNodes(truncatedCount).threadsUnknown, true);
+  assertEquals(classifyCubicFromNodes(truncatedCount).signedOff, false);
+
+  // Missing reviewThreads connection -> threadsUnknown: true and signedOff: false.
+  const missingThreads: RawGraphQlPr = {
+    ...base,
+    reviewThreads: undefined,
+  };
+  assertEquals(classifyCubicFromNodes(missingThreads).threadsUnknown, true);
+  assertEquals(classifyCubicFromNodes(missingThreads).signedOff, false);
 });
 
-test("classifyAstraFromNodes handles CI-is-green approvals, curly apostrophes, and opening-verdict precedence", () => {
+test("classifyAstraFromNodes handles negation, bodyless approvals, curly apostrophes, and opening precedence", () => {
   const makePr = (bodies: string[]): RawGraphQlPr => ({
     number: 12817,
     title: "Test PR",
     url: "https://github.com/commonfabric/cfs/pull/12817",
-    state: "MERGED",
+    state: "OPEN",
     isDraft: false,
     createdAt: "2026-12-16T00:00:00Z",
     updatedAt: "2026-12-16T20:00:00Z",
@@ -199,6 +257,37 @@ test("classifyAstraFromNodes handles CI-is-green approvals, curly apostrophes, a
     },
   });
 
+  // Exact Astra negation cases MUST classify as holds, NEVER supports.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["I do not support merging this revision."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["This is not ready to merge."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["I don't support merging until tests pass."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["I cannot support merging this change."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+
+  // Positive approvals & opening precedence still work.
   assertEquals(
     classifyAstraFromNodes(
       makePr([
@@ -232,9 +321,68 @@ test("classifyAstraFromNodes handles CI-is-green approvals, curly apostrophes, a
     ).verdict,
     "holds",
   );
+
+  // Bodyless APPROVED review by Astra login is preserved.
+  const bodylessPr: RawGraphQlPr = {
+    ...makePr([]),
+    reviews: {
+      nodes: [{
+        author: { login: "mathpirate" },
+        createdAt: "2026-12-16T20:10:00Z",
+        url:
+          "https://github.com/commonfabric/cfs/pull/12817#pullrequestreview-9",
+        body: "",
+        state: "APPROVED",
+        commit: { oid: "deadbeef01" },
+      }],
+    },
+  };
+  const bodyless = classifyAstraFromNodes(bodylessPr, "mathpirate");
+  assertEquals(bodyless.verdict, "supports");
+  assertEquals(bodyless.commitId, "deadbeef01");
 });
 
-test("encodeLexicalRecord encodes nested records in lexical key order for bin/cf call", () => {
+test("normalizePrNode downgrades stale Astra approvals when head commit advances", () => {
+  const staleBySha: RawGraphQlPr = {
+    number: 13520,
+    title: "Stale approval test",
+    url: "https://github.com/commonfabric/cfs/pull/13520",
+    state: "OPEN",
+    isDraft: false,
+    createdAt: "2026-12-01T08:00:00Z",
+    updatedAt: "2026-12-02T12:05:00Z",
+    headRefName: "neon/m1-s1-stale",
+    baseRefName: "main",
+    reviews: {
+      nodes: [{
+        author: { login: "mathpirate" },
+        createdAt: "2026-12-01T12:00:00Z",
+        body: "I support merging oldhead1.",
+        state: "APPROVED",
+        commit: { oid: "oldhead1234" },
+      }],
+    },
+    commits: {
+      nodes: [{
+        commit: {
+          oid: "newhead5678",
+          committedDate: "2026-12-02T12:00:00Z",
+        },
+      }],
+    },
+  };
+  const normalized = normalizePrNode(
+    "commonfabric/cfs",
+    staleBySha,
+    "mathpirate",
+  );
+  assertEquals(normalized.headSha, "newhead5678");
+  assertEquals(normalized.headCommittedAt, "2026-12-02T12:00:00Z");
+  assertEquals(normalized.astraCommitId, "oldhead1234");
+  assertEquals(normalized.astraVerdict, "reviewed");
+});
+
+test("encodeLexicalRecord encodes all 31 SnapshotPrPayload fields in lexical key order", () => {
   assertEquals(encodeLexicalRecord({ zeta: 2, alpha: "a", mid: true }), {
     "0": "a",
     "1": true,
@@ -276,6 +424,19 @@ test("encodeLexicalRecord encodes nested records in lexical key order for bin/cf
     headRefName: "neon/row-github-store",
     baseRefName: "row-runtime",
     author: { login: "mathpirate" },
+    reviewThreads: {
+      totalCount: 0,
+      pageInfo: { hasNextPage: false, hasPreviousPage: false },
+      nodes: [],
+    },
+    commits: {
+      nodes: [{
+        commit: {
+          oid: "980ab52e57",
+          committedDate: "2026-12-21T07:50:00Z",
+        },
+      }],
+    },
   }, "mathpirate");
   const snapArgs = encodePublishGitHubSnapshotArgs(
     "2026-12-21T08:00:00Z",
@@ -284,9 +445,226 @@ test("encodeLexicalRecord encodes nested records in lexical key order for bin/cf
   );
   assertEquals(snapArgs.generatedAt, "2026-12-21T08:00:00Z");
   assertEquals(snapArgs.pullRequests.length, 1);
-  // Key 15 is "key" and key 24 is "track" in lexical order of the 27 SnapshotPrInput fields.
-  assertEquals(snapArgs.pullRequests[0]["15"], "commonfabric/cfs#13510");
-  assertEquals(snapArgs.pullRequests[0]["24"], "s3");
+  // Lexical indices across the 31 SnapshotPrInput fields:
+  // 12 = cubicThreadsUnknown, 15 = headCommittedAt, 17 = headSha, 19 = key, 28 = track.
+  assertEquals(snapArgs.pullRequests[0]["12"], false);
+  assertEquals(snapArgs.pullRequests[0]["15"], "2026-12-21T07:50:00Z");
+  assertEquals(snapArgs.pullRequests[0]["17"], "980ab52e57");
+  assertEquals(snapArgs.pullRequests[0]["19"], "commonfabric/cfs#13510");
+  assertEquals(snapArgs.pullRequests[0]["28"], "s3");
+});
+
+test("operator allowlist blocks unapproved watched repos from any GitHub fetch or publication", async () => {
+  const allowedRepos = buildAllowedRepos();
+  const { allowed, skipped } = filterWatchedPrsByAllowlist(
+    [
+      {
+        key: "commonfabric/cfs#12852",
+        repo: "commonfabric/cfs",
+        number: 12852,
+        track: "overlap",
+      },
+      {
+        key: "secret-org/private-repo#9",
+        repo: "secret-org/private-repo",
+        number: 9,
+        track: "overlap",
+      },
+    ],
+    allowedRepos,
+  );
+  assertEquals(allowed.length, 1);
+  assertEquals(skipped.length, 1);
+  assertEquals(skipped[0].repo, "secret-org/private-repo");
+
+  // Extended allowlist via CLI / env accepts explicit operator-approved repo.
+  const extended = buildAllowedRepos(["partner-org/shared-repo"], "foo/bar");
+  assertEquals(extended.has("partner-org/shared-repo"), true);
+  assertEquals(extended.has("foo/bar"), true);
+
+  // GraphQL query uses variables ($owner, $name) instead of interpolated repo strings.
+  const gql = buildRepoPullRequestsGraphQlQuery([42]);
+  assertStringIncludes(gql, "query($owner: String!, $name: String!)");
+  assertStringIncludes(gql, "repository(owner: $owner, name: $name)");
+
+  // End-to-end sync with an unapproved watched PR in shared tracker state:
+  // ZERO fetches and ZERO publications for `secret-org/private-repo`.
+  const fetchedRepos: string[] = [];
+  const warnings: string[] = [];
+  let publishedCount = 0;
+
+  const res = await runGitHubSync(
+    {
+      instance: "cf://watershed.saga-castor.ts.net/did:peer:3zQmSpace/cfrow1:" +
+        "a".repeat(64),
+      login: "mathpirate",
+      mergedDays: 7,
+      dryRun: false,
+      cliWatches: [],
+      allowedRepos,
+      defaultRepos: [],
+      nowIso: "2026-12-21T10:00:00Z",
+    },
+    {
+      readWatchedPrs: () =>
+        Promise.resolve([
+          { repo: "secret-org/private-repo", number: 9, track: "overlap" },
+        ]),
+      listAuthoredPrNumbers: (o, n) => {
+        fetchedRepos.push(`${o}/${n}`);
+        return Promise.resolve([]);
+      },
+      fetchRepoPullRequests: (o, n) => {
+        fetchedRepos.push(`${o}/${n}`);
+        return Promise.resolve([]);
+      },
+      publishSnapshot: (_inst, args) => {
+        publishedCount = args.pullRequests.length;
+        return Promise.resolve();
+      },
+      warn: (msg) => warnings.push(msg),
+    },
+  );
+
+  assertEquals(fetchedRepos, []);
+  assertEquals(res.effectiveWatches, []);
+  assertEquals(res.skippedWatches.length, 1);
+  assertEquals(publishedCount, 0);
+  assertEquals(warnings.length, 1);
+});
+
+test("runGitHubSync aborts without publishing when watchedPrs read fails", async () => {
+  let published = false;
+  let fetched = false;
+
+  await assertRejects(
+    () =>
+      runGitHubSync(
+        {
+          instance:
+            "cf://watershed.saga-castor.ts.net/did:peer:3zQmSpace/cfrow1:" +
+            "a".repeat(64),
+          login: "mathpirate",
+          mergedDays: 7,
+          dryRun: false,
+          cliWatches: [],
+          allowedRepos: buildAllowedRepos(),
+        },
+        {
+          readWatchedPrs: () => Promise.reject(new Error("watershed offline")),
+          listAuthoredPrNumbers: () => {
+            fetched = true;
+            return Promise.resolve([]);
+          },
+          fetchRepoPullRequests: () => {
+            fetched = true;
+            return Promise.resolve([]);
+          },
+          publishSnapshot: () => {
+            published = true;
+            return Promise.resolve();
+          },
+        },
+      ),
+    Error,
+    "watershed offline",
+  );
+
+  assertEquals(fetched, false);
+  assertEquals(published, false);
+});
+
+test("runTopicsSync preserves prior 4-topic snapshot and revision when any discussion or rollup read fails", async () => {
+  const instance =
+    "cf://watershed.saga-castor.ts.net/did:peer:3zQmSpace/cfrow1:" +
+    "a".repeat(64);
+  let lastPublishedRevision = 0;
+  let lastPublishedCount = 0;
+
+  // Initial complete 4-topic snapshot succeeds at revision 10.
+  const ok = await runTopicsSync(instance, false, {
+    readTrackedTopicRows: () =>
+      Promise.resolve([
+        { number: 4271 },
+        { number: 4554 },
+        { number: 4480 },
+        { number: 4616 },
+      ]),
+    readBoardRevision: () => Promise.resolve(10),
+    readDiscussion: (num) =>
+      Promise.resolve({
+        title: `Topic ${num}`,
+        body: `Body for ${num}`,
+        createdBy: "Gideon",
+        comments: [],
+        lastActivityAt: 1_766_200_000_000,
+      }),
+    publishTopicsSnapshot: (_inst, args) => {
+      lastPublishedRevision = args.revision;
+      lastPublishedCount = args.topics.length;
+      return Promise.resolve();
+    },
+  });
+  assertEquals(ok.published, true);
+  assertEquals(lastPublishedRevision, 10);
+  assertEquals(lastPublishedCount, 4);
+
+  // Next sync at revision 11 has 1 failed discussion read: MUST abort WITHOUT
+  // calling publishTopicsSnapshot so prior 4-topic snapshot and rev 10 remain intact.
+  await assertRejects(
+    () =>
+      runTopicsSync(instance, false, {
+        readTrackedTopicRows: () =>
+          Promise.resolve([
+            { number: 4271 },
+            { number: 4554 },
+            { number: 4480 },
+            { number: 4616 },
+          ]),
+        readBoardRevision: () => Promise.resolve(11),
+        readDiscussion: (num) => {
+          if (num === 4554) {
+            return Promise.reject(new Error("transient read failure"));
+          }
+          return Promise.resolve({
+            title: `Topic ${num}`,
+            body: `Body for ${num}`,
+            createdBy: "Gideon",
+            comments: [],
+            lastActivityAt: 1_766_200_000_000,
+          });
+        },
+        publishTopicsSnapshot: (_inst, args) => {
+          lastPublishedRevision = args.revision;
+          lastPublishedCount = args.topics.length;
+          return Promise.resolve();
+        },
+      }),
+    Error,
+    "transient read failure",
+  );
+  assertEquals(lastPublishedRevision, 10);
+  assertEquals(lastPublishedCount, 4);
+
+  // Failed topicRollups read also aborts without falling back to hardcoded 4 topics.
+  await assertRejects(
+    () =>
+      runTopicsSync(instance, false, {
+        readTrackedTopicRows: () =>
+          Promise.reject(new Error("topicRollups read failed")),
+        readBoardRevision: () => Promise.resolve(12),
+        readDiscussion: () => Promise.reject(new Error("should not be called")),
+        publishTopicsSnapshot: (_inst, args) => {
+          lastPublishedRevision = args.revision;
+          lastPublishedCount = args.topics.length;
+          return Promise.resolve();
+        },
+      }),
+    Error,
+    "topicRollups read failed",
+  );
+  assertEquals(lastPublishedRevision, 10);
+  assertEquals(lastPublishedCount, 4);
 });
 
 test("extractWindowSingletonValue and extractWindowRecordArray decode Watershed cf read deliveries", () => {

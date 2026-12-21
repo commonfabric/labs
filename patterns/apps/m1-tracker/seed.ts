@@ -8,7 +8,6 @@
 import type {
   DecisionValue,
   MilestoneStep,
-  PullRequestReadiness,
   RunScorecardValue,
   TopicQuestionValue,
   TrackedTopicValue,
@@ -717,44 +716,6 @@ export function seedDecisions(): DecisionValue[] {
       relatedRef: "shared/FILE-CLAIMS.md",
       createdAt: 1797379200000,
       updatedAt: 1797379200000,
-    },
-  ];
-}
-
-export function seedInitialPullRequests(): PullRequestReadiness[] {
-  return [
-    {
-      key: "commonfabric/cfs#12852",
-      repo: "commonfabric/cfs",
-      number: 12852,
-      title: "Wants unification: release-by-stance (R3) and guards (G1)",
-      url: "https://github.com/commonfabric/cfs/pull/12852",
-      author: "seefeldb",
-      headRefName: "berni/release-by-stance-r3-g1",
-      baseRefName: "main",
-      state: "open",
-      isDraft: false,
-      createdAt: "2026-12-15T16:00:00Z",
-      updatedAt: "2026-12-16T18:00:00Z",
-      mergedAt: "",
-      track: "overlap",
-      mergeable: "UNKNOWN",
-      reviewDecision: "",
-      checks: {
-        rollup: "pending",
-        total: 0,
-        failed: [],
-        pendingCount: 0,
-      },
-      cubic: { signedOff: false, unresolvedThreads: 0, lastReviewAt: "" },
-      astra: {
-        verdict: "none",
-        summary:
-          "Bind cf-github-store or run tasks/m1-tracker/sync-m1.ts for live CI, Astra verdict, and Cubic threads.",
-        updatedAt: "",
-        url: "",
-      },
-      source: "seed",
     },
   ];
 }

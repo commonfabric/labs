@@ -14,15 +14,20 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   astraVerdictLabel,
-  astraVerdictPillStyle,
   checkRollupPillStyle,
   formatIsoDay,
   isSafeHttpUrl,
+  parsePriorityLevel,
   parseTrackId,
   semanticPillStyle,
+  type SemanticTone,
   trackShortLabel,
 } from "./helpers.ts";
-import type { RemoveWatchedPrEvent } from "./mutations.ts";
+import type { AnnotatePrEvent, RemoveWatchedPrEvent } from "./mutations.ts";
+import {
+  classifyPrBucketFromScalars,
+  isAstraVerdictStale,
+} from "./pr-readiness.ts";
 import type {
   PrAnnotationRow,
   PriorityLevel,
@@ -45,7 +50,7 @@ export interface PrPipelineViewInput {
   canEdit: boolean;
   trackFilter: string;
   needle: string;
-  annotatePr: Verb<{ key: string; priority: PriorityLevel; note: string }>;
+  annotatePr: Verb<AnnotatePrEvent>;
   addWatchedPr: Verb<{ pr: string; track: TrackId; reason: string }>;
   removeWatchedPr: Verb<RemoveWatchedPrEvent>;
   editingPrKey: PerSession<Default<string, "">>;
@@ -64,7 +69,7 @@ const toggleAnnotator = handler<
     s.editingPrKey = "";
     return;
   }
-  s.draftPrPriority = priority;
+  s.draftPrPriority = parsePriorityLevel(priority) ?? "normal";
   s.draftPrNote = note;
   s.editingPrKey = key;
 });
@@ -73,9 +78,8 @@ const onPrPriority = handler<
   SelectChangeEvent,
   Pick<PrPipelineViewInput, "draftPrPriority">
 >(({ value }, s) => {
-  if (value === "high") s.draftPrPriority = "high";
-  else if (value === "normal") s.draftPrPriority = "normal";
-  else if (value === "low") s.draftPrPriority = "low";
+  const parsed = parsePriorityLevel(value);
+  if (parsed !== undefined) s.draftPrPriority = parsed;
 });
 
 const onPrNote = handler<
@@ -108,6 +112,20 @@ const onWatchReason = handler<
 >(({ detail }, s) => {
   s.watchReasonDraft = detail.value;
 });
+
+function rowMatchesFilter(
+  row: SnapshotPrRow,
+  annotations: readonly PrAnnotationRow[],
+  trackFilter: string,
+  needle: string,
+): boolean {
+  if (trackFilter !== "all" && row.track !== trackFilter) return false;
+  if (needle === "") return true;
+  const note = annotations.find((a) => a.key === row.key)?.note ?? "";
+  return `${row.key} ${row.title} ${row.author} ${row.headRefName} ${row.astraSummary} ${note}`
+    .toLowerCase()
+    .includes(needle);
+}
 
 export const PrPipelineView = pattern(
   (s: PatternState<PrPipelineViewInput>, { utcDay }) => {
@@ -147,8 +165,7 @@ export const PrPipelineView = pattern(
                 )}
               </cf-hstack>
               <cf-text variant="body-compact" tone="muted">
-                {s.githubSnapshotPrs.length} snapshot PRs · {watchedPrs.length}
-                {" "}
+                {s.githubSnapshotPrs.length} synced · {watchedPrs.length}{" "}
                 watched
               </cf-text>
             </cf-hstack>
@@ -158,7 +175,7 @@ export const PrPipelineView = pattern(
             <cf-card>
               <cf-vstack gap="2" style="padding:14px;">
                 <cf-heading level={2} noMargin>
-                  Live cf-github-store PRs ({s.liveStoreCount})
+                  Live cf-github-store PRs
                 </cf-heading>
                 <cf-markdown content={s.liveStoreMarkdown} />
               </cf-vstack>
@@ -168,50 +185,77 @@ export const PrPipelineView = pattern(
           <cf-card>
             <cf-vstack gap="3" style="padding:14px;">
               <cf-heading level={2} noMargin>
-                Snapshot PR Pipeline ({s.githubSnapshotPrs.length})
+                Actionable PR Pipeline ({s.githubSnapshotPrs.filter((row) =>
+                  rowMatchesFilter(
+                    row,
+                    s.prAnnotations,
+                    s.trackFilter,
+                    s.needle,
+                  )
+                ).length})
               </cf-heading>
               {s.githubSnapshotPrs.length === 0
                 ? (
                   <cf-text tone="muted">
-                    No snapshot pull requests loaded yet.
+                    No synced pull requests loaded yet.
+                  </cf-text>
+                )
+                : s.githubSnapshotPrs.filter((row) =>
+                    rowMatchesFilter(
+                      row,
+                      s.prAnnotations,
+                      s.trackFilter,
+                      s.needle,
+                    )
+                  ).length === 0
+                ? (
+                  <cf-text tone="muted">
+                    No pull requests match the current filter.
                   </cf-text>
                 )
                 : (
                   <cf-vstack gap="2">
                     {s.githubSnapshotPrs
                       .filter((row) =>
-                        (s.trackFilter === "all" ||
-                          row.track === s.trackFilter) &&
-                        (s.needle === "" ||
-                          `${row.key} ${row.title} ${row.author} ${row.headRefName} ${row.astraSummary}`
-                            .toLowerCase()
-                            .includes(s.needle))
+                        rowMatchesFilter(
+                          row,
+                          s.prAnnotations,
+                          s.trackFilter,
+                          s.needle,
+                        )
                       )
                       .map((row) => {
-                        const bucket = row.state === "merged" ||
-                            row.state === "closed"
-                          ? "merged"
-                          : !row.isDraft &&
-                              row.checkRollup === "success" &&
-                              row.astraVerdict === "supports" &&
-                              row.cubicUnresolvedThreads === 0 &&
-                              row.mergeable !== "CONFLICTING"
-                          ? "ready"
-                          : "in-review";
-                        const bucketTone = bucket === "ready"
+                        const stale = isAstraVerdictStale(
+                          row.astraVerdict,
+                          row.astraUpdatedAt,
+                          row.astraCommitId,
+                          row.headSha,
+                          row.headCommittedAt,
+                        );
+                        const bucket = classifyPrBucketFromScalars(
+                          row.state,
+                          row.isDraft,
+                          row.checkRollup,
+                          row.astraVerdict,
+                          stale,
+                          row.cubicThreadsUnknown,
+                          row.cubicUnresolvedThreads,
+                          row.mergeable,
+                        );
+                        const bucketTone: SemanticTone = bucket === "ready"
                           ? "green"
                           : bucket === "in-review"
                           ? "orange"
                           : "neutral";
+                        const cubicText = row.cubicThreadsUnknown
+                          ? "Cubic: unknown"
+                          : `Cubic: ${row.cubicUnresolvedThreads} unresolved${
+                            row.cubicSignedOff ? " · signed off" : ""
+                          }`;
                         const ann = findAnnotation(s.prAnnotations, row.key);
                         const isEditing = s.editingPrKey === row.key;
-                        const cubicTone = row.cubicUnresolvedThreads > 0
-                          ? "red"
-                          : row.cubicSignedOff
-                          ? "green"
-                          : "neutral";
                         return (
-                          <div style="padding:10px 12px;border:1px solid #e5e7eb;border-radius:6px;">
+                          <div style="padding:10px 12px;border:1px solid var(--cf-theme-color-border);border-radius:6px;">
                             <cf-vstack gap="2">
                               <cf-hstack
                                 justify="between"
@@ -227,6 +271,11 @@ export const PrPipelineView = pattern(
                                   <span style={semanticPillStyle(bucketTone)}>
                                     {bucket}
                                   </span>
+                                  {row.mergeable === "CONFLICTING" && (
+                                    <span style={semanticPillStyle("red")}>
+                                      Conflict
+                                    </span>
+                                  )}
                                   <cf-badge
                                     size="sm"
                                     color="neutral"
@@ -291,33 +340,17 @@ export const PrPipelineView = pattern(
                                   style={checkRollupPillStyle(row.checkRollup)}
                                 >
                                   CI: {row.checkRollup}
-                                  {row.failedChecks.length > 0
-                                    ? ` (${row.failedChecks.length} red)`
-                                    : ""}
                                 </span>
-                                <span
-                                  style={astraVerdictPillStyle(
-                                    row.astraVerdict,
-                                  )}
-                                >
-                                  {astraVerdictLabel(row.astraVerdict)}
+                                <span style={semanticPillStyle("neutral")}>
+                                  {astraVerdictLabel(row.astraVerdict, stale)}
                                 </span>
-                                <span style={semanticPillStyle(cubicTone)}>
-                                  Cubic: {row.cubicUnresolvedThreads} unresolved
-                                  {row.cubicSignedOff ? " · signed off" : ""}
+                                <span style={semanticPillStyle("neutral")}>
+                                  {cubicText}
                                 </span>
                                 <cf-text variant="caption" tone="muted">
                                   {row.headRefName}
                                 </cf-text>
                               </cf-hstack>
-                              {row.failedChecks.length > 0 && (
-                                <cf-text
-                                  variant="caption"
-                                  style="color:#991b1b;"
-                                >
-                                  Failed: {row.failedChecks.join(", ")}
-                                </cf-text>
-                              )}
                               {row.astraSummary !== "" && (
                                 <cf-text variant="caption" tone="muted">
                                   Astra: {row.astraSummary}
@@ -332,13 +365,13 @@ export const PrPipelineView = pattern(
                                 <cf-hstack
                                   gap="2"
                                   align="center"
-                                  style="flex-wrap:wrap;padding-top:8px;border-top:1px dashed #e5e7eb;"
+                                  style="flex-wrap:wrap;padding-top:8px;border-top:1px dashed var(--cf-theme-color-border);"
                                 >
                                   <select
                                     aria-label={`Priority for ${row.key}`}
                                     value={s.draftPrPriority}
                                     onChange={prPriorityChange}
-                                    style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;"
+                                    style="padding:6px 10px;border-radius:6px;border:1px solid var(--cf-theme-color-border);"
                                   >
                                     <option value="high">High priority</option>
                                     <option value="normal">Normal</option>
@@ -386,7 +419,7 @@ export const PrPipelineView = pattern(
                   justify="between"
                   align="center"
                   gap="2"
-                  style="padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;flex-wrap:wrap;"
+                  style="padding:8px 10px;border:1px solid var(--cf-theme-color-border);border-radius:6px;flex-wrap:wrap;"
                 >
                   <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
                     <cf-badge size="sm" color="neutral" variant="outline">
@@ -424,7 +457,7 @@ export const PrPipelineView = pattern(
                     aria-label="Watched PR track"
                     value={s.watchTrackDraft}
                     onChange={watchTrackChange}
-                    style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;"
+                    style="padding:6px 10px;border-radius:6px;border:1px solid var(--cf-theme-color-border);"
                   >
                     <option value="overlap">Overlap</option>
                     <option value="s1">Story 1</option>

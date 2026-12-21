@@ -110,10 +110,12 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
               justify="between"
               align="center"
               gap="2"
-              style="flex-wrap:wrap;border-bottom:1px solid #e5e7eb;padding-bottom:8px;"
+              style="flex-wrap:wrap;border-bottom:1px solid var(--cf-theme-color-border);padding-bottom:8px;"
             >
               <cf-heading level={2} noMargin>
-                Milestone Steps ({steps.length})
+                Milestone Steps ({steps.filter((step) =>
+                  matchesStep(step, s.trackFilter, s.needle)
+                ).length})
               </cf-heading>
               <cf-text variant="caption" tone="muted">
                 Filter by track above to isolate S1, S2, S3, or M0
@@ -123,6 +125,14 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
               ? (
                 <cf-text tone="muted">
                   Click "Load M1 Catalog" above to seed all 39 milestone steps.
+                </cf-text>
+              )
+              : steps.filter((step) =>
+                  matchesStep(step, s.trackFilter, s.needle)
+                ).length === 0
+              ? (
+                <cf-text tone="muted">
+                  No steps match the current filter.
                 </cf-text>
               )
               : (

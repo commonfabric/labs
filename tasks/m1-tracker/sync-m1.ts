@@ -5,19 +5,24 @@
  *
  * Uses your local `gh` CLI authentication (zero GitHub tokens ever touch Fabric
  * rows or the browser) and this checkout's `bin/cf` client:
- *   1. Reads `watchedPrs` from `<instance>/watchedPrs` via `bin/cf read`.
- *   2. Fetches open & recently merged M1/M0 PRs (`mathpirate` by default) plus
- *      watched cross-author/overlapping PRs via batched `gh api graphql`.
- *   3. Classifies CI check rollups, Cubic sign-off (handling HTML comment
- *      headers + follow-up clean summaries), and Astra review verdicts (opening
- *      verdict precedence, curly apostrophes, CI-is-green preservation).
- *   4. Publishes the snapshot to `<instance>/publishGitHubSnapshot` via
+ *   1. Reads `watchedPrs` from `<instance>/watchedPrs` via `bin/cf read`
+ *      (aborting on read failure rather than wiping watches).
+ *   2. Filters all watched PRs against an operator-controlled repo allowlist
+ *      (`commonfabric/cfs`, `commonfabric/labs`, extendable only via
+ *      `--allow-repo owner/name` or `M1_ALLOWED_REPOS`).
+ *   3. Fetches open & recently merged M1/M0 PRs (`mathpirate` by default) plus
+ *      approved watched PRs via batched `gh api graphql` with GraphQL variables.
+ *   4. Classifies CI check rollups, Cubic sign-off & truncated-thread detection
+ *      (`cubicThreadsUnknown`), and Astra review verdicts (negation-first,
+ *      head-freshness staleness, curly apostrophes, opening precedence).
+ *   5. Publishes the snapshot to `<instance>/publishGitHubSnapshot` via
  *      `bin/cf call` with lexical-index nested record encoding.
- *   5. Optionally (`--sync-topics`) reads tracked Topics from Watershed's live
- *      Topics board and publishes them to `<instance>/publishTopicsSnapshot`.
+ *   6. Optionally (`--sync-topics`) reads tracked Topics from Watershed's live
+ *      Topics board and publishes them to `<instance>/publishTopicsSnapshot`
+ *      atomically (aborting without publishing if any topic read fails).
  *
  * Usage:
- *   # Dry run (prints JSON payload, writes nothing)
+ *   # Dry run (prints JSON payload + effective watches, writes nothing)
  *   deno run --allow-run=gh --allow-env tasks/m1-tracker/sync-m1.ts --dry-run
  *
  *   # Sync into a Watershed M1Tracker instance
@@ -44,6 +49,7 @@ export interface WatchedPrItem {
 }
 
 export interface SnapshotPrPayload {
+  astraCommitId: string;
   astraSummary: string;
   astraUpdatedAt: string;
   astraUrl: string;
@@ -55,9 +61,12 @@ export interface SnapshotPrPayload {
   createdAt: string;
   cubicLastReviewAt: string;
   cubicSignedOff: boolean;
+  cubicThreadsUnknown: boolean;
   cubicUnresolvedThreads: number;
   failedChecks: string[];
+  headCommittedAt: string;
   headRefName: string;
+  headSha: string;
   isDraft: boolean;
   key: string;
   mergeable: string;
@@ -82,10 +91,66 @@ export interface TopicSnapshotPayload {
   title: string;
 }
 
-const DEFAULT_REPOS: readonly [string, string][] = [
+export const DEFAULT_REPOS: readonly [string, string][] = [
   ["commonfabric", "cfs"],
   ["commonfabric", "labs"],
 ];
+
+export const DEFAULT_ALLOWED_REPOS: readonly string[] = [
+  "commonfabric/cfs",
+  "commonfabric/labs",
+];
+
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+export function isValidRepoSlug(repo: string): boolean {
+  return REPO_SLUG_RE.test(repo.trim());
+}
+
+export function buildAllowedRepos(
+  cliAllowRepos: readonly string[] = [],
+  envAllowRepos?: string,
+): Set<string> {
+  const allowed = new Set<string>(
+    DEFAULT_ALLOWED_REPOS.map((r) => r.toLowerCase()),
+  );
+  const envParts = (envAllowRepos ?? "")
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const raw of [...cliAllowRepos, ...envParts]) {
+    const slug = raw.trim();
+    if (!isValidRepoSlug(slug)) {
+      throw new Error(
+        `Invalid repository slug in allowlist (expected owner/name): "${raw}"`,
+      );
+    }
+    allowed.add(slug.toLowerCase());
+  }
+  return allowed;
+}
+
+export function filterWatchedPrsByAllowlist(
+  watches: readonly WatchedPrItem[],
+  allowedRepos: ReadonlySet<string>,
+): { allowed: WatchedPrItem[]; skipped: WatchedPrItem[] } {
+  const allowed: WatchedPrItem[] = [];
+  const skipped: WatchedPrItem[] = [];
+  for (const w of watches) {
+    const repo = w.repo.trim();
+    if (
+      isValidRepoSlug(repo) &&
+      allowedRepos.has(repo.toLowerCase()) &&
+      Number.isSafeInteger(w.number) &&
+      w.number > 0
+    ) {
+      allowed.push({ ...w, repo, key: `${repo}#${w.number}` });
+    } else {
+      skipped.push(w);
+    }
+  }
+  return { allowed, skipped };
+}
 
 const DEFAULT_LOGIN = "mathpirate";
 const LAUNCHER = fromFileUrl(new URL("../../bin/cf", import.meta.url));
@@ -127,6 +192,16 @@ const SUPPORTS_RE = new RegExp(
   "i",
 );
 
+const NEGATED_SUPPORTS_RE = new RegExp(
+  [
+    /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(support|recommend|approve|merge)\b/
+      .source,
+    /\b(not|isn't|aren't|no\s+longer)\s+(ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/
+      .source,
+  ].join("|"),
+  "i",
+);
+
 const HOLDS_RE = new RegExp(
   [
     /\bi\s+would\s+(still\s+)?hold\b/.source,
@@ -138,6 +213,9 @@ const HOLDS_RE = new RegExp(
   ].join("|"),
   "i",
 );
+
+const matchesHoldOrNegation = (text: string): boolean =>
+  HOLDS_RE.test(text) || NEGATED_SUPPORTS_RE.test(text);
 
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const CUBIC_SIGNED_OFF_RE =
@@ -155,6 +233,27 @@ const stripMarkdownInline = (line: string): string =>
     .replace(/[*_`]/g, "")
     .replace(/^#+\s*/, "")
     .trim();
+
+export function sameCommitSha(aSha: string, bSha: string): boolean {
+  if (aSha === "" || bSha === "" || aSha === bSha) return true;
+  return aSha.length >= 7 && bSha.length >= 7 &&
+    (aSha.startsWith(bSha) || bSha.startsWith(aSha));
+}
+
+export function isAstraStaleForHead(
+  verdict: AstraVerdict,
+  updatedAt: string,
+  commitId: string,
+  headSha: string,
+  headCommittedAt: string,
+): boolean {
+  if (verdict !== "supports") return false;
+  if (commitId !== "" && headSha !== "" && !sameCommitSha(commitId, headSha)) {
+    return true;
+  }
+  return updatedAt !== "" && headCommittedAt !== "" &&
+    updatedAt < headCommittedAt;
+}
 
 export function inferTrackFromBranch(
   headRefName: string,
@@ -180,7 +279,7 @@ const extractOpeningVerdictText = (body: string): string => {
     lines.length > 1 &&
     first.length < 48 &&
     !SUPPORTS_RE.test(first) &&
-    !HOLDS_RE.test(first)
+    !matchesHoldOrNegation(first)
   ) {
     return `${first} ${lines[1]}`;
   }
@@ -196,6 +295,7 @@ export interface RawGraphQlComment {
 
 export interface RawGraphQlReview extends RawGraphQlComment {
   state?: string | null;
+  commit?: { oid?: string | null } | null;
 }
 
 export interface RawGraphQlReviewThread {
@@ -228,11 +328,19 @@ export interface RawGraphQlPr {
   author?: { login?: string | null } | null;
   comments?: { nodes?: (RawGraphQlComment | null)[] | null } | null;
   reviews?: { nodes?: (RawGraphQlReview | null)[] | null } | null;
-  reviewThreads?: { nodes?: (RawGraphQlReviewThread | null)[] | null } | null;
+  reviewThreads?: {
+    totalCount?: number | null;
+    pageInfo?: {
+      hasNextPage?: boolean | null;
+      hasPreviousPage?: boolean | null;
+    } | null;
+    nodes?: (RawGraphQlReviewThread | null)[] | null;
+  } | null;
   commits?: {
     nodes?: ({
       commit?: {
         oid?: string | null;
+        committedDate?: string | null;
         statusCheckRollup?: {
           state?: string | null;
           contexts?: {
@@ -252,7 +360,7 @@ export const isSessionSelfNote = (body: string): boolean => {
     REVIEW_HEADING_RE.test(normalized) ||
     REVIEW_HEADING_RE.test(opening) ||
     SUPPORTS_RE.test(opening) ||
-    HOLDS_RE.test(opening)
+    matchesHoldOrNegation(opening)
   ) {
     return false;
   }
@@ -271,12 +379,14 @@ export const classifyAstraFromNodes = (
   summary: string;
   updatedAt: string;
   url: string;
+  commitId: string;
 } => {
   const candidates: {
     createdAt: string;
     url: string;
     body: string;
     state?: string;
+    commitId: string;
   }[] = [];
 
   for (const c of pr.comments?.nodes ?? []) {
@@ -287,22 +397,35 @@ export const classifyAstraFromNodes = (
       createdAt: c.createdAt ?? "",
       url: c.url ?? pr.url,
       body,
+      commitId: "",
     });
   }
   for (const r of pr.reviews?.nodes ?? []) {
     if (!r || r.author?.login !== login) continue;
     const body = (r.body ?? "").trim();
-    if (!body || isSessionSelfNote(body)) continue;
+    const state = r.state ?? undefined;
+    if (body === "") {
+      if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+    } else if (isSessionSelfNote(body)) {
+      continue;
+    }
     candidates.push({
       createdAt: r.createdAt ?? "",
       url: r.url ?? pr.url,
       body,
-      state: r.state ?? undefined,
+      state,
+      commitId: r.commit?.oid ?? "",
     });
   }
 
   if (candidates.length === 0) {
-    return { verdict: "none", summary: "", updatedAt: "", url: "" };
+    return {
+      verdict: "none",
+      summary: "",
+      updatedAt: "",
+      url: "",
+      commitId: "",
+    };
   }
 
   candidates.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -311,14 +434,16 @@ export const classifyAstraFromNodes = (
   const opening = extractOpeningVerdictText(normalizedBody);
 
   let verdict: AstraVerdict = "reviewed";
-  if (latest.state === "CHANGES_REQUESTED" || HOLDS_RE.test(opening)) {
+  if (latest.state === "CHANGES_REQUESTED" || matchesHoldOrNegation(opening)) {
     verdict = "holds";
-  } else if (latest.state === "APPROVED" || SUPPORTS_RE.test(opening)) {
+  } else if (SUPPORTS_RE.test(opening)) {
     verdict = "supports";
+  } else if (matchesHoldOrNegation(normalizedBody)) {
+    verdict = "holds";
   } else if (SUPPORTS_RE.test(normalizedBody)) {
     verdict = "supports";
-  } else if (HOLDS_RE.test(normalizedBody)) {
-    verdict = "holds";
+  } else if (latest.state === "APPROVED") {
+    verdict = "supports";
   }
 
   const firstMeaningfulLine = latest.body
@@ -326,23 +451,45 @@ export const classifyAstraFromNodes = (
     .split(/\r?\n/)
     .map((line) => stripMarkdownInline(line))
     .find((line) => line.length > 0) ?? "";
-  const summary = firstMeaningfulLine.length > 180
-    ? `${firstMeaningfulLine.slice(0, 179)}…`
-    : firstMeaningfulLine;
+  const fallbackSummary = verdict === "holds"
+    ? `Changes requested by ${login}`
+    : verdict === "supports"
+    ? `Approved by ${login}`
+    : "";
+  const summaryBase = firstMeaningfulLine || fallbackSummary;
+  const summary = summaryBase.length > 180
+    ? `${summaryBase.slice(0, 179)}…`
+    : summaryBase;
 
   return {
     verdict,
     summary,
     updatedAt: latest.createdAt || "",
     url: latest.url || "",
+    commitId: latest.commitId,
   };
 };
 
 export const classifyCubicFromNodes = (
   pr: RawGraphQlPr,
-): { signedOff: boolean; unresolvedThreads: number; lastReviewAt: string } => {
+): {
+  signedOff: boolean;
+  unresolvedThreads: number;
+  threadsUnknown: boolean;
+  lastReviewAt: string;
+} => {
+  const threadConn = pr.reviewThreads;
+  const rawNodes = threadConn?.nodes;
+  const hasNodesArray = Array.isArray(rawNodes);
+  const nodes = hasNodesArray ? rawNodes : [];
+  const truncatedByPage = Boolean(threadConn?.pageInfo?.hasNextPage) ||
+    Boolean(threadConn?.pageInfo?.hasPreviousPage);
+  const truncatedByCount = typeof threadConn?.totalCount === "number" &&
+    threadConn.totalCount > nodes.length;
+  const threadsUnknown = !hasNodesArray || truncatedByPage || truncatedByCount;
+
   let unresolvedThreads = 0;
-  for (const thread of pr.reviewThreads?.nodes ?? []) {
+  for (const thread of nodes) {
     if (!thread || thread.isResolved) continue;
     const firstAuthor = thread.comments?.nodes?.[0]?.author?.login ?? "";
     if (CUBIC_LOGINS.has(firstAuthor)) {
@@ -363,13 +510,15 @@ export const classifyCubicFromNodes = (
       .find((line) => line.length > 0) ?? ""
     : "";
   const signedOff = Boolean(
-    latestReview &&
+    !threadsUnknown &&
+      latestReview &&
       unresolvedThreads === 0 &&
       CUBIC_SIGNED_OFF_RE.test(summaryFirstLine),
   );
   return {
     signedOff,
     unresolvedThreads,
+    threadsUnknown,
     lastReviewAt: latestReview?.createdAt ?? "",
   };
 };
@@ -448,15 +597,27 @@ export const normalizePrNode = (
     : pr.isDraft
     ? "draft"
     : "open";
+  const headCommit = pr.commits?.nodes?.[0]?.commit;
+  const headSha = headCommit?.oid ?? "";
+  const headCommittedAt = headCommit?.committedDate ?? "";
   const checks = classifyChecksFromNodes(pr);
   const cubic = classifyCubicFromNodes(pr);
   const astra = classifyAstraFromNodes(pr, login);
+  const astraStale = isAstraStaleForHead(
+    astra.verdict,
+    astra.updatedAt,
+    astra.commitId,
+    headSha,
+    headCommittedAt,
+  );
+  const astraVerdict: AstraVerdict = astraStale ? "reviewed" : astra.verdict;
 
   return {
+    astraCommitId: astra.commitId,
     astraSummary: astra.summary,
     astraUpdatedAt: astra.updatedAt,
     astraUrl: astra.url,
-    astraVerdict: astra.verdict,
+    astraVerdict,
     author: pr.author?.login ?? "unknown",
     baseRefName: pr.baseRefName,
     checkRollup: checks.rollup,
@@ -464,9 +625,12 @@ export const normalizePrNode = (
     createdAt: pr.createdAt,
     cubicLastReviewAt: cubic.lastReviewAt,
     cubicSignedOff: cubic.signedOff,
+    cubicThreadsUnknown: cubic.threadsUnknown,
     cubicUnresolvedThreads: cubic.unresolvedThreads,
     failedChecks: checks.failed,
+    headCommittedAt,
     headRefName: pr.headRefName,
+    headSha,
     isDraft: Boolean(pr.isDraft),
     key: `${repo}#${pr.number}`,
     mergeable: pr.mergeable ?? "UNKNOWN",
@@ -557,9 +721,11 @@ const PR_DETAIL_FIELDS = `
     nodes { author { login } createdAt url body }
   }
   reviews(last: 20) {
-    nodes { author { login } createdAt url body state }
+    nodes { author { login } createdAt url body state commit { oid } }
   }
   reviewThreads(last: 100) {
+    totalCount
+    pageInfo { hasNextPage hasPreviousPage }
     nodes {
       isResolved
       comments(first: 1) {
@@ -571,6 +737,7 @@ const PR_DETAIL_FIELDS = `
     nodes {
       commit {
         oid
+        committedDate
         statusCheckRollup {
           state
           contexts(first: 100) {
@@ -607,18 +774,40 @@ async function runCmd(
   return new TextDecoder().decode(out.stdout);
 }
 
+export function buildRepoPullRequestsGraphQlQuery(
+  numbers: readonly number[],
+): string {
+  for (const n of numbers) {
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new Error(`Invalid PR number: ${n}`);
+    }
+  }
+  const aliases = numbers
+    .map((n, i) => `pr${i}: pullRequest(number: ${n}) { ${PR_DETAIL_FIELDS} }`)
+    .join("\n");
+  return `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${aliases} } }`;
+}
+
 async function fetchRepoPullRequests(
   owner: string,
   name: string,
   numbers: number[],
 ): Promise<RawGraphQlPr[]> {
   if (numbers.length === 0) return [];
-  const aliases = numbers
-    .map((n, i) => `pr${i}: pullRequest(number: ${n}) { ${PR_DETAIL_FIELDS} }`)
-    .join("\n");
-  const query =
-    `query { repository(owner: "${owner}", name: "${name}") { ${aliases} } }`;
-  const raw = await runCmd("gh", ["api", "graphql", "-f", `query=${query}`]);
+  if (!isValidRepoSlug(`${owner}/${name}`)) {
+    throw new Error(`Invalid repository slug: ${owner}/${name}`);
+  }
+  const query = buildRepoPullRequestsGraphQlQuery(numbers);
+  const raw = await runCmd("gh", [
+    "api",
+    "graphql",
+    "-f",
+    `owner=${owner}`,
+    "-f",
+    `name=${name}`,
+    "-f",
+    `query=${query}`,
+  ]);
   const parsed = JSON.parse(raw) as {
     data?: { repository?: Record<string, RawGraphQlPr | null> };
   };
@@ -762,75 +951,262 @@ async function readInstanceRows(
   return extractWindowRecordArray(JSON.parse(raw));
 }
 
+export interface GitHubSyncOptions {
+  instance?: string;
+  login: string;
+  mergedDays: number;
+  dryRun: boolean;
+  cliWatches: readonly WatchedPrItem[];
+  allowedRepos: ReadonlySet<string>;
+  defaultRepos?: readonly [string, string][];
+  nowIso?: string;
+}
+
+export interface GitHubSyncDeps {
+  readWatchedPrs: (instance: string) => Promise<Record<string, unknown>[]>;
+  listAuthoredPrNumbers: (
+    owner: string,
+    name: string,
+    login: string,
+    includeMergedDays: number,
+  ) => Promise<number[]>;
+  fetchRepoPullRequests: (
+    owner: string,
+    name: string,
+    numbers: number[],
+  ) => Promise<RawGraphQlPr[]>;
+  publishSnapshot: (
+    instance: string,
+    args: ReturnType<typeof encodePublishGitHubSnapshotArgs>,
+  ) => Promise<void>;
+  warn?: (msg: string) => void;
+}
+
+export async function runGitHubSync(
+  opts: GitHubSyncOptions,
+  deps: GitHubSyncDeps,
+): Promise<{
+  effectiveWatches: WatchedPrItem[];
+  skippedWatches: WatchedPrItem[];
+  encoded: ReturnType<typeof encodePublishGitHubSnapshotArgs>;
+  published: boolean;
+}> {
+  const warn = deps.warn ?? ((msg: string) => console.error(msg));
+  const rawWatches: WatchedPrItem[] = [];
+
+  if (opts.instance) {
+    // Abort on read failure instead of silently falling back to a hardcoded watch.
+    const rows = await deps.readWatchedPrs(opts.instance);
+    for (const w of rows) {
+      const repo = String(w["repo"] ?? w["4"] ?? "").trim();
+      const num = Number(w["number"] ?? w["2"] ?? 0);
+      const track = decodeTrackValue(w["track"] ?? w["5"]);
+      if (repo !== "" && Number.isSafeInteger(num) && num > 0) {
+        rawWatches.push({ key: `${repo}#${num}`, repo, number: num, track });
+      }
+    }
+    if (rawWatches.length === 0) {
+      rawWatches.push({
+        key: "commonfabric/cfs#12852",
+        repo: "commonfabric/cfs",
+        number: 12852,
+        track: "overlap",
+      });
+    }
+  } else {
+    rawWatches.push({
+      key: "commonfabric/cfs#12852",
+      repo: "commonfabric/cfs",
+      number: 12852,
+      track: "overlap",
+    });
+  }
+
+  for (const cliWatch of opts.cliWatches) {
+    rawWatches.push(cliWatch);
+  }
+
+  const { allowed: effectiveWatches, skipped: skippedWatches } =
+    filterWatchedPrsByAllowlist(rawWatches, opts.allowedRepos);
+  for (const skipped of skippedWatches) {
+    warn(
+      `Warning: skipping watched PR ${skipped.key} — repo "${skipped.repo}" is not in the operator-controlled allowlist (pass --allow-repo ${skipped.repo} or set M1_ALLOWED_REPOS to allow it).`,
+    );
+  }
+
+  const watchedByRepo = new Map<string, Map<number, TrackId>>();
+  for (const w of effectiveWatches) {
+    let m = watchedByRepo.get(w.repo);
+    if (!m) {
+      m = new Map();
+      watchedByRepo.set(w.repo, m);
+    }
+    m.set(w.number, w.track);
+  }
+
+  const defaultRepos = opts.defaultRepos ?? DEFAULT_REPOS;
+  const allRepos = new Set<string>(
+    defaultRepos
+      .map(([o, n]) => `${o}/${n}`)
+      .filter((r) => opts.allowedRepos.has(r.toLowerCase())),
+  );
+  for (const repo of watchedByRepo.keys()) {
+    allRepos.add(repo);
+  }
+
+  const allPrs: SnapshotPrPayload[] = [];
+  for (const repo of allRepos) {
+    const [owner, name] = repo.split("/");
+    if (!owner || !name) continue;
+    const isDefaultRepo = defaultRepos.some(
+      ([o, n]) =>
+        o.toLowerCase() === owner.toLowerCase() &&
+        n.toLowerCase() === name.toLowerCase(),
+    );
+    const authoredNums = isDefaultRepo
+      ? await deps.listAuthoredPrNumbers(
+        owner,
+        name,
+        opts.login,
+        opts.mergedDays,
+      )
+      : [];
+    const authoredSet = new Set(authoredNums);
+    const extraMap = watchedByRepo.get(repo) ?? new Map<number, TrackId>();
+    const combinedNums = [...new Set([...authoredNums, ...extraMap.keys()])];
+    for (let i = 0; i < combinedNums.length; i += 25) {
+      const chunk = combinedNums.slice(i, i + 25);
+      const nodes = await deps.fetchRepoPullRequests(owner, name, chunk);
+      for (const node of nodes) {
+        const trackOverride = authoredSet.has(node.number)
+          ? undefined
+          : extraMap.get(node.number);
+        allPrs.push(normalizePrNode(repo, node, opts.login, trackOverride));
+      }
+    }
+  }
+
+  const generatedAt = opts.nowIso ?? new Date().toISOString();
+  const source = `tasks/m1-tracker/sync-m1.ts (${opts.login})`;
+  const encoded = encodePublishGitHubSnapshotArgs(generatedAt, source, allPrs);
+
+  let published = false;
+  if (!opts.dryRun && opts.instance) {
+    await deps.publishSnapshot(opts.instance, encoded);
+    published = true;
+  }
+
+  return { effectiveWatches, skippedWatches, encoded, published };
+}
+
+export interface TopicsSyncDiscussion {
+  title: string;
+  body: string;
+  createdBy: string;
+  comments: readonly unknown[];
+  lastActivityAt: number;
+}
+
+export interface TopicsSyncDeps {
+  readTrackedTopicRows: (
+    instance: string,
+  ) => Promise<Record<string, unknown>[]>;
+  readBoardRevision: () => Promise<number>;
+  readDiscussion: (num: number) => Promise<TopicsSyncDiscussion>;
+  publishTopicsSnapshot: (
+    instance: string,
+    args: ReturnType<typeof encodePublishTopicsSnapshotArgs>,
+  ) => Promise<void>;
+}
+
+export async function runTopicsSync(
+  instance: string,
+  dryRun: boolean,
+  deps: TopicsSyncDeps,
+): Promise<{
+  revision: number;
+  encoded: ReturnType<typeof encodePublishTopicsSnapshotArgs>;
+  published: boolean;
+}> {
+  // Abort if reading tracked topics fails — never overwrite with a hardcoded list.
+  const rollupRows = await deps.readTrackedTopicRows(instance);
+  const trackedNumbers = new Set<number>();
+  for (const r of rollupRows) {
+    const num = Number(r["number"] ?? r["7"] ?? 0);
+    if (Number.isSafeInteger(num) && num > 0) trackedNumbers.add(num);
+  }
+  // Only fall back to default 4 tracked topics on a successful empty read.
+  if (trackedNumbers.size === 0) {
+    for (const n of [4271, 4554, 4480, 4616]) trackedNumbers.add(n);
+  }
+
+  const revision = await deps.readBoardRevision();
+  const payloads: TopicSnapshotPayload[] = [];
+  for (const num of [...trackedNumbers].sort((a, b) => a - b)) {
+    // Fail fast on ANY discussion read error so we never publish a partial
+    // snapshot that would wipe previously synced topics or advance revision.
+    const t = await deps.readDiscussion(num);
+    const cleanBody = t.body.replace(/\s+/g, " ").trim();
+    payloads.push({
+      author: t.createdBy,
+      bodySnippet: cleanBody.length > 220
+        ? `${cleanBody.slice(0, 219)}…`
+        : cleanBody,
+      commentCount: t.comments.length,
+      lastActivityMs: t.lastActivityAt,
+      number: num,
+      title: t.title,
+    });
+  }
+
+  const encoded = encodePublishTopicsSnapshotArgs(revision, payloads);
+  let published = false;
+  if (!dryRun) {
+    await deps.publishTopicsSnapshot(instance, encoded);
+    published = true;
+  }
+  return { revision, encoded, published };
+}
+
 async function syncTopicsFromWatershed(
   instance: string,
   env: Record<string, string>,
   keyFile?: string,
   dryRun = false,
 ): Promise<void> {
-  const trackedNumbers = new Set<number>();
-  try {
-    const rollupRows = await readInstanceRows(instance, "topicRollups", env);
-    for (const r of rollupRows) {
-      const num = Number(r["number"] ?? r["7"] ?? 0);
-      if (Number.isSafeInteger(num) && num > 0) trackedNumbers.add(num);
-    }
-  } catch (err) {
-    console.error(
-      `Warning: could not read topicRollups from instance (using default tracked topics): ${err}`,
-    );
-  }
-  if (trackedNumbers.size === 0) {
-    for (const n of [4271, 4554, 4480, 4616]) trackedNumbers.add(n);
-  }
-
   const board = await boardFor(keyFile);
-  const revision = Number(
-    extractWindowSingletonValue(
-      await cf(board, "read", `${board.address}/revision`),
-    ) ?? 0,
-  );
-
-  const payloads: TopicSnapshotPayload[] = [];
   const session = new Session(board);
   try {
-    for (const num of [...trackedNumbers].sort((a, b) => a - b)) {
-      try {
-        const t = await discussion(session, String(num));
-        const cleanBody = t.body.replace(/\s+/g, " ").trim();
-        payloads.push({
-          author: t.createdBy,
-          bodySnippet: cleanBody.length > 220
-            ? `${cleanBody.slice(0, 219)}…`
-            : cleanBody,
-          commentCount: t.comments.length,
-          lastActivityMs: t.lastActivityAt,
-          number: num,
-          title: t.title,
-        });
-      } catch (err) {
-        console.error(
-          `Warning: could not fetch Watershed Topic top/${num}: ${err}`,
+    const result = await runTopicsSync(instance, dryRun, {
+      readTrackedTopicRows: (inst) =>
+        readInstanceRows(inst, "topicRollups", env),
+      readBoardRevision: async () =>
+        Number(
+          extractWindowSingletonValue(
+            await cf(board, "read", `${board.address}/revision`),
+          ) ?? 0,
+        ),
+      readDiscussion: (num) => discussion(session, String(num)),
+      publishTopicsSnapshot: async (inst, encoded) => {
+        await runCmd(
+          LAUNCHER,
+          ["call", `${inst}/publishTopicsSnapshot`, JSON.stringify(encoded)],
+          env,
         );
-      }
+      },
+    });
+    if (dryRun) {
+      console.log(
+        JSON.stringify({ publishTopicsSnapshot: result.encoded }, null, 2),
+      );
+    } else {
+      console.error(
+        `Published ${result.encoded.topics.length} Watershed Topics at rev ${result.revision}.`,
+      );
     }
   } finally {
     await session[Symbol.asyncDispose]();
   }
-
-  const encoded = encodePublishTopicsSnapshotArgs(revision, payloads);
-  if (dryRun) {
-    console.log(JSON.stringify({ publishTopicsSnapshot: encoded }, null, 2));
-    return;
-  }
-  await runCmd(
-    LAUNCHER,
-    ["call", `${instance}/publishTopicsSnapshot`, JSON.stringify(encoded)],
-    env,
-  );
-  console.error(
-    `Published ${payloads.length} Watershed Topics at rev ${revision}.`,
-  );
 }
 
 if (import.meta.main) {
@@ -838,6 +1214,13 @@ if (import.meta.main) {
   const getArg = (flag: string): string | undefined => {
     const idx = args.indexOf(flag);
     return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+  };
+  const getMultiArg = (flag: string): string[] => {
+    const values: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === flag && args[i + 1]) values.push(args[i + 1]);
+    }
+    return values;
   };
   const dryRun = args.includes("--dry-run");
   const syncTopics = args.includes("--sync-topics");
@@ -853,95 +1236,72 @@ if (import.meta.main) {
     );
   }
 
-  const env = instance ? cfEnvForInstance(instance, keyFile) : {};
-  const watchedByRepo = new Map<string, Map<number, TrackId>>();
-  const addWatch = (repo: string, num: number, track: TrackId) => {
-    let m = watchedByRepo.get(repo);
-    if (!m) {
-      m = new Map();
-      watchedByRepo.set(repo, m);
-    }
-    m.set(num, track);
-  };
-
-  let loadedWatches = false;
-  if (instance && !dryRun) {
-    try {
-      const rows = await readInstanceRows(instance, "watchedPrs", env);
-      for (const w of rows) {
-        const repo = String(w["repo"] ?? w["4"] ?? "");
-        const num = Number(w["number"] ?? w["2"] ?? 0);
-        const track = decodeTrackValue(w["track"] ?? w["5"]);
-        if (repo && Number.isSafeInteger(num) && num > 0) {
-          addWatch(repo, num, track);
-        }
-      }
-      loadedWatches = true;
-    } catch (err) {
-      console.error(
-        `Warning: could not read watchedPrs from instance (falling back to cfs#12852): ${err}`,
-      );
-    }
-  }
-  if (!loadedWatches) {
-    addWatch("commonfabric/cfs", 12852, "overlap");
-  }
-
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--watch" && args[i + 1]) {
-      const m = args[i + 1].match(/^([^#]+)#(\d+)$/);
-      if (m) addWatch(m[1], Number(m[2]), "overlap");
-    }
-  }
-
-  const allRepos = new Set<string>(
-    DEFAULT_REPOS.map(([o, n]) => `${o}/${n}`),
+  const allowedRepos = buildAllowedRepos(
+    getMultiArg("--allow-repo"),
+    Deno.env.get("M1_ALLOWED_REPOS"),
   );
-  for (const repo of watchedByRepo.keys()) allRepos.add(repo);
-
-  const allPrs: SnapshotPrPayload[] = [];
-  for (const repo of allRepos) {
-    const [owner, name] = repo.split("/");
-    if (!owner || !name) continue;
-    const isDefaultRepo = DEFAULT_REPOS.some(
-      ([o, n]) => o === owner && n === name,
-    );
-    const authoredNums = isDefaultRepo
-      ? await listM1PullNumbers(owner, name, login, mergedDays)
-      : [];
-    const authoredSet = new Set(authoredNums);
-    const extraMap = watchedByRepo.get(repo) ?? new Map<number, TrackId>();
-    const combinedNums = [...new Set([...authoredNums, ...extraMap.keys()])];
-    for (let i = 0; i < combinedNums.length; i += 25) {
-      const chunk = combinedNums.slice(i, i + 25);
-      const nodes = await fetchRepoPullRequests(owner, name, chunk);
-      for (const node of nodes) {
-        const trackOverride = authoredSet.has(node.number)
-          ? undefined
-          : extraMap.get(node.number);
-        allPrs.push(normalizePrNode(repo, node, login, trackOverride));
+  const cliWatches: WatchedPrItem[] = [];
+  for (const rawWatch of getMultiArg("--watch")) {
+    const m = rawWatch.match(/^([^#]+)#(\d+)$/);
+    if (m) {
+      const repo = m[1].trim();
+      const num = Number(m[2]);
+      if (Number.isSafeInteger(num) && num > 0) {
+        cliWatches.push({
+          key: `${repo}#${num}`,
+          repo,
+          number: num,
+          track: "overlap",
+        });
       }
     }
   }
 
-  const generatedAt = new Date().toISOString();
-  const source = `tasks/m1-tracker/sync-m1.ts (${login})`;
-  const encoded = encodePublishGitHubSnapshotArgs(generatedAt, source, allPrs);
+  const env = instance ? cfEnvForInstance(instance, keyFile) : {};
+  const result = await runGitHubSync(
+    {
+      instance,
+      login,
+      mergedDays,
+      dryRun,
+      cliWatches,
+      allowedRepos,
+    },
+    {
+      readWatchedPrs: (inst) => readInstanceRows(inst, "watchedPrs", env),
+      listAuthoredPrNumbers: listM1PullNumbers,
+      fetchRepoPullRequests,
+      publishSnapshot: async (inst, encoded) => {
+        await runCmd(
+          LAUNCHER,
+          ["call", `${inst}/publishGitHubSnapshot`, JSON.stringify(encoded)],
+          env,
+        );
+      },
+    },
+  );
 
   if (dryRun || !instance) {
-    console.log(JSON.stringify(encoded, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          effectiveWatches: result.effectiveWatches,
+          skippedWatches: result.skippedWatches,
+          publishGitHubSnapshot: result.encoded,
+        },
+        null,
+        2,
+      ),
+    );
     if (!instance && !dryRun) {
       console.error(
         "Tip: pass --instance cf://<host>/<space-did>/cfrow1:<hex> to publish via bin/cf call.",
       );
     }
   } else {
-    await runCmd(
-      LAUNCHER,
-      ["call", `${instance}/publishGitHubSnapshot`, JSON.stringify(encoded)],
-      env,
+    console.error(
+      `Published ${result.encoded.pullRequests.length} GitHub PRs to ${instance}.`,
     );
-    console.error(`Published ${allPrs.length} GitHub PRs to ${instance}.`);
   }
 
   if (syncTopics && instance) {
