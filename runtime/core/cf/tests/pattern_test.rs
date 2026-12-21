@@ -708,6 +708,48 @@ export const anchors = test("comment range", (t) => {
 }
 
 #[test]
+fn starting_rows_are_independent_and_can_be_overridden_or_removed() {
+    let dir = scenario(
+        r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Book = { title: string };
+type State = { books: Default<Book[], [{ title: "Dawn" }, { title: "Dawn" }, { title: "Dusk" }]> };
+const remove = handler<void, State>((_, s) => {
+  const first = s.books.at(0);
+  if (first !== undefined) s.books.remove(first);
+});
+const add = handler<void, State>((_, s) => { s.books.push({ title: "Night" }); });
+export default pattern((s: PatternState<State>) => ({
+  remove: remove(s), add: add(s), titles: s.books.map(b => b.title),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Books from "./main.tsx";
+export const setup = test("starting rows", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const shelf = Books({});
+  const empty = Books({ books: [] });
+  const supplied = Books({ books: [{ title: "Noon" }] });
+  return [
+    ada.sees(shelf.titles, ["Dawn", "Dawn", "Dusk"]),
+    ada.sends(shelf.remove, undefined),
+    ben.sees(shelf.titles, ["Dawn", "Dusk"]),
+    ada.sends(shelf.remove, undefined),
+    ada.sends(shelf.remove, undefined),
+    ben.sees(shelf.titles, []),
+    ada.sends(shelf.add, undefined),
+    ben.sees(shelf.titles, ["Night"]),
+    ada.sees(empty.titles, []),
+    ada.sees(supplied.titles, ["Noon"]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS starting rows\n"
+    );
+}
+
+#[test]
 fn seeds_default_collections_and_sends_record_arrays() {
     let dir = scenario(
         r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
@@ -1475,6 +1517,71 @@ export const refs = test("instance arguments", t => {
 }
 
 #[test]
+fn inactive_scalar_columns_do_not_require_staff_clearance() {
+    let main = r#"import {type Confidential, type Default, myRole, pattern, type PatternState,
+  type Principal, type UserRole, UI} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+type State = {
+  staff: Principal[];
+  status: Default<string, "Open">;
+  note: Confidential<Default<string, "Draft">, Staff>;
+  reviewer?: Confidential<string, Staff>;
+  rank: Confidential<Default<number, 7>, Staff>;
+};
+export default pattern((s: PatternState<State>) => {
+  const editor = myRole() === "writer";
+  const note = s.note;
+  return { [UI]: <main>
+    <div role="group" aria-label="Status">{s.status}</div>
+    {editor && <section>
+      <input aria-label="Note" value={s.note}/>
+      <p role="group" aria-label="Reviewer">{s.reviewer}</p>
+      {s.status === "Open" && <p role="group" aria-label="Preview">{note}</p>}
+    </section>}
+    {!editor ? <p>Welcome</p> : <p role="group" aria-label="Rank">{s.rank}</p>}
+  </main> };
+});"#;
+    let test = r#"import {control, field, test} from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const status = test("staff editor", t => {
+  const owner = t.owner("Founder");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const board = Board({staff: [sam], reviewer: "Jules"});
+  return [
+    lin.sees(control("group", "Status").textContent, "Open"),
+    lin.lacks(field("Note")),
+    lin.lacks(control("group", "Reviewer")),
+    lin.lacks(control("group", "Rank")),
+    owner.sees(control("group", "Status").textContent, "Open"),
+    owner.lacks(field("Note")),
+    sam.sees(field("Note").value, "Draft"),
+    sam.sees(control("group", "Reviewer").textContent, "Jules"),
+    sam.sees(control("group", "Preview").textContent, "Draft"),
+    sam.sees(control("group", "Rank").textContent, "7"),
+  ];
+});"#;
+    let dir = scenario(main, test);
+    run(dir.path(), &["main.test.ts"], 0);
+
+    let absent = test
+        .replace(r#", reviewer: "Jules""#, "")
+        .replace("Jules", "");
+    let dir = scenario(main, &absent);
+    run(dir.path(), &["main.test.ts"], 0);
+
+    // An active private column and a private selector each require clearance.
+    for condition in [r#"myRole() === "reader""#, r#"s.note === "Closed""#] {
+        let source = main.replace(r#"myRole() === "writer""#, condition);
+        let dir = scenario(&source, test);
+        let report: Value =
+            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+        let failure = &report["tests"][0]["failure"];
+        assert_eq!(failure["detail"], "projection refused: Refused", "{report}");
+    }
+}
+
+#[test]
 fn user_roles_limit_reads_to_the_bound_principal_or_roster() {
     let dir = scenario(
         r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
@@ -1741,9 +1848,68 @@ export const draft = test("draft", t => {
 });"#,
     );
     let output = run(dir.path(), &["--json", "main.test.ts"], 2);
-    for term in ["CompileFailed", "PerSession", "PerUser", "PerSpace"] {
+    for term in [
+        "CompileFailed",
+        "PerSession",
+        "PerUser",
+        "PerSpace",
+        "across tabs",
+    ] {
         assert!(output.contains(term), "{output}");
     }
+}
+
+#[test]
+fn generation_from_per_user_state_follows_the_user_across_tabs() {
+    let dir = scenario(
+        r#"import { Default, generateText, handler, pattern, PatternState, PerSession, PerUser, UI } from "@commonfabric/pattern-language";
+type State = {
+  question: PerUser<Default<string, "">>;
+  draft: PerSession<Default<string, "">>;
+};
+const edit = handler<{value: string}, State>((e, s) => { s.draft = e.value; });
+const ask = handler<void, State>((_, s) => { s.question = "Which glaze goes with lemon cake?"; });
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.question});
+  return {
+    pending: reply.pending,
+    answer: reply.result,
+    [UI]: <div>
+      <input aria-label="Draft" value={s.draft} onChange={edit(s)} />
+      <button onClick={ask(s)}>Suggest a glaze</button>
+      <p>{s.draft}</p>
+    </div>
+  };
+});"#,
+        r#"import { button, control, field, mock, test, wait } from "@commonfabric/pattern-language/test";
+import Bakery from "./main.tsx";
+export const drafts = test("a suggestion follows the baker but notes stay in each tab", t => {
+  const ada = t.owner("Ada");
+  const other = ada.session("Other tab");
+  const ben = t.writer("Ben");
+  const bakery = Bakery({});
+  return [
+    mock("model", {ok: "Vanilla"}),
+    ada.presses(button("Suggest a glaze")),
+    ada.sees(bakery.pending, true),
+    other.sees(bakery.pending, true),
+    ben.sees(bakery.pending, false),
+    ada.fills(field("Draft"), "Lime"),
+    other.sees(control("p", "").textContent, ""),
+    other.fills(field("Draft"), "Maple"),
+    ben.sees(control("p", "").textContent, ""),
+    ben.fills(field("Draft"), "Honey"),
+    wait(1),
+    ada.sees(bakery.answer, "Vanilla"),
+    other.sees(bakery.answer, "Vanilla"),
+    ben.sees(bakery.answer, undefined),
+    ada.sees(control("p", "").textContent, "Lime"),
+    other.sees(control("p", "").textContent, "Maple"),
+    ben.sees(control("p", "").textContent, "Honey"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
 }
 
 #[test]

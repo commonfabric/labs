@@ -7,7 +7,7 @@ use std::{cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
-    identity::{Cause, Derivation, Id, mint},
+    identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
@@ -83,6 +83,42 @@ pub struct QueryOutput {
     pub cursors: PlanTable<Id, QueryCursor>,
 }
 
+impl QueryOutput {
+    /// Each occurrence in a singleton array field has its own identity.
+    /// Membership carries the input label even when there are no elements.
+    pub fn array_input(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: Datum,
+    ) -> Option<Self> {
+        let Value::Array(items) = &*array.value else {
+            return None;
+        };
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, record)| OutputRow {
+                id: mint(
+                    identity,
+                    &Cause::Occurrence {
+                        collection,
+                        ingress: u64::from(input.0),
+                        ordinal: index as u64,
+                    },
+                ),
+                record: record.clone(),
+                order: ordinal(index),
+            })
+            .collect();
+        Some(Self {
+            rows,
+            existence: array.label,
+            cursors: Default::default(),
+        })
+    }
+}
+
 pub(super) fn recompute(
     evaluator: &Evaluator<'_>,
     query: QueryId,
@@ -147,6 +183,9 @@ pub(super) fn evaluate(
         && let Some((before, branch)) = original
     {
         *read.counts = before;
+        if evaluator.mounted.is_some_and(|m| m.page_bound.is_some()) {
+            return Err(Refusal::Missing);
+        }
         return evaluate(
             &Evaluator {
                 mounted: None,
@@ -181,6 +220,58 @@ pub(super) fn evaluate(
         existence: read.observation,
         cursors,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Evaluator<'_> {
+    /// Resolve the same verified prefix used by a mounted display read.
+    /// The host must load these IDs and re-run the checked query at this cut.
+    pub fn instance_window_ids(
+        &self,
+        view: ViewId,
+        display: &Clearance,
+        arguments: &[Datum],
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Option<Vec<Id>> {
+        let id = self.plan.views.get(&view)?.query;
+        let query = self.plan.queries.get(&id)?;
+        // A second scan or a nested query would see only the candidates.
+        for node in query.nodes.iter().skip(1) {
+            let function = match &node.operator {
+                Operator::Project {
+                    sources, function, ..
+                } if sources.is_empty() => function,
+                Operator::Sort { compare, .. } => compare,
+                Operator::Window { .. } => continue,
+                _ => return None,
+            };
+            if !self.plan.functions[function.0 as usize]
+                .effects
+                .reads
+                .queries
+                .is_empty()
+            {
+                return None;
+            }
+        }
+        let mut read = Read {
+            evaluator: self,
+            observation: labels.public(),
+            labels,
+            counts: &mut EvalCounters::default(),
+            fuel: Fuel::new(budget),
+            budget,
+            queries: vec![id],
+            grouped_counts: None,
+            display: Some((view, display)),
+            omitted_fuel: 0,
+            row_bytes: 0,
+            unavailable: Vec::new(),
+        };
+        let (params, _) = read.parameters(id, query, arguments).ok()?;
+        read.window_prefix(id, &params)
+    }
 }
 
 type Rows = Vec<OutputRow>;
@@ -401,7 +492,11 @@ impl Read<'_, '_> {
         per_row: u64,
         per_level: u64,
     ) -> Result<(), Refusal> {
-        let n = self.evaluator.world.rows.len();
+        let n = self
+            .evaluator
+            .mounted
+            .and_then(|m| m.page_bound)
+            .unwrap_or_else(|| self.evaluator.world.rows.len());
         let levels = u64::from(n.max(1).next_power_of_two().ilog2());
         self.omitted_fuel = (n as u64)
             .saturating_mul(per_row.saturating_add(levels * per_level))
@@ -562,15 +657,7 @@ impl Read<'_, '_> {
             seek.count = 1;
             rows = seek.public_ids(mount)?;
         }
-        rows.iter()
-            .map(|row| {
-                let id = Id::from_bytes(*row);
-                e.world
-                    .rows
-                    .contains_key(&RowKey { relation, id })
-                    .then_some(id)
-            })
-            .collect()
+        Some(rows.into_iter().map(Id::from_bytes).collect())
     }
 
     /// Look up all targets of the bound value, then every source referencing
@@ -681,18 +768,7 @@ impl Read<'_, '_> {
             sample.now = now;
             rows = sample.public_ids(source)?;
         }
-        rows.into_iter()
-            .map(|raw| {
-                let id = Id::from_bytes(raw);
-                e.world
-                    .rows
-                    .contains_key(&RowKey {
-                        relation: lookup.relation,
-                        id,
-                    })
-                    .then_some(id)
-            })
-            .collect()
+        Some(rows.into_iter().map(Id::from_bytes).collect())
     }
 
     fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
@@ -784,6 +860,12 @@ impl Read<'_, '_> {
             && (!linked || demand.get(1).is_some_and(|node| node.uses != 0))
             && let Operator::Scan { relation } = query.nodes[0].operator
             && let Some(prefix) = self.window_prefix(id, &params)
+            && prefix.iter().all(|&id| {
+                self.evaluator
+                    .world
+                    .rows
+                    .contains_key(&RowKey { relation, id })
+            })
         {
             if linked {
                 // Each omitted miss costs two scan charges, two arguments,
@@ -811,6 +893,13 @@ impl Read<'_, '_> {
             }
             self.charge(rows.len())?;
             results.push(rows);
+        } else if self
+            .evaluator
+            .mounted
+            .is_some_and(|m| m.page_bound.is_some())
+        {
+            // A partial world is valid only for the proven candidate list.
+            return Err(Refusal::Missing);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if results.is_empty()

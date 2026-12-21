@@ -16,6 +16,7 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import { observeTransitions } from "./css.ts";
 import type {
   DomContainer,
   DomElement,
@@ -123,6 +124,7 @@ interface Region extends MountSlot {
 }
 
 interface List {
+  readonly windowId: number;
   readonly anchor: DomNode;
   readonly items: Map<ListKey, Mounted>;
 }
@@ -230,7 +232,10 @@ export interface RendererOptions {
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
-    list?: { parent: TemplateKey; index: number };
+
+    /** Projection slot of the owning list, or zero for the subscription. */
+    windowId: number;
+
     handler: number;
     node: number;
     owningRow?: string;
@@ -266,6 +271,7 @@ export interface RendererOptions {
 export class Renderer {
   readonly #document: DomHost;
   readonly #root: DomContainer;
+  readonly #observeTransitions: ReturnType<typeof observeTransitions>;
   readonly #options: RendererOptions;
   readonly #templates = new Map<string, Map<number, TemplateEntry>>();
   readonly #instances = new Map<InstanceId, Mounted>();
@@ -285,6 +291,7 @@ export class Renderer {
   ) {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
+    this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
     this.#startComposition = (event) => {
@@ -524,6 +531,11 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const styleChanged = (element: DomElement) =>
+      this.#observeTransitions?.(element, cleanups);
+    for (const path of blueprint.transitions) {
+      styleChanged(atPath(fragment, path) as DomElement);
+    }
     const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
@@ -540,8 +552,12 @@ export class Renderer {
           !this.#root.contains(element)
         ) return;
         pending = true;
-        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
-          pending = false
+        element.setAttribute("aria-busy", "true");
+        void act(structuredClone(proposal), templateKey.planHash).finally(
+          () => {
+            pending = false;
+            element.setAttribute("aria-busy", "false");
+          },
         );
       };
       element.addEventListener("click", invoke);
@@ -612,6 +628,7 @@ export class Renderer {
                 sink,
                 components,
                 component,
+                styleChanged,
               );
           if (dispose) cleanups.push(dispose);
           return {
@@ -664,7 +681,8 @@ export class Renderer {
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map((path) => ({
+    const lists = blueprint.lists.map(({ path, windowId }) => ({
+      windowId,
       anchor: atPath(fragment, path),
       items: new Map<ListKey, Mounted>(),
     }));
@@ -712,12 +730,7 @@ export class Renderer {
         }
         challenge = this.#options.onReview?.({
           ...review,
-          list: owner?.list && owner.owner
-            ? {
-              parent: owner.owner.templateKey,
-              index: owner.owner.lists.indexOf(owner.list),
-            }
-            : undefined,
+          windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
           disclosed,
@@ -765,6 +778,7 @@ export class Renderer {
           sink,
           components,
           component,
+          styleChanged,
         );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });

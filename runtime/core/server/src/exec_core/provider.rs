@@ -88,13 +88,14 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    /// Builds array inputs from the member's own authenticated singleton.
+    /// Builds array inputs from the authenticated singleton for these views.
     /// Empty arrays carry the same membership label as populated ones.
-    pub(crate) fn arrays(
+    pub(crate) fn arrays<'v>(
         evaluator: &Evaluator<'a>,
         assets: &'a PlanAssets,
         collection: Id,
         labels: &mut LabelDictionary,
+        views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
         let mut provider = Self {
@@ -108,7 +109,7 @@ impl<'a> Provider<'a> {
             mounted: Default::default(),
             deferred: Default::default(),
         };
-        for view in plan.views.values() {
+        for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
                     && matches!(
@@ -135,37 +136,9 @@ impl<'a> Provider<'a> {
         collection: Id,
     ) -> HostResult<()> {
         let array = checked(evaluator.input(input, labels))?;
-        let Value::Array(items) = &*array.value else {
-            return Err("Expected collection input".into());
-        };
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(index, record)| {
-                let ordinal = index as u64;
-                let id = mint(
-                    self.identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal,
-                    },
-                );
-                OutputRow {
-                    id,
-                    record: record.clone(),
-                    order: Rc::new(QueryOrder::Ordinal(ordinal)),
-                }
-            })
-            .collect();
-        self.inputs.insert(
-            input,
-            QueryOutput {
-                rows,
-                existence: array.label,
-                cursors: Default::default(),
-            },
-        );
+        let output = QueryOutput::array_input(self.identity, collection, input, array)
+            .ok_or("Expected collection input")?;
+        self.inputs.insert(input, output);
         Ok(())
     }
 

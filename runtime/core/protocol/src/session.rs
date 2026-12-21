@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 mod routing;
 pub use routing::Routing;
 
+/// The server accepts the first view address in field 15 of an engine open.
+pub const FIRST_VIEW: &str = "first-view";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 
@@ -307,7 +310,7 @@ impl Control {
         let (kind, mut reader) = Reader::message(bytes)?;
         let last_tag = match kind {
             13 => 5,
-            14 => 12,
+            14 => 16,
             15 => 15,
             16 => 3,
             17 => 1,
@@ -362,7 +365,7 @@ impl Control {
                         crate::cose::read_sign1(proof).ok_or(Error::Encoding)?;
                         proof.to_vec()
                     },
-                    keys: f.keys(12)?,
+                    keys: f.keys(16)?,
                     chain: f.read(7, |r| {
                         (0..r.count(4, 4)?)
                             .map(|_| {
@@ -522,7 +525,7 @@ impl Control {
                     if m.keys.iter().any(|key| key.len() != PUBLIC_KEY_BYTES) {
                         return Err(Error::Encoding);
                     }
-                    add(12, &m.keys.concat());
+                    add(16, &m.keys.concat());
                 }
                 14
             }

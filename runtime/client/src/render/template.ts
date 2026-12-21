@@ -46,10 +46,13 @@ interface Blueprint {
   readonly constants: readonly ConstantTarget[];
   readonly rejectedConstants: boolean;
   readonly regions: readonly RegionTarget[];
-  readonly lists: readonly Path[];
+  readonly lists: readonly { path: Path; windowId: number }[];
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
+
+  /** Paths whose static transitions need a preference check on each clone. */
+  readonly transitions: readonly Path[];
 }
 
 const BLOCKED_TAGS = new Set([
@@ -87,10 +90,11 @@ export function compileTemplate(
   const holes = new Map<HoleId, Target[]>();
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
-  const lists: Path[] = [];
+  const lists: { path: Path; windowId: number }[] = [];
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const spaceActs: Path[] = [];
   let rejectedConstants = false;
@@ -136,7 +140,7 @@ export function compileTemplate(
         parent.insertBefore(dom.createComment("region"), null);
         break;
       case "List":
-        lists.push(path);
+        lists.push({ path, windowId: node.windowId });
         parent.insertBefore(dom.createComment("list"), null);
         break;
       case "Application":
@@ -249,6 +253,11 @@ export function compileTemplate(
               });
             } else if (!writeAttribute(element, name, value)) {
               rejectedConstants = true;
+            } else if (
+              name.toLowerCase() === "style" &&
+              element.style.getPropertyValue?.("transition")
+            ) {
+              transitions.push(path);
             }
           }
         }
@@ -277,6 +286,7 @@ export function compileTemplate(
     slots,
     events,
     forms,
+    transitions,
   };
 }
 

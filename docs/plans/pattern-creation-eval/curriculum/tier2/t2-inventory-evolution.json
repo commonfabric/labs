@@ -67,6 +67,55 @@
     ]
   },
   "evaluation": {
+    "firstOpen": {
+      "visible": [
+        "Drill",
+        "Level",
+        "Jigsaw",
+        "Sander",
+        "Wrench",
+        "Lin",
+        "Owen"
+      ],
+      "collections": {
+        "tools": [
+          {
+            "number": "T1",
+            "name": "Drill"
+          },
+          {
+            "number": "T2",
+            "name": "Level"
+          },
+          {
+            "number": "T3",
+            "name": "Jigsaw"
+          },
+          {
+            "number": "T4",
+            "name": "Sander"
+          },
+          {
+            "number": "T5",
+            "name": "Wrench"
+          }
+        ],
+        "loans": [
+          {
+            "toolNumber": "T1",
+            "borrower": "Lin",
+            "dueDate": "2027-06-09",
+            "returned": false
+          },
+          {
+            "toolNumber": "T3",
+            "borrower": "Owen",
+            "dueDate": "2027-06-11",
+            "returned": false
+          }
+        ]
+      }
+    },
     "tier": 2,
     "primitives": [
       "Default",

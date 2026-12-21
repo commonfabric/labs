@@ -7,8 +7,8 @@ own catches. `AGENTS.md` lists the gates.
 `deno task check` type-checks a hand-maintained list of paths in
 `tasks/typecheck.ts` (`tasks/check.sh` owns the Deno version gate and delegates
 there). The list is written by hand; its completeness is not left to hand.
-`UNCHECKED_TREES` beside it records every tree the list leaves out together with
-the reason, and `tasks/typecheck.test.ts` reads every file the repository holds
+`UNCHECKED_TREES` records each tree outside both the Deno and native checks
+and the reason for its exclusion. `tasks/typecheck.test.ts` reads every file the repository holds
 — workspace members, and the trees no member owns, such as `.claude/scripts` —
 and fails, naming the files, on any module that is neither checked nor covered
 by one of those entries or excluded by a manifest. That population is every
@@ -19,11 +19,13 @@ and one left out by accident look identical in a list of paths, so the record is
 what separates them: a tree nobody decided about fails the test rather than
 passing in silence. Adding an exemption means adding an entry that says why.
 
-The compiled patterns in `patterns/` have their own type-check group with
-the JSX declarations from `@commonfabric/pattern-language`. Their tests
-run with `bin/cf test patterns/`. The root manifest excludes the read-only
-porting reference in `patterns-legacy/`. Run `deno task check-row-patterns` to compile
-the entries and verify their plans and lineage locks.
+`tasks/pattern-files.ts` assigns the [pattern files](../../patterns/README.md)
+to the two checks. Deno checks the browser modules and shared contracts.
+`deno task check-row-patterns` checks import boundaries and runs the Rust
+compiler on every entry with its dependencies and on every native test file.
+It verifies the emitted plans and checks lineage locks. `bin/cf test patterns/`
+executes the tests. The root manifest excludes the read-only porting
+reference in `patterns-legacy/`.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

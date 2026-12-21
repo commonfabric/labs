@@ -158,6 +158,12 @@ paired `producer=commonfabric/labs` and `run_id` hints:
 - `commonfabric/cfs`: `rapids-dependencies.yml`, which integrates verified
   producer dependencies and resolves their revisions independently.
 
+Before dispatching to CFS, Labs checks the dependency workflow's state. If
+CFS has manually disabled the workflow, Labs reports the pause and skips only
+that dispatch. The next green push after CFS resumes receives the usual
+notification. An unexpected state, a failed lookup or a failed dispatch fails
+the notification job. The infra coordinator runs independently.
+
 Each notification uses a separate repository-scoped Actions-write token from
 `RAPIDS_APP_ID` and `RAPIDS_APP_PRIVATE_KEY`. Notifications follow successful
 main-push CI runs in this repository. They execute no checked-out code.

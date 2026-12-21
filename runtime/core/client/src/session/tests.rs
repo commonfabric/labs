@@ -1096,3 +1096,357 @@ async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
     assert!(socket.get_ref().get_ref().nodelay()?);
     Ok(())
 }
+
+/// Each busy wait the client reports.
+fn notices(client: &mut Client) -> Arc<std::sync::Mutex<Vec<crate::BusyNotice>>> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    client.on_busy(move |notice| sink.lock().unwrap().push(*notice));
+    seen
+}
+
+/// A call's full reply in a frame of its own.
+fn event_reply(seq: u64, id: Id, kind: commonfabric_core_protocol::protocol::Outcome) -> Vec<u8> {
+    use commonfabric_core_protocol::protocol::{EventOutcome, FrameMessage};
+    let frame = FrameMessage {
+        seq,
+        replies: vec![EventOutcome {
+            client_event_id: id.to_vec(),
+            kind,
+        }],
+        ..Default::default()
+    };
+    ServerMessage::Frame(frame).encode().unwrap()
+}
+
+fn committed() -> commonfabric_core_protocol::protocol::Outcome {
+    use commonfabric_core_protocol::outcome::{Disposition, Outcome, Positions, Shown, Value};
+    commonfabric_core_protocol::protocol::Outcome::Receipt(Box::new(Outcome {
+        event: None,
+        request: None,
+        generation: 1,
+        disposition: Disposition::Committed {
+            positions: Positions {
+                space: 1,
+                user: None,
+            },
+            result: Shown::Value(Value::Unit),
+            minted: vec![],
+        },
+        observation: None,
+    }))
+}
+
+/// The client event ID of the signed call the peer receives next.
+async fn signed_call(peer: &mut Socket) -> Result<Vec<u8>> {
+    let signed = interaction::Signed::decode(&binary(peer).await?).unwrap();
+    let interaction::Body::Invoke(event) = signed.body else {
+        panic!("Expected a signed verb call")
+    };
+    Ok(event.client_event_id)
+}
+
+#[tokio::test]
+async fn a_busy_call_is_resent_with_its_event_id_after_the_requested_delay() -> Result<()> {
+    use commonfabric_core_protocol::protocol::Outcome;
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let seen = notices(&mut client);
+    let handle = client.handle();
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let id = [7; 32];
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        for seq in [3, 4] {
+            assert_eq!(signed_call(&mut peer).await?, id);
+            let busy = Outcome::Busy { retry_after_ms: 40 };
+            send(&mut peer, 0, event_reply(seq, id, busy)).await?;
+        }
+        assert_eq!(signed_call(&mut peer).await?, id);
+        send(&mut peer, 0, event_reply(5, id, committed())).await
+    };
+    let mut confirmations = 0;
+    let started = std::time::Instant::now();
+    let call = async {
+        let reply = handle
+            .call(&target, json!({}), id, &mut |_| {
+                confirmations += 1;
+                Ok(true)
+            })
+            .await?;
+        Ok(reply)
+    };
+    let ((), reply) = timeout(TIMEOUT, async { tokio::try_join!(respond, call) }).await??;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    // An unreviewed verb never invokes the confirmation callback.
+    assert_eq!(confirmations, 0);
+    assert!(journal.list(true)?.is_empty());
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|n| (n.kind, n.retry_after_ms, n.attempt))
+            .collect::<Vec<_>>(),
+        [
+            (crate::BusyKind::Write, 40, 1),
+            (crate::BusyKind::Write, 40, 2)
+        ]
+    );
+    assert!(seen.iter().all(|n| n.wait >= Duration::from_millis(40)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_busy_create_is_resent_after_the_requested_delay() -> Result<()> {
+    use commonfabric_core_protocol::space::{Create, CreateResult, Created};
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let seen = notices(&mut client);
+    let id = [3; 32];
+    let respond = async {
+        let first = Create::decode(&binary(&mut peer).await?).unwrap();
+        let busy = Created {
+            seq: 1,
+            request_id: first.request_id,
+            result: CreateResult::Busy { retry_after_ms: 40 },
+        };
+        send(&mut peer, 0, busy.encode().unwrap()).await?;
+        let again = Create::decode(&binary(&mut peer).await?).unwrap();
+        assert_eq!(first.genesis, again.genesis);
+        let reply = Created {
+            seq: 2,
+            request_id: again.request_id,
+            result: CreateResult::Created {
+                space_id: again.genesis.space_id,
+                generation: 1,
+                space_instance: [4; 32],
+            },
+        };
+        send(&mut peer, 0, reply.encode().unwrap()).await
+    };
+    let started = std::time::Instant::now();
+    let (reply, ()) = timeout(TIMEOUT, async {
+        tokio::try_join!(client.create(true, None, id), respond)
+    })
+    .await??;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    assert!(started.elapsed() >= Duration::from_millis(40));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+/// Answers the next resolution: unavailable for `retry_after_ms`, or found.
+async fn resolution(peer: &mut Socket, seq: u64, busy: Option<u32>) -> Result<()> {
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+    let request = Resolve::decode(&binary(peer).await?).unwrap();
+    let address = commonfabric_core_address::parse_strict(&request.address)?;
+    let result = match busy {
+        Some(retry_after_ms) => Resolved::Unavailable { retry_after_ms },
+        None => Resolved::Found {
+            kind: Kind::Space,
+            space: crate::space(&address)?,
+            entity: [0; 32],
+            canonical: request.address,
+        },
+    };
+    let reply = ResolvedMessage {
+        seq,
+        request_id: request.request_id,
+        result,
+    };
+    send(peer, 0, reply.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn an_unavailable_resolution_is_asked_again_after_the_requested_delay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let seen = notices(&mut client);
+    let address = client.home_address()?;
+    let respond = async {
+        resolution(&mut peer, 1, Some(40)).await?;
+        resolution(&mut peer, 2, None).await
+    };
+    let started = std::time::Instant::now();
+    let mut resolver = client.clone();
+    let (reply, ()) = timeout(TIMEOUT, async {
+        tokio::try_join!(resolver.resolve(&address), respond)
+    })
+    .await??;
+    assert_eq!(reply["status"], "found", "{reply}");
+    assert!(started.elapsed() >= Duration::from_millis(40));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].kind, crate::BusyKind::Read);
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_stops_before_it_would_overrun_the_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let seen = notices(&mut client);
+    // Exponential backoff: 40 ms + 80 ms = 120 ms fit in 160 ms; a third wait
+    // (160 ms) would end at ~280 ms and exceed the budget.
+    client.set_busy_retry(Some(crate::BusyRetry {
+        max_wait: Duration::from_millis(160),
+        min_delay: Duration::from_millis(10),
+        jitter_pct: 0,
+        ..Default::default()
+    }));
+    let address = client.home_address()?;
+    let respond = async {
+        for seq in 1..=3 {
+            resolution(&mut peer, seq, Some(40)).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let started = std::time::Instant::now();
+    let resolve = async { Ok(client.handle().resolve(&address).await) };
+    let (result, ()) = timeout(TIMEOUT, async { tokio::try_join!(resolve, respond) }).await??;
+    let error = result.unwrap_err();
+    assert!(error.is_busy(), "{error:?}");
+    assert_eq!(error.retry_after_ms(), Some(40));
+    assert!(started.elapsed() >= Duration::from_millis(120));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].wait, Duration::from_millis(40));
+    assert_eq!(seen[1].wait, Duration::from_millis(80));
+    assert!(seen.iter().map(|n| n.wait).sum::<Duration>() <= Duration::from_millis(160));
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_retries_the_first_busy_reply_returns_and_the_call_stays_journaled() -> Result<()> {
+    use commonfabric_core_protocol::protocol::Outcome;
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let seen = notices(&mut client);
+    client.set_busy_retry(None);
+    let address = client.home_address()?;
+    let target = crate::at(&address, crate::Entity::Row([6; 32]), vec!["reset".into()])?;
+    let id = [7; 32];
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        assert_eq!(signed_call(&mut peer).await?, id);
+        let busy = Outcome::Busy {
+            retry_after_ms: 1_000,
+        };
+        send(&mut peer, 0, event_reply(3, id, busy)).await?;
+        resolution(&mut peer, 4, Some(1_000)).await
+    };
+    let handle = client.handle();
+    let requests = async {
+        let reply = handle
+            .call(&target, json!({}), id, &mut |_| Ok(false))
+            .await?;
+        let error = handle.resolve(&address).await.unwrap_err();
+        assert!(error.is_busy(), "{error:?}");
+        Ok(reply)
+    };
+    let started = std::time::Instant::now();
+    let (reply, ()) = timeout(TIMEOUT, async { tokio::try_join!(requests, respond) }).await??;
+    assert_eq!(reply["status"], "busy", "{reply}");
+    assert_eq!(reply["retry_after_ms"], 1_000);
+    assert!(started.elapsed() < Duration::from_millis(1_000));
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(journal.list(true)?.len(), 1);
+    Ok(())
+}
+
+/// A baseline of one row for subscription `sub`.
+fn baseline(seq: u64, sub: &commonfabric_core_protocol::protocol::SubscribeMessage) -> Vec<u8> {
+    use commonfabric_core_protocol::{protocol::FirstMessage, wire::Writer};
+    let mut rows = Writer::payload();
+    for word in [0, 1, 9, 0, 1] {
+        rows.u32(word).unwrap();
+    }
+    rows.byte(2).unwrap();
+    rows.bytes(&[8; 32]).unwrap();
+    rows.byte(0).unwrap();
+    rows.u32(1).unwrap();
+    rows.u32(1).unwrap();
+    rows.bytes(&[1, 0, 0]).unwrap();
+    rows.u32(0).unwrap();
+    rows.u32(0).unwrap();
+    let first = FirstMessage {
+        seq,
+        sub_id: sub.sub_id,
+        request_id: sub.request_id,
+        positions: Default::default(),
+        dictionaries: Default::default(),
+        rows: rows.finish(),
+        support_rows: vec![],
+        changes: None,
+    };
+    ServerMessage::First(first).encode().unwrap()
+}
+
+async fn subscription(
+    peer: &mut Socket,
+) -> Result<commonfabric_core_protocol::protocol::SubscribeMessage> {
+    let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(peer).await?)? else {
+        panic!("Expected a subscription")
+    };
+    Ok(sub)
+}
+
+#[tokio::test]
+async fn a_subscription_ended_as_busy_resumes_with_a_fresh_baseline() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{Refusal, RefusalMessage};
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let seen = notices(&mut client);
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        let sub = subscription(&mut peer).await?;
+        send(&mut peer, 0, baseline(3, &sub)).await?;
+        let ended = RefusalMessage {
+            seq: 4,
+            sub_id: sub.sub_id,
+            request_id: sub.request_id,
+            // Well above the loopback's own delays.
+            reason: Refusal::Busy {
+                retry_after_ms: 200,
+            },
+        };
+        send(&mut peer, 0, ServerMessage::Refusal(ended).encode()?).await?;
+        let ended_at = std::time::Instant::now();
+        let again = subscription(&mut peer).await?;
+        let waited = ended_at.elapsed();
+        assert_ne!(again.sub_id, sub.sub_id);
+        assert_eq!((again.view, &again.instance), (sub.view, &sub.instance));
+        send(&mut peer, 0, baseline(5, &again)).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(waited)
+    };
+    let follow = async {
+        let mut handle = client.follow_handle(&target, Default::default()).await?;
+        assert!(!handle.next().await?.delta);
+        let resumed = handle.next().await?;
+        assert!(!resumed.delta, "a fresh baseline");
+        assert_eq!(resumed.changes.len(), 1);
+        Ok(())
+    };
+    let (waited, ()) = timeout(TIMEOUT, async { tokio::try_join!(respond, follow) }).await??;
+    // Not resubscribed sooner than the deployment asked.
+    assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter().map(|n| (n.kind, n.attempt)).collect::<Vec<_>>(),
+        [(crate::BusyKind::Follow, 1)]
+    );
+    Ok(())
+}

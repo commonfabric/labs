@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
+use commonfabric_core_abi::space::Genesis;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
@@ -22,6 +23,12 @@ pub trait Revocations: Send + Sync {
     /// Whether this provider needs the directory to establish local authority.
     fn local_only(&self) -> bool {
         false
+    }
+
+    /// Establishes a missing local Home with the issuer's signed genesis.
+    /// Remote revocation providers require an existing authority.
+    fn establish_home(&self, _genesis: &Genesis) -> HostResult<()> {
+        Err("Home unavailable".into())
     }
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
@@ -76,9 +83,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 86_400_000,
+            represents_ms: 30 * 86_400_000,
             acts_for_ms: 3_600_000,
-            reads_for_ms: 86_400_000,
+            reads_for_ms: 30 * 86_400_000,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -137,7 +144,10 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
-    pub(crate) public_key: Arc<commonfabric_core_identity::PublicKey>,
+    /// The key the client signed its `open` with. A routed session has
+    /// one only when it carries a verified [`SessionBinding`]; an unsigned
+    /// routed session has none, so nothing it signs verifies here.
+    pub(crate) public_key: Option<Arc<commonfabric_core_identity::PublicKey>>,
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
@@ -203,6 +213,65 @@ pub fn verify_open(
     verify_further_open(host, open, &mut Keys::default(), challenge, policy, time)
 }
 
+/// Verifies an `open` for a router to attribute a routed session to: only
+/// an `open` with no delegation chain and no stated scope, whose signer is
+/// the principal acting as itself. `challenge` is the statement the client
+/// signed: `open_bytes` of the router's nonce, the identity its `challenge`
+/// named and the authority. Returns the principal, which the router stamps
+/// on each interconnect stream it opens for the session; the host serves
+/// the stream as [`direct`] does.
+pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, Refused> {
+    if !open.chain.is_empty() || open.scope.is_some() {
+        return Err(Refused::Authentication);
+    }
+    // With no chain there is no policy to consult and no label to redact.
+    // A routed `open` is the first its connection presents, so it carries
+    // its key in full.
+    let verified = verify_session(
+        open,
+        None,
+        None,
+        &mut Keys::default(),
+        challenge,
+        None,
+        super::now(),
+        [0; 32],
+    )?;
+    Ok(PrincipalId(verified.principal().digest()))
+}
+
+/// The session of `principal` acting as itself, as [`verify_routed_open`]
+/// verified it: what an `open` signed by `principal` with no delegation
+/// chain, no stated scope and no read grant verifies to.
+pub(crate) fn direct(
+    principal: PrincipalId,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let signer = MlDsa65Did::from_digest(principal.0);
+    let authority =
+        verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
+    Ok(Verified {
+        invocation: Default::default(),
+        renders: Default::default(),
+        live_edits: false,
+        restore_gap: false,
+        mount_reuse: false,
+        validity: 0,
+        interaction: None,
+        public_key: None,
+        redaction,
+        stated_reads: false,
+        entries: Default::default(),
+        signer,
+        authority,
+        read: None,
+        links: vec![],
+        policy: policy.cloned(),
+    })
+}
+
 /// Verifies an `open` on a connection that has presented `keys`. On success
 /// `keys` also holds the keys this `open` presented.
 pub fn verify_further_open(
@@ -216,6 +285,7 @@ pub fn verify_further_open(
     verify_session(
         open,
         None,
+        None,
         keys,
         challenge,
         policy,
@@ -226,9 +296,11 @@ pub fn verify_further_open(
 
 /// On success, `keys` also holds the keys this `open` presented. A refused
 /// `open` leaves it as it was.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
     keys: &mut Keys,
     challenge: &[u8],
     policy: Option<&Policy>,
@@ -267,8 +339,34 @@ pub(super) fn verify_session(
                 .ok_or(invalid)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(g) = home {
+        let [link] = links.as_slice() else {
+            return Err(invalid);
+        };
+        if link.kind != Kind::Represents
+            || link.expires.is_none()
+            || link.scope != Scope::ALL
+            || stated.is_some()
+            || reads_for.is_some()
+            || g.space_id != link.issuer.digest()
+            || g.first_owner != g.space_id
+        {
+            return Err(invalid);
+        }
+    }
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
-        policy.is_none_or(|p| p.revoked(link))
+        let Some(p) = policy else { return true };
+        // The device proof and its one signed link have both passed. Only
+        // an unavailable index can need genesis. Always recheck it afterward.
+        if let Some(g) = home {
+            if let Some(revoked) = p.revocations.revoked(&link.issuer, link.id, &link.delegate) {
+                return revoked;
+            }
+            if p.revocations.establish_home(g).is_err() {
+                return true;
+            }
+        }
+        p.revoked(link)
     })
     .map_err(|_| invalid)?;
     let read = reads_for
@@ -302,7 +400,7 @@ pub(super) fn verify_session(
         mount_reuse: false,
         validity: 0,
         interaction: None,
-        public_key: Arc::new(public_key),
+        public_key: Some(Arc::new(public_key)),
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),

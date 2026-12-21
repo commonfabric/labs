@@ -7,14 +7,16 @@ export const decisions: ParityMap = [
   {
     originalTest:
       "integration/home-profile-reload-durability.test.ts#a profile created before a reload survives the reload",
-    status: "covered",
-    counterpart: "durable",
+    status: "dropped",
+    reason:
+      "Profile creation runs in a separate space. Registration and default selection persist across Home sessions in the callback tests. Those tests cannot reproduce a browser reload during profile creation.",
   },
   {
     originalTest:
       "integration/home-profile-reload-durability.test.ts#the most recent of several rapid creates survives a following reload",
-    status: "covered",
-    counterpart: "rapid",
+    status: "dropped",
+    reason:
+      "Profile creation runs in a separate space. Registration and default selection persist across Home sessions in the callback tests. Those tests cannot reproduce a browser reload during profile creation.",
   },
   {
     originalTest:
@@ -37,14 +39,16 @@ export const decisions: ParityMap = [
   {
     originalTest:
       "integration/home-rehydration-churn.test.ts#a profile created in the post-reload window is durable",
-    status: "covered",
-    counterpart: "postReload",
+    status: "dropped",
+    reason:
+      "Profile creation runs in a separate space. Registration and default selection persist across Home sessions in the callback tests. Those tests cannot reproduce a browser reload during profile creation.",
   },
   {
     originalTest:
       "integration/home-profile.test.ts#creates a profile by pressing Enter in the field (keyboard submit)",
-    status: "covered",
-    counterpart: "keyboard",
+    status: "dropped",
+    reason:
+      "Home delegates profile creation to the shell. The Profile tab has no name field to submit with Enter.",
   },
   {
     originalTest:
@@ -95,7 +99,7 @@ export const decisions: ParityMap = [
     originalTest,
     status: "dropped" as const,
     reason:
-      "The row directory owns local profiles. It has no host schema upgrade, pre-Home wish or cell rehydration instrumentation.",
+      "Home registers references to profile spaces. It has no host schema upgrade, pre-Home wish or cell rehydration instrumentation.",
   })),
   ...[
     "integration/home-private-inbox.test.ts#gives a Home shown without its header menu a private inbox, and points its profile at it",
@@ -106,7 +110,7 @@ export const decisions: ParityMap = [
     "integration/home-shared-space-catalog.test.ts#`records a space the memory server refuses as deleted, and leaves a live one and a deleted one as they are with serving ${serving}`",
     "integration/home-shared-space-catalog.test.ts#`refuses Home replacement without resetting its catalog or navigation with serving ${serving}`",
     "integration/home-shared-space-catalog.test.ts#`refuses malformed stored fields and scalar roots with serving ${serving}`",
-    "integration/home-shared-space-catalog.test.ts#`refuses to join, accept or offer a deleted room, and leaves its entry as it is, with serving ${serving}`",
+    "integration/home-shared-space-catalog.test.ts#`refuses to join or accept a deleted room, and leaves its entry as it is, with serving ${serving}`",
     "integration/home-shared-space-catalog.test.ts#`rejects malformed optional fields in a linked event payload with serving ${serving}`",
     "integration/home-shared-space-catalog.test.ts#`rejects malformed registration values with serving ${serving}`",
     "integration/home-shared-space-catalog.test.ts#`removes only an entry no receipt names, at its observed revision, with serving ${serving}`",

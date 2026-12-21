@@ -314,6 +314,9 @@ export function encodeMessage(message: RowMessage): Bytes {
     (message.kind === "event" || message.kind === "subscribe") &&
     message.branch !== undefined
   ) extensions.push(branchField(message.branch));
+  if (message.kind === "subscribe" && message.rows) {
+    extensions.push([9, Uint8Array.of(1)]);
+  }
   if (
     message.kind === "save" || message.kind === "saved" ||
     message.kind === "bundle"
@@ -384,10 +387,18 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       [];
     let generation: bigint | undefined;
     let once: boolean | undefined;
+    let rows: boolean | undefined;
     let projection: number[] | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
+      }
+      if (message.kind === "subscribe" && tag === 9) {
+        if (rows || value.length !== 1 || value[0] !== 1) {
+          throw new TypeError("Invalid row projection flag");
+        }
+        rows = true;
+        return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
         const field = new FrameReader(value, "payload");
@@ -436,6 +447,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           : {}),
         ...(branch !== undefined && { branch }),
         ...(once ? { once } : {}),
+        ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
       };
     }

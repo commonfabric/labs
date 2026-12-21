@@ -144,7 +144,13 @@ impl super::Directory {
         pool: &crate::http::LookupPool,
         space: super::SpaceId,
     ) -> HostResult<Turn> {
-        let mut turn = self.shared.turn(space).await;
+        let turn = self.shared.turn(space).await?;
+        self.woken(pool, turn).await
+    }
+
+    /// `turn` with its space open.
+    async fn woken(&self, pool: &crate::http::LookupPool, mut turn: Turn) -> HostResult<Turn> {
+        let space = turn.id;
         if turn.slot.live.is_none() && !turn.slot.fenced() {
             let shared = self.shared.clone();
             turn = pool
@@ -199,13 +205,15 @@ impl super::Directory {
         peer: &Peer,
         query: &commonfabric_core_abi::outcome_query::OutcomeQuery,
         admission: &mut Admission,
+        permit: Option<crate::interconnect::WritePermit>,
     ) -> HostResult<Turn> {
         use commonfabric_core_protocol::outcome_query::{branch_target, installation_branch};
         let space = query.space_id;
+        let turn = self.shared.turn_holding(space, permit).await;
         if !peer.verified.covers(&space) {
-            return Ok(self.shared.turn(space).await);
+            return Ok(turn);
         }
-        let mut turn = self.receipt_turn(pool, space).await?;
+        let mut turn = self.woken(pool, turn).await?;
         // A busy writer can invalidate every off-turn snapshot. Keep the
         // turn for a single retry using the same reader and receipt index.
         let mut on_turn = false;

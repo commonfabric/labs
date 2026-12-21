@@ -2,7 +2,10 @@
 //! prefix, and the lock and optional files selected by the follow.
 
 use super::*;
-use crate::exec_core::{PatternSpace, UpgradeOffer};
+use crate::{
+    exec_core::{PatternSpace, UpgradeOffer},
+    interconnect::GateRefusal,
+};
 use api::{Apply, Event, Stage, State, Target};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::SpaceInstance;
@@ -521,18 +524,47 @@ fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::creat
     dir.following.runtime().handle.block_on(async {
         tokio::select! {
             _=dir.stop.cancelled()=> Err("Directory stopped".into()),
-            turn=dir.turn(id)=> Ok(turn),
+            turn=dir.turn(id)=> Ok(turn?),
         }
     })
 }
 
-pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration> {
+/// When to refresh a release again.
+pub(super) struct Again {
+    pub(super) delay: Duration,
+    /// The gate's next change for each space it refused.
+    pub(super) gated: Vec<BoxFuture<'static, ()>>,
+}
+
+/// The space's turn, or `None` if the gate refused it, whose next change
+/// `gated` then holds.
+fn admitted_turn(
+    dir: &Shared,
+    id: SpaceId,
+    gated: &mut Vec<BoxFuture<'static, ()>>,
+) -> HostResult<Option<crate::directory::create::Turn>> {
+    let changed = dir.gate_changed(id);
+    match acquire_turn(dir, id) {
+        Ok(turn) => Ok(Some(turn)),
+        Err(error) if error.is::<GateRefusal>() => {
+            gated.push(changed);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Again> {
     let key = mirror.key;
-    let ids = mirror.spaces.lock().unwrap().clone();
+    let mut ids = mirror.spaces.lock().unwrap().clone();
+    let mut gated = vec![];
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
-    for &id in &ids {
-        let mut turn = acquire_turn(dir, id)?;
+    for id in ids.clone() {
+        let Some(mut turn) = admitted_turn(dir, id, &mut gated)? else {
+            ids.remove(&id);
+            continue;
+        };
         if let Some(live) = turn.slot.live.as_mut() {
             let position = live.position;
             replay::restore(dir, live, key)?;
@@ -549,7 +581,9 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
         Duration::MAX
     };
     for id in ids {
-        let turn = acquire_turn(dir, id)?;
+        let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
+            continue;
+        };
         let Some(live) = turn.slot.live.as_ref() else {
             continue;
         };
@@ -608,7 +642,9 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
         } else {
             None
         };
-        let turn = acquire_turn(dir, id)?;
+        let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
+            continue;
+        };
         let mut dest = Destination::Automatic(Some(turn));
         let Ok(live) = dest.live() else {
             continue;
@@ -619,6 +655,12 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
         let mut installed = false;
         if let (Some(p), Some(v)) = (prepared, &mut view) {
             let result = p.install(dir, &mut dest, v, None, None);
+            if result.as_ref().is_err_and(|e| e.is::<GateRefusal>()) {
+                // The gate closed between migration pages. The next refresh
+                // finds it refused and waits for it.
+                delay = delay.min(Duration::from_secs(2));
+                continue;
+            }
             let Ok(live) = dest.live() else { continue };
             if result.is_err() && !live.core.store().list_follows()?.contains(&f) {
                 continue;
@@ -626,7 +668,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
             match result {
                 Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
                     installed = true;
-                    checkpoint(&dir.root, id, live.core.store())?;
+                    checkpoint(&dir.space_root(id), id, live.core.store())?;
                     live.position = live
                         .core
                         .store()
@@ -688,7 +730,57 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
     }
-    Ok(delay)
+    Ok(Again { delay, gated })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
+    use crate::interconnect::GateTable;
+    use futures_util::poll;
+
+    let root = tempfile::tempdir().unwrap();
+    let gate = Arc::new(GateTable::default());
+    let directory =
+        crate::directory::Directory::gated(root.path(), Default::default(), Some(gate.clone()))
+            .unwrap();
+    let shared = directory.shared.clone();
+    shared
+        .following
+        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .unwrap();
+    let [sealed, open] = [[1; 32], [2; 32]];
+    for id in [sealed, open] {
+        gate.open(&crate::auth::did(&id), 1);
+    }
+    let name = crate::auth::did(&sealed);
+    gate.seal(&name);
+    let mirror = Arc::new(Mirror {
+        key: Key {
+            source: [3; 32],
+            lineage: [4; 32],
+            issuer: [5; 32],
+        },
+        spaces: Mutex::new([sealed, open].into()),
+        changed: Notify::new(),
+        requested: Default::default(),
+        completed: watch::channel(0).0,
+    });
+    let refresh = || {
+        let (shared, mirror) = (shared.clone(), mirror.clone());
+        async move {
+            tokio::task::spawn_blocking(move || refresh(&shared, &mirror).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let mut again = refresh().await;
+    assert_eq!(again.gated.len(), 1);
+    assert!(poll!(&mut again.gated[0]).is_pending());
+    gate.open(&name, 2);
+    assert!(poll!(&mut again.gated[0]).is_ready());
+    assert!(refresh().await.gated.is_empty());
+    directory.shutdown().await;
 }
 
 pub(super) fn apply(

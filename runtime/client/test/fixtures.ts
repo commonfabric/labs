@@ -57,18 +57,13 @@ export function element(
 }
 
 /** A canonical list node whose window and key are evaluated by the core. */
-export const listNode: TemplateNode = {
+export const listNode = {
   kind: "List",
   view: 1,
   item: 2,
-  window: {
-    order: [],
-    anchor: { kind: "Start" },
-    direction: { kind: "Ascending" },
-    count: { kind: "Constant", id: 0 },
-  },
+  windowId: 7,
   key: { kind: "Input", from: 0 },
-};
+} satisfies TemplateNode;
 
 /** A declared event with handle and core-side arguments. */
 export function binding(...names: string[]): EventBinding {

@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::{exec_core, protocol::ReasonClass};
+use commonfabric_core_exec::space_instance::initial_occurrence;
 use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
-use commonfabric_core_ir::identity::{Cause, mint};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{Instance, InstanceSource},
@@ -35,6 +35,7 @@ pub(in crate::directory) struct Inputs {
     pub derived: BTreeSet<InputId>,
     pub empty_members: BTreeSet<InputId>,
     pub floor: Option<commonfabric_core_kernel::Label>,
+    defaulted: BTreeMap<InputId, RelationId>,
     collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
 }
 
@@ -52,17 +53,103 @@ pub(super) fn member_input(plan: &ExecutablePlan) -> Option<InputId> {
     })
 }
 
+/// A defaulted collection exposes row references during execution but
+/// accepts records at creation. Scalar array fields have their own scope.
+fn collection_type(plan: &ExecutablePlan, input: &InputDef) -> Option<TypeId> {
+    let TypeDef::Array { element } = plan.types[input.ty.0 as usize] else {
+        return None;
+    };
+    let TypeDef::Reference {
+        kind: RefKind::RowRef { row_type },
+    } = plan.types[element.0 as usize]
+    else {
+        return None;
+    };
+    let Constant::Value {
+        ty,
+        value: Literal::Array { elements },
+    } = &plan.constants[input.default?.0 as usize]
+    else {
+        return None;
+    };
+    (input.kind == InputKind::Value
+        && input.wish.is_none()
+        && input.scope.is_none()
+        && input.requires_integrity.is_none()
+        && *ty == input.ty
+        && elements.is_empty())
+    .then_some(row_type)
+}
+
+/// LANG-14 records nonempty starting rows in the interface. For an empty
+/// default, require the same plain stored shape as the verifier. Two inline
+/// collections can share a row type, so the lock path selects the relation.
+fn empty_collection(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    path: &str,
+    row_type: TypeId,
+    singletons: &BTreeSet<TypeId>,
+) -> Option<RelationId> {
+    let id = RelationId(*lock.relations.active.get(path.strip_prefix("input:")?)?);
+    let relation = plan.relations.get(&id)?;
+    (!singletons.contains(&row_type)
+        && !plan.interface.collection_defaults.contains_key(&id)
+        && relation.row_type == row_type
+        && relation.kind == RowKind::Record
+        && relation.scope == Scope::PerSpace
+        && relation.source == RelationSource::Stored
+        && relation.owner_column.is_none()
+        && relation.policies == RelationPolicies::default()
+        && relation.fields.iter().all(|(&field, def)| {
+            def.storage == StorageClass::Column
+                && def.nested_path.is_none()
+                && def.default.is_none()
+                && def.write_ceiling.is_none()
+                && def.floor.is_none()
+                && def.ty.requires_integrity.is_none()
+                && !plan.interface.field_scopes.contains_key(&FieldUse {
+                    relation: id,
+                    field,
+                })
+                && matches!(
+                    plan.types[def.ty.ty.0 as usize],
+                    TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. }
+                )
+        }))
+    .then_some(id)
+}
+
 impl Inputs {
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
+        for (&id, default) in &plan.interface.collection_defaults {
+            result.defaulted.insert(default.input, id);
+        }
         let Some(bytes) = lock else { return Ok(result) };
         let lock = PlanLock::parse(std::str::from_utf8(bytes).map_err(|_| invalid())?)
             .map_err(|_| invalid())?;
+        let singletons = plan
+            .inputs
+            .values()
+            .filter_map(|input| match plan.types[input.ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Writable { row_type, .. },
+                } => Some(row_type),
+                _ => None,
+            })
+            .collect();
         for (path, &number) in &lock.exports.active {
             let input = InputId(number);
             let Some(def) = plan.inputs.get(&input) else {
                 continue;
             };
+            if !result.defaulted.contains_key(&input)
+                && let Some(row_type) = collection_type(plan, def)
+                && let Some(id) = empty_collection(plan, &lock, path, row_type, &singletons)
+            {
+                result.defaulted.insert(input, id);
+            }
             if path.starts_with("member:")
                 || path.starts_with("capture:")
                     && matches!(
@@ -129,13 +216,31 @@ impl Inputs {
                 );
             }
             TypeDef::Reference {
-                kind: RefKind::Collection { row_type },
-            } => {
-                let (&relation, rel) = plan
-                    .relations
-                    .iter()
-                    .find(|(_, r)| r.row_type == row_type)
-                    .ok_or_else(invalid)?;
+                kind: RefKind::Collection { .. },
+            }
+            | TypeDef::Array { .. } => {
+                let relation = if let TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                } = plan.types[def.ty.0 as usize]
+                {
+                    plan.relations
+                        .iter()
+                        .find_map(|(&id, r)| (r.row_type == row_type).then_some(id))
+                        .ok_or_else(invalid)?
+                } else {
+                    let Some(&id) = self.defaulted.get(&input) else {
+                        // A scalar binding to a collection slot would leave
+                        // the instance unreadable even for an empty array.
+                        if collection_type(plan, def).is_some() {
+                            return Err(invalid());
+                        }
+                        return Ok(false);
+                    };
+                    self.derived.insert(input);
+                    id
+                };
+                let rel = &plan.relations[&relation];
+                let row_type = rel.row_type;
                 if !self.derived.contains(&input)
                     || rel.scope != Scope::PerSpace
                     || !matches!(rel.kind, RowKind::Record)
@@ -256,6 +361,32 @@ impl Inputs {
         Ok(true)
     }
 
+    /// A root installer can also supply rows. Reject two initializers
+    /// for one relation, even when the explicit argument was empty.
+    pub fn add_root_collections(
+        &self,
+        store: &mut Store,
+        instance: Instance,
+        plan: &ExecutablePlan,
+        actor: PrincipalId,
+        state: &mut InitialState,
+    ) -> Result<()> {
+        if !self.defaulted.keys().any(|id| self.derived.contains(id)) {
+            return Ok(());
+        }
+        if state
+            .rows
+            .iter()
+            .any(|(key, _)| self.collections.contains_key(&key.relation))
+        {
+            return Err(invalid());
+        }
+        state
+            .rows
+            .extend(self.prepare(store, instance, plan, actor)?.rows);
+        Ok(())
+    }
+
     /// SHARE-24 roots with scalar arguments or a shared state row need a
     /// directory collection. A dedicated member-only row can use the root
     /// installer's private collection descriptor.
@@ -350,19 +481,15 @@ impl Inputs {
             let rel = &plan.relations[&relation];
             let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
             for (i, fields) in seeds.iter().enumerate() {
-                let id = mint(
+                let mut row = initial_occurrence(
                     &identity,
-                    &Cause::Occurrence {
-                        collection: instance.id,
-                        ingress: relation.0.into(),
-                        ordinal: i as u64,
-                    },
+                    instance,
+                    relation,
+                    i as u64,
+                    fields.clone(),
+                    &indexes,
+                    label,
                 );
-                let mut row =
-                    exec_core::empty(*id.as_bytes(), *instance.id.as_bytes(), 0, &indexes);
-                row.occurrence = Some((i as u64).to_be_bytes().to_vec());
-                row.labels.existence = label;
-                row.fields = fields.clone();
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
                         row.field_labels.insert(id.0, stamp(policy.bindings[&p]));

@@ -182,6 +182,8 @@ struct Peer {
 
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
+    effects: Arc<crate::connectors::Registry>,
+    pending_requests: BTreeMap<SessionId, BTreeSet<u32>>,
     pages: Arc<cursor::Pages>,
     worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
@@ -430,6 +432,8 @@ fn state_id(
 impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
+            effects: Default::default(),
+            pending_requests: Default::default(),
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
@@ -1644,9 +1648,39 @@ impl BrowserBindings {
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
+        let defer = self.installations[&policy.instance]
+            .selection
+            .directory
+            .is_some()
+            && demand.projected_only
+            && demand.prediction.is_empty()
+            && !demand.project_children
+            && demand.member_interfaces.is_empty()
+            && demand.wishes.is_empty()
+            // A demand rule can join a viewer-specific response before
+            // the template selects its visible lists.
+            && !plan.rules.values().any(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
+            && !self.has_instances(policy.instance)
+            && !collaborative::enabled(plan)
+            && plan.interface.field_scopes.is_empty();
         for &view in &demand.mounted {
             let def = &plan.views[&view];
             let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if defer && !relations.is_empty() {
+                demand::include_targets(plan, &mut relations);
+                relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
+                if !relations.is_empty()
+                    && relations.iter().all(|r| {
+                        let relation = &plan.relations[r];
+                        relation.scope == Scope::PerSpace
+                            && !policy.inputs.values().any(|f| f.relation == *r)
+                            && demand::carries_instances(plan, relation) == Some(false)
+                    })
+                {
+                    demand.deferred.insert(view, relations);
+                    continue;
+                }
+            }
             if let Some(QueryNode {
                 operator: Operator::Scan { relation },
                 ..
@@ -1673,6 +1707,7 @@ impl BrowserBindings {
             }
             required.extend(relations);
         }
+        demand.include_responses(plan, &mut required);
         if demand.project_children {
             required.extend(&demand.captures);
         }
@@ -1702,10 +1737,7 @@ impl BrowserBindings {
             store,
             plan,
             required,
-            (!demand.remote.is_empty()
-                && !columns::private(plan)
-                && !self.installations[&policy.instance].selection.scoped())
-            .then_some(world::Hydration {
+            (!demand.remote.is_empty()).then_some(world::Hydration {
                 worlds: read.worlds,
                 query: &query,
                 verified: &verified,
@@ -1802,6 +1834,12 @@ impl BrowserBindings {
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
         self.publication
             .dependencies
             .lock()
@@ -2376,6 +2414,12 @@ impl BrowserBindings {
             }
             let mut handles = self.publication.dependencies.lock().expect("handle table");
             for (&sub, demand) in &peer.demand {
+                if !demand.missing_requests.is_empty() {
+                    self.pending_requests
+                        .entry(peer.actor.id)
+                        .or_default()
+                        .insert(sub);
+                }
                 handles.replace(
                     engine::Owner::Subscription(peer.actor.id, sub),
                     demand.targets_read.clone(),
@@ -3523,6 +3567,28 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn bind_effects(&mut self, effects: Arc<crate::connectors::Registry>) {
+        self.bindings.effects = effects;
+    }
+
+    pub(crate) fn take_pending_requests(&mut self) -> BTreeMap<SessionId, BTreeSet<u32>> {
+        std::mem::take(&mut self.bindings.pending_requests)
+    }
+
+    pub(crate) fn missing_requests(
+        &self,
+        id: SessionId,
+        sub: u32,
+    ) -> Option<(&BrowserSubscription, &[RuleId])> {
+        self.bindings
+            .peers
+            .get(&id)?
+            .demand
+            .get(&sub)
+            .filter(|d| d.withdrawn.is_none() && !d.missing_requests.is_empty())
+            .map(|d| (&d.subscription, d.missing_requests.as_slice()))
+    }
+
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
         &mut self.bindings.worker
     }

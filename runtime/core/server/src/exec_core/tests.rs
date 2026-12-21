@@ -481,7 +481,12 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
 
 #[test]
 fn cold_scan_and_installed_image_deliver_the_same_rows() {
-    check_cold_scan(external_text_plan(), 0);
+    check_cold_scan(external_text_plan(), 0, false);
+}
+
+#[test]
+fn scoped_projection_reuses_only_visible_blobs_without_opening_another_reader() {
+    check_cold_scan(external_text_plan(), 0, true);
 }
 
 #[test]
@@ -519,7 +524,7 @@ fn cold_projection_drops_expired_external_values_before_the_target_header() {
 }
 
 fn check_expired_batches(plan: ExecutablePlan) {
-    let counts = check_cold_scan(plan, 1025);
+    let counts = check_cold_scan(plan, 1025, false);
     assert!(counts.len() > 1);
     assert_eq!(counts.iter().sum::<usize>(), 1025);
     assert!(
@@ -528,7 +533,7 @@ fn check_expired_batches(plan: ExecutablePlan) {
     );
 }
 
-fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
+fn check_cold_scan(plan: ExecutablePlan, expired: usize, scoped: bool) -> Vec<usize> {
     let dir = tempfile::tempdir().unwrap();
     let hash = write(dir.path(), &plan);
     let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
@@ -551,12 +556,27 @@ fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
         )
         .unwrap();
     core.open(&mut store).unwrap();
+    let instance = store.configured_instance(plan.header.lineage).unwrap();
+    let sibling = [3; 32];
+    if scoped {
+        let state = core
+            .bindings
+            .installations
+            .get_mut(instance.as_bytes())
+            .unwrap();
+        Arc::make_mut(&mut state.selection).excluded.insert(sibling);
+    }
     let relation = key(&plan, REL);
     let indexes = store.indexes(relation).unwrap();
     store
         .write(|w| {
             for id in [1, 2] {
-                let mut row = empty([id; 32], actor.principal.0, 0, &indexes);
+                let owner = if scoped && id == 2 {
+                    sibling
+                } else {
+                    actor.principal.0
+                };
+                let mut row = empty([id; 32], owner, 0, &indexes);
                 row.version = 1;
                 row.fields.insert(0, Stored::Int(42));
                 row.fields.insert(1, Stored::Text(vec![b'a' + id; 8192]));
@@ -584,7 +604,7 @@ fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
     }
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {
-        let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
+        let mut request = scan_request(instance);
         request.sub_id = sub_id;
         core.prepare_view(&mut store, &labels, actor, &request)
             .unwrap();
@@ -609,7 +629,7 @@ fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
             assert_eq!(after.opens, before.opens);
             assert_eq!(
                 core.image.as_ref().unwrap().accounting().blob_cache_bytes(),
-                0
+                if scoped { 8192 } else { 0 }
             );
         }
         first.rows
@@ -654,6 +674,80 @@ fn prepared_scan(
     core.prepare_view(&mut store, &labels, actor, &request)
         .unwrap();
     (core, store, labels, actor, request)
+}
+
+#[test]
+fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let relation = key(&fixture(), REL);
+    let indexes = store.indexes(relation)?;
+    let write = |store: &mut Store, id, owner| -> HostResult<()> {
+        let mut row = empty([id; 32], owner, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
+        store.write(|w| w.upsert(relation, &row))?;
+        Ok(())
+    };
+    write(&mut store, 1, instance)?;
+    write(&mut store, 2, [3; 32])?;
+    let mut worlds = Worlds::default();
+    let count = |core: &ExecSpaceCore| {
+        core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)]
+            .rows
+            .len()
+    };
+    {
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        assert!(matches!(
+            core.subscribe(read, actor, request)?,
+            ViewReply::Delivery(_)
+        ));
+        assert_eq!(count(&core), 1);
+        assert!(
+            core.image
+                .as_ref()
+                .unwrap()
+                .sequenced()
+                .relation(relation)
+                .is_none()
+        );
+    }
+    write(&mut store, 4, instance)?;
+    let changed = [(relation, [4; 32])];
+    worlds.mark_changed(changed.iter().copied());
+    core.bindings.revisions.insert(relation, 1);
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let frame = core.bindings.refresh(
+        actor.id,
+        &sequencer,
+        &mut labels,
+        policy_time(&sequencer)?,
+        None,
+        vec![],
+        &changed,
+        &mut worlds,
+        &mut vec![],
+    )?;
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(count(&core), 2);
+    Ok(())
 }
 
 #[test]

@@ -9,6 +9,7 @@ import {
   checkedSpaceKey,
   discontinuity,
   sessionSocket,
+  socketWelcome,
 } from "../host/transport.ts";
 import {
   saveOutcomeQuery,
@@ -56,6 +57,8 @@ import {
   type Delivery,
   type SessionOptions,
 } from "./connection.ts";
+
+import type { EngineSession } from "./engine.ts";
 
 export type { SessionOptions } from "./connection.ts";
 
@@ -159,7 +162,20 @@ async function bootstrap(base: string, token: string, planHash?: string) {
   return { spaceId, spaceKey, root };
 }
 
-/** One space connection and its transcript in CLIENT-14 order. */
+/** One request namespace and ordered transcript for an authenticated session. */
+interface Transcript {
+  devicePrincipal?: string;
+  sequence: bigint;
+  readonly pendingEvents: Set<string>;
+  readonly messages: Delivery[];
+  readonly rooms: Set<(message: PresenceMessage) => void>;
+  readonly listeners: Set<(frame: FrameMessage) => void>;
+  changed: PromiseWithResolvers<void>;
+  failure?: Error;
+  request: number;
+}
+
+/** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
   readonly #connection: Connection;
   readonly #welcome?: Welcome;
@@ -170,13 +186,7 @@ export class RowDriver {
   #spaceKey?: Bytes;
   #lookup?: Promise<void>;
   #reservedPlan?: string;
-  #sequence = 0n;
-  readonly #messages: Delivery[] = [];
-  readonly #rooms = new Set<(message: PresenceMessage) => void>();
-  readonly #listeners = new Set<(frame: FrameMessage) => void>();
-  #changed = Promise.withResolvers<void>();
-  #failure?: Error;
-  #request = 0;
+  readonly #transcript: Transcript;
 
   private constructor(
     connection: Connection,
@@ -184,6 +194,7 @@ export class RowDriver {
     key: SigningKey,
     welcome?: Welcome,
     root?: Root,
+    transcript?: Transcript,
   ) {
     this.#key = key;
     this.#connection = connection;
@@ -195,29 +206,61 @@ export class RowDriver {
       this.#spaceKey = key.publicKey;
     }
     this.#root = root;
+    this.#transcript = transcript ?? {
+      sequence: 0n,
+      pendingEvents: new Set(),
+      messages: [],
+      rooms: new Set(),
+      listeners: new Set(),
+      changed: Promise.withResolvers<void>(),
+      request: 0,
+    };
+    if (transcript) return;
     connection.bind(this.session, (message) => {
-      if (message.seq !== BigInt(this.#messages.length + 1)) {
+      if (
+        !connection.engine &&
+        message.seq !== BigInt(this.#transcript.messages.length + 1)
+      ) {
         throw new Error("Unexpected session sequence " + message.seq);
       }
-      this.#messages.push(message);
-      this.#changed.resolve();
-      this.#changed = Promise.withResolvers<void>();
+      this.#transcript.messages.push(message);
+      this.#transcript.changed.resolve();
+      this.#transcript.changed = Promise.withResolvers<void>();
       if (message.kind === "frame") {
-        for (const listener of this.#listeners) listener(message);
+        for (const listener of this.#transcript.listeners) listener(message);
       }
     }, (error) => {
-      this.#listeners.clear();
-      this.#failure = error;
-      this.#changed.resolve();
-      this.#rooms.clear();
+      this.#transcript.listeners.clear();
+      this.#transcript.failure = error;
+      this.#transcript.changed.resolve();
+      this.#transcript.rooms.clear();
     }, (message) => {
-      for (const listener of this.#rooms) listener(message);
+      for (const listener of this.#transcript.rooms) listener(message);
     });
   }
 
   //
   // Instance members
   //
+
+  /**
+   * Addresses another space under the same proof (CONN-12). The caller
+   * shares the session's transcript, subscription IDs and close lifetime.
+   * Root defaults and signing coordinates stay scoped to the space.
+   */
+  forSpace(space: string): RowDriver {
+    if (!digest.test(space)) throw new TypeError("Invalid space ID");
+    if (this.#transcript.failure) throw this.#transcript.failure;
+    if (space === this.#space) return this;
+    return new RowDriver(
+      this.#connection,
+      space,
+      this.#key,
+      this.#welcome,
+      undefined,
+      this.#transcript,
+    );
+  }
 
   /** Connection-local number assigned to this transcript. */
   get session() {
@@ -231,8 +274,8 @@ export class RowDriver {
 
   /** Subscribes to unsequenced deltas separately from the event transcript. */
   onPresence(listener: (message: PresenceMessage) => void) {
-    this.#rooms.add(listener);
-    return () => this.#rooms.delete(listener);
+    this.#transcript.rooms.add(listener);
+    return () => this.#transcript.rooms.delete(listener);
   }
 
   /** Sends a best-effort publication for a subscribed room. */
@@ -268,12 +311,12 @@ export class RowDriver {
 
   /** All known deliveries, including streams and unrelated deltas. */
   get messages(): readonly Delivery[] {
-    return this.#messages;
+    return this.#transcript.messages;
   }
 
   /** Opens a directory session with explicit instance coordinates on the same socket. */
   async openFurtherSession(key: SigningKey, options: SessionOptions = {}) {
-    if (this.#failure) throw this.#failure;
+    if (this.#transcript.failure) throw this.#transcript.failure;
     const welcome = await this.#connection.open(key, options);
     return new RowDriver(
       this.#connection,
@@ -285,14 +328,16 @@ export class RowDriver {
 
   /** Observes new frames, including changes committed by another session. */
   onFrame(listener: (frame: FrameMessage) => void) {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    this.#transcript.listeners.add(listener);
+    return () => this.#transcript.listeners.delete(listener);
   }
 
   /** Resolves a canonical address on main or in a private branch. */
   async resolve(address: string, { branch }: { branch?: bigint } = {}) {
-    const requestId = ++this.#request;
-    const reply = await this.#exchange(
+    const engine = this.#connection.engine;
+    const opening = branch === undefined && engine?.resolveFirst(address);
+    const requestId = opening ? 1 : this.#nextRequest();
+    const reply = await this.#request(
       {
         kind: "resolve",
         requestId,
@@ -301,8 +346,22 @@ export class RowDriver {
         coordinates: !this.#spaceKey,
       },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
+      false,
+      opening,
     );
     const { result } = reply;
+    if (opening) {
+      engine?.resolvedFirst(
+        result.kind === "found"
+          ? {
+            space: result.space,
+            designation: result.target,
+            instance: result.target.kind === "row" && result.target.instance ||
+              result.entity,
+          }
+          : undefined,
+      );
+    }
     if (
       reply.spaceKey && result.kind === "found" && result.space === this.#space
     ) {
@@ -336,12 +395,17 @@ export class RowDriver {
     { branch, space = this.#space }: { branch?: bigint; space?: string } = {},
   ) {
     instance ??= this.#rootFor(space).instanceId;
-    const requestId = ++this.#request;
-    const description = await this.#exchange(
+    const opening = branch === undefined &&
+      this.#connection.engine?.describeFirst(space, instance);
+    const requestId = opening ? 2 : this.#nextRequest();
+    const description = await this.#request(
       { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
+      false,
+      opening,
     );
+    if (opening) this.#connection.engine?.describedFirst(description);
     // A read in another space leaves this driver's signing target unchanged.
     if (space === this.#space && description.spaceKey) {
       this.bindSpaceKey(description.spaceKey);
@@ -362,7 +426,7 @@ export class RowDriver {
   ) {
     const instance = options.instance ??
       this.#rootFor(options.space).instanceId;
-    const subId = 0xffff_ffff - this.#request;
+    const subId = 0xffff_ffff - this.#transcript.request;
     const first = await this.subscribe(subId, undefined, {
       ...options,
       instance,
@@ -496,7 +560,7 @@ export class RowDriver {
     const request: SubscribeMessage = {
       kind: "subscribe",
       subId,
-      requestId: ++this.#request,
+      requestId: this.#nextRequest(),
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 50 },
       heldPlanHashes: positions && this.#root && space === this.#space
@@ -505,6 +569,7 @@ export class RowDriver {
       includeChanges: false,
       positions,
       ...options,
+      ...(this.#connection.engine && { rows: true }),
       space,
       instance: options.instance ?? this.#rootFor(space).instanceId,
       view: options.view ?? this.#rootFor(space).rootViewId,
@@ -522,7 +587,7 @@ export class RowDriver {
       }
       return this.#view({
         ...request,
-        requestId: ++this.#request,
+        requestId: this.#nextRequest(),
         positions: undefined,
         heldPlanHashes: [],
       });
@@ -530,12 +595,43 @@ export class RowDriver {
     return reply;
   }
 
+  /**
+   * Follows one export until the caller exits the loop. Like read(), the
+   * subscription takes its ID from the descending end of the session's
+   * request range, leaving low IDs for caller-managed subscriptions.
+   */
+  async *follow(instance: string, view: number) {
+    const subId = 0xffff_ffff - this.#transcript.request;
+    const first = await this.subscribe(subId, undefined, { instance, view });
+    if (first.kind !== "first") throw new RowUnavailable("View unavailable");
+    try {
+      yield { subId, message: first };
+      // Renderer-only deliveries do not occupy directory history.
+      let index = this.#transcript.messages.lastIndexOf(first) + 1;
+      while (true) {
+        const message = await this.receive(index++);
+        if (message.kind === "first" && message.subId === subId) {
+          yield { subId, message };
+        } else if (message.kind === "frame") {
+          if (message.refusals?.some((r) => r.subId === subId)) {
+            throw new RowUnavailable("View unavailable");
+          }
+          if (message.deltas.some((d) => d.subId === subId)) {
+            yield { subId, message };
+          }
+        }
+      }
+    } finally {
+      if (!this.#transcript.failure) this.unsubscribe(subId);
+    }
+  }
+
   /** Moves a window and waits for the corresponding delivery. */
   window(subId: number, window: ViewWindow) {
     return this.#view({
       kind: "window",
       subId,
-      requestId: ++this.#request,
+      requestId: this.#nextRequest(),
       window,
     });
   }
@@ -613,7 +709,10 @@ export class RowDriver {
     const terms = args.slice();
     if (
       !this.#connection.interaction(this.session) ||
-      this.#key.did !== this.principal
+      // IDENT-9 permits the confirmed device to sign as its principal.
+      // The server separately denies reviewed actions under acts-for grants.
+      this.#key.did !== this.principal &&
+        this.#transcript.devicePrincipal !== this.principal
     ) {
       throw new Error("Missing signed space session");
     }
@@ -681,7 +780,7 @@ export class RowDriver {
         "Retry the original branch event to retrieve its receipt",
       );
     }
-    const requestId = ++this.#request;
+    const requestId = this.#nextRequest();
     const query = event.kind === "save"
       ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
       : await outcomeQuery(requestId, event);
@@ -725,7 +824,7 @@ export class RowDriver {
       "branch" | "condition" | "check" | "clientEventId"
     > = {},
   ) {
-    const requestId = ++this.#request;
+    const requestId = this.#nextRequest();
     return this.#exchange(
       {
         kind: "save",
@@ -746,7 +845,7 @@ export class RowDriver {
 
   /** Requests source for a delivered plan. */
   source(planHash = this.root.planHash) {
-    const requestId = ++this.#request;
+    const requestId = this.#nextRequest();
     return this.#exchange(
       {
         kind: "source",
@@ -762,15 +861,15 @@ export class RowDriver {
   }
 
   /** Waits for the next delivery, including unsolicited frames and streams. */
-  async receive(index = this.#messages.length): Promise<Delivery> {
+  async receive(index = this.#transcript.messages.length): Promise<Delivery> {
     if (!Number.isSafeInteger(index) || index < 0) {
       throw new RangeError("Invalid transcript index");
     }
-    while (index >= this.#messages.length) {
-      if (this.#failure) throw this.#failure;
-      await this.#changed.promise;
+    while (index >= this.#transcript.messages.length) {
+      if (this.#transcript.failure) throw this.#transcript.failure;
+      await this.#transcript.changed.promise;
     }
-    return this.#messages[index];
+    return this.#transcript.messages[index];
   }
 
   /** Closes the shared socket and all its sessions. */
@@ -839,11 +938,12 @@ export class RowDriver {
   /** Installs the full SPACE-1 key after checking the directory address. */
   bindSpaceKey(key: Bytes) {
     this.#spaceKey = checkedSpaceKey(this.#space, key);
+    this.#connection.engine?.learn(this.#space, this.#spaceKey);
   }
 
   /** A redeeming principal knows the reserved instance before membership. */
   async #coordinates(instance?: string) {
-    const requestId = ++this.#request;
+    const requestId = this.#nextRequest();
     const invitation = instance &&
       this.#connection.invitation(this.#space, instance);
     if (invitation) {
@@ -876,8 +976,13 @@ export class RowDriver {
     }
   }
 
+  #nextRequest() {
+    this.#transcript.request++;
+    return this.#connection.engine?.nextRequest() ?? this.#transcript.request;
+  }
+
   #send(request: Request, reviewedSpace = false) {
-    if (this.#failure) throw this.#failure;
+    if (this.#transcript.failure) throw this.#transcript.failure;
     const binding = this.#connection.interaction(this.session);
     if (request.kind === "event" || request.kind === "save" && !request.check) {
       if (!binding || !this.#spaceKey || request.space !== this.#space) {
@@ -890,7 +995,8 @@ export class RowDriver {
             this.#spaceKey,
             binding,
             this.#key,
-            ++this.#sequence,
+            this.#connection.engine?.nextSequence() ??
+              ++this.#transcript.sequence,
           ),
           this.#welcome,
         );
@@ -901,9 +1007,10 @@ export class RowDriver {
         this.#spaceKey,
         binding,
         this.#key,
-        ++this.#sequence,
-        ++this.#request,
+        this.#connection.engine?.nextSequence() ?? ++this.#transcript.sequence,
+        this.#nextRequest(),
         reviewedSpace,
+        !!this.#connection.engine,
       );
       this.#connection.send(bytes, this.#welcome);
       return;
@@ -941,11 +1048,33 @@ export class RowDriver {
     });
   }
 
-  /** Each caller scans only deliveries received after its own send. */
+  /** A receipt names only the event ID, even on a session spanning spaces. */
   async #exchange<T>(
     request: Request,
     select: (message: Delivery) => T | undefined,
     reviewedSpace = false,
+  ): Promise<T> {
+    const id =
+      request.kind === "event" || request.kind === "save" && !request.check
+        ? request.clientEventId
+        : undefined;
+    if (id === undefined) return this.#request(request, select, reviewedSpace);
+    const pending = this.#transcript.pendingEvents;
+    if (pending.has(id)) throw new Error("Event ID already in flight");
+    pending.add(id);
+    try {
+      return await this.#request(request, select, reviewedSpace);
+    } finally {
+      pending.delete(id);
+    }
+  }
+
+  /** Opening replies can arrive before enrollment hands the socket to the shell. */
+  async #request<T>(
+    request: Request,
+    select: (message: Delivery) => T | undefined,
+    reviewedSpace: boolean,
+    opening = false,
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
       const redeem = request.kind === "event" &&
@@ -965,8 +1094,8 @@ export class RowDriver {
         request = { ...request, planHash };
       }
     }
-    let index = this.#messages.length;
-    this.#send(request, reviewedSpace);
+    let index = opening ? 0 : this.#transcript.messages.length;
+    if (!opening) this.#send(request, reviewedSpace);
     while (true) {
       const message = await this.receive(index++);
       if (
@@ -974,6 +1103,7 @@ export class RowDriver {
         message.kind === "refusal" && message.requestId === request.requestId &&
         message.subId === 0
       ) {
+        if (opening) this.#connection.engine?.abandonFirst();
         if (message.reason === "busy") throw new Error("Directory busy");
         throw new RowUnavailable("Request refused");
       }
@@ -994,9 +1124,28 @@ export class RowDriver {
   //
 
   /** Takes ownership of a freshly authenticated directory socket. */
-  static directory(socket: WebSocket, space: string, key: SigningKey) {
+  static directory(
+    socket: WebSocket,
+    space: string,
+    key: SigningKey,
+    engine?: EngineSession,
+    devicePrincipal?: string,
+  ) {
     if (!digest.test(space)) throw new TypeError("Invalid space ID");
-    return new RowDriver(new Connection(socket), space, key);
+    // Pooled channels expose their physical slot only on Welcome. All
+    // deliveries inside the channel use the logical session zero.
+    const verified = socketWelcome(socket);
+    if (devicePrincipal && verified?.principal !== devicePrincipal) {
+      throw new Error("Unexpected device principal");
+    }
+    const driver = new RowDriver(
+      new Connection(socket, undefined, engine),
+      space,
+      key,
+      verified && { ...verified, session: 0 },
+    );
+    driver.#transcript.devicePrincipal = devicePrincipal;
+    return driver;
   }
 
   /** Authenticates a fresh socket against a pinned deployment. */

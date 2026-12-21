@@ -5,7 +5,7 @@ import { fromFileUrl, join } from "@std/path";
 
 import { bindFixture, chrome, root } from "../integration/browser.ts";
 import { roomRows } from "./bench-chat.ts";
-import { compile, install, tools } from "./bench-install.ts";
+import { compile, install, tools } from "../bench/bench-install.ts";
 
 const args = parseArgs(Deno.args, {
   boolean: ["verify"],

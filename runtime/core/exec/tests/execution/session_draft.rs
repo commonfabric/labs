@@ -1,11 +1,14 @@
-//! Submits the shell's list fixture against a directory delivery that contains
-//! session inputs and omits the durable counter.
+//! Exercises session edits against a directory delivery that supplies only session inputs.
 
 use super::*;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
+    submit_with_plan(source, |_| {})
+}
+
+fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -24,10 +27,16 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     else {
         panic!("{response:?}")
     };
-    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    prepare(&mut plan);
     let lock = &compiled.updated_lock;
     let mut first = baseline(&plan);
     first.rows.clear();
+    first.policy.partition = 41;
+    // A declared floor still excludes an omitted slot when it resolves to public.
+    for &id in plan.policies.keys() {
+        first.policy.bindings.insert(id, 0);
+    }
     first.subscription.view = ViewId(lock.views.active["entry#ListView.[UI]"]);
     for (&relation, def) in &plan.relations {
         if def.scope == Scope::PerSession {
@@ -61,6 +70,14 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
             _ => None,
         })
         .unwrap();
+    (core, instance)
+}
+
+fn submit_with_plan(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> Result<Submission, Refusal> {
+    let (mut core, instance) = mount_draft(source, prepare);
     core.submit_with(
         Gesture {
             event_type: "cf-input".into(),
@@ -78,17 +95,232 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     )
 }
 
-#[test]
-fn optional_item_does_not_block_local_typing() {
-    let submission = submit_draft(SESSION_LIST).unwrap();
+fn assert_local_typing(submission: Submission) {
+    assert_draft(submission, "Milk");
+}
+
+fn assert_draft(submission: Submission, expected: &str) {
     assert!(submission.event.is_none());
     assert!(submission.render.changes.iter().any(
-        |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
+        |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text(expected.into()))
     ));
+}
+
+#[test]
+fn a_button_can_supply_or_omit_an_optional_event_field() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<{ title?: string }, List>((e, s) => {
+        s.draft = e.title ?? "Absent";
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = edit(s);
+        return { [UI]: <button onClick={() => change(CHOICE)}>{s.draft}</button> };
+    });
+    "#;
+    for (choice, expected) in [
+        (r#"{ title: "Milk" }"#, "Milk"),
+        ("{ title: undefined }", "Absent"),
+        ("{}", "Absent"),
+    ] {
+        let (mut core, instance) = mount_draft(&source.replace("CHOICE", choice), |_| {});
+        assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), expected);
+    }
+}
+
+#[test]
+fn switching_a_null_branch_replaces_the_buttons_and_their_bindings() {
+    let source = r#"
+        import { handler, pattern, type PatternState, type Default, type PerSession, UI }
+            from "@commonfabric/pattern-language";
+        type List = {
+            first: PerSession<Default<boolean, false>>;
+            draft: PerSession<Default<string, "">>;
+        };
+        const flip = handler<void, List>((_, s) => { s.first = !s.first; });
+        const choose = handler<{ title: string }, List>((e, s) => { s.draft = e.title; });
+        export const ListView = pattern((s: PatternState<List>) => {
+            const pick = choose(s);
+            return { [UI]: <div>
+                <button onClick={flip(s)}>Switch</button>
+                {["Red", "Blue"].map(title => s.first
+                    ? <button onClick={() => pick({title})}>{title}</button> : null)}
+                {["Green", "Gold"].map(title => s.first
+                    ? null : <button onClick={() => pick({title})}>{title}</button>)}
+                <p>{s.draft}</p>
+            </div> };
+        });
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let mut previous = Vec::new();
+    for (time, titles) in [(2., ["Red", "Blue"]), (3., ["Green", "Gold"])] {
+        let switched = core.submit_with(click(instance), time, Ok).unwrap();
+        assert!(switched.event.is_none());
+        for hidden in previous.drain(..) {
+            assert!(matches!(
+                core.submit_with(click_on(hidden), time, Ok),
+                Err(Refusal::Missing)
+            ));
+        }
+        let buttons: Vec<_> = switched
+            .render
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::SetHole {
+                    instance, value, ..
+                } if matches!(*value.value, Value::Text(_)) => {
+                    Some((instance.clone(), value.value.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), titles.len());
+        for ((button, shown), title) in buttons.into_iter().zip(titles) {
+            assert_eq!(*shown, Value::Text(title.into()));
+            previous.push(button.clone());
+            assert_draft(core.submit_with(click_on(button), time, Ok).unwrap(), title);
+        }
+    }
+}
+
+#[test]
+fn a_bound_verb_receives_a_present_optional_argument() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { name: Default<string, ""> };
+    const choose = handler<{ title?: string }, List>((e) => e.title ?? "Absent");
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = choose(s);
+        return { change, [UI]: <button onClick={() => change({ title: "Milk" })}>Choose</button> };
+    });
+    "#;
+    let (mut core, instance) = mount_draft(source, |plan| {
+        // Route the compiled click through a verb with the same signature.
+        let binding = plan
+            .templates
+            .values_mut()
+            .find_map(|template| {
+                let TemplateNode::Element { events, .. } = &mut template.root else {
+                    return None;
+                };
+                events.get_mut(&"click".into())
+            })
+            .unwrap();
+        let EventBindingTarget::Handler { handler } = binding.target else {
+            panic!("expected a button bound to the handler")
+        };
+        binding.target = EventBindingTarget::VerbRef {
+            reference: Binding::Verb {
+                handler,
+                state: Default::default(),
+            },
+        };
+        binding.prediction = Prediction::ConfirmedOnly;
+        let signature = plan.functions[plan.handlers[&handler].function.0 as usize].signature;
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb { signature },
+        });
+        verify_plan(plan).unwrap();
+    });
+    let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(matches!(event.target, Some(Target::Handler(_, _))));
+    assert_eq!(
+        *event.arguments.values().next().unwrap().value,
+        Value::Text("Milk".into())
+    );
+}
+
+#[test]
+fn optional_item_does_not_block_local_typing() {
+    assert_local_typing(submit_draft(SESSION_LIST).unwrap());
 }
 
 #[test]
 fn missing_required_input_still_refuses() {
     let required = SESSION_LIST.replace("minted: Default<number, 0>", "minted: number");
     assert!(matches!(submit_draft(&required), Err(Refusal::Refused)));
+}
+
+fn per_user_counter(ty: &str) -> String {
+    SESSION_LIST
+        .replace("type PerSession,", "type PerSession, type PerUser,")
+        .replace(
+            "minted: Default<number, 0>",
+            &format!("minted: PerUser<{ty}>"),
+        )
+}
+
+/// A verified plan may retain a state parameter that no instruction reads.
+/// Compile the counter as required to keep its slot, then give it a default
+/// before verification. This exercises the browser even when the compiler
+/// omits unused references to initialized fields.
+fn submit_with_unused_counter(source: &str) -> Result<Submission, Refusal> {
+    submit_with_plan(source, |plan| {
+        let def = plan
+            .relations
+            .values_mut()
+            .find(|def| def.scope == Scope::PerUser)
+            .unwrap();
+        assert_eq!(def.fields.len(), 1);
+        let column = def.fields.values_mut().next().unwrap();
+        column.default = Some(ConstantId(plan.constants.len() as u32));
+        plan.constants.push(Constant::Value {
+            ty: column.ty.ty,
+            value: Literal::Number {
+                value: Number::new(0.0),
+            },
+        });
+    })
+}
+
+#[test]
+fn omitted_unused_per_user_counter_does_not_block_local_typing() {
+    assert_local_typing(submit_with_unused_counter(&per_user_counter("number")).unwrap());
+}
+
+#[test]
+fn omitted_required_per_user_counter_still_refuses() {
+    assert!(matches!(
+        submit_draft(&per_user_counter("number")),
+        Err(Refusal::Refused)
+    ));
+}
+
+#[test]
+fn using_an_omitted_per_user_counter_requires_the_server() {
+    for edit in [
+        "if (s.minted === 0) s.draft = detail.value;",
+        "s.minted = 1; s.draft = detail.value;",
+    ] {
+        let source =
+            per_user_counter("Default<number, 0>").replace("s.draft = detail.value;", edit);
+        let submission = submit_draft(&source).unwrap();
+        assert!(submission.event.is_some());
+        assert!(!submission.render.changes.iter().any(
+            |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
+        ));
+    }
+}
+
+#[test]
+fn an_omitted_per_user_field_with_a_floor_still_refuses() {
+    let source = per_user_counter(
+        r#"Confidential<number, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>"#,
+    )
+    .replace(
+        "type PerUser,",
+        "type PerUser, type Confidential, type CurrentPrincipal,",
+    );
+    assert!(matches!(
+        submit_with_unused_counter(&source),
+        Err(Refusal::Refused)
+    ));
 }

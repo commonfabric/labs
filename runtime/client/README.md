@@ -306,6 +306,13 @@ browser root. Pass a browser `Document` and root container to
 DOM interface. The renderer owns the nodes it mounts under the root. Call
 `dispose()` to release the mounts, listeners, and blueprint cache.
 
+The renderer honors `prefers-reduced-motion: reduce` on native template
+transitions, including when the viewer changes the setting while a view is open.
+Position and size changes take effect immediately. Only `opacity`, `color`,
+`background-color` and `border-color` keep their transitions and delays. The
+browser applies the preference when it adopts a server-rendered screen. The
+preference stays out of the serialized markup and pattern inputs.
+
 ## Templates and addresses
 
 Register each decoded `TemplateDef` with
@@ -322,6 +329,10 @@ prediction metadata stay opaque to the renderer.
   visiting fragment children in their declared order. Applications and member
   views share the slot index space. On an element, bindings follow the canonical
   event map's iteration order.
+- Each registered list carries the core's positive `windowId`. A reviewed action
+  uses its owning list's window to select the displayed row's labels. The
+  subscription itself uses slot zero. Lists with equal window definitions share
+  a slot even when their positions in the template differ.
 - `Mount` assigns a core instance ID. Mount a list item with a `list-item`
   parent referring to its list, then place it with `ListInsert`. Items can
   receive hole updates and submounts while staged. Use stable primitive keys for

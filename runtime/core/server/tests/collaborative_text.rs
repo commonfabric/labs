@@ -12,6 +12,9 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
+#[path = "support/bundle.rs"]
+mod bundle;
+
 use commonfabric_core_abi::collaborative::*;
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable};
@@ -53,12 +56,30 @@ fn selection() -> Selection {
 
 #[tokio::test]
 async fn editors_receive_version_steps_and_only_live_authenticated_siblings() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = r#"
+    exercise_editors(r#"
         import { type Text, type Default, type PatternState, pattern, UI } from "@commonfabric/pattern-language";
         interface Note { body: Default<Text,"abc"> }
         export default pattern((s: PatternState<Note>)=>({body:s.body,[UI]:<cf-code-editor $value={s.body}/>}));
-    "#;
+    "#).await;
+}
+
+#[tokio::test]
+async fn generation_keeps_the_editor_stream_attached_to_the_session() {
+    exercise_editors(r#"
+        import { type Text, type Default, type PatternState, pattern, generateText, UI } from "@commonfabric/pattern-language";
+        interface Note { body: Default<Text, "abc"> }
+        export default pattern((s: PatternState<Note>) => {
+            const answer = generateText({ prompt: "" });
+            return {
+                body: s.body,
+                [UI]: <div><cf-code-editor $value={s.body}/><p>{answer.result ?? "idle"}</p></div>,
+            };
+        });
+    "#).await;
+}
+
+async fn exercise_editors(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
     let CompileResponse::Analyzed {
         executable: Some(executable),
         ..
@@ -84,12 +105,10 @@ async fn editors_receive_version_steps_and_only_live_authenticated_siblings() {
     let path = dir.path().join("note.plan");
     std::fs::write(&path, &executable.plan_bytes).unwrap();
     let assets = commonfabric_core_server::http::PlanAssets::load(&[path]).unwrap();
-    let mut seed = commonfabric_core_server::exec_core::Bootstrap::default();
-    let (&relation, def) = plan.relations.iter().next().unwrap();
-    let field = def.fields.keys().next().unwrap();
-    for input in plan.inputs.keys() {
-        seed.inputs.push([input.0, relation.0, field.0]);
-    }
+    let seed = commonfabric_core_server::exec_core::Bootstrap {
+        inputs: bundle::singleton_inputs(&executable.updated_lock),
+        ..Default::default()
+    };
     installed::seed(dir.path(), 1, &plan, assets, &[2, 3], seed);
     let durable_batch = || {
         let db =

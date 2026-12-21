@@ -120,6 +120,7 @@ struct Active {
     requirements: Requirements,
     end: watch::Sender<Option<Closing>>,
     _client: Option<commonfabric_core_abi::session::ClientInfo>,
+    router_identity: Option<String>,
 }
 
 struct Registry {
@@ -160,6 +161,18 @@ impl Sessions {
 
     pub fn active(&self) -> usize {
         self.0.lock().expect("sessions").sessions.len()
+    }
+
+    /// The router certificate identities (leaf Subject CN or `sha256:`
+    /// fingerprint) of currently active routed sessions.
+    pub fn routed_identities(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("sessions")
+            .sessions
+            .values()
+            .filter_map(|s| s.router_identity.clone())
+            .collect()
     }
 
     /// RULING-PENDING(IDENT-20) The home-space writer calls this after
@@ -322,6 +335,7 @@ impl Deployment {
         }
     }
 
+    #[cfg(test)]
     pub fn open(
         &self,
         nonce: &Nonce,
@@ -330,10 +344,24 @@ impl Deployment {
         reads_for: Option<&[u8]>,
         keys: &mut chain::Keys,
     ) -> Result<(Lease, Control), Box<Control>> {
+        self.open_with_home(nonce, authority, m, reads_for, None, keys)
+    }
+
+    /// A device can supply the issuer's signed personal genesis at enrollment.
+    pub(crate) fn open_with_home(
+        &self,
+        nonce: &Nonce,
+        authority: &str,
+        m: Open,
+        reads_for: Option<&[u8]>,
+        home: Option<&commonfabric_core_abi::space::Genesis>,
+        keys: &mut chain::Keys,
+    ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
         let verified = chain::verify_session(
             &m,
             reads_for,
+            home,
             keys,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
@@ -348,7 +376,7 @@ impl Deployment {
                 self.key.did().as_str(),
                 nonce,
                 &m.client_nonce,
-                &verified.public_key,
+                verified.public_key.as_deref().ok_or_else(invalid)?,
             ),
             welcome: Some(commonfabric_core_protocol::interaction::Limits {
                 micro_mac_key: random()?,
@@ -436,6 +464,7 @@ impl Deployment {
                 requirements,
                 end,
                 _client: m.client,
+                router_identity: None,
             },
         );
         let event_bytes = match m.kind {
@@ -475,6 +504,8 @@ impl Deployment {
         Ok((
             Lease {
                 signed,
+                routed: false,
+                router_identity: None,
                 live_edits,
                 restore_gap,
                 mount_reuse,
@@ -497,8 +528,130 @@ impl Deployment {
     }
 }
 
+impl Deployment {
+    /// Leases one interconnect stream's session: `principal` acting as
+    /// itself ([`chain::direct`]), as a row client, at `authority`. The
+    /// router renews its client's session and the session ends with the
+    /// stream, so the lease has no expiry of its own; it ends when it is
+    /// dropped, or when the operator revokes it as any other.
+    pub(crate) fn admit_routed(
+        &self,
+        principal: PrincipalId,
+        binding: Option<&crate::interconnect::SessionBinding>,
+        binding_proof_verified: bool,
+        authority: &str,
+        router_identity: Option<String>,
+        require_binding: bool,
+    ) -> Result<Lease, Closing> {
+        if require_binding && (binding.is_none() || !binding_proof_verified) {
+            return Err(Closing::Authority);
+        }
+        let mut verified = chain::direct(
+            principal,
+            self.config.delegations.as_ref(),
+            now(),
+            *self.key.redaction_key(),
+        )
+        .map_err(|_| Closing::Authority)?;
+        // A signed session's binding names the key that signed the client's
+        // `open`: what the client signs verifies against it. The header was
+        // decoded only if that key is the principal's.
+        if let Some(b) = binding {
+            verified.public_key = Some(Arc::new(*b.public_key));
+        }
+        let signing_key = verified.public_key.clone();
+        let unavailable = |_: Box<Control>| Closing::Restart;
+        let public_id = random().map_err(unavailable)?;
+        let token = random().map_err(unavailable)?;
+        let renewal_nonce = random().map_err(unavailable)?;
+        let micro_mac_key = if binding.is_some() {
+            Some(random().map_err(unavailable)?)
+        } else {
+            None
+        };
+        let (end, ended) = watch::channel(None);
+        let mut registry = self.sessions.0.lock().expect("sessions");
+        // The router negotiated features with the client, so the session
+        // understands exactly what the deployment requires. A signed routed
+        // session also requires compact evidence, matching `open_with_home`.
+        let mut requirements = Requirements {
+            understands: registry.features.requires.clone(),
+            requires: vec![],
+        };
+        if binding.is_some() {
+            requirements.requires.push(D52_COMPACT.into());
+        }
+        requirements
+            .check(&registry.features)
+            .map_err(|_| Closing::Authority)?;
+        registry.sessions.insert(
+            token,
+            Active {
+                verified,
+                expires: u64::MAX,
+                requirements,
+                end,
+                _client: None,
+                router_identity: router_identity.clone(),
+            },
+        );
+        drop(registry);
+        let interaction = match (binding, micro_mac_key) {
+            // The router verified the client's `open` and welcomed it
+            // signed: the session is bound as the router bound it. Live
+            // edits are not negotiated through a router, so the MAC key
+            // is the host's own and authenticates nothing.
+            (Some(b), Some(micro_mac_key)) => commonfabric_core_protocol::interaction::Session {
+                session_slot: b.slot,
+                session_anchor: b.anchor,
+                welcome: Some(commonfabric_core_protocol::interaction::Limits {
+                    micro_mac_key,
+                    seal_age_ms: 500,
+                    max_unsealed_frames: 32,
+                    max_unsealed_bytes: 65536,
+                    #[cfg(not(feature = "measure"))]
+                    seal_deadline_ms: 1000,
+                    #[cfg(feature = "measure")]
+                    seal_deadline_ms: self.config.seal_deadline_ms,
+                    render_validity_ms: b.render_validity_ms,
+                }),
+            },
+            // An unsigned session binds nothing, so nothing it signs
+            // verifies.
+            _ => commonfabric_core_protocol::interaction::Session {
+                session_slot: 0,
+                session_anchor: [0; 32],
+                welcome: None,
+            },
+        };
+        Ok(Lease {
+            signed: binding.is_some(),
+            routed: true,
+            router_identity,
+            live_edits: false,
+            restore_gap: false,
+            mount_reuse: false,
+            release_session: false,
+            interaction,
+            presence: None,
+            authority: authority.to_owned(),
+            sessions: self.sessions.clone(),
+            public_id,
+            engine: false,
+            signing_key,
+            renewal_nonce,
+            configured: u64::MAX,
+            deadline: None,
+            token,
+            ended,
+        })
+    }
+}
+
 pub(crate) struct Lease {
     pub signed: bool,
+    pub routed: bool,
+    pub router_identity: Option<String>,
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
@@ -510,8 +663,10 @@ pub(crate) struct Lease {
 
     pub public_id: [u8; 32],
     pub engine: bool,
-    /// The key `open` authenticated, which signs each renewal.
-    signing_key: Arc<PublicKey>,
+    /// The key `open` authenticated, which signs each renewal. A routed
+    /// session that the router did not bind to a key has none, and cannot
+    /// renew here.
+    signing_key: Option<Arc<PublicKey>>,
     renewal_nonce: Nonce,
     configured: u64,
     deadline: Option<u64>,
@@ -541,12 +696,9 @@ impl Lease {
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
-        verify_cose(
-            &self.signing_key,
-            &renew_bytes(&self.renewal_nonce),
-            signature,
-        )
-        .map_err(|_| Closing::Authority)?;
+        let key = self.signing_key.as_deref().ok_or(Closing::Authority)?;
+        verify_cose(key, &renew_bytes(&self.renewal_nonce), signature)
+            .map_err(|_| Closing::Authority)?;
         let nonce = random().map_err(|_| Closing::Restart)?;
         let mut registry = self.sessions.0.lock().expect("sessions");
         let session = registry

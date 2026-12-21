@@ -47,16 +47,23 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+To hide a child, use a conditional such as
+`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
+side. When that side is selected, the child and its controls are absent.
+
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
-Declare a stored collection as `Default<Row[], []>`. Supply starting rows
-through creation inputs or an initializer handler. In a handler, append an
-inline object literal with `rows.push({ flavor: "plum" })` or remove a row
-with `rows.remove(row)`. Never reassign the collection field.
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
+can start a shared collection with public literals such as
+`Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
+policies, scope overrides or field defaults. Passing rows at creation replaces
+the starting rows. Passing `[]` starts empty. In a handler, append an inline
+object literal with `rows.push({ flavor: "pear" })` or remove a row with
+`rows.remove(row)`. Never reassign the collection field.
 
 ## Choose the lifetime and the readers
 
@@ -66,6 +73,35 @@ with `rows.remove(row)`. Never reassign the collection field.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+**Submit a guarded draft.** A baker edits a public notice in
+`draft: PerSession<string | undefined>`. If the edit handler checks the
+issuer against shared state, the server can confirm an edit while a later
+handler still reads an earlier draft. Pass the displayed text to the Post
+button's handler.
+
+In the view, define `const text = s.draft ?? ""` and `const send = post(s)`.
+Use `<cf-input aria-label="Notice" value={text} oncf-input={edit(s)} />`
+and put `onClick={() => send({ text })}` on the Post button.
+
+Both handlers check `context.issuer` against the designated baker before
+writing. Keep any role requirements on both.
+
+- `edit` takes `{ detail: { value: string } }` and writes
+  `s.draft = event.detail.value`.
+- `post` takes `{ text: string }`. Trim `event.text`, reject a blank notice,
+  then save the notice and clear the draft in the same handler.
+
+Use this technique for text the user intends and is allowed to publish.
+Passing an argument grants no permission to disclose confidential text.
+
+**Model requests.** `generateText` and `generateObject` use a rule whose
+response persists. Neither the request nor the condition that triggers it
+can read `PerSession` state. For example, a bakery can ask about its shared
+menu while each tab keeps separate notes. Leave the notes out of the request.
+If the question or answer needs to stay in one tab, these calls do not
+support that. Moving the question to `PerUser` makes it follow the person
+across tabs. Scope alone does not set confidentiality.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
@@ -157,10 +193,17 @@ A direct call lacks the required gesture evidence.
   for a reference. An absent or withheld destination leaves the children
   visible. Use a constant or an unchanged URL entered by the person. The kernel
   withholds URLs composed from query values.
-- To show a newly created row, end the handler with `return open(row)`.
-  The result is `Opened<T>`. Only a confirmed gesture in the originating
-  mounted view requests navigation. Other callers receive the reference.
-  Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
+- To request navigation to a new row's address, end the handler with
+  `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
+  the originating mounted view requests navigation. Other callers receive
+  the reference.
+- The shell displays an owned row through its instance's `[UI]`. It does
+  not assign the row to a selection field. To show details in the current
+  view, store the reference in a `PerSession` field with `s.selected = row`
+  and render the selected row there. Returning `open(row)` can replace the
+  document and lose that selection. If the task requires both navigation and details,
+  check what the person sees after the destination mounts.
+- Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
@@ -177,7 +220,22 @@ inside the handler, even when the source is disabled in the view.
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
 
+## Static vector graphics
+
+Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
+`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+For example, a dot can be drawn with
+`<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
+Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
+a native button with an accessible name. Keep handlers and changing values
+outside the SVG.
+
 ## Guest frames
+
+Use a guest only for the part of a view that requires a capability the native
+view lacks. For example, keep the grid, tempo and mute controls of a sequencer
+native and let the guest generate the sound and draw the playhead. A static
+illustration alone can use [inline SVG](#static-vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep

@@ -10,6 +10,8 @@ pub(crate) const STACK_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_MODULE_BYTES: usize = 64 * 1024;
 
 const MAX_DEPTH: usize = 128;
+const MAX_MODULE_MARKERS: usize = 2048;
+const MAX_CHAIN: usize = MAX_DEPTH * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -102,52 +104,39 @@ pub(crate) fn validate_module(
         return Err(Diagnostic::error(file, "D16", "source byte limit exceeded"));
     }
     *remaining -= text.len();
-    if let Some(offset) = too_deep(
-        text.as_bytes(),
-        limits.max_nesting_depth.min(MAX_DEPTH),
-        file.ends_with(".tsx"),
-        false,
-    ) {
-        return Err(Diagnostic::at(
-            file,
-            text,
-            offset,
-            "D16",
-            "nesting limit exceeded",
-        ));
-    }
-    Ok(())
+    check_syntax(file, text, limits, false)
 }
 
 /// Rejects deeply nested classic JavaScript before passing a guest script to oxc.
 /// Bundled guest scripts can be hundreds of kilobytes of minified JS, so this
-/// enforces delimiter, prefix, and operator-chain depth without the 2048-token
+/// enforces delimiter, prefix, and operator-chain depth without the syntax marker
 /// per-module cap or TypeScript generic angle tracking.
 pub(crate) fn check_guest_nesting(
     file: &str,
     text: &str,
     limits: Limits,
 ) -> Result<(), Diagnostic> {
-    if let Some(offset) = too_deep(
-        text.as_bytes(),
-        limits.max_nesting_depth.min(MAX_DEPTH),
-        false,
-        true,
-    ) {
-        return Err(Diagnostic::at(
-            file,
-            text,
-            offset,
-            "D16",
-            "nesting limit exceeded",
-        ));
-    }
-    Ok(())
+    check_syntax(file, text, limits, true)
 }
 
 /// Tracks delimiters and template substitutions iteratively. A separate
 /// ceiling catches long operator and prefix chains with no open delimiters.
-fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
+fn check_syntax(file: &str, text: &str, limits: Limits, guest: bool) -> Result<(), Diagnostic> {
+    let bytes = text.as_bytes();
+    let max = limits.max_nesting_depth.min(MAX_DEPTH);
+    let tsx = !guest && file.ends_with(".tsx");
+    let depth_error = |offset| Diagnostic::at(file, text, offset, "D16", "nesting limit exceeded");
+    let chain_error = |offset| {
+        Diagnostic::at(
+            file,
+            text,
+            offset,
+            "D16",
+            format!(
+                "operator chain exceeds {MAX_CHAIN} operator markers. Split the expression into smaller parts"
+            ),
+        )
+    };
     let mut markers = 0;
     // Each element records the delimiter depth of its opening tag.
     // At that depth its children are JSX text until a tag or expression.
@@ -181,7 +170,7 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
                 }
                 last = Some(b'{');
                 if stack.len() + jsx.len() > max {
-                    return Some(i);
+                    return Err(depth_error(i));
                 }
                 i += 1;
             }
@@ -198,8 +187,16 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             && !(b == b'/' && matches!(next, Some(b'/' | b'*')))
         {
             markers += 1;
-            if markers > 2048 {
-                return Some(i);
+            if markers > MAX_MODULE_MARKERS {
+                return Err(Diagnostic::at(
+                    file,
+                    text,
+                    i,
+                    "D16",
+                    format!(
+                        "module syntax limit exceeded ({markers} markers, maximum {MAX_MODULE_MARKERS}). Move part of this module into a separate imported file"
+                    ),
+                ));
             }
         }
         if b.is_ascii_whitespace() {
@@ -276,7 +273,7 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             ) {
                 prefix += 1;
                 if prefix > max {
-                    return Some(start);
+                    return Err(depth_error(start));
                 }
             } else {
                 prefix = 0;
@@ -398,8 +395,8 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
                 chain += 1;
                 prefix = 0;
                 last = Some(b'a');
-                if chain > MAX_DEPTH * 2 {
-                    return Some(i);
+                if chain > MAX_CHAIN {
+                    return Err(chain_error(i));
                 }
                 i += 2;
                 continue;
@@ -414,12 +411,15 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             prefix = 0;
         }
         last = Some(b);
-        if stack.len() + jsx.len() > max || angles > max || prefix > max || chain > MAX_DEPTH * 2 {
-            return Some(i);
+        if stack.len() + jsx.len() > max || angles > max || prefix > max {
+            return Err(depth_error(i));
+        }
+        if chain > MAX_CHAIN {
+            return Err(chain_error(i));
         }
         i += 1;
     }
-    None
+    Ok(())
 }
 
 // Quotes in a regular expression cannot open a JavaScript string.

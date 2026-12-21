@@ -44,7 +44,7 @@ export function projectionFor(
   }, projectedRows(rows, readOnly));
 }
 
-/** Opens one engine session for the lifetime of the selected position. */
+/** Holds one subscription for the lifetime of the selected position. */
 export type Mount = (
   root: HTMLElement,
   sub: ViewSubscription,

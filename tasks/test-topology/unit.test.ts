@@ -77,11 +77,13 @@ describe("the workspace unit suites", () => {
 
   it("leaves plan fixtures and packaged shell tests to the native workflow", async () => {
     const root = await workspace({
-      "./base/pattern-compiler": {
-        tasks: { test: "deno test test/" },
+      "./base/pattern-language": {
+        tasks: { test: "deno test" },
         files: [
-          "test/plain-eval.test.ts",
-          "test/plan-codec.test.ts",
+          "parity/harness.test.ts",
+          "parity/parity.test.ts",
+          "test/harness/plain-eval.test.ts",
+          "test/harness/plan-codec.test.ts",
           "test/harness/topics.test.ts",
         ],
       },
@@ -96,7 +98,10 @@ describe("the workspace unit suites", () => {
       },
     });
     const suite = workspaceUnit(await loadUnitSuites(root));
-    expect(suite.units).toEqual(["runtime/shell/test/navigation.test.ts"]);
+    expect(suite.units).toEqual([
+      "base/pattern-language/parity/harness.test.ts",
+      "runtime/shell/test/navigation.test.ts",
+    ]);
   });
 
   it("makes the member one unit where its task cannot", async () => {

@@ -21,6 +21,7 @@ use commonfabric_core_protocol::{
 };
 use tempfile::NamedTempFile;
 
+use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
 use crate::{
     Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
@@ -466,7 +467,24 @@ pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f6
 }
 
 impl Client {
+    /// Journals and sends a write, then waits out `busy` replies as the
+    /// busy retry policy allows, resending the journaled request.
     pub(crate) async fn submit_labeled(
+        &mut self,
+        id: Id,
+        address: &Address,
+        verb: &str,
+        args: (Json, Vec<String>),
+        bytes: Vec<u8>,
+        reserved: bool,
+    ) -> Result<LabeledOutcome> {
+        let mut outage = self.outage(BusyKind::Write);
+        let first = Box::pin(self.submit_once(id, address, verb, args, bytes, reserved)).await;
+        Box::pin(self.settle_busy(&mut outage, id, first)).await
+    }
+
+    /// Journals and sends a write once.
+    pub(crate) async fn submit_once(
         &mut self,
         id: Id,
         address: &Address,
@@ -502,7 +520,7 @@ impl Client {
             Ok(entry)
         })
         .await??;
-        self.transmit(entry, false).await
+        Box::pin(self.transmit(entry, false)).await
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -574,7 +592,53 @@ impl Client {
     }
 
     /// Replays the journaled request and returns the newly released labels.
+    /// Waits out `busy` replies as the busy retry policy allows.
     pub async fn replay_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
+        let mut outage = self.outage(BusyKind::Write);
+        let first = Box::pin(self.replay_once(id)).await;
+        Box::pin(self.settle_busy(&mut outage, id, first)).await
+    }
+
+    /// While the journaled write `id` is answered `busy` (`result`), waits
+    /// as asked and resends it, until `outage` or the retry window ends.
+    /// The person confirmed it once, and it is journaled once.
+    pub(crate) async fn settle_busy(
+        &mut self,
+        outage: &mut Outage,
+        id: Id,
+        mut result: Result<LabeledOutcome>,
+    ) -> Result<LabeledOutcome> {
+        loop {
+            let after = match &result {
+                Ok(outcome) if outcome.json["status"] == "busy" => retry_after(&outcome.json),
+                Ok(_) => return result,
+                Err(error) => match busy_after(error.as_ref()) {
+                    Some(after) => after,
+                    None => return result,
+                },
+            };
+            let Some(wait) = outage.plan(after) else {
+                return result;
+            };
+            let Some(entry) = self.optional_entry(id)? else {
+                return result;
+            };
+            let resend_at = now().saturating_add(u64::try_from(wait.as_millis())?);
+            if resend_at >= entry.timestamp.saturating_add(self.retry_window_ms) {
+                return result;
+            }
+            // Busy, it was not admitted: resend it without asking first.
+            self.busy.lock().unwrap().insert(id);
+            outage.pause(after, wait).await;
+            if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
+                self.busy.lock().unwrap().remove(&id);
+                return result;
+            }
+            result = Box::pin(self.replay_once(id)).await;
+        }
+    }
+
+    async fn replay_once(&mut self, id: Id) -> Result<LabeledOutcome> {
         let entry = self.entry(id)?;
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
@@ -585,7 +649,7 @@ impl Client {
             return self.record(entry, result).await;
         }
         self.resolve_instances(&entry).await?;
-        self.transmit(entry, true).await
+        Box::pin(self.transmit(entry, true)).await
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
@@ -1166,7 +1230,7 @@ impl Client {
                         || e.downcast_ref::<ClientError>()
                             .is_some_and(ClientError::is_unreachable)) =>
             {
-                let mut next = self.reopened().await?;
+                let mut next = Box::pin(self.reopened()).await?;
                 if (needs_edits && !next.lock_edits)
                     || next.deployment != self.deployment
                     || next.principal != self.principal

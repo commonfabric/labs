@@ -98,6 +98,7 @@ export {
   decodeResolution,
   type Designation,
   encodeResolution,
+  interfaceExport,
   type Resolve,
   type ResolvedMessage,
 } from "./resolve.ts";

@@ -27,29 +27,45 @@ export interface Challenge extends Session {
 }
 
 /** The connecting client's key, its signature and its capabilities. */
-export type Open = Session & {
-  kind: "open";
-  understands: readonly string[];
-  requires: readonly string[];
-  clientNonce: Bytes;
-  /**
-   * The signer's raw ML-DSA-65 public key, 1,952 bytes. Where the connection
-   * has presented that key before, this is the key's 32-byte thumbprint.
-   */
-  signingKey: Bytes;
-  /** A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made. */
-  signature: Bytes;
-  /** Delegations without their issuers' keys. */
-  chain: readonly Bytes[];
-  /**
-   * The public keys of the issuers that `chain` and `readsFor` name and that
-   * this connection has not presented before, in increasing byte order.
-   */
-  keys?: readonly Bytes[];
-  scope?: Bytes;
-  readsFor?: Bytes;
-  client?: { name: string; build: string };
-} & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
+export type Open =
+  & Session
+  & {
+    kind: "open";
+    understands: readonly string[];
+    requires: readonly string[];
+    clientNonce: Bytes;
+    /**
+     * The signer's raw ML-DSA-65 public key, 1,952 bytes. Where the
+     * connection has presented that key before, this is the key's 32-byte
+     * thumbprint.
+     */
+    signingKey: Bytes;
+    /**
+     * A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made.
+     */
+    signature: Bytes;
+    /** Delegations without their issuers' keys. */
+    chain: readonly Bytes[];
+    /**
+     * The public keys of the issuers that `chain` and `readsFor` name and
+     * that this connection has not presented before, in increasing byte
+     * order.
+     */
+    keys?: readonly Bytes[];
+    scope?: Bytes;
+    readsFor?: Bytes;
+
+    /** A signed personal-space creation request for this device's issuer. */
+    home?: Bytes;
+
+    client?: { name: string; build: string };
+  }
+  & ({ clientKind: "row"; firstView?: never } | {
+    clientKind: "engine";
+    core: CoreSupport;
+    /** Canonical UI address requested with an engine proof. */
+    firstView?: string;
+  });
 
 /** The authenticated session and its out-of-band request credential. */
 export interface Welcome extends Session {
@@ -226,9 +242,20 @@ export function encodeControl(m: Control): Bytes {
         if (keys.some((key) => key.length !== PUBLIC_KEY_LENGTH)) {
           throw new TypeError("Invalid session keys");
         }
-        put(12, payload((w) => keys.forEach((key) => w.bytes(key))));
+        put(16, payload((w) => keys.forEach((key) => w.bytes(key))));
       }
       if (m.readsFor) put(11, m.readsFor);
+      if (m.home) put(12, m.home);
+      if (m.firstView !== undefined) {
+        const address = encoder.encode(m.firstView);
+        if (
+          m.clientKind !== "engine" || !address.length ||
+          address.length > 2048 || !m.firstView.isWellFormed()
+        ) {
+          throw new TypeError("Invalid first view");
+        }
+        put(15, address);
+      }
       break;
     case "welcome":
       put(1, encoder.encode(m.principal));
@@ -303,7 +330,12 @@ export function decodeControl(bytes: Bytes): Control {
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    if (tag < 1 || tag > lastTag || (kind === 15 && tag === 13)) return;
+    // An `open` also holds its first view in tag 15 and its issuers' keys in
+    // tag 16. Tags 13 and 14 belong to the route and the interaction binding.
+    if (
+      tag < 1 || (kind === 15 && tag === 13) ||
+      (tag > lastTag && !(kind === 14 && (tag === 15 || tag === 16)))
+    ) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
   });
@@ -388,6 +420,10 @@ export function decodeControl(bytes: Bytes): Control {
         throw new TypeError("Empty read delegation");
       }
       const type = field(1, 1)[0];
+      const address = fields.get(15);
+      if (address && (type !== 1 || !address.length || address.length > 2048)) {
+        throw new TypeError("Invalid first view");
+      }
       if (type > 1 || fields.has(9) !== (type === 1)) {
         throw new TypeError("Invalid client kind");
       }
@@ -399,12 +435,14 @@ export function decodeControl(bytes: Bytes): Control {
         clientNonce: field(4, 16),
         signingKey: signingKey(5),
         signature: proof(6),
-        ...(fields.has(12) && { keys: keys(12) }),
+        ...(fields.has(16) && { keys: keys(16) }),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
+        ...(fields.has(12) && { home: field(12) }),
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
+          ...(address && { firstView: decoder.decode(address) }),
           core: read(
             9,
             (r) => ({

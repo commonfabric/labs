@@ -65,7 +65,10 @@ pub(super) fn report(
     step: &'static str,
     error: &(dyn Error + 'static),
 ) {
-    eprintln!("{}", diagnostic(plan, view, phase, step, error));
+    eprintln!(
+        "{}",
+        crate::auth::scrub_log_text(&diagnostic(plan, view, phase, step, error))
+    );
 }
 
 pub(crate) fn subscription(

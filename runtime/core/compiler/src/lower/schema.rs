@@ -20,6 +20,35 @@ fn policy_error(message: &str) -> Error {
     Error::error("", "PLAN-50", message)
 }
 
+fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
+    Ok(match value {
+        Ty::Numeric(n) => Literal::Number {
+            value: Number::new(
+                n.parse()
+                    .map_err(|_| policy_error("invalid numeric default"))?,
+            ),
+        },
+        Ty::Literal(s) => {
+            if let TypeDef::Enum { cases } = ty {
+                Literal::Enum {
+                    tag: cases
+                        .iter()
+                        .find(|(_, name)| *name == s)
+                        .map(|(&tag, _)| tag)
+                        .ok_or_else(|| policy_error("invalid enum default"))?,
+                }
+            } else {
+                Literal::String { value: s.clone() }
+            }
+        }
+        Ty::Boolean(value) => Literal::Bool { value: *value },
+        Ty::Tuple(items) if items.is_empty() && matches!(ty, TypeDef::Array { .. }) => {
+            Literal::Array { elements: vec![] }
+        }
+        _ => return Err(policy_error("unsupported default")),
+    })
+}
+
 pub(super) fn policy_path(lock: Option<&PlanLock>, path: &str, role: &str) -> String {
     let name = format!("{path}:{role}");
     if role == "Confidential" && !lock.is_some_and(|l| l.policies.active.contains_key(&name)) {
@@ -107,6 +136,10 @@ pub(super) struct Providers {
 }
 
 impl Providers {
+    pub fn is_forwarded(&self, input: InputId) -> bool {
+        self.fields.contains_key(&input)
+    }
+
     pub fn forward(&mut self, input: InputId, slot: &Slot) -> Result<()> {
         let field = slot
             .field
@@ -1062,7 +1095,7 @@ impl Lower<'_, '_> {
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
             Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
             Ty::Bytes => TypeDef::Bytes,
-            Ty::Int => TypeDef::Int,
+            Ty::Int | Ty::IntLiteral(_) => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             Ty::Blob => TypeDef::Blob,
             _ => {
@@ -1191,37 +1224,10 @@ impl Lower<'_, '_> {
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
-                let default = match attribute(f, "Default") {
-                    Some(Ty::Numeric(n)) => Some(Literal::Number {
-                        value: Number::new(
-                            n.parse()
-                                .map_err(|_| policy_error("invalid numeric default"))?,
-                        ),
-                    }),
-                    Some(Ty::Literal(s)) => {
-                        if let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] {
-                            Some(Literal::Enum {
-                                tag: cases
-                                    .iter()
-                                    .find(|(_, name)| *name == s)
-                                    .map(|(&tag, _)| tag)
-                                    .ok_or_else(|| policy_error("invalid enum default"))?,
-                            })
-                        } else {
-                            Some(Literal::String { value: s.clone() })
-                        }
-                    }
-                    Some(Ty::Boolean(value)) => Some(Literal::Bool { value: *value }),
-                    Some(Ty::Tuple(items))
-                        if items.is_empty()
-                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Array { .. }) =>
-                    {
-                        Some(Literal::Array { elements: vec![] })
-                    }
-                    Some(_) => return Err(policy_error("unsupported default")),
-                    None => None,
-                }
-                .map(|literal| self.constant(ty, literal));
+                let default = attribute(f, "Default")
+                    .map(|value| default_literal(&self.plan.types[ty.0 as usize], value))
+                    .transpose()?
+                    .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
                 let write_ceiling = self.policy(&path, f, "MaxConfidentiality")?;
                 let write_ceiling = self
@@ -1286,15 +1292,64 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
+                    if let Some(Ty::Tuple(items)) = default
+                        && !items.is_empty()
+                    {
+                        if !entry
+                            || row.scope != Scope::PerSpace
+                            || f.attributes
+                                .iter()
+                                .any(|(name, _)| !matches!(name.as_str(), "Default" | "PerSpace"))
+                            || row
+                                .fields
+                                .values()
+                                .any(|column| !column.attributes.is_empty())
+                            || fields.values().any(|field| {
+                                !matches!(
+                                    self.plan.types[field.ty.ty.0 as usize],
+                                    TypeDef::String
+                                        | TypeDef::Number
+                                        | TypeDef::Bool
+                                        | TypeDef::Enum { .. }
+                                )
+                            })
+                        {
+                            return Err(policy_error(
+                                "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",
+                            ));
+                        }
+                        let mut rows = Vec::with_capacity(items.len());
+                        for item in items.iter() {
+                            let Ty::Record(record) = item else {
+                                return Err(policy_error("expected a literal collection row"));
+                            };
+                            let mut values = Vec::with_capacity(record.len());
+                            for (name, value) in record.iter() {
+                                let field = self.lock.fields[&relation.0].active[name];
+                                let ty = fields[&FieldId(field)].ty.ty;
+                                values.push(LiteralField {
+                                    field,
+                                    value: default_literal(
+                                        &self.plan.types[ty.0 as usize],
+                                        &value.ty,
+                                    )?,
+                                });
+                            }
+                            values.sort_by_key(|v| v.field);
+                            rows.push(Literal::Record { fields: values });
+                        }
+                        self.plan
+                            .interface
+                            .collection_defaults
+                            .insert(relation, CollectionDefault { input, rows });
+                    }
                     let (ty, kind, default) = if wish(&f).is_some() {
                         (
                             self.ty(TypeDef::Array { element: row_type }),
                             InputKind::Value,
                             None,
                         )
-                    } else if let Some(Ty::Tuple(items)) = default
-                        && items.is_empty()
-                    {
+                    } else if let Some(Ty::Tuple(_)) = default {
                         let element = self.ty(TypeDef::Reference {
                             kind: RefKind::RowRef { row_type },
                         });
@@ -1306,7 +1361,9 @@ impl Lower<'_, '_> {
                         )
                     } else {
                         if default.is_some() {
-                            return Err(policy_error("use an empty collection default"));
+                            return Err(policy_error(
+                                "use a tuple of literal rows for a collection default",
+                            ));
                         }
                         (
                             self.ty(TypeDef::Reference {

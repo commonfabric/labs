@@ -4,6 +4,7 @@ import {
   rememberServerKey,
   welcomeServerKey,
 } from "../host/session-sockets.ts";
+import type { EngineSession } from "./engine.ts";
 import { deviceInvitation, interactionSession } from "../host/transport.ts";
 import { decodePresence, type PresenceMessage } from "../protocol/presence.ts";
 import {
@@ -180,6 +181,7 @@ interface Lease {
 /** Owns the socket and serializes handshakes without pausing deliveries. */
 export class Connection {
   readonly #socket: WebSocket;
+  readonly #engine?: EngineSession;
   readonly #identity?: string;
   readonly #leases = new Map<number, Lease>();
   readonly #closed = Promise.withResolvers<void>();
@@ -190,7 +192,8 @@ export class Connection {
   readonly #presented = new Set<string>();
 
   /** Constructs an instance on a new or externally authenticated socket. */
-  constructor(socket: WebSocket, identity?: string) {
+  constructor(socket: WebSocket, identity?: string, engine?: EngineSession) {
+    this.#engine = engine;
     this.#socket = socket;
     this.#identity = identity;
     if (!identity) this.#leases.set(0, {});
@@ -213,13 +216,16 @@ export class Connection {
           try {
             const delta = decodePresence(bytes);
             if (delta.kind === "presence") {
+              engine?.presence(bytes);
               this.#leases.get(delta.session ?? 0)?.presence?.(delta);
             }
           } catch { /* A transient room cannot interrupt event delivery. */ }
           return;
         }
-        const message = decodeDelivery(bytes);
-        if (!("seq" in message)) return;
+        const delivery = decodeDelivery(bytes);
+        if (!("seq" in delivery)) return;
+        const message = engine ? engine.receive(delivery, bytes) : delivery;
+        if (!message) return;
         const session = message.session ?? 0;
         const lease = this.#leases.get(session);
         // A delivery already in flight can arrive after local expiry.
@@ -240,6 +246,11 @@ export class Connection {
         socket.close();
       }
     };
+  }
+
+  /** Shared routing for a device that also renders views. */
+  get engine() {
+    return this.#engine;
   }
 
   /** Returns the authenticated session binding for signed requests. */

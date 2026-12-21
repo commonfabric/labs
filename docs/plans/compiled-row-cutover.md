@@ -271,15 +271,35 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       for the initial test configuration and measurements. Gate the space
       arena, live Rust allocations and live SQLite bytes when available
       separately at 64 KiB per additional class. Report RSS separately.
-- [x] Share a verified server description and a WebSocket across the
-      shell's startup sessions when the server supports session release.
-      Fetch the selected build's worker and WebAssembly during sign-in.
-      Check the connection count and automatic recovery in Chrome.
-- [ ] Reduce the work of the first subscription to a cold space. Measure
-      full-space hydration separately from projection and check for
-      repeated reads of external values. Keep the cache bounded and
-      preserve instance membership and visibility checks. Follow the
+- [x] Fetch the verified deployment description alongside the shell
+      module. Start the worker and WebAssembly downloads during sign-in.
+- [x] Issue 30-day browser device grants and 30-day profile read grants. Send the identity-signed grant,
+      signed personal space creation request and device proof together.
+      Reuse the accepted lease for the shell.
+- [x] Route shell reads and rendered subscriptions through one engine
+      session per active identity. Share request, subscription and signing
+      sequences. Route replies to the issuing view and distinguish exported
+      verbs from mounted handlers when their numbers coincide. Keep other
+      views live when one closes and route outstanding receipts to the
+      journal. Independent embedded hosts own their own recovery journals
+      and connections.
+- [x] Include the initial pattern address in the engine session proof when
+      the deployment offers `first-view`. Load Home and personas separately
+      from the first pattern. Keep the explicit directory requests for
+      sessions without an opening view.
+- [ ] Bound retained directory deliveries once all active readers have
+      advanced past their replies. Exercise a reconnect with simultaneous
+      pending actions in several inline views.
+- [x] Resolve external handles in batches within one snapshot. Reuse
+      verified external values from collection scans in the bounded image
+      cache. Evict cached values before refusing required allocations.
+- [x] Measure the first subscription to a cold space. Count rows hydrated
+      separately from SQLite results. Compare the opening view and the
+      first interaction after deferring inactive collections. Follow the
       [browser measurement procedure](../development/BENCHMARKS.md).
+- [ ] Reduce repeated row reads during window changes. Measure duplicate
+      fetches within a snapshot and across consecutive selections. Preserve
+      the authorization, expiry and reference checks for every use.
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads

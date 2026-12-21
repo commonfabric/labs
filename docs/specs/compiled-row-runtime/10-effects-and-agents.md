@@ -514,6 +514,23 @@ and the server treats its events as it treats any session's.
   is kept by default. A reopened view, a retried event, and a restarted
   server each find the row and issue nothing.
 
+### Proposed local computation for one tab
+
+The [one-tab model control](../../plans/session-model-requests.md) would run
+only inside the trusted browser boundary. The first target is an isolated
+in-memory test implementation. A qualified local model would have no
+network, tools, shared conversation, training, persistent cache or usage
+reporting. The model and its resources would already be available before
+preview. A missing model gives an unavailable control. There is no download
+or external fallback on submission.
+
+A local computation creates no effect, outbox entry or response row. It
+cannot satisfy a derived request or share a result with one. EFFECT-52 still
+applies to generation through a connector. Sending the same prompt to a
+hosted provider would require the send path and permanent egress record
+of §8.10.7 in `08-10-validation-at-boundaries.md` in the CFC specification.
+A provider's retention policy cannot remove that obligation.
+
 ### Files a person uploads
 
 A person adds a file to a space by picking it in a view. The bytes go to

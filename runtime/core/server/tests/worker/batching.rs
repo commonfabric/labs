@@ -956,6 +956,7 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
         *invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(message.clone()),
             InvocationProof {
+                export: false,
                 signature: vec![id; SIGNATURE_LEN],
                 seal: false,
                 paired: None,

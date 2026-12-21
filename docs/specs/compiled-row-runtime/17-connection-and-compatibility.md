@@ -196,12 +196,26 @@ reads them only after it has sent `welcome`.
   ([IDENT-1](22-identity-and-delegation.md#principals)) in the same field.
   A delegation in the
   chain, and a `reads-for` delegation, is sent without its issuer's key
-  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). In one more
-  field, `open` carries the keys of the issuers it names that the
+  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). In tag 16,
+  `open` carries the keys of the issuers it names that the
   connection has not presented, in increasing byte order. The server keeps
   the keys that the sessions it welcomed on a connection presented, for as
   long as the connection lasts, and refuses an `open` that names a key the
   connection has not presented.
+  When `challenge` offers `first-view`, an engine client that lists it
+  in `understands` may include one address in tag 15 of `open` (1 to
+  2,048 UTF-8 bytes). This requests reads on the authenticated session.
+  The address grants no authority and does not enter the signature or
+  the session anchor.
+  When enrolling a device, the client may include the issuer's signed
+  home-space genesis as a `create` message in tag 12. The issuer must be
+  both the space identifier and its first owner. This requires one direct,
+  unrestricted, expiring `represents` link, with no additional session
+  scope or `reads-for` grant. The server verifies the device signature and
+  delegation before using the genesis. It creates a home space only for
+  a missing local registration, under the ordinary creation policy and
+  quota. It must establish that the delegation is unrevoked before it
+  sends `welcome`. There is no separate reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -244,6 +258,21 @@ reads them only after it has sent `welcome`.
   client that holds the deployment's identity checks that the key is the
   one the identity is derived from, verifies the signature with it, and
   ends the connection where either fails.
+  The offers in `welcome` include `first-view` only when the server
+  accepts the opening reads. Without this acknowledgment, the client
+  sends its own requests. With it, the client reserves request IDs 1
+  through 3 and subscription ID 65,536. After sending `welcome`, the
+  server processes the following requests under the ordinary access,
+  sequencing and delivery rules. A miss or refusal ends the sequence.
+
+  1. Resolve the address with signing coordinates (request 1).
+  2. Describe the resolved entity, using the owning instance for an
+     owned row (request 2).
+  3. Subscribe to the described `[UI]` view (request 3) only for an
+     instance, an owned row or an export matching both the ID and kind
+     of that view. The subscription starts with an empty cursor, a
+     window of 65,536, no parameters, no held plans and no saved
+     positions.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -310,9 +339,11 @@ struct Open {
     scope: Option<Scope>,
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
+    first_view: Option<Address>, // first-view on an engine session
 }
 
 struct Welcome {
+    offers: Vec<Feature>,
     principal: PrincipalId,
     session_slot: u16,
     expires: u64,

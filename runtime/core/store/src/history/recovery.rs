@@ -36,7 +36,14 @@ pub struct RecoveryReport {
 pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryReport> {
     let (mut overlay, policy, report) = prepare(store, target, input)?;
     overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, super::RECOVER_TARGET, target, overlay, policy)?;
+    commit(
+        store,
+        input,
+        super::RECOVER_TARGET,
+        target,
+        overlay,
+        Some(policy),
+    )?;
     Ok(report)
 }
 
@@ -71,7 +78,27 @@ fn prepare(
     // RULING-PENDING(LIFE-24)
     authorize(store, input.actor, Role::Owner)?;
     let mut policy = Policy::load(store, &Default::default())?;
-    let (overlay, report) = at_batch(store, target, |snapshot, generation, head| {
+    let (overlay, report) = restore(store, target, input.now_ms, Some((&mut policy, input)))?;
+    if !policy.failures.is_empty() {
+        return Err(Error::RecoveryRefused(RecoveryRefusalReport {
+            target,
+            failures: policy.failures,
+        }));
+    }
+    Ok((overlay, policy, report))
+}
+
+/// Stages the writes that return every installed relation to its rows at
+/// `target`, leaving out rows expired at `now_ms`. An owner's recovery
+/// checks each write and restores it as the owner's fresh write (LIFE-19);
+/// without an owner the rows return exactly as `target` recorded them.
+pub(super) fn restore(
+    store: &Store,
+    target: u64,
+    now_ms: i64,
+    mut owner: Option<(&mut Policy, Input)>,
+) -> Result<(EventOverlay, RecoveryReport)> {
+    at_batch(store, target, |snapshot, generation, head| {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let state = log::rebuild_with_senders(
             snapshot,
@@ -85,12 +112,13 @@ fn prepare(
             ..Default::default()
         };
         for (relation, rows) in state {
-            let expired = |row: &crate::binding::Row| {
-                row.expiry.is_some_and(|t| t.expired_at_ms(input.now_ms))
-            };
+            let expired =
+                |row: &crate::binding::Row| row.expiry.is_some_and(|t| t.expired_at_ms(now_ms));
             for live in snapshot.scan_relation(relation)? {
                 if rows.get(&live.id).is_none_or(expired) {
-                    policy.delete(relation, &live, &author(input))?;
+                    if let Some((policy, input)) = &mut owner {
+                        policy.delete(relation, &live, &author(*input))?;
+                    }
                     overlay.deletes.push((relation, live.id));
                 }
             }
@@ -103,26 +131,21 @@ fn prepare(
                     });
                     continue;
                 }
-                let live = snapshot.get(relation, &id)?;
-                policy.prepare(
-                    relation,
-                    &mut row,
-                    live.as_ref(),
-                    None,
-                    Action::Restore(input),
-                )?;
+                if let Some((policy, input)) = &mut owner {
+                    let live = snapshot.get(relation, &id)?;
+                    policy.prepare(
+                        relation,
+                        &mut row,
+                        live.as_ref(),
+                        None,
+                        Action::Restore(*input),
+                    )?;
+                }
                 overlay.upserts.push((relation, row));
             }
         }
         report.restored = overlay.upserts.len();
         report.removed = overlay.deletes.len();
         Ok((overlay, report))
-    })?;
-    if !policy.failures.is_empty() {
-        return Err(Error::RecoveryRefused(RecoveryRefusalReport {
-            target,
-            failures: policy.failures,
-        }));
-    }
-    Ok((overlay, policy, report))
+    })
 }

@@ -1,6 +1,6 @@
 /** Checks the CSS subset shared by static templates and live updates. */
 
-import type { DomElement } from "./dom.ts";
+import type { DomElement, DomHost } from "./dom.ts";
 
 const properties = new Set([
   "align-items",
@@ -127,6 +127,49 @@ function transition(value: string) {
         /^(?:linear|ease|ease-in|ease-out|ease-in-out)$/.test(easing)) &&
       (!delay || time.test(delay)) && !extra;
   });
+}
+
+/** Adapts mounted template transitions to the browser’s motion preference. */
+export function observeTransitions(document: DomHost) {
+  const query = document.defaultView?.matchMedia?.(
+    "(prefers-reduced-motion: reduce)",
+  );
+  if (!query) return;
+  const tracked = new Map<DomElement, { full: string; reduced: string }>();
+  const update = () => {
+    for (const [element, { full, reduced }] of tracked) {
+      if (full !== reduced) {
+        element.style.setProperty("transition", query.matches ? reduced : full);
+      }
+    }
+  };
+  return (element: DomElement, cleanups: (() => void)[]) => {
+    const full = element.style.getPropertyValue?.("transition") ?? "";
+    if (!full && !tracked.has(element)) return;
+    // The transition grammar admits only named easing functions. A comma
+    // always starts a new property, with its own duration and delay.
+    const parts = full.split(/,\s*/);
+    const fades = parts.filter((part) =>
+      /(?:^|\s)(?:opacity|color|background-color|border-color)(?:\s|$)/.test(
+        part,
+      )
+    );
+    const reduced = !full || parts.length === fades.length
+      ? full
+      : fades.join(", ") || "none";
+    if (!tracked.has(element)) {
+      if (full === reduced) return;
+      if (!tracked.size) query.addEventListener("change", update);
+      cleanups.push(() => {
+        tracked.delete(element);
+        if (!tracked.size) query.removeEventListener("change", update);
+      });
+    }
+    tracked.set(element, { full, reduced });
+    if (query.matches && full !== reduced) {
+      element.style.setProperty("transition", reduced);
+    }
+  };
 }
 
 /** Reduces only complete, recognized function calls to inert tokens. */

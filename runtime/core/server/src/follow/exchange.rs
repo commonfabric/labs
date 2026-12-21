@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     auth::{decode_hex, parse_did},
+    directory::create::Unavailable,
     peers::{Peer, Reply, Request},
 };
 use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
@@ -321,12 +322,13 @@ fn local_turn(
     held: Option<SpaceId>,
 ) -> Option<crate::directory::create::Turn> {
     match dir.available(source) {
-        Some(turn) => Some(turn),
-        None if held == Some(source) => None,
-        None => dir.following.runtime().handle.block_on(async {
+        Ok(turn) => Some(turn),
+        Err(Unavailable::Refused(_)) => None,
+        Err(Unavailable::Busy) if held == Some(source) => None,
+        Err(Unavailable::Busy) => dir.following.runtime().handle.block_on(async {
             tokio::select! {
                 _ = dir.stop.cancelled() => None,
-                result = tokio::time::timeout(TIMEOUT, dir.turn(source)) => result.ok(),
+                result = tokio::time::timeout(TIMEOUT, dir.turn(source)) => result.ok()?.ok(),
             }
         }),
     }
@@ -746,7 +748,7 @@ async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
         CreateResult::Created { .. }
     ));
 
-    let turn = shared.turn(source_id).await;
+    let turn = shared.turn(source_id).await.unwrap();
 
     // Holding the source turn itself must return immediately instead of self-deadlocking.
     let self_check = shared.clone();

@@ -677,6 +677,31 @@ fn generated_plans_round_trip_each_section() {
 }
 
 #[test]
+fn collection_defaults_have_one_optional_encoding() {
+    let mut plan = generated_plan(0).executable;
+    let prefix = encode_executable(&plan).unwrap();
+    plan.interface.collection_defaults.insert(
+        RelationId(3),
+        CollectionDefault {
+            input: InputId(4),
+            rows: vec![Literal::Record {
+                fields: vec![LiteralField {
+                    field: 5,
+                    value: Literal::Bool { value: true },
+                }],
+            }],
+        },
+    );
+    let bytes = encode_executable(&plan).unwrap();
+    assert_eq!(
+        bytes.strip_prefix(prefix.as_slice()),
+        Some(&[0xf5, 1, 3, 4, 1, 12, 1, 5, 1, 1][..])
+    );
+    assert_eq!(decode_executable(&bytes).unwrap(), plan);
+    assert!(decode_executable(&[prefix.as_slice(), &[0xf5, 0]].concat()).is_err());
+}
+
+#[test]
 fn opened_handlers_encode_independently_of_owner_authority() {
     let mut plan = generated_plan(0).executable;
     let prefix = encode_executable(&plan).unwrap();

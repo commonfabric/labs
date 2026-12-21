@@ -6,6 +6,7 @@ pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
+pub(crate) use demand::Responses;
 pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -96,6 +97,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     composition: super::CompositionPolicy,
 }
 
@@ -392,6 +394,7 @@ impl Worker {
             identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
+            refresh_demand: Default::default(),
             composition: policy.composition,
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
@@ -416,7 +419,7 @@ struct MountedSearch {
 
 /// Last whole second for which every input of a projection is current.
 #[derive(Clone, Copy, Default)]
-struct ProviderExpiry(Option<i64>);
+pub(crate) struct ProviderExpiry(Option<i64>);
 
 impl ProviderExpiry {
     fn include(&mut self, other: Self) {
@@ -436,6 +439,7 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    missing_requests: Vec<RuleId>,
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
@@ -1671,6 +1675,7 @@ impl Execution<'_> {
             })
             && inputs::member_input(plan).is_none()
             && rows.len() <= 4096;
+        let mut missing_requests = vec![];
         let (page, world, origins, home_inputs) = if direct {
             (
                 Some(crate::exec_core::window::Inputs {
@@ -1731,16 +1736,32 @@ impl Execution<'_> {
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
-            if !plan.rules.is_empty() && installed.branch.is_none() {
+            if installed.branch.is_none()
+                && plan.rules.iter().any(|(&id, rule)| {
+                    matches!(rule.trigger, RuleTrigger::Demand { .. })
+                        && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
+                })
+            {
                 let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-                provider_expiry.include(self.join_responses(
-                    installed,
+                let (expiry, missing) = Responses {
+                    identity: &self.application.identity,
+                    effects: &self.application.effects,
+                    can_write: &|installer| {
+                        self.core
+                            .and_then(|core| core.role(installer))
+                            .is_some_and(|r| r.can_write())
+                    },
+                }
+                .join_responses(
+                    &commonfabric_core_verify::verify_plan(plan).ok()?,
                     &policy,
                     &store,
                     &caller,
                     &mut world,
                     &mut labels,
-                )?);
+                )?;
+                provider_expiry.include(expiry);
+                missing_requests = missing;
             }
             let homes = &self.application.homes;
             let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
@@ -1876,6 +1897,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            missing_requests,
             page,
             mount_members,
             preview_rows,
@@ -2125,7 +2147,7 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     let root = tempfile::tempdir()?;
     let (directory, id) = test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut first = shared.turn(id).await;
+    let mut first = shared.turn(id).await.unwrap();
     first.slot.wake(shared, id)?;
     let live = first.slot.live.as_mut().unwrap();
     let short = live.core.reserve_application(AdmissionConfig {
@@ -2150,7 +2172,7 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     let live = turn.slot.live.as_mut().unwrap();
     live.application.maintain(&mut live.core)?;
     drop(turn);
-    let next = later.await;
+    let next = later.await.unwrap();
     let live = next.slot.live.as_ref().unwrap();
     let block = live.application.admission.as_ref().unwrap();
     assert!(block.ingress_bound() > bound);

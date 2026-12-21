@@ -6,11 +6,11 @@ Choose the suite by what the change exercises. Run from the checkout root.
 
 | Surface | Command |
 | --- | --- |
-| Workspace types, including pattern JSX | `deno task check` |
+| Workspace types, including iframe guests and shared contracts | `deno task check` |
 | Workspace package tests | `deno task test` |
 | One Deno package | `(cd runtime/navigation && deno task test)` |
 | Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
-| Pattern authoring types, verified plans and locks | `deno task check-row-patterns` |
+| Native compilation of patterns and tests, plan verification and locks | `deno task check-row-patterns` |
 | Authored scenarios | `bin/cf test patterns/` |
 | Browser and deployment integration | `deno task integration` |
 

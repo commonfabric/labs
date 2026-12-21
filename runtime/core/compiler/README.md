@@ -25,6 +25,17 @@ directory, including extensionless paths and directory indexes. It writes
 installation order. Append a plan's debug frame to its executable to decode it
 with `decode_plan`.
 
+Before parsing, the compiler checks each source module for excessive nesting,
+long operator chains and a total of more than 2,048 syntax markers such as
+opening delimiters and operators. Each diagnostic uses D16 and points to the
+first excess marker. For a module over the total, move helpers or views into an
+imported file. Flattening a single expression can help with nesting, but a flat
+list of expressions still counts toward the module total.
+
+In source modules and guest scripts, each operator chain can contain up to 256
+operator markers. For example, `+` contributes one marker and `&&` contributes
+two. Guest scripts are exempt from the 2,048-marker module total.
+
 Choose one flag for a durable lock. Its path may be the output directory's
 `root.lock`.
 
@@ -42,6 +53,14 @@ same names would share that lineage.
 
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
+
+`commonfabric-compiler --check-tests FILE...` compiles each named native test
+and its imported patterns. It reports diagnostics for every failing file or the
+total number of cases on success. It writes no plans and runs no steps. Use
+`bin/cf test patterns/` from the repository root to execute them.
+`deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
+library's `check_types` alone cannot detect errors in lowering or plan
+verification.
 
 ## Module exchange declarations
 
@@ -62,6 +81,19 @@ add the seal as a reader. Unsupported forms give a compile error. An executable
 with a module policy fails PLAN-50 because the kernel cannot install the
 manifest or evaluate the required evidence. Source analysis grants no access.
 
+## Handler state bindings
+
+An edit to a `PerSession` draft can run locally even when its state type also
+lists a private `PerUser` field. The compiler omits unused implicit references
+to defaulted or optional value columns from handlers and their helpers. Passing
+a reference unchanged into a conditional arm or back to the start of a loop does
+not count as a use. Reading the field counts even when the handler discards the
+result.
+
+Required inputs, explicit references, parent bindings, wishes, policy inputs and
+integrity requirements keep their bindings. The compiler derives the handler's
+effects and binds its verbs after assigning the remaining slots.
+
 ## Handler draws and display properties
 
 A handler can call `ctx.random()` for the next number in `[0, 1)`. Each draw
@@ -76,6 +108,11 @@ precision selects zero. The library truncates numeric precision toward zero and
 raises a range fault outside 0 through 100. It rounds the binary64 value,
 choosing the larger magnitude at a tie. At magnitude `1e21` and above it uses
 the ordinary number string.
+
+When a JSX `map` expands a fixed tuple into children, each child keeps its own
+conditional branches. A button inside a branch displays and submits values from
+the same iteration. The lock names the source branch once. Additional copies use
+private template IDs within the plan.
 
 The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
@@ -289,4 +326,4 @@ produce no executable, plan hash, updated lock, or flow report.
 | Workload    | Source            | Stage  | First blocker                                                         |
 | ----------- | ----------------- | ------ | --------------------------------------------------------------------- |
 | Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
-| Mixed Board | `main.tsx:399:32` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
+| Mixed Board | `main.tsx:260:23` | Typing | The handler expects detail from an event that sends none              |

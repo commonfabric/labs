@@ -718,7 +718,7 @@ pub fn merge_branch(
             super::POLICY_TARGET,
             branch.id,
             overlay,
-            policy,
+            Some(policy),
         )?);
     }
     // LIFE-23. Replay sees no overlay rows or recorded effects.

@@ -9,13 +9,16 @@ import {
   SessionSockets,
   welcomeServerKey,
 } from "../../src/host/session-sockets.ts";
+import { PresenceBridge } from "../../src/presence/bridge.ts";
 import {
   type Bytes,
   coseSign1,
   decodeClientMessage,
   decodeControl,
+  decodePresence,
   encodeControl,
   encodeMessage,
+  encodePresence,
   FrameReader,
   FrameWriter,
   type Welcome,
@@ -263,6 +266,74 @@ describe("SessionSockets", () => {
         open();
         remote.authenticate(3);
         expect(peers.length).toBe(1);
+      });
+
+      it("routes presence writes and clears once on each channel", () => {
+        const { open, peers } = fixture();
+        const devices = [open(), open()];
+        const [remote] = peers;
+        for (const [slot, device] of devices.entries()) {
+          remote.authenticate(slot, {
+            offers: [...welcome.offers!, "presence"],
+            limits: {
+              ...welcome.limits,
+              presence: {
+                maxPresenceBytes: 16,
+                maxPresenceRatePerSec: 20,
+                maxRoomEntries: 4,
+                maxPrincipalRoomEntries: 2,
+                presenceFlushIntervalMs: 8,
+              },
+            },
+          });
+          const session = decodeControl(device.received[0]);
+          if (session.kind !== "welcome") throw new Error("Expected welcome");
+          const frames: ((time: number) => void)[] = [];
+          const bridge = new PresenceBridge(
+            session,
+            (bytes) => {
+              device.channel.send(bytes);
+              return true;
+            },
+            () => {},
+            () => {},
+            (frame) => frames.push(frame),
+          );
+          const publication = {
+            kind: "present",
+            room: {
+              space: "01".repeat(32),
+              ownerKind: "instance",
+              owner: "02".repeat(32),
+              field: 7,
+              channel: "field",
+            },
+            subId: 1,
+            label: Uint8Array.of(1),
+          } as const;
+          const route = slot ? { session: slot } : {};
+          const value = Uint8Array.of(slot);
+          const before = remote.sent.length;
+          bridge.update([{ ...publication, value }]);
+          frames.shift()!(0);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+            value,
+          });
+          bridge.update([publication]);
+          frames.shift()!(50);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+          });
+          expect(() =>
+            device.channel.send(
+              encodePresence({ ...publication, session: 1 }),
+            )
+          ).toThrow();
+          expect(remote.sent).toHaveLength(before + 2);
+        }
       });
 
       it("preserves the authenticated interaction bytes and rejects a foreign slot", () => {

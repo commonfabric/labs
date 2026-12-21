@@ -12,7 +12,6 @@
     "./base/js-values",
     "./base/json",
     "./base/logger",
-    "./base/pattern-compiler",
     "./base/pattern-contract",
     "./base/pattern-language",
     "./base/platform",

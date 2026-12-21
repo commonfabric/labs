@@ -503,10 +503,31 @@ fn binding(v: &Json) -> Result<Value> {
         Json::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| binding(item).map(Some))
+                .map(|item| collection_item(item).map(Some))
                 .collect::<Result<_>>()?,
         ),
     })
+}
+
+/// Collection records use permanent field IDs. Scalar wrappers such as
+/// UTF-16 and special numbers retain their ordinary binding syntax.
+fn collection_item(item: &Json) -> Result<Value> {
+    let Json::Object(map) = item else {
+        return binding(item);
+    };
+    if !map.keys().all(|key| key.parse::<u32>().is_ok()) {
+        return binding(item);
+    }
+    let mut fields = BTreeMap::new();
+    for (key, value) in map {
+        let id = key
+            .parse()
+            .map_err(|_| usage("Expected collection field ID"))?;
+        if fields.insert(id, binding(value)?).is_some() {
+            return Err(usage("Repeated collection field ID").into());
+        }
+    }
+    Ok(Value::Record(fields))
 }
 
 pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
@@ -644,6 +665,11 @@ mod tests {
             ])
         );
         assert!(binding(&json!([{"unknown":1}])).is_err());
+        assert!(binding(&json!([{"1":true,"01":false}])).is_err());
+        assert_eq!(
+            binding(&json!([{"2":true}])).unwrap(),
+            Value::Array(vec![Some(Value::Record([(2, Value::Bool(true))].into()))])
+        );
     }
 
     #[test]

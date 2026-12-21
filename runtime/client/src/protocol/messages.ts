@@ -36,6 +36,8 @@ export interface SubscribeMessage extends Session {
   readonly includeChanges: boolean;
   /** Ends demand after the first durable baseline. */
   readonly once?: boolean;
+  /** Requests an exported row projection even on an engine session. */
+  readonly rows?: boolean;
   /** Permanent field identifiers of the exported row. */
   readonly projection?: readonly number[];
 }

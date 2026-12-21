@@ -466,11 +466,15 @@ impl<'a> Checker<'a, '_> {
         mut fields: Fields,
         policy_metadata: bool,
     ) -> Result<Fields> {
+        let mut declared = Set::new();
         for prop in props {
             let TSSignature::TSPropertySignature(p) = prop else {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if !declared.insert(name.clone()) {
+                return Err(self.error(p.span, &format!("duplicate field `{name}`")));
+            }
             if name == "[TITLE]" {
                 return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
             }
@@ -504,6 +508,7 @@ impl<'a> Checker<'a, '_> {
                         | T::String
                         | T::Bool
                         | T::Int
+                        | T::IntLiteral(_)
                         | T::Principal
                         | T::Bytes
                         | T::Literal(_)
@@ -586,7 +591,7 @@ impl<'a> Checker<'a, '_> {
         } else if items.is_empty() {
             T::Undefined
         } else {
-            if !items.iter().all(T::printable) {
+            if !items.iter().all(|item| item.upper_bound().printable()) {
                 let Some(fields) = items[0].fields() else {
                     return Err(self.bad(s, "write a string enum or tagged record union"));
                 };
@@ -858,6 +863,13 @@ impl<'a> Checker<'a, '_> {
                     ));
                     t.clone()
                 }
+                // The declaration carries a symbolic writer. Each use must
+                // supply a handler before it can produce a reviewed writer.
+                ("TrustedActionWrite", [t, writer @ T::Parameter(..)]) => {
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                    t.clone()
+                }
                 ("WritePolicyAnyOf", [t, writers @ T::Tuple(_)]) => {
                     self.attributes
                         .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
@@ -909,7 +921,54 @@ impl<'a> Checker<'a, '_> {
                 ("FieldAnchors", []) => T::Map(T::String.into(), T::Number.into()),
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
-                    if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
+                    if let (T::Array(element, _), T::Tuple(rows)) = (t, d) {
+                        for row in rows.iter() {
+                            let (Some(expected), T::Record(actual)) = (element.fields(), row)
+                            else {
+                                return Err(self.error(
+                                    s,
+                                    "write a tuple of literal records for a collection default",
+                                ));
+                            };
+                            for (name, field) in actual.iter() {
+                                let Some(column) = expected.get(name) else {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("unknown collection default field {name}"),
+                                    ));
+                                };
+                                if !field.attributes.is_empty()
+                                    || !matches!(
+                                        field.ty,
+                                        T::Literal(_) | T::Numeric(_) | T::Boolean(_)
+                                    )
+                                {
+                                    return Err(
+                                        self.error(s, "collection defaults require literal fields")
+                                    );
+                                }
+                                if matches!(column.ty.present(), T::Text) {
+                                    return Err(self.error(
+                                        s,
+                                        &format!(
+                                            "collection defaults require plain scalar columns. Use string for {name}"
+                                        ),
+                                    ));
+                                }
+                                self.require(&field.ty, &column.ty, s)?;
+                            }
+                            for (name, column) in expected {
+                                if !matches!(column.ty, T::Optional(_))
+                                    && !actual.contains_key(name)
+                                {
+                                    return Err(self.error(
+                                        s,
+                                        &format!("missing collection default field {name}"),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
                         if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
                             return Err(self.error(s, "write a literal default or `[]`"));
                         }
@@ -1124,6 +1183,17 @@ impl<'a> Checker<'a, '_> {
             Ok(())
         })
     }
+    pub(super) fn open_parameters(
+        &self,
+        params: Option<&TSTypeParameterDeclaration>,
+    ) -> Result<Vec<Ty>> {
+        params
+            .into_iter()
+            .flat_map(|ps| &ps.params)
+            .map(|p| self.key(&p.name).map(|key| T::Parameter(key, None)))
+            .collect()
+    }
+
     pub(super) fn substitute(
         &mut self,
         params: Option<&'a TSTypeParameterDeclaration<'a>>,
@@ -1134,12 +1204,31 @@ impl<'a> Checker<'a, '_> {
         if ps.len() != args.len() {
             return Err(self.bad(s, "write the type arguments"));
         }
+        let mut saw_default = false;
         for (p, t) in ps.iter().zip(args) {
+            let key = self.key(&p.name)?;
+            // Neither the constraint nor the default decorates the use.
+            let start = self.attributes.len();
+            let default = p.default.as_ref().map(|d| self.annotation(d)).transpose()?;
+            self.attributes.truncate(start);
+            if default.is_none() && saw_default {
+                return Err(self.error(p.span, "a required type parameter follows a default"));
+            }
+            saw_default = default.is_some();
+            let mut value = t.clone();
             if let Some(a) = &p.constraint {
                 let constraint = self.annotation(a)?;
-                self.require(t, &constraint, s)?
+                self.attributes.truncate(start);
+                if let Some(d) = &default {
+                    self.require(d, &constraint, p.span)?;
+                }
+                if matches!(t, T::Parameter(k, None) if *k == key) {
+                    value = T::Parameter(key.clone(), Some(constraint.into()));
+                } else {
+                    self.require(t, &constraint, s)?
+                }
             }
-            self.params.insert(self.key(&p.name)?, t.clone());
+            self.params.insert(key, value);
         }
         Ok(())
     }

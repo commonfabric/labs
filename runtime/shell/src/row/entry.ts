@@ -7,6 +7,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  ensurePersonalRoot,
   mintPersona,
   mountPattern,
   type PatternAssets,
@@ -17,12 +18,15 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
+  type ResultValue,
   spaceArguments,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 
 import {
@@ -33,9 +37,14 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
-import { committed, previewInvitation } from "./members.ts";
+import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
-import { directoryFor, displayPanels, localSpace } from "./panels.ts";
+import {
+  directoryFor,
+  displayPanels,
+  localSpace,
+  registrationStatus,
+} from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
@@ -48,22 +57,46 @@ import {
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
 
-/** Projected views use the directory lease and its signing sequence. */
+type ActionView = Pick<
+  NonNullable<Awaited<ReturnType<typeof mountPattern>>>,
+  "send" | "owns" | "matches"
+>;
+
+/** Prefer the issuing view. After a restart only the saved target remains. */
 export function sendRowAction(
   bytes: Bytes,
-  pattern: { send(bytes: Bytes): boolean } | undefined,
+  pattern: ActionView | undefined,
   driver: Pick<DeviceConnection["driver"], "invoke">,
+  inline: Iterable<ActionView> = [],
 ) {
-  if (pattern) return pattern.send(bytes);
   const event = decodeClientMessage(bytes);
-  if (event.kind !== "event") throw new Error("Expected a projected action");
-  return driver.invoke(event);
+  if (event.kind !== "event") throw new Error("Expected a journaled action");
+  if (pattern?.owns(event.clientEventId)) return pattern.send(bytes);
+  const views = [...inline];
+  const target = views.find((p) => p.owns(event.clientEventId)) ??
+    views.find((p) => p.matches(event.space, event.instance)) ?? pattern;
+  return target ? target.send(bytes) : driver.invoke(event);
 }
 
 /** Returns the server identity pinned by the page, when present. */
 function deploymentPin() {
   return document.querySelector<HTMLMetaElement>("meta[name=server]")
     ?.content || undefined;
+}
+
+/** The signed statement includes both principals and the delegation ID. */
+function sameStatement(a: Uint8Array, b: Uint8Array) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+/** Home must show the full statement and explicitly rule out revocation. */
+export function matchesDelegation(
+  pending: Bytes,
+  stored: ResultValue | undefined,
+  revoked: ResultValue | undefined,
+) {
+  return stored?.kind === "bytes" && sameStatement(stored.value, pending) &&
+    revoked?.kind === "bool" && !revoked.value;
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
@@ -87,6 +120,66 @@ function resources({ manifest }: VerifiedBuild): PatternAssets {
   };
 }
 
+/** Shares an in-flight handshake and its space drivers for one active identity. */
+export function identityConnections<
+  T extends Pick<DeviceConnection, "driver" | "socket">,
+>(
+  open: (did: string) => Promise<T>,
+  closed: () => boolean,
+) {
+  let directory: Promise<T> | undefined;
+  const spaces = new Map<string, T>();
+
+  function retire() {
+    directory = undefined;
+    spaces.clear();
+  }
+
+  /** All directory operations for the active device share one lease. */
+  async function connect(did: string) {
+    if (closed()) throw new Error("Session closed");
+    const cached = spaces.get(did);
+    if (cached) return cached;
+    const space = spaceDigest(did);
+    if (!directory) {
+      const opening = open(did);
+      directory = opening;
+      const onClose = () => {
+        if (directory === opening) retire();
+      };
+      opening.then(({ socket }) => {
+        if (closed() || directory !== opening) socket.close();
+        else socket.addEventListener("close", onClose, { once: true });
+      }, onClose);
+    }
+    const pending = directory;
+    const connection = await pending;
+    if (closed() || pending !== directory) {
+      throw new Error("Session closed");
+    }
+    const existing = spaces.get(did);
+    if (existing) return existing;
+    const scoped = { ...connection, driver: connection.driver.forSpace(space) };
+    spaces.set(did, scoped);
+    return scoped;
+  }
+
+  return { connect, retire };
+}
+
+/** Only a direct pattern route can run ahead of Home on this identity. */
+export function openingAddress(
+  route: ReturnType<typeof readLocation> | "personal" | undefined,
+  principal: string,
+) {
+  if (!route || route === "personal" || route.panel) return;
+  const did = localSpace(route.address);
+  if (did === principal) return;
+  return parseAddressStrict(route.address).entity
+    ? route.address
+    : `cf://${location.host}/${did}/~root`;
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
@@ -100,11 +193,9 @@ async function browserRuntime(
   let primary: DeviceConnection;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
-  const inlinePatterns = new Map<
-    string,
+  const inlinePatterns = new Set<
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
-  let branch: bigint | undefined;
   let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -128,7 +219,6 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  const connections = new Map<string, Promise<DeviceConnection>>();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -139,14 +229,28 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
-  const rootDevice = await login.authenticate(server, async (_verb, bytes) => {
-    await statements.write(statementKey, bytes);
-  });
   const personaKey = "cf.row.persona." + server.identity;
-  const connectRoot = (did: string) =>
-    connectDevice(server, rootDevice, did, end);
-  let device = rootDevice;
   const requestedPersona = sessionStorage.getItem(personaKey);
+  // The root session can be needed to select a separate persona.
+  const firstView = (active: { principal: string }) =>
+    openingAddress(route, active.principal);
+  const { device: rootDevice, connection: enrolled } = await login.authenticate(
+    server,
+    async (_verb, bytes) => {
+      await statements.write(statementKey, bytes);
+    },
+    end,
+    requestedPersona ? undefined : firstView,
+  );
+  let initial = enrolled;
+  const connectRoot = (did: string, address?: string) => {
+    const linked = initial;
+    initial = undefined;
+    return linked?.socket.readyState === WebSocket.OPEN
+      ? Promise.resolve(linked)
+      : connectDevice(server, rootDevice, did, end, address);
+  };
+  let device = rootDevice;
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
     let conn: DeviceConnection | undefined;
     try {
@@ -214,6 +318,21 @@ async function browserRuntime(
     : route;
   async function end(message: EndSession) {
     if (ending || stopped) return;
+    if (!session) {
+      // Initial enrollment can require an update before a principal or
+      // journal has been selected. No pending actions have been opened yet.
+      if (
+        message.reason === "update-required" || message.reason === "features"
+      ) {
+        const build = await verifiedBuild(server, "startup");
+        history.replaceState({
+          cfTab: history.state?.cfTab ?? crypto.randomUUID(),
+          cfUpdate: build.manifest.identifier,
+        }, "");
+        location.reload();
+      }
+      return;
+    }
     if (
       current && pattern && message.kind === "closing" &&
       message.reason === "restart"
@@ -261,7 +380,7 @@ async function browserRuntime(
     restartDelay = undefined;
     let backoff = 250;
     while (!stopped && !ending) {
-      connections.clear();
+      retire();
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
       try {
@@ -280,31 +399,14 @@ async function browserRuntime(
     }
   }
 
-  function connect(did: string) {
-    if (stopped || ending) throw new Error("Session closed");
-    const cached = connections.get(did);
-    if (cached) return cached;
-    const pending = connectDevice(server, device, did, end).then(
-      (connection) => {
-        connection.socket.addEventListener(
-          "close",
-          () => {
-            if (connections.get(did) === pending) connections.delete(did);
-          },
-          { once: true },
-        );
-        if (stopped || connections.get(did) !== pending) {
-          connection.socket.close();
-        }
-        return connection;
-      },
-    ).catch((error) => {
-      if (connections.get(did) === pending) connections.delete(did);
-      throw error;
-    });
-    connections.set(did, pending);
-    return pending;
-  }
+  const { connect, retire } = identityConnections(
+    (did) =>
+      device === rootDevice
+        ? connectRoot(did, firstView(device))
+        : connectDevice(server, device, did, end, firstView(device)),
+    () => stopped || ending,
+  );
+
   async function recordFor(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
@@ -316,40 +418,51 @@ async function browserRuntime(
     const owned = target !== device;
     try {
       const { driver } = conn;
-      const instance = await driver.spaceInstance();
-      const api = await driver.describe(instance);
-      const method = api.exports.find((e) =>
-        e.kind === "verb" && e.name === verb
+      const [instance] = await Promise.all([
+        driver.spaceInstance(),
+        verb === "record-delegation"
+          ? ensurePersonalRoot(server, conn)
+          : undefined,
+      ]);
+      const outcome = await driver.call(
+        verb === "record-delegation"
+          ? spaceVerbs.recordDelegation
+          : spaceVerbs.revokeDelegation,
+        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+        { instance },
       );
-      if (!method) throw new Error("Deployment cannot record delegations");
-      committed(
-        await driver.call(
-          method.id,
-          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-          { instance },
-        ),
-      );
+      // Navigation can lose a receipt after Home commits. The guard only
+      // confirms that the ID is taken, so check what Home actually stored.
+      if (
+        verb === "record-delegation" && outcome.kind === "refused" &&
+        outcome.reason.class === "guard"
+      ) {
+        const api = await driver.describe(instance);
+        for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+          if (
+            matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
+          ) return;
+        }
+      }
+      committed(outcome);
     } finally {
       if (owned) conn.socket.close();
     }
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  let registration: Promise<boolean> | undefined;
+  const registerPending = () =>
+    registrationStatus(statements.read(statementKey).then(register));
 
-  /** A directory write can retire an engine. Finish registration before
-   * subscribing, while the target directory authenticates independently.
-   */
+  /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
+      await record("record-delegation", statement.slice());
       try {
-        await record("record-delegation", statement.slice());
         await statements.update(
           statementKey,
           (current) =>
-            current instanceof Uint8Array &&
-              current.length === statement.length &&
-              current.every((byte, i) => byte === statement[i])
+            current instanceof Uint8Array && sameStatement(current, statement)
               ? undefined
               : current,
         );
@@ -384,8 +497,10 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        if (current) {
-          registration = register(await statements.read(statementKey));
+        if (!current) {
+          const status = await registerPending();
+          if (!status.ready) throw new Error(status.notice);
+          if (status.notice) report(new Error(status.notice));
         }
         primary = await connect(
           current ? localSpace(current.address) : principal,
@@ -403,9 +518,12 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        const pending =
-          await (registration ?? register(await statements.read(statementKey)));
-        registration = undefined;
+        // Let Home and personas start at the first screen, independently
+        // of how long the worker takes to render it.
+        const screen = primary.engine.firstScreen;
+        const recording = screen
+          ? screen.then(registerPending, registerPending)
+          : registerPending();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
@@ -438,16 +556,13 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
+
         unmount = await displayPanels(
           current,
           device,
           session,
           connect,
           async (root, sub, showTitle, history) => {
-            if (branch !== sub.branch) {
-              session.releaseBaseline(sub.space, sub.subId);
-              branch = sub.branch;
-            }
             const active = await mountPattern(
               root,
               sub,
@@ -455,7 +570,7 @@ async function browserRuntime(
               server,
               device,
               session,
-              end,
+              primary,
               report,
               current.embed || self !== top || !sub.instance ||
                 sub.branch !== undefined
@@ -492,11 +607,6 @@ async function browserRuntime(
               ...page.commonfabric,
               viewSettled: whenAllSettled,
             };
-            active.socket.addEventListener("close", () => {
-              if (pattern === active && !stopped && !ending) {
-                primary.socket.close();
-              }
-            }, { once: true });
             return {
               whenSettled: active.whenSettled,
               async close() {
@@ -506,6 +616,7 @@ async function browserRuntime(
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {
+              if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
                 : await connectRoot(rootDevice.principal);
@@ -580,7 +691,7 @@ async function browserRuntime(
               server,
               device,
               session,
-              end,
+              primary,
               report,
               current.embed || self !== top || !sub.instance
                 ? undefined
@@ -606,45 +717,24 @@ async function browserRuntime(
               return undefined;
             }
             if (!active) return undefined;
-            const inlineKey = `${sub.space}/${sub.instance ?? ""}`;
-            inlinePatterns.set(inlineKey, active);
+            inlinePatterns.add(active);
             return async () => {
-              if (inlinePatterns.get(inlineKey) === active) {
-                inlinePatterns.delete(inlineKey);
-              }
+              inlinePatterns.delete(active);
               await active.close();
             };
           },
+          recording,
         );
-        if (pending) {
-          document.body.append(
-            element(
-              "output",
-              "Device linked. Recording the delegation is pending.",
-            ),
-          );
-        }
       },
       async queryOutcome(event) {
-        const hasInline = [...inlinePatterns.keys()].some((k) =>
-          k.startsWith(`${event.space}/`)
+        const connection = await connect(
+          didFromDigest(Uint8Array.fromHex(event.space)),
         );
-        if (hasInline) {
-          const conn = await connect(
-            didFromDigest(Uint8Array.fromHex(event.space)),
-          );
-          return await conn.driver.queryOutcome(event);
-        }
-        return await primary.driver.queryOutcome(event);
+        return connection.driver.queryOutcome(event);
       },
       report,
       send(bytes) {
-        const message = decodeClientMessage(bytes);
-        const target = message.kind === "event"
-          ? inlinePatterns.get(`${message.space}/${message.instance}`) ??
-            pattern
-          : pattern;
-        return sendRowAction(bytes, target, primary.driver);
+        return sendRowAction(bytes, pattern, primary.driver, inlinePatterns);
       },
       discard() {
         release();
@@ -693,7 +783,9 @@ export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
   initialDeviceLink: DeviceLinkFragment = { kind: "absent" },
-  initialDescription?: SignedDescription,
+  initialDescription?:
+    | SignedDescription
+    | Promise<SignedDescription | undefined>,
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -775,7 +867,7 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment(initialDescription);
+      const server = await deployment(await initialDescription);
       const personal = ["/", "/index.html"].includes(
         location.pathname,
       );

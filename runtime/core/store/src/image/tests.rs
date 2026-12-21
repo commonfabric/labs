@@ -536,6 +536,44 @@ fn subscription_loads_cycles_and_publishes_whole_batches() {
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[test]
+fn column_growth_and_sorted_maps_displace_blobs_admitted_after_the_room_check() {
+    let db = crate::binding::Database::connect(":memory:".as_ref(), Default::default()).unwrap();
+    let image = MemoryImage::with_budget(Positions::default(), 64 * 1024).unwrap();
+    let arena = image.accounting();
+    let blobs = arena.blob_source(":memory:", &db).unwrap();
+    let mut column = arena.allocate((), 0);
+    let column = Arc::get_mut(&mut column).unwrap();
+    let limit = MemoryAccounting::usable(arena.budget_bytes());
+    let capacity = limit - arena.total_bytes();
+    let admit = || {
+        let bytes = vec![7; 1024];
+        let hash = crate::binding::external_hash(&bytes).unwrap();
+        arena.check_room(bytes.len()).unwrap();
+        blobs.remember(&arena, hash, bytes);
+        assert_eq!(arena.blob_cache_bytes(), 1024);
+        assert_eq!(arena.total_bytes(), limit);
+    };
+
+    column.resize(capacity - 1024).unwrap();
+    admit();
+    column.resize(capacity).unwrap();
+    assert_eq!(arena.blob_cache_bytes(), 0);
+
+    column.resize(capacity - 1024).unwrap();
+    admit();
+    let slots = Map::from_sorted(&arena, &[(id(1), Slot(0))]).unwrap();
+    assert_eq!(arena.blob_cache_bytes(), 0);
+    assert!(matches!(
+        column.resize(capacity),
+        Err(Error::BUDGET_EXCEEDED)
+    ));
+    drop(slots);
+    column.resize(capacity).unwrap();
+    assert_eq!(arena.total_bytes(), limit);
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
 fn an_oversized_pass_is_refused_before_the_first_row_and_index_builds_roll_back() {
     let image = MemoryImage::new(Positions::default());
     let arena = image.accounting();

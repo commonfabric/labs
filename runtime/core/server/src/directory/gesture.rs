@@ -501,7 +501,7 @@ fn confirmation(
     let (review, render) = rendered(peer, message)?;
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
-        key: peer.verified.public_key.to_vec(),
+        key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
@@ -831,16 +831,17 @@ impl trusted::SessionCrypto for SpaceProof<'_> {
                     ),
                 )
             && signature == self.envelope.signature
-            && self
-                .envelope
-                .verify(
-                    &self.verifier,
-                    &self.peer.verified.public_key,
-                    self.instance,
-                    super::views::plan().0,
-                    None,
-                )
-                .is_ok()
+            && self.peer.verified.public_key.as_deref().is_some_and(|key| {
+                self.envelope
+                    .verify(
+                        &self.verifier,
+                        key,
+                        self.instance,
+                        super::views::plan().0,
+                        None,
+                    )
+                    .is_ok()
+            })
     }
     fn decode(&self, _: &str) -> Option<trusted::Evidence> {
         None
@@ -906,7 +907,7 @@ impl Live {
         envelope
             .verify(
                 &verifier,
-                &peer.verified.public_key,
+                peer.verified.public_key.as_deref().ok_or(invalid)?,
                 self.instance,
                 super::views::plan().0,
                 None,
@@ -961,7 +962,15 @@ impl SpaceProof<'_> {
     pub(super) fn evidence(&self) -> commonfabric_core_exec::space_instance::ReviewEvidence {
         commonfabric_core_exec::space_instance::ReviewEvidence {
             review: self.review,
-            key: self.peer.verified.public_key.to_vec(),
+            // A session with no key gives an empty one, which no
+            // signature verifies with.
+            key: self
+                .peer
+                .verified
+                .public_key
+                .as_deref()
+                .map(|key| key.to_vec())
+                .unwrap_or_default(),
             signature: self.envelope.signature.clone(),
         }
     }
@@ -983,8 +992,15 @@ impl super::Directory {
     }
 
     pub(crate) fn reserved_target(&self, id: [u8; 32], instance: [u8; 32], plan: [u8; 32]) -> bool {
-        plan == self.reserved_plan()
-            && matches!(super::create::read_registration(&self.shared.root,id),
-            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance)
+        if plan != self.reserved_plan() {
+            return false;
+        }
+        let Ok(_permit) = self.shared.admit_local(id) else {
+            return false;
+        };
+        matches!(
+            super::create::read_registration(&self.shared.space_root(id), id),
+            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance
+        )
     }
 }

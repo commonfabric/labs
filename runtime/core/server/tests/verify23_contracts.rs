@@ -209,7 +209,13 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
     assert_eq!(identity, did(&id(99)));
     assert_eq!(
         offers,
-        ["base", "acts-for-write-bound", "lock-edits", "d52-compact"]
+        [
+            "base",
+            "acts-for-write-bound",
+            "lock-edits",
+            "d52-compact",
+            "first-view"
+        ]
     );
     assert_eq!(requires, ["base"]);
     let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
@@ -253,7 +259,13 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     assert_eq!(body["identity"], did(&id(99)));
     assert_eq!(
         body["offers"],
-        json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
+        json!([
+            "base",
+            "acts-for-write-bound",
+            "lock-edits",
+            "d52-compact",
+            "first-view"
+        ])
     );
     assert_eq!(body["requires"], json!(["base"]));
     let (mut s, open) = challenge(server.addr).await;
@@ -921,21 +933,36 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
         .encode()
         .unwrap(),
     ];
-    let grant = ReadDelegation::issue(
-        &key(1),
-        key(2).did().clone(),
-        ReadsFor,
-        Scope {
-            spaces: Covered::Only(vec![key(1).did().clone()]),
-            role: Ceiling::Reader,
-            further: false,
-            verbs: Covered::Only(vec![]),
-            reads: None,
-        },
-        start,
-        Some(start + 60000),
-    )
-    .unwrap();
+    let issue = |lifetime| {
+        ReadDelegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![key(1).did().clone()]),
+                role: Ceiling::Reader,
+                further: false,
+                verbs: Covered::Only(vec![]),
+                reads: None,
+            },
+            start,
+            Some(start + lifetime),
+        )
+        .unwrap()
+    };
+    let lifetime = 30 * 86_400_000u64;
+    let too_long = issue(lifetime + 1000).encode().unwrap();
+    assert!(matches!(
+        profile(&mut owner, server.addr, chain.clone(), &too_long).await,
+        (
+            _,
+            Control::Refused {
+                reason: Refused::Authentication,
+                ..
+            }
+        )
+    ));
+    let grant = issue(lifetime);
     let bytes = grant.encode().unwrap();
     let mut bad = chain.clone();
     // The last byte of the signature, which the byte string of the

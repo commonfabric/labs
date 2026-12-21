@@ -1223,6 +1223,49 @@ describe("D52 session-bound interactions", () => {
     expect(successor.dependencies.length).toBe(0);
   });
 
+  it("CLIENT-112 signs the exported verb separately from a handler with the same ID", () => {
+    const { key, publicKey, binding, space, target } = fixture();
+    const request = {
+      kind: "event" as const,
+      instance: target.instance.toHex(),
+      handler: 1,
+      arguments: bytes(5),
+      sessionValues: bytes(0),
+      createdAtMs: 50,
+      clientEventId: bytes(32, 4).toHex(),
+      space: parseDid(key.did)!.toHex(),
+      planHash: space.planHash.toHex(),
+      dependencies: [],
+    };
+    const call = decodeSigned(
+      signInvocation(request, publicKey, binding, key, 3n, 1, false, true),
+    );
+    if (call.kind !== "event") throw new Error("Missing invocation");
+    expect(call.authority.kind).toBe("export");
+    expect(verify(call, binding, publicKey, space)).toBe(true);
+    expect(
+      verify(
+        { ...call, authority: { kind: "ordinary" } },
+        binding,
+        publicKey,
+        space,
+      ),
+    ).toBe(false);
+
+    const review = decodeSigned(signInvocation(
+      { ...request, instance: space.instance.toHex() },
+      publicKey,
+      binding,
+      key,
+      4n,
+      2,
+      true,
+      true,
+    ));
+    expect(review).toMatchObject({ authority: { kind: "space", surface: 1 } });
+    expect(verify(review, binding, publicKey, space)).toBe(true);
+  });
+
   it("CLIENT-112 re-signs the logical event on reconnect with its dependencies intact", () => {
     const { key, publicKey, binding, space, target } = fixture();
     const request = {

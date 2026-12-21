@@ -434,6 +434,81 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
 }
 
 #[test]
+fn starting_rows_inherit_the_instance_floor_and_retry_identity() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let fixture = Fixture::new("starting-rows");
+    let mut space = fixture.create();
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    p.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef { row_type: ROW },
+    });
+    p.types.push(TypeDef::Array { element: TypeId(3) });
+    p.constants.push(Constant::Value {
+        ty: TypeId(4),
+        value: Literal::Array { elements: vec![] },
+    });
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: TypeId(4),
+            kind: InputKind::Value,
+            default: Some(ConstantId(0)),
+            requires_integrity: None,
+        },
+    );
+    p.interface.collection_defaults.insert(
+        R,
+        CollectionDefault {
+            input: INPUT,
+            rows: vec![Literal::Record {
+                fields: vec![LiteralField {
+                    field: F.0,
+                    value: Literal::Bool { value: true },
+                }],
+            }],
+        },
+    );
+    install(&mut space, 1, &p, "defaulted");
+    let floor = space
+        .admin_class(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(floor, 0);
+    let create = |space: &mut SpaceInstance| {
+        space
+            .instantiate_resolved(
+                Creation {
+                    session: session(OWNER),
+                    lineage: LINEAGE,
+                    bindings: &BTreeMap::new(),
+                    is_root: false,
+                    now_ms: 101,
+                    operation: Some((&[2; 16], 2)),
+                },
+                &Default::default(),
+                Some(floor),
+                |_, _| Ok(None),
+            )
+            .unwrap()
+            .instance_id
+    };
+    let instance = create(&mut space);
+    assert_eq!(create(&mut space), instance);
+    let rows = space.store().read(|s| s.scan_relation(REL)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.owner, *instance.as_bytes());
+    assert_eq!(row.labels.existence, floor);
+    assert_eq!(row.field_labels[&F.0], floor);
+    assert_eq!(row.visibility[&Index::Owner], floor);
+}
+
+#[test]
 fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
     for changed in [true, false] {
         for first in [2, 3] {
@@ -1197,6 +1272,57 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
         s.undo(session(OWNER), WRITER, &[10; 16], 121),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+}
+
+#[test]
+fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
+    let f = Fixture::new("configured-upgrade");
+    let space = f.create();
+    assert!(space.running(LINEAGE).is_none());
+    let mut store = space.into_store().unwrap();
+    let other = LineageId([6; 32]);
+    let mut original = handler(3);
+    original.header.lineage = other;
+    store.install_plan(&original).unwrap();
+    let mut stable = handler(4);
+    stable.header.lineage = other;
+    store.install_plan(&stable).unwrap();
+
+    // Returning to the first version exercises both hash orders.
+    for version in [handler(1), handler(2), handler(1)] {
+        store.install_plan(&version).unwrap();
+        store.park().unwrap();
+        let space = f.open();
+        for active in [&version, &stable] {
+            let saved = space.running(active.header.lineage).unwrap();
+            assert_eq!(saved.plan_hash, executable_hash(active).unwrap());
+        }
+        store = space.into_store().unwrap();
+    }
+}
+
+#[test]
+fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
+    let f = Fixture::new("configured-source");
+    let mut store = f.create().into_store().unwrap();
+    let first = handler(1);
+    for (plan, text) in [(&first, "first"), (&handler(2), "second")] {
+        let bundle = commonfabric_core_store::binding::SourceBundleRecord {
+            bundle_hash: content_hash(text.as_bytes()),
+            entry: "main.ts".into(),
+            compiler_version: "v1".into(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        store.install_plan_with_source(plan, Some(&bundle)).unwrap();
+    }
+    store.install_plan(&first).unwrap();
+    store.park().unwrap();
+
+    let space = f.open();
+    let (saved, source) = space.source(OWNER, LINEAGE).unwrap();
+    assert_eq!(saved.plan_hash, executable_hash(&first).unwrap());
+    assert_eq!(source.bytes, b"first");
+    assert_eq!(saved.revision, 3);
 }
 
 #[test]

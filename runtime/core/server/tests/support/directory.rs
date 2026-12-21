@@ -50,10 +50,9 @@ impl Server {
         Self::start_with(dir, server, SessionConfig::default()).await
     }
     async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
-        let public = dir.join("public");
-        fs::create_dir_all(&public).unwrap();
-        let auth = Auth::new(
-            key(server),
+        Self::configured(
+            dir,
+            server,
             SessionConfig {
                 delegations: Some(Policy {
                     represents_ms: 120000,
@@ -64,7 +63,12 @@ impl Server {
                 ..config
             },
         )
-        .unwrap();
+        .await
+    }
+    async fn configured(dir: &Path, server: u8, config: SessionConfig) -> Self {
+        let public = dir.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let auth = Auth::new(key(server), config).unwrap();
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -157,6 +161,17 @@ async fn open_with_anchor(
     requires: Vec<String>,
     understands: Vec<String>,
 ) -> (Socket, Control, [u8; 32]) {
+    open_enrolled(addr, n, chain, scope, requires, understands, None).await
+}
+async fn open_enrolled(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+    home: Option<Create>,
+) -> (Socket, Control, [u8; 32]) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
@@ -189,7 +204,20 @@ async fn open_with_anchor(
         scope,
         client: None,
     });
-    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    let mut bytes = open.encode().unwrap();
+    if let Some(home) = home {
+        use commonfabric_core_protocol::wire::{Reader, Writer};
+        let (kind, mut fields) = Reader::message(&bytes).unwrap();
+        let mut writer = Writer::message(kind);
+        writer.u32(fields.u32().unwrap() + 1).unwrap();
+        writer.bytes(fields.remaining()).unwrap();
+        writer.byte(12).unwrap();
+        let create = home.encode().unwrap();
+        writer.len(create.len()).unwrap();
+        writer.bytes(&create).unwrap();
+        bytes = writer.finish_fields();
+    }
+    let reply = exchange(&mut socket, bytes).await;
     let anchor = commonfabric_core_identity::session_anchor(
         &identity,
         &nonce,
