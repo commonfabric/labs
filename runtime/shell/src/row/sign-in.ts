@@ -10,7 +10,10 @@ import {
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
+  registerHome,
   type RootPrompt,
+  RowDisconnected,
+  RowUnavailable,
   signingKeyFromRecoveryPhrase,
   signingKeyFromSeed,
 } from "@commonfabric/lib-shell/row";
@@ -366,13 +369,59 @@ export function deviceLogin(
         now,
         {
           async open(candidate) {
-            connection = await connectDevice(
-              server,
-              candidate,
-              candidate.principal,
-              (message) => end?.(message) ?? Promise.resolve(),
-              firstView?.(candidate),
-            );
+            const connect = () =>
+              connectDevice(
+                server,
+                candidate,
+                candidate.principal,
+                (message) => end?.(message) ?? Promise.resolve(),
+                firstView?.(candidate),
+              );
+            const establishAndReconnect = async () => {
+              connection?.socket.close();
+              connection = undefined;
+              await registerHome(server, root);
+              connection = await connect();
+            };
+            let opened: DeviceConnection;
+            try {
+              opened = await connect();
+            } catch (error) {
+              if (
+                !renewing && error instanceof Error &&
+                error.message === "Session ended (authentication)"
+              ) {
+                await establishAndReconnect();
+                return;
+              }
+              throw error;
+            }
+            connection = opened;
+            if (!renewing) {
+              // On a monolithic server, `Open` with `home` establishes Home
+              // synchronously. On a distributed router, `Open` terminates at
+              // the router without creating Home on storage; check whether Home
+              // exists and fall back to `registerHome` if absent or refused.
+              let homeMissing = false;
+              try {
+                const resolved = await opened.driver.resolve(
+                  `cf://${server.base.host}/${candidate.principal}/~space`,
+                );
+                homeMissing = resolved.kind === "notFound";
+              } catch (error) {
+                if (
+                  error instanceof RowUnavailable ||
+                  error instanceof RowDisconnected
+                ) {
+                  homeMissing = true;
+                } else {
+                  throw error;
+                }
+              }
+              if (homeMissing) {
+                await establishAndReconnect();
+              }
+            }
           },
         },
       );

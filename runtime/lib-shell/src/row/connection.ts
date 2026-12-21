@@ -129,11 +129,12 @@ export async function connectDevice(
   if (firstView && welcome.offers?.includes("first-view")) {
     engine.prepareFirstView(firstView);
   }
-  const driver = device.driver(socket, did, engine);
+  const driver = device.driver(socket, did, engine, base.host);
   // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;
+  const nextRequest = () => requestId--;
   const exchange = (request: Extract<SpaceRequest, { kind: "create" }>) =>
-    exchangeGenesis(socket, driver, request);
+    exchangeGenesis(socket, driver, request, nextRequest);
   return {
     socket,
     homeRoot,
@@ -142,28 +143,86 @@ export async function connectDevice(
     exchange,
     engine,
     welcome,
-    nextRequest: () => requestId--,
+    nextRequest,
   };
 }
 
 /** A connection owns one driver's subscription and request sequence. */
 export type DeviceConnection = Awaited<ReturnType<typeof connectDevice>>;
 
-/** Matches the creation result on a socket that can also carry view updates. */
-async function exchangeGenesis(
+const GENESIS_BUSY_BUDGET_MS = 15_000;
+const GENESIS_DEFAULT_RETRY_MS = 250;
+const GENESIS_MAX_RETRY_MS = 2_000;
+
+function waitForRetry(socket: WebSocket, ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (socket.readyState >= WebSocket.CLOSING) {
+      reject(new Error("Connection closed"));
+      return;
+    }
+    const onClose = () => {
+      clearTimeout(timer);
+      reject(new Error("Connection closed"));
+    };
+    const timer = setTimeout(() => {
+      socket.removeEventListener?.("close", onClose);
+      resolve();
+    }, ms);
+    socket.addEventListener?.("close", onClose, { once: true });
+  });
+}
+
+/** Matches the creation result on a socket that can also carry view updates.
+ * Retries `"busy"` refusals (such as on-demand placement in a distributed
+ * router) within a bounded deadline using a fresh request ID per attempt. */
+export async function exchangeGenesis(
   socket: WebSocket,
   driver: RowDriver,
   request: Extract<SpaceRequest, { kind: "create" }>,
+  nextRequest?: () => number,
+  options?: { maxWaitMs?: number },
 ) {
-  let index = driver.messages.length;
-  socket.send(encodeSpaceMessage(request));
+  const maxWaitMs = options?.maxWaitMs ?? GENESIS_BUSY_BUDGET_MS;
+  const deadline = performance.now() + maxWaitMs;
+  let current = request;
+  let fallbackId = request.requestId;
   while (true) {
-    const reply = await driver.receive(index++);
-    if (!("requestId" in reply) || reply.requestId !== request.requestId) {
-      continue;
+    let index = driver.messages.length;
+    socket.send(encodeSpaceMessage(current));
+    let retryAfterMs: number | undefined;
+    while (true) {
+      const reply = await driver.receive(index++);
+      if (!("requestId" in reply) || reply.requestId !== current.requestId) {
+        continue;
+      }
+      if (reply.kind === "created") return reply;
+      if (reply.kind === "refusal") {
+        if (reply.reason === "busy") {
+          retryAfterMs = reply.retryAfterMs;
+          break;
+        }
+        throw new Error("Space operation refused");
+      }
     }
-    if (reply.kind === "created") return reply;
-    if (reply.kind === "refusal") throw new Error("Space operation refused");
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new Error("Space operation refused");
+    }
+    const delay = Math.min(
+      remaining,
+      Math.max(
+        1,
+        Math.min(
+          retryAfterMs && retryAfterMs > 0
+            ? retryAfterMs
+            : GENESIS_DEFAULT_RETRY_MS,
+          GENESIS_MAX_RETRY_MS,
+        ),
+      ),
+    );
+    await waitForRetry(socket, delay);
+    const nextId = nextRequest ? nextRequest() : --fallbackId;
+    current = { ...current, requestId: nextId };
   }
 }
 
@@ -185,6 +244,7 @@ export async function registerHome(
   try {
     driver = await RowDriver.authenticate(socket, space, key, identity, {
       releaseSession: !!channels,
+      authority: base.host,
     });
     const [result, existing] = await Promise.all([
       driver.resolve(`cf://${base.host}/${key.did}/~space`),
@@ -193,11 +253,17 @@ export async function registerHome(
         : undefined,
     ]);
     if (result.kind === "notFound") {
-      await exchangeGenesis(socket, driver, {
-        kind: "create",
-        requestId: 0xffff_ffff,
-        genesis: signGenesis(key, key.did, homeRoot),
-      });
+      let createRequestId = 0xffff_ffff;
+      await exchangeGenesis(
+        socket,
+        driver,
+        {
+          kind: "create",
+          requestId: createRequestId--,
+          genesis: signGenesis(key, key.did, homeRoot),
+        },
+        () => createRequestId--,
+      );
     }
     // A miss can race another tab creating Home. Check again after genesis.
     await Promise.all([
@@ -478,6 +544,7 @@ export async function mintPersona(
       spaceDigest(principal),
       personaKey,
       deployment.identity,
+      { authority: deployment.base.host },
     );
     const spaceInst = await setupDriver.spaceInstance();
     const api = await setupDriver.describe(spaceInst);

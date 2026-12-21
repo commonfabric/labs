@@ -33,7 +33,7 @@ import {
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
 
-export { sessionSocket };
+export { RowDisconnected, sessionSocket };
 
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;

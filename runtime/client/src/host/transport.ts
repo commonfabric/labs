@@ -87,7 +87,10 @@ export interface SessionOptions {
   key: SigningKey;
   /** SPACE-1 public keys retained by the trusted host for shared spaces. */
   spaceKeys?: readonly Bytes[];
+  /** Pinned deployment identity DID. */
   identity: string;
+  /** Deployment authority bound to the handshake and resolutions (defaults to socket host). */
+  authority?: string;
   /** Requested authority and signed links in issuer order. */
   scope?: Bytes;
   chain?: readonly Bytes[];
@@ -125,6 +128,7 @@ class SocketSigner {
   readonly descriptions = new Map<number, string>();
   readonly #plans = new Map<string, string>();
   readonly #pending = new Map<number, Lookup>();
+  readonly #authority: string;
   #request = 0xffff_ffff;
   #seq = 0n;
   skipped?: (seq: bigint) => void;
@@ -135,7 +139,10 @@ class SocketSigner {
     readonly key: SigningKey,
     keys: readonly Bytes[],
     readonly deployment?: string,
+    authority?: string,
   ) {
+    this.#authority = authority ?? authorities.get(socket) ??
+      new URL(socket.url).host;
     for (const publicKey of [key.publicKey, ...keys]) {
       this.spaces.set(didFromPublicKey(publicKey), publicKey.slice());
     }
@@ -229,7 +236,7 @@ class SocketSigner {
       kind: "resolve",
       requestId,
       coordinates: true,
-      address: "cf://" + new URL(this.socket.url).host + "/" + did + "/" +
+      address: "cf://" + this.#authority + "/" + did + "/" +
         entity,
     }));
     return ready.promise;
@@ -254,6 +261,7 @@ class SocketSigner {
         authenticateSocket(direct, {
           identity: this.deployment,
           key: this.key,
+          authority: this.#authority,
         }),
         closed.promise,
       ]);
@@ -330,6 +338,12 @@ class SocketSigner {
 
 const signers = new WeakMap<WebSocket, SocketSigner>();
 const bindings = new WeakMap<WebSocket, Session>();
+const authorities = new WeakMap<WebSocket, string>();
+
+/** Returns the deployment authority associated with a socket, if pinned. */
+export function socketAuthority(socket: WebSocket) {
+  return authorities.get(socket);
+}
 
 /** Reserves the next event number on the session that signs gestures. */
 export function nextSigningSequence(socket: WebSocket) {
@@ -346,8 +360,17 @@ export function bindSigningSocket(
   key: SigningKey,
   keys: readonly Bytes[] = [],
   deployment?: string,
+  authority?: string,
 ) {
-  const signer = new SocketSigner(socket, binding, key, keys, deployment);
+  if (authority) authorities.set(socket, authority);
+  const signer = new SocketSigner(
+    socket,
+    binding,
+    key,
+    keys,
+    deployment,
+    authority,
+  );
   signers.set(socket, signer);
   bindings.set(socket, binding);
   welcomes.set(socket, welcome);
@@ -520,13 +543,18 @@ export async function directoryEndpoint(
     throw new Error("Missing deployment socket");
   }
   const socket = new URL(description.socket, origin);
+  const allowedProtocols = origin.protocol === "https:"
+    ? ["https:", "wss:"]
+    : ["http:", "https:", "ws:", "wss:"];
   if (
-    socket.origin !== origin.origin || socket.username || socket.password ||
+    !allowedProtocols.includes(socket.protocol) ||
+    socket.username || socket.password ||
     socket.search || socket.hash
   ) {
     throw new Error("Unexpected deployment socket");
   }
-  socket.protocol = origin.protocol === "https:" ? "wss:" : "ws:";
+  if (socket.protocol === "https:") socket.protocol = "wss:";
+  else if (socket.protocol === "http:") socket.protocol = "ws:";
   const homeRoot: unknown = description.system_patterns?.home_root;
   if (
     homeRoot !== undefined &&
@@ -553,11 +581,14 @@ export async function directoryEndpoint(
 
 /** Opens a standalone directory socket after checking the pinned deployment. */
 export async function directorySocket(base: string, identity: string) {
+  const origin = new URL(base);
   const { socket, homeRoot, profileRoot } = await directoryEndpoint(
-    new URL(base),
+    origin,
     identity,
   );
-  return { socket: new WebSocket(socket, "cf-row-v1"), homeRoot, profileRoot };
+  const ws = new WebSocket(socket, "cf-row-v1");
+  authorities.set(ws, origin.host);
+  return { socket: ws, homeRoot, profileRoot };
 }
 
 /** Opens the session endpoint from a verified deployment description. */
@@ -574,7 +605,8 @@ export function authenticateSocket(
   const { identity, key } = options;
   const understands: readonly Feature[] = options.understands ??
     ["base", "presence"];
-  const authority = new URL(socket.url).host;
+  const authority = options.authority ?? authorities.get(socket) ??
+    new URL(socket.url).host;
   const ready = Promise.withResolvers<Welcome>();
   let nonce: Bytes | undefined;
   let anchor: Bytes | undefined;
@@ -669,7 +701,15 @@ export function authenticateSocket(
         rememberServerKey(socket, message);
         const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
-        bindSigningSocket(socket, message, binding, key, options.spaceKeys);
+        bindSigningSocket(
+          socket,
+          message,
+          binding,
+          key,
+          options.spaceKeys,
+          undefined,
+          authority,
+        );
         active = true;
         ready.resolve(message);
         return;
@@ -797,6 +837,7 @@ export class WebSocketRowTransport implements RowTransport {
     try {
       await this.connectSession(socket, {
         ...options,
+        authority: options.authority ?? new URL(base).host,
         onEnd: (message) => {
           terminal = message;
           options.onEnd?.(message);
