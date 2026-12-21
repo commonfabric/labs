@@ -104,8 +104,8 @@ impl ReviewTarget {
         Ok(target)
     }
 
-    /// Bind a singleton write to the installed input row. Configured roots
-    /// can have a different storage key from a session-created instance.
+    /// Binds a singleton write to the installed input row or, for a fixed
+    /// write without an input, the only admitted row of its relation.
     pub fn resolve_row(
         plan: &ir::ExecutablePlan,
         handler: ir::HandlerId,
@@ -126,10 +126,27 @@ impl ReviewTarget {
             .values()
             .map(|(key, _)| key)
             .filter(|key| key.relation == relation);
-        let row = keys.next().ok_or(Refusal::Target)?;
-        if keys.any(|other| other != row) || !world.rows.contains_key(row) {
-            return Err(Refusal::Target);
-        }
+        let row = if let Some(row) = keys.next() {
+            if keys.any(|other| other != row) || !world.rows.contains_key(row) {
+                return Err(Refusal::Target);
+            }
+            row
+        } else {
+            // Fixed writes can name a relation without a captured input.
+            // A row-reference action needs its actual argument instead.
+            if plan.interface.trusted_actions.contains_key(&handler) {
+                return Err(Refusal::Target);
+            }
+            let mut rows = world
+                .rows
+                .range(RowKey::start(relation)..)
+                .take_while(|(key, _)| key.relation == relation);
+            let (row, _) = rows.next().ok_or(Refusal::Target)?;
+            if rows.next().is_some() {
+                return Err(Refusal::Target);
+            }
+            row
+        };
         Ok(Some((row.clone(), contract)))
     }
 

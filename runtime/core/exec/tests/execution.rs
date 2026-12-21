@@ -1270,48 +1270,99 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     assert!(event.dependencies.is_empty());
 }
 
+fn review_policy(kind: u32) -> PolicyDef {
+    let mut parameters = vec![
+        AtomParameter::Text {
+            value: "Confirm".into(),
+        },
+        AtomParameter::Text {
+            value: "Review".into(),
+        },
+        AtomParameter::Tuple {
+            values: vec![AtomParameter::certified(AtomParameter::Text {
+                value: "Review".into(),
+            })],
+        },
+    ];
+    if kind == atom_kind::REVIEWED_HANDLER {
+        parameters.insert(
+            0,
+            AtomParameter::Int {
+                value: HANDLER.0.into(),
+            },
+        );
+    }
+    PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind,
+                    parameters,
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        }),
+    }
+}
+
+#[test]
+fn a_fixed_reviewed_write_requires_one_admitted_row_when_no_input_names_it() {
+    use commonfabric_core_exec::cfc::ReviewTarget;
+    let mut plan = fixture();
+    let policy = PolicyId(0);
+    plan.policies
+        .insert(policy, review_policy(atom_kind::UI_ACTION));
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .write_ceiling = Some(policy);
+    plan.handlers
+        .get_mut(&HANDLER)
+        .unwrap()
+        .effects
+        .writes
+        .insert(FieldUse {
+            relation: REL,
+            field: KEY,
+        });
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let labels = LabelDictionary::new();
+    let mut world = world(&labels);
+    let resolve = |world: &World| ReviewTarget::resolve_row(&plan, HANDLER, world);
+    assert!(resolve(&world).is_err());
+    let first = key(&identity, 1);
+    let second = key(&identity, 2);
+    let row = Row {
+        existence: labels.public(),
+        fields: Default::default(),
+    };
+    world.rows.insert(first.clone(), row.clone());
+    assert_eq!(resolve(&world).unwrap().unwrap().0, first);
+    world.inputs.insert(InputId(0), (second.clone(), KEY));
+    assert!(resolve(&world).is_err());
+    world.inputs.clear();
+    world.rows.insert(second, row);
+    assert!(resolve(&world).is_err());
+}
+
 #[test]
 fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     let mut plan = fixture();
     plan.interface.reviewed_writers.insert(HANDLER);
-    plan.policies.insert(
-        PolicyId(0),
-        PolicyDef {
-            confidentiality: Confidentiality {
-                clauses: Default::default(),
-            },
-            integrity: IntegrityExpr::None,
-            authorship: None,
-            represented_principal: None,
-            authorized_writers: Some(Confidentiality {
-                clauses: [PolicyClause {
-                    alternatives: [PolicyAtom {
-                        kind: atom_kind::REVIEWED_HANDLER,
-                        parameters: vec![
-                            AtomParameter::Int {
-                                value: HANDLER.0.into(),
-                            },
-                            AtomParameter::Text {
-                                value: "Confirm".into(),
-                            },
-                            AtomParameter::Text {
-                                value: "Review".into(),
-                            },
-                            AtomParameter::Tuple {
-                                values: vec![AtomParameter::certified(AtomParameter::Text {
-                                    value: "Review".into(),
-                                })],
-                            },
-                        ],
-                        guards: Default::default(),
-                        evidence: Default::default(),
-                    }]
-                    .into(),
-                }]
-                .into(),
-            }),
-        },
-    );
+    plan.policies
+        .insert(PolicyId(0), review_policy(atom_kind::REVIEWED_HANDLER));
     let text = plan_type(&mut plan, TypeDef::String);
     let action = plan_constant(
         &mut plan,
@@ -1363,6 +1414,7 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
     assert!(committed.id.ends_with(&1u64.to_le_bytes()));
+    assert_eq!(committed.owning_row, None);
     assert!(committed.dependencies.is_empty());
     assert!(
         core.submit(click(instance), 3.)

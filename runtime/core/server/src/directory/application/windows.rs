@@ -309,24 +309,25 @@ impl Live {
         })
         .ok()?;
         Some(target.map(|(relation, contract)| {
-            let user = plan.relations[&relation].scope != Scope::PerSpace;
-            let row = if ui.configured() {
+            let scope = plan.relations[&relation].scope;
+            // Session singletons use the browser image key even on a
+            // configured mount. They never have a stored owner row.
+            let row = if ui.configured() && scope != Scope::PerSession {
                 let id = crate::exec_core::state_id(
                     &self.application.identity,
                     plan.header.lineage,
                     instance,
                     relation,
-                    user.then_some(actor),
+                    (scope == Scope::PerUser).then_some(actor),
                 );
                 commonfabric_core_exec::RowKey {
                     relation,
                     id: Id::from_bytes(id),
                 }
             } else {
-                let partition = if user {
-                    crate::exec_core::partition(actor)
-                } else {
-                    0
+                let partition = match scope {
+                    Scope::PerSpace => 0,
+                    Scope::PerUser | Scope::PerSession => crate::exec_core::partition(actor),
                 };
                 client::session_key(instance, relation, partition)
             };

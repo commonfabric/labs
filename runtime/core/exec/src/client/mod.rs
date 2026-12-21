@@ -1528,9 +1528,10 @@ impl BrowserCore {
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
-                // A review addresses the rendered item even when the projection
-                // omits its stored row and the handler takes no row argument.
-                // The server checks that item again in the current window.
+                // A root review signs the instance, encoded by omitting
+                // owning_row. An item review signs its rendered row even
+                // when the projection omits the row from local storage.
+                // The server checks the write destination separately.
                 owning_row: row
                     .filter(|r| {
                         if root_event

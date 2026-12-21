@@ -455,8 +455,9 @@ states that the verb admits a principal whose role is `sender`, and
   reviewed event. Its nearest surface in the same template includes
   the control itself. These attributes take quoted literals. The
   compiler checks all three names against the writer's contract. Each
-  reviewed writer bound directly in the view needs a paired control.
-  Another control may bind the same handler without the action attribute.
+  template that directly binds a reviewed writer needs its own paired
+  control. Another control may bind the same handler without the action
+  attribute.
   Its event waits for server confirmation and supplies no gesture evidence.
   A reviewed control takes
   the attribute `discloses`, an array of view values, as

@@ -1088,6 +1088,11 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
 }
 
 #[tokio::test]
+async fn reviewed_session_write_uses_the_browser_partition() {
+    reviewed_commit(Reception::Session).await;
+}
+
+#[tokio::test]
 async fn t_label_38_t_client_24_template_review_commits_once_over_the_socket() {
     reviewed_commit(Reception::Template).await;
 }
@@ -1104,13 +1109,15 @@ async fn t_client_67_template_checks_the_exact_signed_component_record() {
 
 enum Reception {
     Export,
+    Session,
     Template,
     Rename,
     Input,
 }
 
 async fn reviewed_commit(case: Reception) {
-    let reviewed = !matches!(case, Reception::Export);
+    let reviewed = !matches!(case, Reception::Export | Reception::Session);
+    let session = matches!(case, Reception::Session);
     let rename = matches!(case, Reception::Rename);
     let component = matches!(case, Reception::Input);
     fn now() -> u64 {
@@ -1147,6 +1154,16 @@ async fn reviewed_commit(case: Reception) {
         type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save,"Save","Room">;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Room">,{ownerPrincipal:CurrentPrincipal}>};
         const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
         export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+    } else {
+        source
+    };
+    let scoped;
+    let source = if session {
+        scoped = source
+            .replace("type Cfc,", "type Cfc,type PerSession,")
+            .replace("saved:Cfc<", "saved:PerSession<Cfc<")
+            .replace("CurrentPrincipal}>", "CurrentPrincipal}>>");
+        scoped.as_str()
     } else {
         source
     };
@@ -1210,10 +1227,33 @@ async fn reviewed_commit(case: Reception) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
-    installed::synthetic(root, 7, &plan);
-    installed::writer(root, 7, 2);
+    if session {
+        use commonfabric_core_ir::plan::Scope;
+        use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets};
+
+        assert_eq!(plan.relations[&relation].scope, Scope::PerSession);
+        let path = root.join(format!("{}.plan", hex(&compiled.plan_hash)));
+        std::fs::write(&path, &compiled.plan_bytes).unwrap();
+        installed::seed(
+            root,
+            7,
+            &plan,
+            PlanAssets::load(&[path]).unwrap(),
+            &[1, 2],
+            Bootstrap {
+                inputs: bundle::singleton_inputs(&compiled.updated_lock),
+                ..Default::default()
+            },
+        );
+    } else {
+        installed::synthetic(root, 7, &plan);
+        installed::writer(root, 7, 2);
+    }
     let db = installed::path(root, 7);
     let mut store = Store::open(&db).unwrap();
+    if session {
+        assert!(store.installation(plan.header.lineage).unwrap().is_some());
+    }
     let instance = *store
         .configured_instance(plan.header.lineage)
         .unwrap()
@@ -1241,7 +1281,6 @@ async fn reviewed_commit(case: Reception) {
         .read(|s| Ok(s.image_positions()?.space_position))
         .unwrap();
     store.park().unwrap();
-    let row = session_key(instance, relation, 0);
     let space = installed::id(7);
     let hash = hex(&compiled.plan_hash);
     let mut replay = None;
@@ -1372,7 +1411,12 @@ async fn reviewed_commit(case: Reception) {
             let owner = if reviewed {
                 hex(&instance)
             } else {
-                hex(row.id.as_bytes())
+                let partition = if session {
+                    u32::from_le_bytes(installed::id(signer)[..4].try_into().unwrap()).max(1)
+                } else {
+                    0
+                };
+                hex(session_key(instance, relation, partition).id.as_bytes())
             };
             let digest = if reviewed {
                 hex(&content_hash(br#"[["0","Room"]]"#))

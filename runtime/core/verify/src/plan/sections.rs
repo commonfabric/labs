@@ -191,8 +191,6 @@ impl Schema<'_> {
     // consumer may see the replacement or the original destination.
     pub(super) fn display_columns(&self) -> Check<PersonInputs> {
         let mut inputs = PersonInputs::new();
-        let mut shortcuts = PlanKeys::new();
-        let mut paired = PlanKeys::new();
         let mut escaped = PlanSet::new();
         let mut indirect = false;
         let mut bindings = Vec::new();
@@ -230,6 +228,8 @@ impl Schema<'_> {
         }
         let ordinary = |view, field| require(!reserved.contains(&(view, field)), InvalidTemplate);
         for template in self.plan.templates.values() {
+            let mut shortcuts = PlanKeys::new();
+            let mut paired = PlanKeys::new();
             let view = template.view;
             for hole in template.holes.values() {
                 if !display(&hole.sink) {
@@ -419,10 +419,10 @@ impl Schema<'_> {
                     }
                 }
             }
+            // A second, ordinary binding can demonstrate refusal. The
+            // paired control must belong to this same template.
+            require(shortcuts.is_subset(&paired), InvalidEventBinding)?;
         }
-        // A second, ordinary binding can demonstrate refusal. A writer
-        // reached directly from the UI must also have a paired control.
-        require(shortcuts.is_subset(&paired), InvalidEventBinding)?;
         while let Some((view, binding)) = bindings.pop() {
             self.charge(1)?;
             match binding {

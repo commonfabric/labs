@@ -4904,6 +4904,14 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
     export default pattern((s:PatternState<State>)=>({[UI]:<div>{s.title}<cf-submit-input discloses={[s.title]} data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onSubmit={addNote(s)} /></div>}));"#;
     let list=source.replace("<div>{s.title}<cf-submit-input discloses={[s.title]} data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"AddNote\" onSubmit={addNote(s)} /></div>","<div>{s.notes.map(note=><div>{note.text}<cf-submit-input discloses={[note.text]} data-ui-pattern=\"Room\" data-ui-event-integrity=\"Room\" data-ui-action=\"AddNote\" onSubmit={addNote(s)} /></div>)}</div>");
     accepted(&request(&list));
+    let split = list.replace(
+        "<div>{s.notes.map",
+        "<div><cf-submit-input onSubmit={addNote(s)} />{s.notes.map",
+    );
+    assert!(matches!(
+        parity(&request(&split)),
+        CompileResponse::Rejected(_)
+    ));
     let conflict = source.replace("type TrustedActionWrite,", "type TrustedActionUiContract,type TrustedActionWrite,")
         .replace("text:string };", r#"text:TrustedActionUiContract<TrustedActionWrite<string,typeof addNote,"AddNote","Room">,"Other","OtherRoom"> };"#);
     refused(&request(&conflict), "PLAN-50");
