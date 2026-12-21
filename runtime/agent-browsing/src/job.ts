@@ -100,6 +100,7 @@ export class BrowsingJob {
   #active?: AbortController;
   #closed = false;
   #failed = false;
+  #receiptFailed = false;
 
   constructor(options: unknown, host: JobHost) {
     if (
@@ -148,13 +149,20 @@ export class BrowsingJob {
       scopeRecord: this.#record,
       scopeEnds: this.#scope.signal,
       standingGrantEnds: this.#grant.signal,
-      onReceipt: (r) => {
+      onReceipt: async (r) => {
         const confidentiality = [...r.label?.confidentiality ?? []];
         joinClauses(
           confidentiality,
           this.#starter.mainLabel?.confidentiality ?? this.#held,
         );
-        return host.receipt({ ...r, label: { ...r.label, confidentiality } });
+        try {
+          await host.receipt({ ...r, label: { ...r.label, confidentiality } });
+        } catch (error) {
+          // A withdrawn model can stop awaiting a tool before its receipt settles.
+          this.#receiptFailed = true;
+          this.close();
+          throw error;
+        }
       },
     }, task);
     if (!main) throw new Error("Missing consent");
@@ -201,8 +209,12 @@ export class BrowsingJob {
     };
   }
 
-  /** Persist privately under the authenticated person and scope. */
+  /** An unfinished action can still change both the session and its label. */
   checkpoint() {
+    return this.#active ? null : this.#snapshot();
+  }
+
+  #snapshot() {
     if (this.#failed || this.#scope.signal.aborted) return null;
     const record = this.#record;
     const { sessions } = this.#starter;
@@ -248,10 +260,7 @@ export class BrowsingJob {
   /** A withdrawn want cannot restore a grant to a running job. */
   revoke(endScope: boolean) {
     this.#grant.abort();
-    if (endScope) {
-      this.#scope.abort();
-      this.close();
-    }
+    if (endScope) this.#scope.abort();
   }
 
   /** Stop a running child before delivering the person's next words. */
@@ -267,6 +276,7 @@ export class BrowsingJob {
   /** End the job. The Weaver detach ends the job's read-only sessions. */
   close() {
     this.#closed = true;
+    if (this.#active) this.#failed = true;
     this.#active?.abort();
   }
 
@@ -318,13 +328,23 @@ export class BrowsingJob {
           runMain: (spec) => runs.main(starter, spec, signal),
         },
       }, request.input);
+      if (this.#receiptFailed) throw new Error("Receipt not recorded");
       joinClauses(this.#held, cfc?.observedLabel.confidentiality ?? []);
       return {
         view,
         label: { confidentiality: [...this.#held] },
-        checkpoint: this.checkpoint(),
+        checkpoint: this.#snapshot(),
       };
     } catch (error) {
+      // Consent checks and temporary reading runs can be interrupted before
+      // the main run starts. A receipt failure must still end the job.
+      if (signal.aborted && error === signal.reason && !this.#closed) {
+        return {
+          view: { outputId: call, status: "interrupted" as const },
+          label: { confidentiality: [...this.#held] },
+          checkpoint: this.#snapshot(),
+        };
+      }
       // An effect may have reached the host before a receipt or reply failed.
       // Never continue or export uncertain state.
       this.#failed = true;

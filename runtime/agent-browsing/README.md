@@ -81,6 +81,9 @@ Rust owner label alone cannot reconstruct them.
   `revoke` with `{endScope:false}` on loss of the grant and `{endScope:true}`
   when the want ends. Discard ended scopes. Never reinstate a withdrawn grant in
   this job.
+- Wait for `start` to settle before requesting a checkpoint or closing the job.
+  A checkpoint requested during a run is null. Closing during a run discards its
+  state. Drop the scope when the checkpoint is null.
 - `checkpoint` returns private scope state, including open locked sessions,
   their labels and the latest main history. `close` retires the job and returns
   that state. Supply it as `open.params.checkpoint` on a follow-up only after
@@ -99,10 +102,13 @@ child. Never use this route as a fallback for a denied sessions job.
 
 Send `browser` with `{input,label,labelAssumed:false}`. For `urlHandle` or
 `valueHandle` add `referent:{handle,text,label,labelAssumed:false}` resolved by
-the trusted runner from that child's return handles. Only public inputs with at
-most web caveats qualify. The callback has no session name. After handoff, the
-child no longer observes the page. End with `close`. There is no checkpoint or
-named session access in this mode.
+the trusted runner from that child's return handles. Match the sole TOOL-40
+`values` entry by pointer (`/urlHandle` or `/valueHandle`), use the resolved
+`held:<call>` identity from `input` and require one string with a verified
+label. Reject missing, structured or ambiguous values. Only public inputs with
+at most web caveats qualify. The callback has no session name. After handoff,
+the child no longer observes the page. End with `close`. There is no checkpoint
+or named session access in this mode.
 
 ## Callbacks to the runner
 
@@ -124,13 +130,17 @@ named session access in this mode.
   declaration, and the verified command evidence for external tools. Provide no
   file, shell, native, network, delegation or ambient capabilities. Keep the
   private label and job limits on all reads and writes. For every admitted call,
-  send `tool` with `{run,tool,input,labelAssumed:false}` and a unique frame ID
-  derived from the durable call. Take the run ID from the authenticated endpoint
-  binding. Verify the session and complete label before dispatch. A completed
-  run returns `{status:"completed",labelAssumed:false,answer?}`. Apply the lower
-  of the job budget and `maxModelTurns` when present. Only the main run returns
-  prose. Finish subagents when a validated answer returns `done:true`. Discard
-  all other subagent prose.
+  send `tool` with `{run,tool,input,labelAssumed:false,responsePosition?}` and a
+  unique frame ID derived from the durable call. Take the run ID from the
+  authenticated endpoint binding. Use the position of the Rust `model-message`
+  event containing that call for `responsePosition`. Calls in one response share
+  its starting context. Positions must increase between responses. Omit the
+  field when the event cannot be verified. Each such call then observes all
+  earlier results. Verify the session and complete label before dispatch. A
+  completed run returns `{status:"completed",labelAssumed:false,answer?}`. Apply
+  the lower of the job budget and `maxModelTurns` when present. Only the main
+  run returns prose. Finish subagents when a validated answer returns
+  `done:true`. Discard all other subagent prose.
 
 Both `start` and `tool` return `{outcome,label,labelAssumed:false,done}`. Only
 `outcome` goes back over TOOL-40. Its owner-private envelope confines it to the

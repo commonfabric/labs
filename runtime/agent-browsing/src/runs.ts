@@ -53,11 +53,18 @@ export interface ModelRun {
   history?: HarnessTranscriptMessage[];
 }
 
+/** The position comes from the harness log entry that contains the call. */
+export type Call = (
+  name: string,
+  input: unknown,
+  responsePosition?: number,
+) => Promise<Observation>;
+
 /** Only a main agent can finish with prose. */
 export interface RunHost {
   run(
     spec: ModelRun,
-    call: (name: string, input: unknown) => Promise<Observation>,
+    call: Call,
     signal: AbortSignal,
   ): Promise<string | undefined>;
   search?: HarnessLoomCommandsConfig;
@@ -106,8 +113,8 @@ export class Runs {
     }));
     if (!role.admitted) throw new Error("The prompt exceeds the role ceiling");
     const calls = new Set<Promise<Observation>>();
-    const invoke = async (name: string, input: unknown) => {
-      const result = await role.call(name, input);
+    const invoke: Call = async (name, input, position) => {
+      const result = await role.call(name, input, position);
       if (history) {
         const call = id();
         history.push({
@@ -133,8 +140,8 @@ export class Runs {
         ...spec,
         label: { confidentiality: [...held] },
         tools: role.descriptors,
-      }, (name, input) => {
-        const pending = invoke(name, input);
+      }, (name, input, position) => {
+        const pending = invoke(name, input, position);
         calls.add(pending);
         pending.then(() => calls.delete(pending), () => {
           calls.delete(pending);
@@ -247,7 +254,7 @@ export class Runs {
         history,
       );
     } catch (error) {
-      if (!signal.aborted) throw error;
+      if (!signal.aborted || error !== signal.reason) throw error;
     }
     if (answer?.trim()) history.push({ role: "assistant", content: answer });
     this.#previous = {

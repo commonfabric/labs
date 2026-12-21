@@ -8,9 +8,7 @@ import {
 } from "./contracts/browser-host.ts";
 import { catalog, endpointResult } from "./endpoint.ts";
 import { BrowsingJob, type JobHost } from "./job.ts";
-import type { Observation } from "./roles.ts";
-
-type Call = (name: string, input: unknown) => Promise<Observation>;
+import type { Call } from "./runs.ts";
 
 function name(value: unknown) {
   if (typeof value !== "string" || !value.trim()) {
@@ -42,7 +40,7 @@ export class Channel {
     this.#waiting.set(id, reply);
     const cancel = () => {
       if (!this.#waiting.delete(id)) return;
-      reply.reject(new Error("Withdrawn"));
+      reply.reject(signal?.reason);
       this.#send({ withdraw: id });
     };
     signal?.addEventListener("abort", cancel, { once: true });
@@ -146,9 +144,13 @@ export class Channel {
           this.close();
           throw new Error("Unverified context");
         }
+        const position = params.responsePosition;
+        if (position !== undefined && typeof position !== "number") {
+          throw new Error("Invalid model message position");
+        }
         return endpointResult(
           this.#person,
-          await call(name(params.tool), params.input),
+          await call(name(params.tool), params.input, position),
         );
       }
       case "mask":

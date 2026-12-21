@@ -96,9 +96,15 @@ describe("Browsing on private pipes", () => {
     const { channel, next } = pipes();
     channel.receive({ id: "one", method: "openConsole", params: { person } });
     expect((await next()).result).toMatchObject({
-      tools: [{ name: "browser" }],
+      tools: [{
+        name: "browser",
+        references: [{ pointer: "/urlHandle", kind: "held-value" }, {
+          pointer: "/valueHandle",
+          kind: "held-value",
+        }],
+      }],
     });
-    const handle = "cfh:v:address";
+    const handle = "held:address";
     const input = { action: "open", urlHandle: handle };
     const referent = { ...verified, handle, text: page.url };
     channel.receive({

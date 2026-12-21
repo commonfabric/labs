@@ -17,6 +17,14 @@ export function catalog(tools: Descriptor[]) {
     description,
     input_schema: inputSchema,
     effect: effectClass === "read" && toolId !== "page" ? "read" : "external",
+    ...(toolId === "browser"
+      ? {
+        references: ["/urlHandle", "/valueHandle"].map((pointer) => ({
+          pointer,
+          kind: "held-value",
+        })),
+      }
+      : {}),
     concurrent: false,
     runs_in: "service",
     label: { confidentiality: [], integrity: [] },

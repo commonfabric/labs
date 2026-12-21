@@ -97,7 +97,7 @@ export class ConsoleBrowser {
         ? input.urlHandle
         : input.valueHandle;
       if (
-        typeof handle !== "string" || !handle.startsWith("cfh:v:") ||
+        typeof handle !== "string" || !/^held:.+/.test(handle) ||
         !isObjectNotArray(referent) || referent.handle !== handle ||
         typeof referent.text !== "string" || referent.labelAssumed !== false
       ) throw new Error("Missing browser return value");

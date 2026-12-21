@@ -210,6 +210,51 @@ describe("Weaver browsing jobs", () => {
     expect((await pending).view.status).toBe("interrupted");
   });
 
+  it("accepts a new start after a message interrupts the initial consent check", async () => {
+    const checking = Promise.withResolvers<void>();
+    let first = true;
+    const { job } = fixture(async (spec, call, signal) => {
+      if (spec.role === "main") return "continued";
+      expect(spec.role).toBe("consent-checker");
+      if (first) {
+        first = false;
+        return await new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+          checking.resolve();
+        });
+      }
+      await call("answer", { value: "request 2" });
+    }, { ...open, givenMore: true });
+    const pending = job.start(start);
+    await checking.promise;
+    job.message("Check tomorrow too", "intent-2");
+    expect((await pending).view.status).toBe("interrupted");
+    expect((await job.start({ ...start, call: "second" })).view).toMatchObject({
+      answer: "continued",
+    });
+  });
+
+  it("withholds checkpoints during a run and after closing it in flight", async () => {
+    const started = Promise.withResolvers<void>();
+    const { job } = fixture((_spec, _call, signal) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+        started.resolve();
+      })
+    );
+    const pending = job.start(start);
+    await started.promise;
+    expect(job.checkpoint()).toBeNull();
+    job.close();
+    expect(job.checkpoint()).toBeNull();
+    expect((await pending).checkpoint).toBeNull();
+    expect(job.checkpoint()).toBeNull();
+  });
+
   it("closes a reading scope even when the reader fails", async () => {
     const { job, browser } = fixture((spec) => {
       if (spec.role === "reading") throw new Error("Reader failed");
@@ -255,20 +300,32 @@ describe("Weaver browsing jobs", () => {
           expect(spec.tools.map((t) => t.toolId)).toEqual(["answer", "page"]);
           await call("answer", { value: true });
           return;
+        case "research":
+          await call("answer", { value: true });
+          return;
         case "main": {
+          const opened = await call("browser_sessions", research);
+          const question = {
+            role: "research",
+            session: session(opened.view.session),
+            question: "Is the store open?",
+            answer: { type: "boolean" },
+          };
           const purpose = "Check hours";
           const locked = await call("browser_sessions", {
             ...research,
             kind: "locked-down",
             purpose,
-          });
+          }, 6);
+          const same = await call("ask_agent", question, 6);
+          expect(same.view.status).toBe("answered");
           const name = session(locked.view.session);
           const signed = await call("browser_sessions", {
             action: "sign-in",
             session: name,
             from: "weaver-profile",
             purpose,
-          });
+          }, 7);
           expect(signed.view).toMatchObject({ status: "ok", signIn: {} });
           const answer = await call("ask_agent", {
             role: "logged-in",
@@ -279,6 +336,10 @@ describe("Weaver browsing jobs", () => {
           expect(answer.view).toMatchObject({
             status: "answered",
             value: true,
+          });
+          expect((await call("ask_agent", question, 8)).view).toMatchObject({
+            status: "error",
+            code: "not_allowed",
           });
           return "Open today";
         }
@@ -387,6 +448,47 @@ describe("Weaver browsing jobs", () => {
       },
     });
     expect((await job.start(start)).view.status).toBe("answered");
+  });
+
+  it("keeps direct read-only browsing when the want scope ends", async () => {
+    const { job } = fixture(async (_spec, call) => {
+      const opened = await call("browser_sessions", research);
+      expect(opened.view.status).toBe("ok");
+      return "done";
+    }, { ...open, grant: { want: "w", text: open.task } });
+    job.revoke(true);
+    const result = await job.start(start);
+    expect(result.view.status).toBe("answered");
+    expect(result.checkpoint).toBeNull();
+  });
+
+  it("fails a withdrawn run when a pending subagent receipt fails", async () => {
+    const writing = Promise.withResolvers<void>();
+    const stored = Promise.withResolvers<void>();
+    const { host } = fixture(async (_spec, call) => {
+      const opened = await call("browser_sessions", research);
+      await call("ask_agent", {
+        role: "research",
+        session: session(opened.view.session),
+        question: "Open?",
+        answer: { type: "boolean" },
+      });
+    });
+    const job = new BrowsingJob(open, {
+      ...host,
+      receipt(r) {
+        if (r.type !== "subagent") return Promise.resolve();
+        writing.resolve();
+        return stored.promise;
+      },
+    });
+    const pending = job.start(start);
+    await writing.promise;
+    job.message("Stop", "intent-2");
+    stored.reject(new Error("Storage"));
+    await expect(pending).rejects.toThrow();
+    expect(job.checkpoint()).toBeNull();
+    expect(() => job.message("Resume", "intent-3")).toThrow();
   });
 
   it("fails the job if a receipt cannot be committed", async () => {

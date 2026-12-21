@@ -106,6 +106,8 @@ export class Role {
   readonly #context: (pc: CfcConfClause[]) => HarnessToolContext;
   readonly #ceiling: ReturnType<typeof browsingCeilingOf>;
   readonly #held: CfcConfClause[];
+  #lastPosition = -1;
+  #responseContext?: CfcConfClause[];
   #active = 0;
   #parallel = false;
   #closed = false;
@@ -137,15 +139,40 @@ export class Role {
     this.#closed = true;
   }
 
-  /** A tool's observation is part of every subsequent call and the final result. */
-  async call(name: string, input: unknown): Promise<Observation> {
+  /** Calls in one model response all precede its first observation. */
+  #contextAt(position?: number) {
+    if (position === undefined) {
+      this.#responseContext = undefined;
+      return this.#context([...this.#held]);
+    }
+    if (
+      !Number.isSafeInteger(position) || position < 0 ||
+      position < this.#lastPosition
+    ) {
+      throw new Error("Invalid model message position");
+    }
+    if (position > this.#lastPosition) {
+      if (this.active) throw new Error("Overlapping model responses");
+      this.#lastPosition = position;
+      this.#responseContext = [...this.#held];
+    }
+    if (!this.#responseContext) throw new Error("Retired model response");
+    return this.#context([...this.#responseContext]);
+  }
+
+  /** A tool's observation is part of every later response and the final result. */
+  async call(
+    name: string,
+    input: unknown,
+    position?: number,
+  ): Promise<Observation> {
     const tool = this.#tools.find((t) => t.descriptor.toolId === name);
     if (
       !tool || this.#closed ||
       (this.#active && !(this.#parallel && name === "ask_agent")) ||
       !this.admitted || !isObjectNotArray(input)
     ) throw new Error("Unavailable browsing call");
-    const context = this.#context([...this.#held]);
+    const context = this.#contextAt(position);
     context.signal?.throwIfAborted();
     this.#active++;
     this.#parallel = name === "ask_agent";
