@@ -825,4 +825,4 @@ pattern<object>(() => ({ [UI.kiosk]: true }));
 // @ts-expect-error A computed presentation in an inferred result also takes a view.
 pattern(() => ({ [UI.kiosk]: "invalid" }));
 // @ts-expect-error A symbol index cannot hide nullable data.
-pattern<{ data: { [key: symbol]: string | null } }>(() => ({}));
+pattern<{ data: Record<symbol, string | null> }>(() => ({}));
