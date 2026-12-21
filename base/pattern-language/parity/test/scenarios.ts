@@ -712,6 +712,7 @@ function conversation(
       "rows.tsx",
       "pieces.tsx",
       "logic.ts",
+      "membership.ts",
       "profile-view.ts",
       "../fabrifile/main.tsx",
     ],

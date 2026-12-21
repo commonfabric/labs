@@ -261,7 +261,10 @@ describe("large-relations", () => {
               name: "#" + size + " Final · 1 comments",
               exact: true,
             });
-            await last.click();
+            // Final can also appear in Activity. Wait until search has
+            // replaced that list before targeting its matching button.
+            await source.waitFor({ state: "detached" });
+            await commitGesture(socket, () => last.click());
             await article.getByText("Last reply", { exact: true }).waitFor();
             await article.getByText("Mention a topic", { exact: true }).click();
             await commitGesture(socket, () =>
