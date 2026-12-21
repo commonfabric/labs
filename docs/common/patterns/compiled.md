@@ -70,6 +70,20 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+**Submit a guarded draft.** A baker edits a public notice in
+`draft: PerSession<string | undefined>`. If the edit handler checks the
+issuer against shared state, the server can confirm an edit while a later
+handler still reads an earlier draft. In the view, define
+`const text = s.draft ?? ""` and `const send = post(s)`. Use `value={text}`
+on the input and `onClick={() => send({ text })}` on the Post button.
+
+Give `post` a typed argument such as `{ text: string }`. Check
+`context.issuer` against the designated baker in both handlers and keep any
+role requirements on both. In `post`, trim the argument, reject a blank
+notice, then save the notice and clear the draft in the same handler.
+Use this technique for text the user intends and is allowed to publish.
+Passing an argument grants no permission to disclose confidential text.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
