@@ -1054,6 +1054,8 @@ struct RuleTurn {
     peer: Option<Arc<Peer>>,
     current: bool,
     deferred: Arc<Mutex<BTreeMap<i64, u64>>>,
+    #[cfg(test)]
+    executed: Arc<Mutex<BTreeSet<i64>>>,
 }
 
 struct Waiting {
@@ -2427,6 +2429,8 @@ impl Shared {
                 }
             };
             let deferred = Arc::new(Mutex::new(BTreeMap::new()));
+            #[cfg(test)]
+            let executed = Arc::new(Mutex::new(BTreeSet::new()));
             // Ranks visit every input before its consumers. Keep the full path
             // for fence checks even after an upstream writer has finished.
             let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
@@ -2458,6 +2462,8 @@ impl Shared {
                             peer: peer.clone(),
                             current,
                             deferred: deferred.clone(),
+                            #[cfg(test)]
+                            executed: executed.clone(),
                         });
                         // Refuse a superseded cut without consuming newer rows.
                         if !current && cause.is_none() {
@@ -2517,12 +2523,29 @@ impl Shared {
                     .filter(|c| !blocked.contains(&c.consumer) && !deferred.contains_key(&c.id))
                     .map(|c| c.id)
                     .collect::<Vec<_>>();
-                if !failed
-                    && refused.is_none()
-                    && let Err(e) = directory.catalog.finish_rules(&complete)
-                {
-                    crate::auth::log_error("Cannot settle rule wave", e);
-                    failed = true;
+                if !failed && refused.is_none() {
+                    match directory.catalog.finish_rules(&complete) {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            {
+                                let executed = executed.lock().unwrap();
+                                let mut completed = directory.completed_rules.lock().unwrap();
+                                for c in &pending {
+                                    if executed.contains(&c.id)
+                                        && !blocked.contains(&c.consumer)
+                                        && !deferred.contains_key(&c.id)
+                                        && !departed.contains(&c.consumer)
+                                    {
+                                        *completed.entry((c.cut, c.consumer)).or_default() += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            crate::auth::log_error("Cannot settle rule wave", e);
+                            failed = true;
+                        }
+                    }
                 }
                 pending
                     .iter()
@@ -2774,6 +2797,8 @@ impl Shared {
                 if cause.is_some() && turn.slot.live.is_none() {
                     return Failed;
                 }
+                #[cfg(test)]
+                let executed_rule = cause.as_ref().map(|c| (c.executed.clone(), c.cause.id));
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
@@ -2787,6 +2812,10 @@ impl Shared {
                 {
                     crate::auth::log_error("Home refresh failed", e);
                     return Failed;
+                }
+                #[cfg(test)]
+                if let Some((executed, cause_id)) = executed_rule {
+                    executed.lock().unwrap().insert(cause_id);
                 }
                 if !wake
                     && turn
@@ -3111,6 +3140,16 @@ impl Shared {
             });
             timers.insert(id, timer.abort_handle());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed_rule_count(&self, cut: RuleCut, consumer: SpaceId) -> usize {
+        self.completed_rules
+            .lock()
+            .unwrap()
+            .get(&(cut, consumer))
+            .copied()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -6977,16 +7016,14 @@ export const Work = pattern((s: PatternState<State>) => {
     }
 
     /// Instrumented test gate wrapping `GateTable` with configurable
-    /// `SpaceLocation` answers, deterministic `admit_local` call-count watches,
-    /// and per-space successful admission counters so stateful interleaving
-    /// tests synchronize without wall-clock sleeps and prove surviving
-    /// consumers genuinely executed.
+    /// `SpaceLocation` answers and deterministic `admit_local` call-count
+    /// watches so stateful interleaving tests synchronize and verify zero
+    /// busy-spin without wall-clock sleeps.
     #[derive(Default)]
     struct InstrumentedGate {
         table: crate::interconnect::GateTable,
         locations: Mutex<BTreeMap<String, crate::interconnect::SpaceLocation>>,
         admit_calls: Mutex<BTreeMap<String, tokio::sync::watch::Sender<usize>>>,
-        admit_oks: Mutex<BTreeMap<String, usize>>,
     }
 
     impl InstrumentedGate {
@@ -7010,20 +7047,10 @@ export const Work = pattern((s: PatternState<State>) => {
                 .map_or(0, |tx| *tx.borrow())
         }
 
-        fn admit_ok_count(&self, space: &str) -> usize {
-            self.admit_oks
-                .lock()
-                .unwrap()
-                .get(space)
-                .copied()
-                .unwrap_or(0)
-        }
-
         fn reset_counts(&self) {
             for tx in self.admit_calls.lock().unwrap().values() {
                 tx.send_replace(0);
             }
-            self.admit_oks.lock().unwrap().clear();
         }
 
         async fn wait_admit_at_least(&self, space: &str, min: usize, ctx: &str) -> usize {
@@ -7067,14 +7094,6 @@ export const Work = pattern((s: PatternState<State>) => {
             space: &str,
         ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
             let result = self.table.admit_local(space);
-            if result.is_ok() {
-                *self
-                    .admit_oks
-                    .lock()
-                    .unwrap()
-                    .entry(space.to_owned())
-                    .or_default() += 1;
-            }
             self.admit_calls
                 .lock()
                 .unwrap()
@@ -7190,7 +7209,7 @@ export const Work = pattern((s: PatternState<State>) => {
             .collect();
 
         let (source, c1, c2, c3) = (ids[0], ids[1], ids[2], ids[3]);
-        let (src_name, c1_name, c2_name, c3_name) = (&names[0], &names[1], &names[2], &names[3]);
+        let c1_name = &names[1];
         let writer = RuleWriter::new(peer.session.principal, None);
 
         let mut rng = SplitMix64(0x5EED_CAFE_1234_5678);
@@ -7320,9 +7339,9 @@ export const Work = pattern((s: PatternState<State>) => {
                     "{step_ctx}: queued rules dropped while c1 was still refused"
                 );
                 assert_eq!(
-                    gate.admit_ok_count(c1_name),
+                    shared.completed_rule_count(cut1, c1),
                     0,
-                    "{step_ctx}: refused c1 should not have been admitted"
+                    "{step_ctx}: refused c1 should not have completed cut1"
                 );
             }
 
@@ -7336,14 +7355,14 @@ export const Work = pattern((s: PatternState<State>) => {
                         shared.catalog.pending_rules(None)?.is_empty(),
                         "{ctx}: pending rules did not settle after reopen"
                     );
-                    assert!(
-                        gate.admit_ok_count(c1_name) >= 1
-                            && gate.admit_ok_count(c2_name) >= 1
-                            && gate.admit_ok_count(c3_name) >= 1,
-                        "{ctx}: all 3 surviving ranks must execute after reopen (oks: c1={}, c2={}, c3={})",
-                        gate.admit_ok_count(c1_name),
-                        gate.admit_ok_count(c2_name),
-                        gate.admit_ok_count(c3_name),
+                    assert_eq!(
+                        (
+                            shared.completed_rule_count(cut1, c1),
+                            shared.completed_rule_count(cut1, c2),
+                            shared.completed_rule_count(cut1, c3),
+                        ),
+                        (1, 1, 1),
+                        "{ctx}: all 3 surviving ranks must complete cut1 after reopen",
                     );
                 }
                 1 => {
@@ -7352,13 +7371,18 @@ export const Work = pattern((s: PatternState<State>) => {
                     gate.set_location(c1_name, SpaceLocation::Elsewhere);
                     wait_tasks_idle(shared, &ctx).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert_eq!(gate.admit_ok_count(c1_name), 0);
-                    assert!(gate.admit_ok_count(c2_name) >= 1);
-                    assert!(gate.admit_ok_count(c3_name) >= 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
 
                     // Post-departure cuts must settle immediately with 0 accumulated tasks.
                     for pos in 2..=3u64 {
                         gate.reset_counts();
+                        let cut = RuleCut {
+                            source,
+                            generation: 0,
+                            position: pos,
+                        };
                         shared
                             .catalog
                             .queue_rules(source, (0, pos), &writer, &[c1].into())?;
@@ -7368,19 +7392,12 @@ export const Work = pattern((s: PatternState<State>) => {
                         shared
                             .catalog
                             .queue_rules(source, (0, pos), &writer, &[c3].into())?;
-                        shared.resume_cut(
-                            RuleCut {
-                                source,
-                                generation: 0,
-                                position: pos,
-                            },
-                            None,
-                        )?;
+                        shared.resume_cut(cut, None)?;
                         wait_tasks_idle(shared, &format!("{ctx} post-depart cut {pos}")).await;
                         assert!(shared.catalog.pending_rules(None)?.is_empty());
-                        assert_eq!(gate.admit_ok_count(c1_name), 0);
-                        assert!(gate.admit_ok_count(c2_name) >= 1);
-                        assert!(gate.admit_ok_count(c3_name) >= 1);
+                        assert_eq!(shared.completed_rule_count(cut, c1), 0);
+                        assert_eq!(shared.completed_rule_count(cut, c2), 1);
+                        assert_eq!(shared.completed_rule_count(cut, c3), 1);
                     }
                 }
                 2 => {
@@ -7391,30 +7408,28 @@ export const Work = pattern((s: PatternState<State>) => {
                     gate.table.forget(c1_name);
                     wait_tasks_idle(shared, &ctx).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert_eq!(gate.admit_ok_count(c1_name), 0);
-                    assert!(gate.admit_ok_count(c2_name) >= 1);
-                    assert!(gate.admit_ok_count(c3_name) >= 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
 
                     // Additional cut after departure must not accumulate stale waves.
                     gate.reset_counts();
+                    let cut2 = RuleCut {
+                        source,
+                        generation: 0,
+                        position: 2,
+                    };
                     shared
                         .catalog
                         .queue_rules(source, (0, 2), &writer, &[c1].into())?;
                     shared
                         .catalog
                         .queue_rules(source, (0, 2), &writer, &[c2].into())?;
-                    shared.resume_cut(
-                        RuleCut {
-                            source,
-                            generation: 0,
-                            position: 2,
-                        },
-                        None,
-                    )?;
+                    shared.resume_cut(cut2, None)?;
                     wait_tasks_idle(shared, &format!("{ctx} post-mark-forget cut 2")).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert_eq!(gate.admit_ok_count(c1_name), 0);
-                    assert!(gate.admit_ok_count(c2_name) >= 1);
+                    assert_eq!(shared.completed_rule_count(cut2, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut2, c2), 1);
                 }
                 _ => {
                     // Mounted seal -> evict -> unmount resumes later ranks, then
@@ -7423,31 +7438,29 @@ export const Work = pattern((s: PatternState<State>) => {
                     shared.unmount(c1).await?;
                     wait_tasks_idle(shared, &format!("{ctx} after unmount")).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert_eq!(gate.admit_ok_count(c1_name), 0);
-                    assert!(gate.admit_ok_count(c2_name) >= 1);
-                    assert!(gate.admit_ok_count(c3_name) >= 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
 
                     // Forget c1 and verify post-unmount cut settles immediately.
                     gate.table.forget(c1_name);
                     gate.reset_counts();
+                    let cut2 = RuleCut {
+                        source,
+                        generation: 0,
+                        position: 2,
+                    };
                     shared
                         .catalog
                         .queue_rules(source, (0, 2), &writer, &[c1].into())?;
                     shared
                         .catalog
                         .queue_rules(source, (0, 2), &writer, &[c2].into())?;
-                    shared.resume_cut(
-                        RuleCut {
-                            source,
-                            generation: 0,
-                            position: 2,
-                        },
-                        None,
-                    )?;
+                    shared.resume_cut(cut2, None)?;
                     wait_tasks_idle(shared, &format!("{ctx} post-unmount cut 2")).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert_eq!(gate.admit_ok_count(c1_name), 0);
-                    assert!(gate.admit_ok_count(c2_name) >= 1);
+                    assert_eq!(shared.completed_rule_count(cut2, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut2, c2), 1);
 
                     // Re-mount c1: stale `departed_consumers` must clear so a
                     // wave emitted while c1 is not yet opened WAITS (does not
@@ -7483,22 +7496,22 @@ export const Work = pattern((s: PatternState<State>) => {
                         3,
                         "{ctx}: remounted consumer rule was dropped by stale departure state"
                     );
+                    assert_eq!(shared.completed_rule_count(cut3, c1), 0);
 
                     gate.table.open(c1_name, 2);
                     wait_tasks_idle(shared, &format!("{ctx} remount reopen")).await;
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
-                    assert!(
-                        gate.admit_ok_count(c1_name) >= 1
-                            && gate.admit_ok_count(c2_name) >= 1
-                            && gate.admit_ok_count(c3_name) >= 1,
-                        "{ctx}: remounted c1 and later ranks must all execute after reopen"
+                    assert_eq!(
+                        (
+                            shared.completed_rule_count(cut3, c1),
+                            shared.completed_rule_count(cut3, c2),
+                            shared.completed_rule_count(cut3, c3),
+                        ),
+                        (1, 1, 1),
+                        "{ctx}: remounted c1 and later ranks must all complete cut3 after reopen"
                     );
                 }
             }
-            assert!(
-                gate.admit_ok_count(src_name) >= 1 || scenario == 3,
-                "{ctx}: source cut should have been admitted"
-            );
             directory.shutdown().await;
         }
         Ok(())
@@ -7565,20 +7578,18 @@ export const Work = pattern((s: PatternState<State>) => {
                 }),
             );
 
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
-            shared.resume_cut(
-                RuleCut {
-                    source,
-                    generation: 0,
-                    position: 1,
-                },
-                None,
-            )?;
+            shared.resume_cut(cut, None)?;
             shared.tasks.close();
             tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
                 .await
@@ -7595,10 +7606,11 @@ export const Work = pattern((s: PatternState<State>) => {
                 shared.catalog.pending_rules(None)?.is_empty(),
                 "clear_catalog={clear_catalog}: later-rank consumer rule must settle after mid-window departure"
             );
-            assert_eq!(gate.admit_ok_count(&name(5)), 0);
-            assert!(
-                gate.admit_ok_count(&name(7)) >= 1,
-                "clear_catalog={clear_catalog}: later-rank live consumer must actually execute"
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(
+                shared.completed_rule_count(cut, live),
+                1,
+                "clear_catalog={clear_catalog}: later-rank live consumer must complete its rule"
             );
         }
 
@@ -7640,25 +7652,23 @@ export const Work = pattern((s: PatternState<State>) => {
                 }),
             );
 
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
-            shared.resume_cut(
-                RuleCut {
-                    source,
-                    generation: 0,
-                    position: 1,
-                },
-                None,
-            )?;
+            shared.resume_cut(cut, None)?;
             wait_tasks_idle(shared, "case 3 elsewhere mid-window").await;
             assert!(hook_ran.load(Ordering::SeqCst));
             assert!(shared.catalog.pending_rules(None)?.is_empty());
-            assert_eq!(gate.admit_ok_count(&name(5)), 0);
-            assert!(gate.admit_ok_count(&name(7)) >= 1);
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
         }
 
         // Case 4: forgotten source marked departed in the pre-check-to-select
@@ -7692,19 +7702,18 @@ export const Work = pattern((s: PatternState<State>) => {
                 }),
             );
 
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
-            shared.resume_cut(
-                RuleCut {
-                    source,
-                    generation: 0,
-                    position: 1,
-                },
-                None,
-            )?;
+            shared.resume_cut(cut, None)?;
             wait_tasks_idle(shared, "case 4 source mid-window departure").await;
             assert!(hook_ran.load(Ordering::SeqCst));
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
         }
 
         // Case 5: sealed consumer (`current: Some(_)`) marked departed in the
@@ -7743,20 +7752,18 @@ export const Work = pattern((s: PatternState<State>) => {
                 }),
             );
 
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
-            shared.resume_cut(
-                RuleCut {
-                    source,
-                    generation: 0,
-                    position: 1,
-                },
-                None,
-            )?;
+            shared.resume_cut(cut, None)?;
             // Wave 1 (2 calls) + hook cancels token -> Wave 2 (2 calls) -> parks!
             gate.wait_admit_at_least(&name(5), 4, "case 5 sealed mid-window mark")
                 .await;
@@ -7764,12 +7771,14 @@ export const Work = pattern((s: PatternState<State>) => {
             spin_probe_zero_admits(&gate, &name(5), "case 5 sealed mid-window mark").await;
             assert!(hook_ran.load(Ordering::SeqCst));
             assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 0);
 
             gate.table.forget(&name(5));
             wait_tasks_idle(shared, "case 5 settle after forget").await;
             assert!(shared.catalog.pending_rules(None)?.is_empty());
-            assert_eq!(gate.admit_ok_count(&name(5)), 0);
-            assert!(gate.admit_ok_count(&name(7)) >= 1);
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
         }
 
         Ok(())
@@ -8095,12 +8104,12 @@ export const Work = pattern((s: PatternState<State>) => {
                     gate.admit_count(&names[2]),
                     gate.admit_count(&names[3]),
                 ];
-                let op = rng.gen_range(8);
+                let action = rng.gen_range(8);
                 let mut wakes_watched = false;
                 let mut expected_delta = 0usize;
                 let mut source_abandoned = false;
 
-                match op {
+                match action {
                     0 => {
                         // `GateTable::seal` only closes an already-known view;
                         // on a forgotten space `view` stays `None` while still
@@ -8362,23 +8371,26 @@ export const Work = pattern((s: PatternState<State>) => {
             }
 
             // Verify Invariant 2 & 3 after cut 1 settles: 0 pending rules and
-            // every surviving `Open` consumer actually executed (`admit_ok >= 1`).
+            // every surviving `Open` consumer completed cut 1 (while departed
+            // or cleared consumers completed 0 times).
             assert!(
                 shared.catalog.pending_rules(Some(cut1))?.is_empty(),
                 "seed {seed_idx}: cut 1 rules did not settle trace={trace:?}"
             );
             for idx in 1..4 {
-                if !model[idx].cleared_from_queue && model[idx].gate == GateMode::Open {
-                    assert!(
-                        gate.admit_ok_count(&names[idx]) >= 1,
-                        "seed {seed_idx}: surviving consumer c{idx} was dropped without admission trace={trace:?}"
-                    );
-                }
+                let expected = usize::from(
+                    !model[idx].cleared_from_queue && model[idx].gate == GateMode::Open,
+                );
+                assert_eq!(
+                    shared.completed_rule_count(cut1, ids[idx]),
+                    expected,
+                    "seed {seed_idx}: unexpected cut 1 rule completion count for c{idx} trace={trace:?}"
+                );
             }
 
             // Verify Invariant 4a: for any positively departed consumer, emitting
             // 2 follow-up cuts settles immediately with 0 stale wave accumulation
-            // while surviving consumers execute every cut.
+            // while surviving consumers complete every cut.
             let departed_idx = (1..4).find(|&i| model[i].is_departed());
             let open_idx = (1..4).find(|&i| model[i].gate == GateMode::Open);
             if let (Some(dep), Some(live_i)) = (departed_idx, open_idx) {
@@ -8406,13 +8418,14 @@ export const Work = pattern((s: PatternState<State>) => {
                         "seed {seed_idx}: post-depart cut {pos} left pending rules trace={trace:?}"
                     );
                     assert_eq!(
-                        gate.admit_ok_count(&names[dep]),
+                        shared.completed_rule_count(cut, ids[dep]),
                         0,
-                        "seed {seed_idx}: departed c{dep} must not be admitted on cut {pos}"
+                        "seed {seed_idx}: departed c{dep} must not complete cut {pos}"
                     );
-                    assert!(
-                        gate.admit_ok_count(&names[live_i]) >= 1,
-                        "seed {seed_idx}: surviving c{live_i} must execute on cut {pos}"
+                    assert_eq!(
+                        shared.completed_rule_count(cut, ids[live_i]),
+                        1,
+                        "seed {seed_idx}: surviving c{live_i} must complete cut {pos}"
                     );
                 }
             }
@@ -8460,6 +8473,11 @@ export const Work = pattern((s: PatternState<State>) => {
                     1,
                     "seed {seed_idx}: remounted c{unmounted_i} rule dropped due to stale departure state"
                 );
+                assert_eq!(
+                    shared.completed_rule_count(remount_cut, ids[unmounted_i]),
+                    0,
+                    "seed {seed_idx}: remounted c{unmounted_i} must not complete while closed"
+                );
                 model[unmounted_i].epoch += 1;
                 gate.table
                     .open(&names[unmounted_i], model[unmounted_i].epoch);
@@ -8469,9 +8487,10 @@ export const Work = pattern((s: PatternState<State>) => {
                 )
                 .await;
                 assert!(shared.catalog.pending_rules(Some(remount_cut))?.is_empty());
-                assert!(
-                    gate.admit_ok_count(&names[unmounted_i]) >= 1,
-                    "seed {seed_idx}: remounted c{unmounted_i} must execute once reopened"
+                assert_eq!(
+                    shared.completed_rule_count(remount_cut, ids[unmounted_i]),
+                    1,
+                    "seed {seed_idx}: remounted c{unmounted_i} must complete once reopened"
                 );
             }
 
