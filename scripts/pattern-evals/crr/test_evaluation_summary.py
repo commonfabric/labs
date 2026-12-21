@@ -28,6 +28,14 @@ class EvaluationSummaryTests(unittest.TestCase):
                     self.assertIn(verdict, runner.markdown(summary))
                     self.assertTrue(self.report["passed"])
 
+    def test_missing_principal_setup_is_infra_even_when_the_browser_checks_pass(self):
+        item = dict(self.good, principal_inputs={"panel": ["owner", "Lee"], "guest": "Jo"})
+        combined, = runner.include_browser([self.report], dict(items=[item]), visual=True)
+        self.assertEqual(combined["browser_status"], "infra")
+        self.assertEqual(combined["failures"], ["browser_infra"])
+        self.assertTrue(combined["native_passed"])
+        self.assertFalse(combined["passed"])
+
     def test_matching_is_by_spec_and_repeat_and_native_gaps_still_count(self):
         second = dict(self.report, repeat=2, passed=False, failures=["unverified_host_behavior"])
         smoke = dict(items=[dict(self.good, repeat="2"), self.good])

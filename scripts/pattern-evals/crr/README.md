@@ -257,11 +257,11 @@ the driver discards the temporary keys.
 
 The driver checks the installed entry and supplies the group together. The
 browser report records `principal_inputs_status` as `applied` or, when no input
-name matches, `not_applicable`. Once an input matches, every principal the
-driver would supply must have an assignment. Partial or ambiguous matches and
-incompatible types are setup errors. A compiled attempt missing its requested
-setup result cannot pass. The comparison matches the named assignments across
-builders. The generated identifiers can differ.
+name matches, `not_applicable`. Once an input matches, an extra unassigned
+principal input is a setup error, as are partial or ambiguous matches and
+incompatible types. A compiled attempt missing its requested setup result cannot
+pass. The comparison matches the named assignments across builders. The
+generated identifiers can differ.
 
 ### Starting content
 
