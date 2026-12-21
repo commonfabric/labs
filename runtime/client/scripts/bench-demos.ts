@@ -37,7 +37,8 @@ const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
 The topics suite runs the snapshot and generated boards. --topics-sizes sets
-the topic count of each generated board.
+the topic count of each generated board, with or without --quick. Sizes are
+distinct and at least 100.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -91,6 +92,7 @@ function options() {
     !Number.isSafeInteger(rtt) || rtt < 0 ||
     // The page's first window needs 50 discussions with replies.
     sizes?.some((size) => !Number.isSafeInteger(size) || size < 100) ||
+    new Set(sizes).size !== (sizes?.length ?? 0) ||
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
     (flags["with-rtt"] && flags["rtt-ms"] !== undefined) ||
     (flags["refresh-figures"] && (flags.quick || flags.only === "browser")) ||

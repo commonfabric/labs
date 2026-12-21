@@ -99,7 +99,7 @@ describe("bench-topics-snapshot", () => {
       ]);
     });
 
-    it("submits replies in the order they were sent, keeping filing order for ties", async () => {
+    it("submits replies in the order they were sent, with one event per time", async () => {
       const first = topic(1), second = topic(2);
       first.comments = [
         { author, body: "Late", sentAt: 2 },
@@ -109,12 +109,14 @@ describe("bench-topics-snapshot", () => {
         { author, body: "Early", sentAt: 1 },
         { author, body: "Also undated" },
       ];
-      const texts: unknown[] = [];
+      const events: unknown[][] = [];
       await replayTopics([first, second], (verb, batch) => {
-        if (verb === "comment") { for (const row of batch) texts.push(row[3]); }
+        if (verb === "comment") events.push(batch.map((row) => row[3]));
         return Promise.resolve(batch.map((_, i) => String(i).repeat(64)));
       });
-      expect(texts).toEqual(["Undated", "Also undated", "Early", "Late"]);
+      expect(events).toEqual([["Undated", "Also undated"], ["Early"], [
+        "Late",
+      ]]);
     });
 
     it("shrinks mention batches as the board grows without losing any edges", async () => {
