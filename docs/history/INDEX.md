@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Spec to pattern browser replay](scripts/pattern-evals/crr/2026-12-20-browser-replay.md) — 2026-12-20, 92 programs, independent assertions, starting records and optional draft controls.
+
 - [Compiled row runtime wave 55 audit](development/compiled-row-audit-wave55.md) — 2026-12-13; cutover readiness, evidence and open findings.
 - [Compiled row runtime wave 53 audit](development/compiled-row-audit-wave53.md) — 2026-12-13; cutover readiness, evidence and open findings.
 - [Compiled row runtime wave 50 audit](development/compiled-row-audit-wave50.md) — 2026-12-13; cutover readiness, evidence and open findings.
