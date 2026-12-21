@@ -1943,6 +1943,34 @@ pub(super) async fn routed(
         .authority
         .clone()
         .unwrap_or_else(|| state.address.to_string());
+    let client_kind = match header.client_kind() {
+        Ok(kind) => kind,
+        Err(reason) => {
+            let router = router_identity.as_deref().unwrap_or("unknown");
+            let space = crate::auth::redacted_space(&header.space.digest());
+            crate::auth::log_error(
+                "Refused routed interconnect stream",
+                format!("router={router} space={space} reason=invalid client kind ({reason})"),
+            );
+            let _ = send.reset(refused);
+            let _ = recv.stop(refused);
+            return;
+        }
+    };
+    let delegation = match header.delegation() {
+        Ok(delegation) => delegation,
+        Err(reason) => {
+            let router = router_identity.as_deref().unwrap_or("unknown");
+            let space = crate::auth::redacted_space(&header.space.digest());
+            crate::auth::log_error(
+                "Refused routed interconnect stream",
+                format!("router={router} space={space} reason=invalid delegation ({reason})"),
+            );
+            let _ = send.reset(refused);
+            let _ = recv.stop(refused);
+            return;
+        }
+    };
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -1993,6 +2021,8 @@ pub(super) async fn routed(
             header.principal,
             header.binding.as_ref(),
             binding_proof_verified,
+            delegation.as_ref(),
+            &client_kind,
             &authority,
             router_identity.clone(),
             require_session_binding,
@@ -2028,7 +2058,7 @@ pub(super) async fn routed(
         state.clone(),
         0,
         lease,
-        ClientKind::Row,
+        client_kind,
         routing,
         first_view::Inbox::new(mailbox, None),
         outgoing,

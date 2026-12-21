@@ -290,6 +290,17 @@ impl Host {
         creator_limit: usize,
         authority: Option<String>,
     ) -> Self {
+        Self::serve_with_creators(dir, require_session_binding, creator_limit, authority, &[1])
+            .await
+    }
+
+    async fn serve_with_creators(
+        dir: tempfile::TempDir,
+        require_session_binding: bool,
+        creator_limit: usize,
+        authority: Option<String>,
+        creators: &[u8],
+    ) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -326,7 +337,10 @@ impl Host {
         let http = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
         let policy = CreationPolicy {
-            creators: [(did(&id(1)), creator_limit)].into(),
+            creators: creators
+                .iter()
+                .map(|&seed| (did(&id(seed)), creator_limit))
+                .collect(),
             max_file_bytes: 16,
             max_pending_file_bytes: 64,
             upload_lifetime_ms: 60_000,
@@ -3399,6 +3413,565 @@ async fn require_session_binding_accepts_portless_opn1_authority_against_443_hos
             err.kind(),
             std::io::ErrorKind::ConnectionReset,
             "expected reset for mismatched authority {bad_auth}: {err}"
+        );
+    }
+
+    host.stop().await;
+}
+
+/// Full routed interconnect integration test for browser shell delegated
+/// sessions (`EXTENSION_DELEGATION`: `Represents` persona->device chain +
+/// `reads_for` grant) and `ClientKind::Engine` (`EXTENSION_CLIENT_KIND`),
+/// including rejection of forged, expired, wrong-principal, and malformed
+/// extensions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_browser_shell_delegated_engine_session_and_rejections() {
+    use commonfabric_core_abi::session::CoreSupport;
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role as Ceiling};
+    use commonfabric_core_server::interconnect::{
+        EXTENSION_CLIENT_KIND, EXTENSION_DELEGATION, SessionDelegation,
+    };
+    use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
+
+    let host = Host::serve_with_creators(
+        tempfile::tempdir().unwrap(),
+        true,
+        4,
+        Some("router.example.com:443".to_owned()),
+        &[1, 2],
+    )
+    .await;
+    host.serving().await;
+
+    let person_seed = 1u8;
+    let persona_seed = 2u8;
+    let device_seed = 3u8;
+    let sp_seed = 10u8;
+
+    let person_key = key(person_seed);
+    let persona_key = key(persona_seed);
+    let device_key = key(device_seed);
+
+    // Open gates for person's Home, persona's Home, and target space 10.
+    host.gate.open(space(person_seed).as_str(), 1);
+    host.gate.open(space(persona_seed).as_str(), 1);
+    host.gate.open(space(sp_seed).as_str(), 1);
+
+    let (_endpoint, connection) = host.router().await;
+
+    let router_did = key(98).did().to_string();
+    let make_opn1_binding = |signer: &SigningKey, auth: &str| {
+        let challenge_nonce = [0x61u8; 16];
+        let client_nonce = [0x62u8; 16];
+        let anchor = commonfabric_core_identity::session_anchor(
+            &router_did,
+            &challenge_nonce,
+            &client_nonce,
+            signer.public_key(),
+        );
+        let binding = SessionBinding {
+            slot: 1,
+            anchor,
+            render_validity_ms: 60_000,
+            public_key: Box::new(*signer.public_key()),
+        };
+        let statement = open_bytes(&challenge_nonce, &router_did, auth);
+        let full_sig = signer.try_sign(&statement).unwrap();
+        let detached = &full_sig[commonfabric_core_identity::PUBLIC_KEY_LEN..];
+        let proof = SessionBinding::encode_open_proof(
+            &router_did,
+            auth,
+            &challenge_nonce,
+            &client_nonce,
+            detached,
+        )
+        .unwrap();
+        (binding, proof)
+    };
+
+    // Establish Home spaces for Person (1) and Persona (2) so the host's
+    // local revocation index is authoritative for both issuers.
+    let mut person_home_instance = [0u8; 32];
+    for (seed, out_instance) in [
+        (person_seed, Some(&mut person_home_instance)),
+        (persona_seed, None),
+    ] {
+        let signer = key(seed);
+        let (binding, proof) = make_opn1_binding(&signer, "router.example.com");
+        let header = StreamOpenHeader {
+            session_id: [seed; 16],
+            principal: PrincipalId(id(seed)),
+            space: space(seed),
+            target_epoch: 1,
+            binding: Some(binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(proof);
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let mut route = Route { send, recv };
+        let mut genesis = Genesis {
+            space_id: id(seed),
+            first_owner: id(seed),
+            created_at_ms: 7,
+            root: None,
+            signature: vec![],
+        };
+        genesis.signature = signer.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        let reply = route
+            .exchange(
+                Create {
+                    request_id: 1,
+                    genesis,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .await;
+        let Some(Created {
+            result: CreateResult::Created { space_instance, .. },
+            ..
+        }) = Created::decode(&reply)
+        else {
+            panic!("Home creation refused for seed {seed}");
+        };
+        if let Some(slot) = out_instance {
+            *slot = space_instance;
+        }
+    }
+
+    let now_ms = now();
+    let rep = Delegation::issue(
+        &persona_key,
+        device_key.did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        now_ms.saturating_sub(1_000),
+        Some(now_ms + 3_600_000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let reads_for = ReadDelegation::issue(
+        &person_key,
+        persona_key.did().clone(),
+        ReadsFor,
+        Scope {
+            spaces: Covered::Only(vec![person_key.did().clone()]),
+            role: Ceiling::Reader,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+            further: false,
+        },
+        now_ms.saturating_sub(1_000),
+        Some(now_ms + 3_600_000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let delegation = SessionDelegation {
+        chain: vec![rep.clone()],
+        scope: None,
+        reads_for: Some(reads_for.clone()),
+    };
+    let engine = ClientKind::Engine(CoreSupport {
+        formats: vec![1],
+        profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
+    let (device_binding, device_proof) = make_opn1_binding(&device_key, "router.example.com");
+
+    // 1. Valid delegated Persona->Device Engine session creates and subscribes
+    //    to space 10 owned by Persona (2), even though Device (3) signed Open.
+    {
+        let header = StreamOpenHeader {
+            session_id: [30; 16],
+            principal: PrincipalId(id(persona_seed)),
+            space: space(sp_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&delegation);
+
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        let mut route = Route { send, recv };
+
+        let mut genesis = Genesis {
+            space_id: id(sp_seed),
+            first_owner: id(persona_seed),
+            created_at_ms: 7,
+            root: None,
+            signature: vec![],
+        };
+        genesis.signature = key(sp_seed)
+            .try_sign(&genesis.signing_bytes())
+            .unwrap()
+            .to_vec();
+        let reply = route
+            .exchange(
+                Create {
+                    request_id: 1,
+                    genesis,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .await;
+        let Some(Created {
+            result: CreateResult::Created { space_instance, .. },
+            ..
+        }) = Created::decode(&reply)
+        else {
+            panic!(
+                "Delegated Engine Create refused: {:?}",
+                Created::decode(&reply)
+            );
+        };
+        let target = (id(sp_seed), space_instance);
+        let ServerMessage::First(_) =
+            ServerMessage::decode(&route.exchange(subscription(target, 3)).await).unwrap()
+        else {
+            panic!("Delegated Engine Subscribe on persona-owned space should succeed")
+        };
+        drop(route);
+    }
+
+    // 2. Install a simple pattern on Person's Home space; verify that the
+    //    delegated Persona->Device Engine session CAN read its view via the
+    //    `reads_for` grant (and gets `First`), whereas the SAME delegated
+    //    session WITHOUT `reads_for` is refused!
+    {
+        use commonfabric_core_abi::source::{LockMode, SaveResult, SourceBundle, SourceMessage};
+        use commonfabric_core_compiler::PlanLock;
+        use commonfabric_core_exec::space_instance::SpaceVerbId;
+
+        const GREETING: &str = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((_s:PatternState<{}>)=>({
+    [UI]: <p>{"hello"}</p>
+}));
+"#;
+
+        let (person_binding, person_proof) = make_opn1_binding(&person_key, "router.example.com");
+        let person_anchor = person_binding.anchor;
+        let person_slot = person_binding.slot;
+        let person_header = StreamOpenHeader {
+            session_id: [32; 16],
+            principal: PrincipalId(id(person_seed)),
+            space: space(person_seed),
+            target_epoch: 1,
+            binding: Some(person_binding),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(person_proof);
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&person_header.encode()).await.unwrap();
+        let mut owner_route = Route { send, recv };
+
+        let home_target = (id(person_seed), person_home_instance);
+        let save_msg = {
+            use commonfabric_core_protocol::interaction::{Action, Body, Invocation, Save, Signed};
+            let raw = SourceMessage::SavePattern {
+                request_id: 2,
+                space: home_target.0.to_vec(),
+                expected_plan_hash: None,
+                lock_mode: LockMode::Init,
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), GREETING.into())].into(),
+                    lock: None,
+                },
+            }
+            .encode()
+            .unwrap();
+            let mut signed = Signed {
+                request_id: 2,
+                session_slot: person_slot,
+                space: person_key.public_key().to_vec(),
+                body: Body::Invoke(Invocation {
+                    branch: None,
+                    client_event_id: vec![79; 32],
+                    event_seq: 1,
+                    created_at_ms: now(),
+                    action: Action::Save(Save {
+                        bundle: raw[50..raw.len() - 6].to_vec(),
+                        compile_options: vec![1],
+                        expected_plan_hash: None,
+                        condition: vec![0],
+                    }),
+                }),
+                signature: vec![],
+            };
+            let payload = signed
+                .payload(person_anchor, None, commonfabric_core_identity::sha256)
+                .unwrap();
+            signed.signature = person_key.try_sign(&payload).unwrap()[1952..].to_vec();
+            signed.encode().unwrap()
+        };
+        let reply = owner_route.exchange(save_msg).await;
+        let Some(SourceMessage::SavePatternResult {
+            result: SaveResult::Accepted { lock, .. },
+            ..
+        }) = SourceMessage::decode(&reply)
+        else {
+            panic!(
+                "SavePattern on Person's Home failed: {:?}",
+                SourceMessage::decode(&reply)
+            );
+        };
+        let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+        let lineage = hex(&lock.lineage);
+        let view = lock.views.active["entry#Page.[UI]"];
+
+        let args = commonfabric_core_abi::space::arguments(
+            &[
+                (1, call::Value::Bytes(lineage)),
+                (2, call::Value::Record(Default::default())),
+                (3, call::Value::Bool(false)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let space_plan_hash = Described::decode(
+            &owner_route
+                .exchange(
+                    Describe {
+                        request_id: 20,
+                        space: home_target.0,
+                        instance: home_target.1,
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .await,
+        )
+        .unwrap()
+        .plan_hash
+        .0;
+        let inst_msg = {
+            use commonfabric_core_protocol::interaction::{
+                Action, Authority, Body, Event, Invocation, Signed, Target as Invoked,
+            };
+            let mut signed = Signed {
+                request_id: 3,
+                session_slot: person_slot,
+                space: person_key.public_key().to_vec(),
+                body: Body::Invoke(Invocation {
+                    branch: None,
+                    client_event_id: vec![80; 32],
+                    event_seq: 2,
+                    created_at_ms: now(),
+                    action: Action::Event(Box::new(Event {
+                        target: Invoked {
+                            instance: home_target.1,
+                            handler: SpaceVerbId::Instantiate as u32,
+                            owning_row: None,
+                        },
+                        plan_hash: space_plan_hash,
+                        after_burst_id: None,
+                        sealed_burst: None,
+                        arguments: args,
+                        dependencies: vec![],
+                        session_scope_values: vec![],
+                        authority: Authority::Ordinary,
+                    })),
+                }),
+                signature: vec![],
+            };
+            let payload = signed
+                .payload(person_anchor, None, commonfabric_core_identity::sha256)
+                .unwrap();
+            signed.signature = person_key.try_sign(&payload).unwrap()[1952..].to_vec();
+            signed.encode().unwrap()
+        };
+        let frame = FrameMessage::decode_batch(&owner_route.exchange(inst_msg).await)
+            .unwrap()
+            .0;
+        let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
+            panic!("expected committed instance on Person's Home: {frame:?}");
+        };
+        let app = (home_target.0, allocations.as_slice().try_into().unwrap());
+        drop(owner_route);
+
+        // 2a. With `reads_for` + `ClientKind::Engine`: Subscribe succeeds and
+        //     delivers the compiled plan for the Engine client!
+        let header_with_reads_for = StreamOpenHeader {
+            session_id: [31; 16],
+            principal: PrincipalId(id(persona_seed)),
+            space: space(person_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&delegation);
+
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header_with_reads_for.encode())
+            .await
+            .unwrap();
+        let mut route = Route { send, recv };
+        let reply = route.exchange(subscription(app, view)).await;
+        let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+            panic!(
+                "Delegated Engine Subscribe on Person's Home via reads_for should succeed, got: {:?}",
+                ServerMessage::decode(&reply)
+            );
+        };
+        assert!(
+            !first.dictionaries.plans.is_empty(),
+            "ClientKind::Engine routed session should receive plan delivery"
+        );
+        drop(route);
+
+        // 2b. Without `reads_for`: Subscribe on Person's Home is refused!
+        let header_without_reads_for = StreamOpenHeader {
+            session_id: [33; 16],
+            principal: PrincipalId(id(persona_seed)),
+            space: space(person_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&SessionDelegation {
+            chain: vec![rep.clone()],
+            scope: None,
+            reads_for: None,
+        });
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header_without_reads_for.encode())
+            .await
+            .unwrap();
+        let mut no_read_route = Route { send, recv };
+        let denied = no_read_route.exchange(subscription(app, view)).await;
+        assert!(
+            matches!(
+                ServerMessage::decode(&denied),
+                Ok(ServerMessage::Refusal(_))
+            ),
+            "Persona without reads_for must be refused on Person's Home, got: {:?}",
+            ServerMessage::decode(&denied)
+        );
+        drop(no_read_route);
+    }
+
+    // 3. Negative cases over real QUIC streams: forged, expired, wrong-principal,
+    //    truncated EXTENSION_DELEGATION, and malformed EXTENSION_CLIENT_KIND
+    //    must ALL reset the stream (never fall back to direct/Row).
+    let mut forged_rep = rep.clone();
+    *forged_rep.last_mut().unwrap() ^= 1;
+    let expired_rep = Delegation::issue(
+        &persona_key,
+        device_key.did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        now_ms.saturating_sub(10_000),
+        Some(now_ms.saturating_sub(1_000)),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+
+    let bad_headers = [
+        // Forged delegation signature
+        StreamOpenHeader {
+            session_id: [40; 16],
+            principal: PrincipalId(id(persona_seed)),
+            space: space(sp_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&SessionDelegation {
+            chain: vec![forged_rep],
+            scope: None,
+            reads_for: None,
+        }),
+        // Expired delegation
+        StreamOpenHeader {
+            session_id: [41; 16],
+            principal: PrincipalId(id(persona_seed)),
+            space: space(sp_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&SessionDelegation {
+            chain: vec![expired_rep],
+            scope: None,
+            reads_for: None,
+        }),
+        // Wrong header.principal (claims person_seed instead of persona_seed)
+        StreamOpenHeader {
+            session_id: [42; 16],
+            principal: PrincipalId(id(person_seed)),
+            space: space(sp_seed),
+            target_epoch: 1,
+            binding: Some(device_binding.clone()),
+            extensions: BTreeMap::new(),
+        }
+        .with_binding_proof(device_proof.clone())
+        .with_client_kind(&engine)
+        .with_delegation(&delegation),
+        // Truncated EXTENSION_DELEGATION on an otherwise valid direct header
+        {
+            let (persona_binding, persona_proof) =
+                make_opn1_binding(&persona_key, "router.example.com");
+            let mut h = StreamOpenHeader {
+                session_id: [43; 16],
+                principal: PrincipalId(id(persona_seed)),
+                space: space(sp_seed),
+                target_epoch: 1,
+                binding: Some(persona_binding),
+                extensions: BTreeMap::new(),
+            }
+            .with_binding_proof(persona_proof);
+            h.extensions.insert(EXTENSION_DELEGATION, vec![1, 0, 0]);
+            h
+        },
+        // Malformed EXTENSION_CLIENT_KIND (invalid kind tag 2)
+        {
+            let (persona_binding, persona_proof) =
+                make_opn1_binding(&persona_key, "router.example.com");
+            let mut h = StreamOpenHeader {
+                session_id: [44; 16],
+                principal: PrincipalId(id(persona_seed)),
+                space: space(sp_seed),
+                target_epoch: 1,
+                binding: Some(persona_binding),
+                extensions: BTreeMap::new(),
+            }
+            .with_binding_proof(persona_proof);
+            h.extensions
+                .insert(EXTENSION_CLIENT_KIND, vec![2, 0, 0, 0, 0, 0, 0, 0, 0]);
+            h
+        },
+    ];
+
+    for (idx, bad) in bad_headers.iter().enumerate() {
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&bad.encode()).await.unwrap();
+        let err = timeout(
+            socket::LIMIT,
+            interconnect::read_frame(&mut recv, MAX_HOST_FRAME),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "bad header #{idx} must reset stream, got: {err}"
         );
     }
 
