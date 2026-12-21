@@ -114,6 +114,24 @@ fn a_known_nullish_operand_selects_only_the_reachable_default() {
 }
 
 #[test]
+fn helpers_compare_each_actual_with_null_and_undefined() {
+    let r = report(
+        "const missing=(x:number|undefined)=>x===undefined;
+         const present=(x:string|undefined)=>undefined!==x;
+         const isNull=(x:number|null)=>null===x;
+         if(missing(0)){s.visible=s.secret;}
+         if(isNull(1)){s.visible=s.secret;}
+         if(present('')){s.visible=1;}
+         if(missing(undefined)){s.visible=s.secret;}",
+    );
+    assert_eq!(r.writes[0].outcome, Outcome::Unreachable);
+    assert_eq!(r.writes[1].outcome, Outcome::Unreachable);
+    assert_eq!(r.writes[2].outcome, Outcome::Allowed);
+    assert_eq!(r.writes[3].outcome, Outcome::Refused);
+    assert_eq!(r.completions.len(), 1);
+}
+
+#[test]
 fn text_and_bytes_use_declared_scalar_policies() {
     let mut req = request("s.title='ok';s.picture=s.source;");
     let src = req.modules.get_mut("main.tsx").unwrap();

@@ -366,6 +366,9 @@ impl<T: Ord + Clone, F: Ord + Clone> Heap<T, F> {
         self.external.insert(root);
         Ok(Allocations {
             all_local: false,
+            // A fresh row copy gives the known contents a new identity.
+            // The copy cannot resolve other possible sources of the value.
+            resolved: roots.resolved,
             ..Allocations::one(root)
         })
     }
@@ -571,6 +574,23 @@ mod tests {
         assert!(x.merge(&unknown));
         assert!(heap.write(&x, &[2].into(), FILE, b)?.escapes());
         assert_eq!(reads(&heap, &y)?, [2].into());
+        Ok(())
+    }
+
+    #[test]
+    fn staging_an_unresolved_choice_does_not_prove_a_unique_owner() -> Result<()> {
+        let mut heap = Source::default();
+        let b = &mut Budget(8192);
+        let other = heap.external(FILE, b)?;
+        let mut choice = heap.fresh(FILE, b)?;
+        let missing = heap.project(&other, field("missing"), FILE, b)?;
+        choice.merge(&missing);
+        let staged = heap.snapshot(&choice, &[1].into(), FILE, b)?;
+        let affected = heap.write(&staged, &[2].into(), FILE, b)?;
+        assert!(affected.escapes());
+        assert_eq!(heap.external_owner(&affected, FILE, b)?, None);
+        assert_eq!(reads(&heap, &other)?, [2].into());
+        assert_eq!(reads(&heap, &staged)?, [1, 2].into());
         Ok(())
     }
 

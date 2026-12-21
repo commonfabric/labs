@@ -24,6 +24,16 @@ enum Presence {
     Undefined,
 }
 
+impl Presence {
+    fn strict_equality(self, other: Self) -> Option<bool> {
+        use Presence::*;
+        match (self, other) {
+            (Unknown, _) | (_, Unknown) | (Present, Present) => None,
+            _ => Some(self == other),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Value {
     kind: Kind,
@@ -65,13 +75,14 @@ impl Value {
         self.reads.extend(right.reads);
         let mut result = Value {
             reads: self.reads,
+            presence: Presence::Present,
             ..Default::default()
         };
-        if matches!(self.presence, Presence::Undefined | Presence::Null)
-            && matches!(right.presence, Presence::Undefined | Presence::Null)
-            && matches!(op, "===" | "!==")
-        {
-            result.truth = Some((self.presence == right.presence) == (op == "==="));
+        if matches!(op, "===" | "!==") {
+            result.truth = self
+                .presence
+                .strict_equality(right.presence)
+                .map(|equal| equal == (op == "==="));
         }
         if let (Some(x), Some(y)) = (self.number, right.number) {
             match op {
@@ -378,7 +389,10 @@ impl Walk<'_> {
                 v.number = *n;
                 v.presence = Presence::Present;
             }
-            Op::Bool(b) => v.truth = Some(*b),
+            Op::Bool(b) => {
+                v.presence = Presence::Present;
+                v.truth = Some(*b);
+            }
             Op::Absent | Op::Null => {
                 v.presence = if matches!(step.op, Op::Null) {
                     Presence::Null
@@ -389,17 +403,17 @@ impl Walk<'_> {
             }
             Op::Present => {
                 let operand = path.pop(file, span)?;
+                v.presence = Presence::Present;
                 // A known false boolean and the number zero are both present.
                 v.truth = match operand.presence {
                     Presence::Null | Presence::Undefined => Some(false),
                     Presence::Present => Some(true),
-                    Presence::Unknown => {
-                        (operand.truth.is_some() || operand.number.is_some()).then_some(true)
-                    }
+                    Presence::Unknown => None,
                 };
                 v.reads = operand.reads;
             }
             Op::Membership => {
+                v.presence = Presence::Present;
                 let obj = path
                     .stack
                     .last()
@@ -418,6 +432,8 @@ impl Walk<'_> {
                 if *find {
                     inputs.insert(self.observe(path, file, span, Input::Order)?);
                     v = element;
+                } else {
+                    v.presence = Presence::Present;
                 }
                 self.budget.charge(file, 16 * inputs.len())?;
                 path.control.extend(&inputs);
@@ -484,6 +500,7 @@ impl Walk<'_> {
                 v.reads.extend(index.reads);
             }
             Op::Aggregate(keys) => {
+                v.presence = Presence::Present;
                 v.roots = path.heap.fresh(file, self.budget)?;
                 if keys.iter().all(|k| *k == Place::Element) {
                     v.length = Some(keys.len());
@@ -500,6 +517,7 @@ impl Walk<'_> {
                 v = left.combine(right, op);
             }
             Op::Scalar(count) => {
+                v.presence = Presence::Present;
                 for _ in 0..*count {
                     let inputs = path.pop(file, span)?.consume(path, file, self.budget)?;
                     self.budget.charge(file, 8 * inputs.len())?;
