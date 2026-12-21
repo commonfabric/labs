@@ -3048,18 +3048,28 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
-        let class = |label: &commonfabric_core_kernel::TimedLabel| {
+        let class_for = |label: &commonfabric_core_kernel::TimedLabel,
+                         ceiling: Option<PolicyId>| {
+            use commonfabric_core_kernel::IntegrityAtom;
+
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
+            // A reviewed field can combine its new certificate with copied
+            // evidence or a role's confidentiality. Stage the executor's
+            // exact label with the row and the consumed gesture.
+            let reviewed = claim.is_some()
+                && ceiling
+                    .and_then(|id| plan.policies.get(&id))
+                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
+                    .is_some();
             if installed.branch.is_some()
                 || !matches!(input, Input::Demand(..))
-                    && !shape.integrity().iter().any(|atom| {
-                        matches!(
-                            atom,
-                            commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
-                        )
+                    && !shape.integrity().iter().any(|atom| match atom {
+                        IntegrityAtom::ExternalIngest(_) => true,
+                        IntegrityAtom::PolicyCertified { enforcer: None, .. } => reviewed,
+                        _ => false,
                     })
             {
                 return Err(ReasonClass::Policy);
@@ -3071,6 +3081,7 @@ impl Execution<'_> {
             });
             classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
+        let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -3482,7 +3493,10 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                stored.field_labels.insert(field.0, class(&v.label)?);
+                stored.field_labels.insert(
+                    field.0,
+                    class_for(&v.label, def.fields[&field].write_ceiling)?,
+                );
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
                     continue;
