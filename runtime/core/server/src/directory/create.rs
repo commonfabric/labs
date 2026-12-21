@@ -1897,6 +1897,7 @@ impl Shared {
             || self.departed_consumers.lock().unwrap().contains(&id)
     }
 
+    #[cfg(test)]
     pub(super) fn is_marked_departed(&self, id: SpaceId) -> bool {
         self.departed_consumers.lock().unwrap().contains(&id)
     }
