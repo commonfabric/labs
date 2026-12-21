@@ -188,8 +188,9 @@ for (const [group, tests] of Object.entries(typing)) {
     cases.set("typing-" + group + "-" + i, { source });
   }
 }
+// An unqualified example also resolves the server's test dependencies.
+// The offline compiler lane has only the crates it builds.
 const child = new Deno.Command("cargo", {
-  // The native lane caches only the crates its share of the tests needs.
   args: [
     "run",
     "--offline",
