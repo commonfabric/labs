@@ -1197,7 +1197,7 @@ impl Live {
                     );
                     continue;
                 }
-                let has_view = crate::http::root_view(&target.plan).is_some();
+                let has_view = crate::http::web_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
                     .member_unavailable

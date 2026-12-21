@@ -171,7 +171,7 @@ impl Frame {
         world.member_values.insert(
             view,
             Datum::new(
-                if crate::http::root_view(&provider.plan).is_some() {
+                if crate::http::web_view(&provider.plan).is_some() {
                     Value::Some(flag(true))
                 } else {
                     Value::Undefined

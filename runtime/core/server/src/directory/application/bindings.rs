@@ -671,7 +671,7 @@ impl Live {
                                 && app.window.slot == view
                                 || browser.providers.contains_key(&instance)
                                     && self.inspect_plan(peer, instance, |h, p| {
-                                        h == hash && crate::http::root_view(p) == Some(view)
+                                        h == hash && crate::http::web_view(p) == Some(view)
                                     }) == Some(true)
                         })
                     })

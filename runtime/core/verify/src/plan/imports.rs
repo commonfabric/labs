@@ -459,8 +459,8 @@ impl VerifiedPlan<'_> {
         })
     }
 
-    /// Resolves the reader's declared view by name. A provider without
-    /// that view uses the reader's minimum (CLIENT-41).
+    /// Resolves a member mount, preferring the provider's web presentation.
+    /// A provider without a view uses the reader's minimum (CLIENT-41).
     pub fn member_view(
         &self,
         interface: InterfaceId,
@@ -491,20 +491,26 @@ impl VerifiedPlan<'_> {
             else {
                 return Ok(None);
             };
-            let Some((&id, output)) = named(
-                provider
-                    .interface
-                    .outputs
-                    .iter()
-                    .filter(|(_, o)| o.name.accepts(&query.name)),
-            )?
-            else {
-                return Ok(None);
+            let id = if expected.name.current.index_key() == b"[UI]"
+                && let Some(web) = provider.interface.web_presentation()
+            {
+                web
+            } else {
+                let Some((&id, output)) = named(
+                    provider
+                        .interface
+                        .outputs
+                        .iter()
+                        .filter(|(_, o)| o.name.accepts(&query.name)),
+                )?
+                else {
+                    return Ok(None);
+                };
+                require(query.row_type == output.row_type, InvalidBinding)?;
+                id
             };
             require(
-                query.parameters.is_empty()
-                    && expected.parameters.is_empty()
-                    && query.row_type == output.row_type,
+                query.parameters.is_empty() && expected.parameters.is_empty(),
                 InvalidBinding,
             )?;
             require(
@@ -513,7 +519,7 @@ impl VerifiedPlan<'_> {
                     self.plan,
                     expected.row_type,
                     provider,
-                    output.row_type,
+                    query.row_type,
                 )?,
                 InvalidBinding,
             )?;

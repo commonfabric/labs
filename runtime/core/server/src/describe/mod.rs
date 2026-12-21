@@ -301,13 +301,13 @@ pub(crate) fn describe_plan(
                 work: work(plan, q)?,
             });
         }
-        let web = crate::http::root_view(plan)
+        let default_view = crate::http::root_view(plan)
             .filter(|id| {
                 !interface.outputs.contains_key(id)
                     && !interface.queries.contains_key(&ExportQueryId(id.0))
             })
             .map(|id| (id, "[UI]"));
-        for (id, key) in web.into_iter().chain(
+        for (id, key) in default_view.into_iter().chain(
             interface
                 .presentations
                 .iter()

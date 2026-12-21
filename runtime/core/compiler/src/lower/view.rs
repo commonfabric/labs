@@ -2072,7 +2072,7 @@ impl<'a> Lower<'a, '_> {
             let mut template = None;
             let mut collection_type = None;
             let (value, dynamic) = if presentation {
-                if target.is_none()
+                if (target.is_none() || name == UiTarget::WEB)
                     && let Some(title) = title
                     && !self.undefined(&f, title)
                 {

@@ -222,9 +222,9 @@ reads them only after it has sent `welcome`.
   2. Describe the resolved entity, using the owning instance for an
      owned row (request 2).
   3. Subscribe to the selected presentation (request 3). An instance
-     or an owned row selects `[UI]`. An explicit export selects `[UI]` or
-     a named presentation such as `[UI.terminal]` only when both its ID
-     and kind match the described export. Without a matching presentation
+     or an owned row selects `[UI.web]` if present, otherwise `[UI]`.
+     An explicit export selects only the default or named presentation
+     matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
      positions.

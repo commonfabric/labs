@@ -110,6 +110,65 @@ fn shows(reply: ServerMessage, title: &str) -> FirstMessage {
 }
 
 #[tokio::test]
+async fn opening_a_web_presentation_preserves_the_explicit_default() {
+    use commonfabric_core_abi::session::FIRST_VIEW;
+    use commonfabric_core_ir::identity::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {pattern, type PatternState, UI as Display} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    [Display]: <p>{"default " + s.title}</p>,
+    [Display.web]: <p>{"web " + s.title}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("page"))]).await;
+    let base = format!(
+        "cf://{}/{}/{}",
+        server.addr,
+        did(&app.0),
+        Id::from_bytes(app.1)
+    );
+    for (path, expected) in [
+        ("", "web page"),
+        ("/%5BUI%5D", "default page"),
+        ("/%5BUI.web%5D", "web page"),
+    ] {
+        let address = format!("{base}{path}");
+        let (mut tab, reply) = first_view::open(
+            server.addr,
+            app.1,
+            first_view::engine_kind(),
+            1,
+            &[address.as_bytes()],
+        )
+        .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        let resolved = ResolvedMessage::decode(&receive(&mut tab).await).unwrap();
+        assert!(
+            matches!(resolved.result, Resolved::Found { entity, .. } if entity == app.1),
+            "{resolved:?}"
+        );
+        let description = Described::decode(&receive(&mut tab).await).unwrap();
+        for name in ["[UI]", "[UI.web]"] {
+            assert!(description.exports.iter().any(
+                |e| e.name == name && e.id == lock.views.active[&format!("entry#Page.{name}")]
+            ));
+        }
+        shows(
+            ServerMessage::decode(&receive(&mut tab).await).unwrap(),
+            expected,
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn removing_a_collection_owner_only_blocks_the_borrower() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

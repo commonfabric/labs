@@ -800,6 +800,7 @@ export function connectorTypes(active: boolean) {
 
 pattern((s: PatternState<{ count: number }>) => ({
   [UI]: <div>{s.count}</div>,
+  [UI.web]: <div>{s.count}</div>,
   [UI.terminal]: <span>{s.count}</span>,
   [UI.swiftUI]: <section>{s.count}</section>,
   [UI.kiosk]: <p>{s.count}</p>,
@@ -809,9 +810,23 @@ pattern((s: PatternState<{ count: number }>) => ({
 pattern<object, { [UI]: JSX.Element }>(() => ({
   [UI]: <div />,
   [TITLE]: "Web",
+  [UI.web]: <main />,
   [UI.terminal]: <span />,
 }));
-/** Optional web views do not constrain the instance or title symbols. */
+
+/** Only the web key selects the web-specific presentation. */
+export function webKey(key: typeof UI.web) {
+  return key;
+}
+webKey(UI.web);
+// @ts-expect-error The default and web keys are distinct.
+webKey(UI);
+// @ts-expect-error The terminal and web keys are distinct.
+webKey(UI.terminal);
+// @ts-expect-error A web presentation must be JSX.
+pattern<object>(() => ({ [UI.web]: 42 }));
+
+/** Optional default views do not constrain the instance or title symbols. */
 export function optionalView(page: InstanceRef<{ name: string }>) {
   const item: InstanceRef<{ name: string; [UI]?: JSX.Element }> = page;
   const web: JSX.Element | undefined = item[UI];

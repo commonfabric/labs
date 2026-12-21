@@ -825,7 +825,8 @@ pub(super) fn declarations<'a>(
                 .filter_map(|(_, _, _, args)| args[1].fields())
                 .flat_map(|fields| fields.keys().cloned())
                 .collect::<Set<_>>();
-            (root.clone(), (p.outputs.contains_key("[UI]"), fields))
+            let has_view = p.outputs.contains_key("[UI]") || p.outputs.contains_key(UiTarget::WEB);
+            (root.clone(), (has_view, fields))
         })
         .collect::<Map<_, _>>();
     for pattern in patterns.values_mut() {

@@ -2792,7 +2792,9 @@ impl<'a> Lower<'a, '_> {
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && (self.sites.contains_key(&(f.file.clone(), c.span.start))
                             || output.fields().is_some_and(|fields| {
-                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                                fields.contains_key("[UI]")
+                                    || fields.contains_key(UiTarget::WEB)
+                                    || fields.contains_key("[TITLE]")
                             }) && self
                                 .applications
                                 .contains_key(&(f.file.clone(), c.span.start)))

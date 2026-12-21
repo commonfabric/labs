@@ -679,10 +679,11 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property for the web or a named presentation such as
-  `[UI.terminal]` or `[UI.swiftUI]`. Each static member of the imported `UI`
-  object identifies a separate view. Names start with an ASCII letter
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
   followed by letters, digits or underscores, up to 64 characters in all.
   They are case-sensitive. An import alias preserves the key. A string or
   a member of another object cannot name a presentation. Each view uses

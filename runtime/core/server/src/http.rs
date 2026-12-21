@@ -1442,6 +1442,13 @@ pub(crate) fn presentation(plan: &ExecutablePlan, view: ViewId) -> bool {
     plan.interface.presentations.contains_key(&view) || root_view(plan) == Some(view)
 }
 
+/// Selects the implicit web mount. Explicit addresses still select their own roots.
+pub(crate) fn web_view(plan: &ExecutablePlan) -> Option<ViewId> {
+    plan.interface
+        .web_presentation()
+        .or_else(|| root_view(plan))
+}
+
 /// A list mounts its item view inside the entry UI. Region arms can
 /// contain lists at any depth and inherit the containing view.
 pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
