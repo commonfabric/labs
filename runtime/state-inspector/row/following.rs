@@ -311,12 +311,27 @@ fn retained(result: binding::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>>
 }
 
 /// A source worker has no directory session or release links.
-pub fn worker_updates(store: &Store) -> Result<Vec<Json>> {
+pub fn worker_updates(
+    store: &Store,
+    links: &mut BTreeMap<(Hash, Hash), Vec<Json>>,
+) -> Result<Vec<Json>> {
     let mut rows = Vec::new();
     for (saved, approval) in
         commonfabric_core_exec::space_instance::SpaceInstance::worker_approvals(store)?
     {
         let changes = changes(&approval.changes);
+        let entries = links
+            .entry((saved.lineage.0, saved.plan_hash.0))
+            .or_default();
+        // Source history coalesces adjacent saves of one executable.
+        // Keep the writer transition that installed it on the link.
+        if approval.prior == Some(saved.plan_hash.0)
+            && let Some(entry) = entries.last_mut()
+        {
+            entry["revision"] = position(saved.revision);
+        } else {
+            entries.push(json!({"writerChanges":changes, "revision":position(saved.revision)}));
+        }
         if let Some(prior) = approval.prior
             && !changes.is_empty()
         {

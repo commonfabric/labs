@@ -20,7 +20,7 @@ use commonfabric_core_exec::{
     roles::SpaceRoles, space_instance::SpaceInstance, upgrade::record_writer_changes,
 };
 use commonfabric_core_ir::plan::{PlanHash, SubPlanTarget, decode_plan, executable_hash};
-use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
+use commonfabric_core_store::space::writer_audit::WriterChanges;
 use commonfabric_core_store::{
     binding::{self, SourceBundleRecord, SourceFiles, SourcePlan, Store, StoredSourceBundle},
     events::{AdmittedEvent, PrincipalId},
@@ -297,30 +297,33 @@ impl PatternCommand {
                 reply,
             } => {
                 let mut offer = *offer;
-                let approval = match offer.prepare(store, space, admission.principal()) {
-                    Ok(approval) => approval,
+                let changes = match offer.prepare(store, space, admission.principal()) {
+                    Ok(changes) => changes,
                     Err(error) => {
                         let _ = reply.send(Err(error));
                         return Ok(());
                     }
                 };
                 let plans = offer.source_plans();
-                let receipt = SpaceInstance::worker_save_receipt(
+                let install = SpaceInstance::worker_save_receipt(
                     store,
                     &admission,
                     &plans,
                     &offer.files,
                     &offer.source,
-                    approval,
-                )?;
-                let install = match binding::SourceInstall::with_receipt(
-                    admission,
-                    time,
-                    &plans,
-                    &offer.source,
-                    &offer.files,
-                    Some(receipt),
-                ) {
+                    changes,
+                )
+                .and_then(|receipt| {
+                    binding::SourceInstall::with_receipt(
+                        admission,
+                        time,
+                        &plans,
+                        &offer.source,
+                        &offer.files,
+                        Some(receipt),
+                    )
+                });
+                let install = match install {
                     Ok(install) if install.byte_len() <= max_bytes => install,
                     Ok(_) => {
                         let _ = reply.send(Err(SaveError::Compile(CompileError::SizeLimit)));
@@ -570,7 +573,7 @@ impl Offer {
         store: &Store,
         mut space: PatternSpace,
         actor: PrincipalId,
-    ) -> Result<SaveApproval, SaveError> {
+    ) -> Result<WriterChanges, SaveError> {
         space.roles = space.roles.with_members(store.members());
         let PlanSource {
             lineage,
@@ -622,28 +625,10 @@ impl Offer {
                 return Err(SaveError::SourceChanged);
             }
         }
-        let changes = match active {
-            Some(hash) if hash != plan_hash => self.check_update(store, hash, retained)?,
-            _ => record_writer_changes(&[]),
-        };
-        // Several accepted source edits can share one executable. The
-        // succession index coalesces those edits, but receipts do not.
-        let previous = SpaceInstance::worker_approvals(store)?
-            .into_iter()
-            .rev()
-            .find(|(s, _)| s.lineage == lineage);
-        let revision = match previous {
-            Some((saved, _)) => saved.revision,
-            None => store.succession_history(lineage)?.len() as u64,
+        match active {
+            Some(hash) if hash != plan_hash => self.check_update(store, hash, retained),
+            _ => Ok(record_writer_changes(&[])),
         }
-        .checked_add(1)
-        .ok_or(SaveError::InvalidSource)?;
-        Ok(SaveApproval {
-            prior: active.map(|h| h.0),
-            revision,
-            provenance: None,
-            changes,
-        })
     }
 
     fn check_update(

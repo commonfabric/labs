@@ -755,7 +755,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         approval.changes
     };
     for ((space, _), manual) in [(&auto, false), (&review, true)] {
-        let core = SpaceInstance::open(Store::open(database(root, &space)).unwrap(), true).unwrap();
+        let core = SpaceInstance::open(Store::open(database(root, space)).unwrap(), true).unwrap();
         let updates = core.installations(issuer).unwrap();
         let [(prior, saved)] = updates.as_slice() else {
             panic!("{updates:?}")

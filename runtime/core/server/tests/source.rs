@@ -886,6 +886,127 @@ fn immediate_apply_records_the_destination_pair_and_refuses_a_lost_gesture() {
 }
 
 #[tokio::test]
+async fn worker_returns_a_receipt_error_and_keeps_serving() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::kept::{Element, SaveReceipt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let broken = SaveReceipt::new(&Element {
+        id: Id::from_bytes([8; 32]),
+        position: 1,
+        existence: 0,
+        fields: [(7, Stored::Bytes(vec![0xff]))].into(),
+        field_labels: Default::default(),
+        text: Default::default(),
+    })
+    .unwrap();
+    store.write(|w| broken.append(w)).unwrap();
+    store.park().unwrap();
+    let space = start(dir.path());
+    let pool = pool(CompileMode::Isolated);
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let frame = request().encode().unwrap();
+    assert!(matches!(
+        service.save(principal(1), &frame).await,
+        Err(SaveError::Store(_))
+    ));
+    assert!(matches!(
+        service.save(principal(2), &frame).await,
+        Err(SaveError::Refused)
+    ));
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_keeps_a_configured_predecessor_on_reopen() {
+    use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let owner = principal(1);
+    let prior = fixture::fixture();
+    let hash = executable_hash(&prior).unwrap();
+    let mut store = SpaceInstance::create(
+        Store::open(&path).unwrap(),
+        Genesis {
+            space_id: [7; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 1,
+        },
+        false,
+    )
+    .unwrap()
+    .into_store()
+    .unwrap();
+    store.install_plan(&prior).unwrap();
+    store.park().unwrap();
+    let asset = dir.path().join("prior.plan");
+    fs::write(&asset, encode_executable(&prior).unwrap()).unwrap();
+    let space = start_with_assets(dir.path(), 7, PlanAssets::load(&[asset]).unwrap());
+    let pool = pool(CompileMode::Isolated);
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let update = service
+        .save(owner, &request().encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let opened = SpaceInstance::open(Store::open(&path).unwrap(), false).unwrap();
+    let current = opened.running(prior.header.lineage).unwrap();
+    assert_eq!(current.revision, 2);
+    assert_eq!(current.plan_hash, update.source.plan_hash);
+    assert_eq!(opened.installations(owner).unwrap(), [(hash, current)]);
+    assert_eq!(
+        opened
+            .save_approval(owner, current)
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // An earlier directory can have a managed save with no recorded
+    // writer changes. Its history must not become a second prefix.
+    use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
+    use commonfabric_core_ir::{bundle::content_hash, identity::Id};
+    use commonfabric_core_store::kept::Definition;
+    let mut store = opened.into_store().unwrap();
+    let saves = Definition {
+        key: RelationKey {
+            lineage: SPACE_LINEAGE,
+            relation: RelationId(1),
+        },
+        indexes: Default::default(),
+    };
+    let id = Id::from_bytes(content_hash(&current.position.to_le_bytes()));
+    let mut row = store.read(|s| s.kept_get(&saves, id)).unwrap().unwrap();
+    row.fields.remove(&7).unwrap();
+    store.rebuild_kept(&saves, &[row]).unwrap();
+    let updated = dir.path().join("current.plan");
+    let bytes = store
+        .read(|s| s.plan_bytes(current.plan_hash))
+        .unwrap()
+        .unwrap();
+    fs::write(&updated, bytes).unwrap();
+    store.park().unwrap();
+    let space = start_with_assets(dir.path(), 7, PlanAssets::load(&[updated]).unwrap());
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(3))).unwrap();
+    let last = service
+        .save(owner, &request().encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let opened = SpaceInstance::open(Store::open(&path).unwrap(), false).unwrap();
+    let final_save = opened.running(prior.header.lineage).unwrap();
+    assert_eq!(final_save.plan_hash, last.source.plan_hash);
+    assert_eq!(final_save.revision, 3);
+    assert_eq!(
+        opened.installations(owner).unwrap(),
+        [(hash, current), (current.plan_hash, final_save)]
+    );
+}
+
+#[tokio::test]
 async fn worker_counts_source_edits_and_records_only_admitted_pairs() {
     use commonfabric_core_exec::space_instance::SpaceInstance;
     use commonfabric_core_store::space::writer_audit::{WriterChanges, WriterGrant};

@@ -16,7 +16,7 @@ use commonfabric_core_ir::{
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
-use commonfabric_core_store::space::writer_audit::SaveApproval;
+use commonfabric_core_store::space::writer_audit::{SaveApproval, WriterChanges};
 use commonfabric_core_store::{
     binding::{
         self, Error, Row, SourceFiles, SourceInstall, SourcePlan, Store, StoredSourceBundle, Writer,
@@ -328,15 +328,26 @@ impl Administration {
     }
 
     fn apply(&mut self, p: Pending) -> binding::Result<()> {
+        self.apply_at(p, None)
+    }
+
+    fn apply_at(&mut self, p: Pending, recorded: Option<u64>) -> binding::Result<()> {
         let actor = p.actor;
         match p.change {
             Change::Install(lineage, plan_hash, bundle_id, event, merger) => {
+                // A shortened restore can omit an earlier source-only save.
+                // Never reuse a revision already returned to an editor.
+                let next = self.next_revision(lineage)?;
+                let revision = recorded.unwrap_or(next);
+                if revision < next {
+                    return Err(INVALID);
+                }
                 let saved = Saved {
                     actor: merger.unwrap_or(actor),
                     lineage,
                     plan_hash,
                     bundle_id,
-                    revision: self.next_revision(lineage)?,
+                    revision,
                     position: p.batch,
                 };
                 self.versions
@@ -406,6 +417,36 @@ impl Administration {
     }
 }
 
+fn recorded_approval(
+    row: &commonfabric_core_store::kept::Element,
+) -> binding::Result<Option<SaveApproval>> {
+    match row.fields.get(&7) {
+        None => Ok(None),
+        Some(Value::Bytes(bytes)) => Ok(Some(SaveApproval::decode(bytes)?)),
+        _ => Err(INVALID),
+    }
+}
+
+// A plan-only install can change the active head without appending to
+// source history. It can also reuse a bundle from an earlier version.
+fn configured_history(
+    store: &Store,
+    lineage: LineageId,
+    active: Option<PlanHash>,
+) -> binding::Result<Vec<(PlanHash, Option<Hash>)>> {
+    let mut versions: Vec<_> = store
+        .succession_history(lineage)?
+        .into_iter()
+        .map(|(h, b)| (h, Some(b)))
+        .collect();
+    if let Some(hash) = active
+        && versions.last().is_none_or(|(h, _)| *h != hash)
+    {
+        versions.push((hash, store.source_bundle_hash(hash)?));
+    }
+    Ok(versions)
+}
+
 struct SaveIdentity {
     actor: PrincipalId,
     lineage: LineageId,
@@ -452,12 +493,17 @@ fn principal(value: &Value) -> binding::Result<PrincipalId> {
     }
 }
 
-impl SpaceInstance {
-    fn adopt_prefix(&mut self, lineage: LineageId, prefix: &Value) -> binding::Result<()> {
+impl Administration {
+    fn adopt_prefix(
+        &mut self,
+        founder: PrincipalId,
+        lineage: LineageId,
+        prefix: &Value,
+    ) -> binding::Result<()> {
         let Value::Array(entries) = prefix else {
             return Err(INVALID);
         };
-        if entries.is_empty() || self.admin.versions.contains_key(&lineage) {
+        if entries.is_empty() || self.versions.contains_key(&lineage) {
             return Err(INVALID);
         }
         for entry in entries {
@@ -470,18 +516,18 @@ impl SpaceInstance {
             } else {
                 Some(tail.try_into().map_err(|_| INVALID)?)
             };
-            self.admin
-                .applied_release(self.founder, lineage, PlanHash(*hash), bundle, 0)?;
+            self.applied_release(founder, lineage, PlanHash(*hash), bundle, 0)?;
         }
         Ok(())
     }
 
-    pub(super) fn open_admin(&mut self) -> binding::Result<()> {
+    // Use the same managed history when a source worker takes over a
+    // configured space. Legacy receipts have no writer approval field.
+    fn replay(&mut self, store: &Store, founder: PrincipalId) -> binding::Result<bool> {
+        let mut deleted = false;
         let mut changes = Vec::new();
-        let (head, floor) = self
-            .store
-            .read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
-        for (batch, actor, c) in self.store.admin_changes(0)? {
+        let (head, floor) = store.read(|s| Ok((s.image_positions()?, log::history_floor(s)?)))?;
+        for (batch, actor, c) in store.admin_changes(0)? {
             let change = match c {
                 AdminChange::Instantiate {
                     id,
@@ -495,15 +541,15 @@ impl SpaceInstance {
                 AdminChange::Remove(id) => Change::Remove(Id::from_bytes(id)),
                 AdminChange::Forget(id) => Change::Forget(LineageId(id)),
                 AdminChange::Branch { id, .. } => {
-                    self.admin.branches.insert(id, actor);
+                    self.branches.insert(id, actor);
                     continue;
                 }
                 AdminChange::Merge(id) | AdminChange::Discard(id) => {
-                    self.admin.branches.remove(&id);
+                    self.branches.remove(&id);
                     continue;
                 }
                 AdminChange::Delete => {
-                    self.metadata.deleted = true;
+                    deleted = true;
                     continue;
                 }
                 AdminChange::Install {
@@ -513,19 +559,26 @@ impl SpaceInstance {
                     ..
                 } => Change::Install(LineageId(lineage), PlanHash(plan), bundle, None, None),
             };
-            changes.push(Pending {
-                actor,
-                batch,
-                change,
-                ingress: 0,
-            });
+            changes.push((
+                Pending {
+                    actor,
+                    batch,
+                    change,
+                    ingress: 0,
+                },
+                None,
+            ));
         }
-        for row in projection::load(&self.store, projection::SAVES)?.into_values() {
+        for row in projection::load(store, projection::SAVES)?.into_values() {
             let batch = row.position;
             if batch == 0
                 && let Some(Value::Ref(lineage)) = row.fields.get(&1)
             {
-                self.adopt_prefix(LineageId(*lineage), row.fields.get(&4).ok_or(INVALID)?)?;
+                self.adopt_prefix(
+                    founder,
+                    LineageId(*lineage),
+                    row.fields.get(&4).ok_or(INVALID)?,
+                )?;
                 continue;
             }
             let SaveIdentity {
@@ -540,7 +593,7 @@ impl SpaceInstance {
                 continue;
             }
             if batch >= floor
-                && !self.store.read(|s| {
+                && !store.read(|s| {
                     Ok(
                         log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
                             b.events
@@ -553,7 +606,7 @@ impl SpaceInstance {
                 continue;
             }
             if let Some(prefix) = row.fields.get(&4) {
-                self.adopt_prefix(lineage, prefix)?;
+                self.adopt_prefix(founder, lineage, prefix)?;
             }
             let change = if hash.0 == [0; 32] {
                 let revision = match row.fields.get(&6) {
@@ -574,17 +627,28 @@ impl SpaceInstance {
                     merger,
                 )
             };
-            changes.push(Pending {
-                actor,
-                batch,
-                change,
-                ingress,
-            });
+            let recorded = recorded_approval(&row)?.map(|a| a.revision);
+            changes.push((
+                Pending {
+                    actor,
+                    batch,
+                    change,
+                    ingress,
+                },
+                recorded,
+            ));
         }
-        changes.sort_by_key(|p| (p.batch, p.ingress));
-        for p in changes {
-            self.admin.apply(p)?;
+        changes.sort_by_key(|(p, _)| (p.batch, p.ingress));
+        for (p, revision) in changes {
+            self.apply_at(p, revision)?;
         }
+        Ok(deleted)
+    }
+}
+
+impl SpaceInstance {
+    pub(super) fn open_admin(&mut self) -> binding::Result<()> {
+        self.metadata.deleted |= self.admin.replay(&self.store, self.founder)?;
         if self.deleted() {
             return Ok(());
         }
@@ -606,17 +670,7 @@ impl SpaceInstance {
                 held.entry(lineage).or_insert(vec![(hash, None)]);
                 continue;
             }
-            let mut versions: Vec<_> = self
-                .store
-                .succession_history(lineage)?
-                .into_iter()
-                .map(|(h, b)| (h, Some(b)))
-                .collect();
-            // Installing an executable alone changes the active plan without
-            // appending to source history. It can also reuse an earlier bundle.
-            if active.is_some() && versions.last().is_none_or(|(h, _)| *h != hash) {
-                versions.push((hash, bundle));
-            }
+            let versions = configured_history(&self.store, lineage, active)?;
             if !versions.is_empty() {
                 held.insert(lineage, versions);
             }
@@ -728,7 +782,7 @@ impl SpaceInstance {
     }
 
     fn save_entry(
-        admin: Option<&Administration>,
+        admin: &Administration,
         p: Pending,
         lock: &[u8],
         imports: &[SourcePlan],
@@ -752,7 +806,7 @@ impl SpaceInstance {
         if let Change::Install(.., merger) = p.change {
             row.fields
                 .insert(7, Value::Bytes(approval.ok_or(INVALID)?.encode()?));
-            if let Some(prefix) = admin.and_then(|a| a.configured_prefix(lineage)) {
+            if let Some(prefix) = admin.configured_prefix(lineage) {
                 row.fields.insert(4, prefix);
             }
             if let Some(owner) = merger {
@@ -776,9 +830,34 @@ impl SpaceInstance {
         plans: &[SourcePlan],
         files: &SourceFiles,
         source: &commonfabric_core_store::binding::SourceBundleRecord,
-        approval: SaveApproval,
+        changes: WriterChanges,
     ) -> binding::Result<commonfabric_core_store::kept::SaveReceipt> {
         let (root, imports) = plans.split_last().ok_or(INVALID)?;
+        let lineage = root.plan.header.lineage;
+        let active = store.active_plan(lineage)?;
+        // Source edits can share an executable. Only the first managed
+        // edit has to reconstruct the configured prefix from the catalog.
+        let mut base = Administration::default();
+        let founder = store
+            .space_genesis()?
+            .map_or(admission.principal(), |g| g.first_owner);
+        if base.replay(store, founder)? {
+            return Err(INVALID);
+        }
+        if !base.versions.contains_key(&lineage) {
+            for (hash, bundle) in configured_history(store, lineage, active)? {
+                base.applied_release(founder, lineage, hash, bundle, 0)?;
+            }
+        } else if base.current(lineage).map(|s| s.plan_hash) != active {
+            return Err(INVALID);
+        }
+        let revision = base.next_revision(lineage)?;
+        let approval = SaveApproval {
+            prior: active.map(|h| h.0),
+            revision,
+            provenance: None,
+            changes,
+        };
         let p = Pending {
             actor: admission.principal(),
             batch: store.read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))?,
@@ -791,19 +870,16 @@ impl SpaceInstance {
                 None,
             ),
         };
-        Self::save_entry(None, p, &files.lock, imports, Some(approval))
+        Self::save_entry(&base, p, &files.lock, imports, Some(approval))
     }
 
     /// Read worker approvals from a trusted local image without a directory session.
     pub fn worker_approvals(store: &Store) -> binding::Result<Vec<(Saved, SaveApproval)>> {
         let mut result = vec![];
         for row in projection::load(store, projection::SAVES)?.into_values() {
-            let bytes = match row.fields.get(&7) {
-                None => continue,
-                Some(Value::Bytes(bytes)) => bytes,
-                _ => return Err(INVALID),
+            let Some(approval) = recorded_approval(&row)? else {
+                continue;
             };
-            let approval = SaveApproval::decode(bytes)?;
             let identity = SaveIdentity::read(&row)?;
             let saved = Saved {
                 actor: identity.actor,
@@ -838,11 +914,7 @@ impl SpaceInstance {
         {
             return Err(INVALID.into());
         }
-        match row.fields.get(&7) {
-            None => Ok(None),
-            Some(Value::Bytes(bytes)) => Ok(Some(SaveApproval::decode(bytes)?)),
-            _ => Err(INVALID.into()),
-        }
+        Ok(recorded_approval(&row)?)
     }
 
     /// A later edit can reuse the executable hash with different source.
@@ -1414,7 +1486,7 @@ impl SpaceInstance {
                         previous.filter(|v| v.position == 0).map(|v| v.revision),
                     ),
                 };
-                let receipt = Self::save_entry(Some(&self.admin), p, &[], &[], None)?;
+                let receipt = Self::save_entry(&self.admin, p, &[], &[], None)?;
                 Sequencer::open(&mut self.store, Default::default())?.submit_space(
                     &call.event(None),
                     EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
@@ -1510,7 +1582,7 @@ impl SpaceInstance {
             changes: crate::upgrade::record_writer_changes(&changes),
         };
         let receipt = Self::save_entry(
-            Some(&self.admin),
+            &self.admin,
             pending,
             &compiled.files.lock,
             imports,

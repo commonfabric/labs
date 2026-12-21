@@ -36,8 +36,10 @@ either is missing or invalid. A malformed record fails inspection. Damage to the
 catalog can prevent the store from opening.
 
 Standalone source workers report retained approvals in `writerUpdates`. For
-standalone generations, `succession[].writerChanges` is the recorded list, empty
-for unchanged writers and null when no record exists.
+source workers and standalone generations, `succession[].writerChanges` is the
+recorded list, empty for unchanged writers and null when no record exists. A
+source-only edit of the same executable updates the revision on its link and
+keeps the writer changes from the installation.
 
 Pass `--server-did <deployment DID>` to pin the expected upgrade signer and
 `--publication-source <source.sqlite>` to check remote release digests against a

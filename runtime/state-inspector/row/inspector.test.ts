@@ -495,6 +495,29 @@ describe("Compiled space inspection", () => {
           }],
         }],
       });
+      using worker = backup();
+      const sourceWorker = new Deno.Command(fixture, {
+        args: [worker.file, "--worker"],
+      }).outputSync();
+      if (!sourceWorker.success) {
+        throw new Error(new TextDecoder().decode(sourceWorker.stderr));
+      }
+      const sourceHistory = inspectCompiledRowSpace(
+        worker.file,
+        undefined,
+        decoder,
+      );
+      expect(sourceHistory.writerUpdates[0]).toMatchObject({
+        revision: 2,
+        recorded: true,
+        changes: saved.writerUpdates[0].changes,
+      });
+      expect(sourceHistory.succession).toHaveLength(1);
+      expect(sourceHistory.succession[0]).toMatchObject({
+        revision: 3,
+        writerChanges: saved.writerUpdates[0].changes,
+      });
+      expect(sourceHistory.revisions[0].revision).toBe(3);
       using damaged = backup();
       const damagedRelease = new Deno.Command(fixture, {
         args: [damaged.file, "--damaged-release"],
