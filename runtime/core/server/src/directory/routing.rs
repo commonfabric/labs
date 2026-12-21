@@ -1054,6 +1054,8 @@ struct RuleTurn {
     peer: Option<Arc<Peer>>,
     current: bool,
     deferred: Arc<Mutex<BTreeMap<i64, u64>>>,
+    #[cfg(test)]
+    executed: Arc<Mutex<BTreeSet<i64>>>,
 }
 
 struct Waiting {
@@ -2427,6 +2429,8 @@ impl Shared {
                 }
             };
             let deferred = Arc::new(Mutex::new(BTreeMap::new()));
+            #[cfg(test)]
+            let executed = Arc::new(Mutex::new(BTreeSet::new()));
             // Ranks visit every input before its consumers. Keep the full path
             // for fence checks even after an upstream writer has finished.
             let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
@@ -2458,6 +2462,8 @@ impl Shared {
                             peer: peer.clone(),
                             current,
                             deferred: deferred.clone(),
+                            #[cfg(test)]
+                            executed: executed.clone(),
                         });
                         // Refuse a superseded cut without consuming newer rows.
                         if !current && cause.is_none() {
@@ -2517,12 +2523,29 @@ impl Shared {
                     .filter(|c| !blocked.contains(&c.consumer) && !deferred.contains_key(&c.id))
                     .map(|c| c.id)
                     .collect::<Vec<_>>();
-                if !failed
-                    && refused.is_none()
-                    && let Err(e) = directory.catalog.finish_rules(&complete)
-                {
-                    crate::auth::log_error("Cannot settle rule wave", e);
-                    failed = true;
+                if !failed && refused.is_none() {
+                    match directory.catalog.finish_rules(&complete) {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            {
+                                let executed = executed.lock().unwrap();
+                                let mut completed = directory.completed_rules.lock().unwrap();
+                                for c in &pending {
+                                    if executed.contains(&c.id)
+                                        && !blocked.contains(&c.consumer)
+                                        && !deferred.contains_key(&c.id)
+                                        && !departed.contains(&c.consumer)
+                                    {
+                                        *completed.entry((c.cut, c.consumer)).or_default() += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            crate::auth::log_error("Cannot settle rule wave", e);
+                            failed = true;
+                        }
+                    }
                 }
                 pending
                     .iter()
@@ -2572,14 +2595,22 @@ impl Shared {
                 if departed_now(cut.source) {
                     return;
                 }
-                if refused_space != cut.source && departed_now(refused_space) {
-                    if let Err(e) = directory.resume_cut(cut, peer) {
-                        crate::auth::log_error("Cannot resume refused rule wave", e);
+                if refused_space != cut.source {
+                    if departed_now(refused_space) {
+                        if let Err(e) = directory.resume_cut(cut, peer) {
+                            crate::auth::log_error("Cannot resume refused rule wave", e);
+                        }
+                        return;
                     }
-                    return;
+                    // Fires immediately after the `departed_now` pre-check so any
+                    // guard evaluated before `tokio::select!` observes mid-window
+                    // departures.
+                    #[cfg(test)]
+                    run_pre_select_refused_hook(&directory, refused_space);
+                } else {
+                    #[cfg(test)]
+                    run_pre_select_refused_hook(&directory, cut.source);
                 }
-                #[cfg(test)]
-                run_pre_select_refused_hook(&directory, refused_space);
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
                     _ = source_departed.cancelled() => (),
@@ -2766,6 +2797,8 @@ impl Shared {
                 if cause.is_some() && turn.slot.live.is_none() {
                     return Failed;
                 }
+                #[cfg(test)]
+                let executed_rule = cause.as_ref().map(|c| (c.executed.clone(), c.cause.id));
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
@@ -2779,6 +2812,10 @@ impl Shared {
                 {
                     crate::auth::log_error("Home refresh failed", e);
                     return Failed;
+                }
+                #[cfg(test)]
+                if let Some((executed, cause_id)) = executed_rule {
+                    executed.lock().unwrap().insert(cause_id);
                 }
                 if !wake
                     && turn
@@ -3103,6 +3140,16 @@ impl Shared {
             });
             timers.insert(id, timer.abort_handle());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed_rule_count(&self, cut: RuleCut, consumer: SpaceId) -> usize {
+        self.completed_rules
+            .lock()
+            .unwrap()
+            .get(&(cut, consumer))
+            .copied()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -6968,91 +7015,713 @@ export const Work = pattern((s: PatternState<State>) => {
         Ok(())
     }
 
-    /// Stateful randomized interleaving test across `(seal, forget, open,
-    /// unmount, set_location)` verifying that refused rule waves never spin,
-    /// never drop rules on bare `forget`, and always settle later ranks once
-    /// the refused consumer either opens or departs.
+    /// Instrumented test gate wrapping `GateTable` with configurable
+    /// `SpaceLocation` answers and deterministic `admit_local` call-count
+    /// watches so stateful interleaving tests synchronize and verify zero
+    /// busy-spin without wall-clock sleeps.
+    #[derive(Default)]
+    struct InstrumentedGate {
+        table: crate::interconnect::GateTable,
+        locations: Mutex<BTreeMap<String, crate::interconnect::SpaceLocation>>,
+        admit_calls: Mutex<BTreeMap<String, tokio::sync::watch::Sender<usize>>>,
+    }
+
+    impl InstrumentedGate {
+        fn set_location(&self, space: &str, loc: crate::interconnect::SpaceLocation) {
+            {
+                let mut m = self.locations.lock().unwrap();
+                if loc == crate::interconnect::SpaceLocation::Unknown {
+                    m.remove(space);
+                } else {
+                    m.insert(space.to_owned(), loc);
+                }
+            }
+            self.table.notify_changed(space);
+        }
+
+        fn admit_count(&self, space: &str) -> usize {
+            self.admit_calls
+                .lock()
+                .unwrap()
+                .get(space)
+                .map_or(0, |tx| *tx.borrow())
+        }
+
+        fn reset_counts(&self) {
+            for tx in self.admit_calls.lock().unwrap().values() {
+                tx.send_replace(0);
+            }
+        }
+
+        async fn wait_admit_at_least(&self, space: &str, min: usize, ctx: &str) -> usize {
+            let mut rx = self
+                .admit_calls
+                .lock()
+                .unwrap()
+                .entry(space.to_owned())
+                .or_insert_with(|| tokio::sync::watch::Sender::new(0))
+                .subscribe();
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rx.wait_for(|&n| n >= min),
+            )
+            .await
+            .map(|res| res.map(|val| *val));
+            match waited {
+                Ok(Ok(val)) => val,
+                Ok(Err(_)) => panic!("{ctx}: instrumented gate sender closed"),
+                Err(_) => panic!(
+                    "{ctx}: timed out waiting for admit_local({space}) >= {min} (stuck at {})",
+                    *rx.borrow()
+                ),
+            }
+        }
+    }
+
+    impl crate::interconnect::InterconnectGate for InstrumentedGate {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), crate::interconnect::GateRefusal> {
+            self.table.check(space, epoch)
+        }
+        fn admit_write(
+            &self,
+            space: &str,
+            epoch: u64,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            self.table.admit_write(space, epoch)
+        }
+        fn admit_local(
+            &self,
+            space: &str,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            let result = self.table.admit_local(space);
+            self.admit_calls
+                .lock()
+                .unwrap()
+                .entry(space.to_owned())
+                .or_insert_with(|| tokio::sync::watch::Sender::new(0))
+                .send_modify(|n| *n += 1);
+            result
+        }
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.table.changes(space)
+        }
+        fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+            self.table.drained(space)
+        }
+        fn space_location(&self, space: &str) -> crate::interconnect::SpaceLocation {
+            self.locations
+                .lock()
+                .unwrap()
+                .get(space)
+                .copied()
+                .unwrap_or(crate::interconnect::SpaceLocation::Unknown)
+        }
+    }
+
+    /// Deterministically probes a parked wave task across repeated runtime
+    /// yields to prove zero busy-spin without wall-clock sleeps.
+    async fn spin_probe_zero_admits(gate: &InstrumentedGate, space: &str, ctx: &str) {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let baseline = gate.admit_count(space);
+        for _ in 0..24 {
+            tokio::task::yield_now().await;
+        }
+        let after = gate.admit_count(space);
+        assert_eq!(
+            after,
+            baseline,
+            "{ctx}: busy-spin detected while parked on {space} ({} extra admit_local calls)",
+            after - baseline
+        );
+    }
+
+    /// Waits for all active directory tasks to settle and reopens the tracker
+    /// so subsequent waves can be launched on the same directory.
+    async fn wait_tasks_idle(shared: &Arc<super::super::create::Shared>, ctx: &str) {
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), shared.tasks.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{ctx}: wave tasks hung ({} still active)",
+                    shared.tasks.len()
+                )
+            });
+        shared.tasks.reopen();
+    }
+
+    /// Deterministic SplitMix64 PRNG for reproducible stateful interleaving tests.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    /// Stateful randomized interleaving test across `(seal, bare forget, open,
+    /// evict, unmount, remount, set_location, mark_departed)` over 3-rank waves
+    /// using deterministic gate-admission synchronization (zero wall-clock
+    /// sleeps) to verify:
+    /// 1. Zero busy-spin (bounded per-step admit calls + zero spin-probe calls),
+    /// 2. Zero dropped rules for surviving `Here` consumers,
+    /// 3. Zero hung waves when a consumer departs or moves `Elsewhere`,
+    /// 4. Zero accumulated stale waves after departure, and clean recovery after
+    ///    `unmount -> remount -> reopen`.
     #[tokio::test]
     async fn randomized_gate_and_location_interleavings_never_spin_or_drop_rules() -> HostResult<()>
     {
-        use crate::interconnect::{
-            GateRefusal, GateTable, InterconnectGate, SpaceLocation, WritePermit,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
+        use crate::interconnect::SpaceLocation;
 
-        struct InstrumentedGate {
-            table: GateTable,
-            locations: std::sync::Mutex<std::collections::BTreeMap<String, SpaceLocation>>,
-            admit_calls: AtomicUsize,
-            target: String,
-        }
-        impl InstrumentedGate {
-            fn set_location(&self, space: &str, loc: SpaceLocation) {
-                {
-                    let mut m = self.locations.lock().unwrap();
-                    if loc == SpaceLocation::Unknown {
-                        m.remove(space);
-                    } else {
-                        m.insert(space.to_owned(), loc);
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let seeds: [u8; 4] = [3, 5, 7, 9];
+        let ids: Vec<SpaceId> = seeds
+            .iter()
+            .map(|&s| SigningKey::from_seed(&[s; 32]).did().digest())
+            .collect();
+        let names: Vec<String> = ids.iter().map(crate::auth::did).collect();
+        let geneses: Vec<commonfabric_core_abi::space::Genesis> = seeds
+            .iter()
+            .map(|&s| {
+                let key = SigningKey::from_seed(&[s; 32]);
+                let id = key.did().digest();
+                let mut g = commonfabric_core_abi::space::Genesis {
+                    space_id: id,
+                    first_owner: peer.session.principal.0,
+                    root: None,
+                    created_at_ms: 0,
+                    signature: vec![],
+                };
+                g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                g
+            })
+            .collect();
+
+        let (source, c1, c2, c3) = (ids[0], ids[1], ids[2], ids[3]);
+        let c1_name = &names[1];
+        let writer = RuleWriter::new(peer.session.principal, None);
+
+        let mut rng = SplitMix64(0x5EED_CAFE_1234_5678);
+
+        for trial in 0..24usize {
+            let scenario = trial % 4;
+            let dir = tempfile::tempdir()?;
+            let c1_root = tempfile::tempdir()?;
+            let gate = Arc::new(InstrumentedGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(8),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+
+            // Scenario 3 mounts c1 on its own space root to cover
+            // seal -> evict -> unmount -> remount -> reopen.
+            if scenario == 3 {
+                shared.mount(c1, c1_root.path()).await?;
+            }
+            for name in &names {
+                gate.table.open(name, 1);
+            }
+            for genesis in &geneses {
+                assert!(matches!(
+                    directory.create(peer.session.principal, genesis)?,
+                    CreateResult::Created { .. }
+                ));
+            }
+
+            // Seal c1 (rank 1) while c2 (rank 2) and c3 (rank 3) remain open.
+            gate.table.seal(c1_name);
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[c1].into())?;
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[c2].into())?;
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[c3].into())?;
+            gate.reset_counts();
+
+            let cut1 = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared.resume_cut(cut1, None)?;
+            let ctx = format!("trial {trial} (scenario {scenario})");
+            gate.wait_admit_at_least(c1_name, 2, &ctx).await;
+            reservation_ends(shared, c1).await;
+            spin_probe_zero_admits(&gate, c1_name, &ctx).await;
+
+            // Perform 6 deterministic non-resolving randomized transitions
+            // synchronized via admit_local watch counts (no wall-clock sleeps).
+            let mut forgotten = false;
+            let mut marked_while_sealed = false;
+            for step in 0..6usize {
+                let before = gate.admit_count(c1_name);
+                let expected_min = match rng.gen_range(6) {
+                    0 => {
+                        gate.table.seal(c1_name);
+                        3
+                    }
+                    1 => {
+                        // Bare forget without unmount (allowed unless already
+                        // marked while sealed, which would resolve on forget).
+                        if !marked_while_sealed && scenario != 2 && scenario != 3 {
+                            gate.table.forget(c1_name);
+                            forgotten = true;
+                            3
+                        } else {
+                            gate.set_location(c1_name, SpaceLocation::Parked);
+                            3
+                        }
+                    }
+                    2 => {
+                        gate.set_location(c1_name, SpaceLocation::Parked);
+                        3
+                    }
+                    3 => {
+                        gate.set_location(c1_name, SpaceLocation::Here);
+                        3
+                    }
+                    4 => {
+                        if !forgotten {
+                            // `Elsewhere` while still sealed must NOT depart.
+                            gate.set_location(c1_name, SpaceLocation::Elsewhere);
+                        } else {
+                            gate.set_location(c1_name, SpaceLocation::Unknown);
+                        }
+                        3
+                    }
+                    _ => {
+                        if !forgotten {
+                            shared.mark_departed(c1);
+                            marked_while_sealed = true;
+                            2
+                        } else {
+                            gate.set_location(c1_name, SpaceLocation::Unknown);
+                            3
+                        }
+                    }
+                };
+                let step_ctx = format!("{ctx} step {step}");
+                let after = gate
+                    .wait_admit_at_least(c1_name, before + expected_min, &step_ctx)
+                    .await;
+                reservation_ends(shared, c1).await;
+                spin_probe_zero_admits(&gate, c1_name, &step_ctx).await;
+                let final_count = gate.admit_count(c1_name);
+                assert!(
+                    final_count - before <= 6,
+                    "{step_ctx}: excessive admit_local calls ({} -> {} -> {})",
+                    before,
+                    after,
+                    final_count
+                );
+                assert_eq!(
+                    shared.catalog.pending_rules(Some(cut1))?.len(),
+                    3,
+                    "{step_ctx}: queued rules dropped while c1 was still refused"
+                );
+                assert_eq!(
+                    shared.completed_rule_count(cut1, c1),
+                    0,
+                    "{step_ctx}: refused c1 should not have completed cut1"
+                );
+            }
+
+            // Terminal resolution per scenario family.
+            match scenario {
+                0 => {
+                    // Transient move/park: c1 reopens locally -> all 3 ranks run.
+                    gate.table.open(c1_name, 2);
+                    wait_tasks_idle(shared, &ctx).await;
+                    assert!(
+                        shared.catalog.pending_rules(None)?.is_empty(),
+                        "{ctx}: pending rules did not settle after reopen"
+                    );
+                    assert_eq!(
+                        (
+                            shared.completed_rule_count(cut1, c1),
+                            shared.completed_rule_count(cut1, c2),
+                            shared.completed_rule_count(cut1, c3),
+                        ),
+                        (1, 1, 1),
+                        "{ctx}: all 3 surviving ranks must complete cut1 after reopen",
+                    );
+                }
+                1 => {
+                    // Bare forget + SpaceLocation::Elsewhere -> c1 departs, c2 & c3 run.
+                    gate.table.forget(c1_name);
+                    gate.set_location(c1_name, SpaceLocation::Elsewhere);
+                    wait_tasks_idle(shared, &ctx).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
+
+                    // Post-departure cuts must settle immediately with 0 accumulated tasks.
+                    for pos in 2..=3u64 {
+                        gate.reset_counts();
+                        let cut = RuleCut {
+                            source,
+                            generation: 0,
+                            position: pos,
+                        };
+                        shared
+                            .catalog
+                            .queue_rules(source, (0, pos), &writer, &[c1].into())?;
+                        shared
+                            .catalog
+                            .queue_rules(source, (0, pos), &writer, &[c2].into())?;
+                        shared
+                            .catalog
+                            .queue_rules(source, (0, pos), &writer, &[c3].into())?;
+                        shared.resume_cut(cut, None)?;
+                        wait_tasks_idle(shared, &format!("{ctx} post-depart cut {pos}")).await;
+                        assert!(shared.catalog.pending_rules(None)?.is_empty());
+                        assert_eq!(shared.completed_rule_count(cut, c1), 0);
+                        assert_eq!(shared.completed_rule_count(cut, c2), 1);
+                        assert_eq!(shared.completed_rule_count(cut, c3), 1);
                     }
                 }
-                self.table.notify_changed(space);
-            }
-        }
-        impl InterconnectGate for InstrumentedGate {
-            fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
-                self.table.check(space, epoch)
-            }
-            fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
-                self.table.admit_write(space, epoch)
-            }
-            fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
-                if space == self.target {
-                    self.admit_calls.fetch_add(1, Ordering::SeqCst);
+                2 => {
+                    // Marked while sealed, then forgotten -> c1 departs, c2 & c3 run.
+                    if !marked_while_sealed {
+                        shared.mark_departed(c1);
+                    }
+                    gate.table.forget(c1_name);
+                    wait_tasks_idle(shared, &ctx).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
+
+                    // Additional cut after departure must not accumulate stale waves.
+                    gate.reset_counts();
+                    let cut2 = RuleCut {
+                        source,
+                        generation: 0,
+                        position: 2,
+                    };
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 2), &writer, &[c1].into())?;
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 2), &writer, &[c2].into())?;
+                    shared.resume_cut(cut2, None)?;
+                    wait_tasks_idle(shared, &format!("{ctx} post-mark-forget cut 2")).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(shared.completed_rule_count(cut2, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut2, c2), 1);
                 }
-                self.table.admit_local(space)
+                _ => {
+                    // Mounted seal -> evict -> unmount resumes later ranks, then
+                    // remount clears stale departure markers and subsequent waves run.
+                    shared.evict(c1).await?;
+                    shared.unmount(c1).await?;
+                    wait_tasks_idle(shared, &format!("{ctx} after unmount")).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(shared.completed_rule_count(cut1, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut1, c2), 1);
+                    assert_eq!(shared.completed_rule_count(cut1, c3), 1);
+
+                    // Forget c1 and verify post-unmount cut settles immediately.
+                    gate.table.forget(c1_name);
+                    gate.reset_counts();
+                    let cut2 = RuleCut {
+                        source,
+                        generation: 0,
+                        position: 2,
+                    };
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 2), &writer, &[c1].into())?;
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 2), &writer, &[c2].into())?;
+                    shared.resume_cut(cut2, None)?;
+                    wait_tasks_idle(shared, &format!("{ctx} post-unmount cut 2")).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(shared.completed_rule_count(cut2, c1), 0);
+                    assert_eq!(shared.completed_rule_count(cut2, c2), 1);
+
+                    // Re-mount c1: stale `departed_consumers` must clear so a
+                    // wave emitted while c1 is not yet opened WAITS (does not
+                    // drop c1's rule), then executes all 3 ranks once opened.
+                    shared.mount(c1, c1_root.path()).await?;
+                    assert!(
+                        !shared.is_marked_departed(c1),
+                        "{ctx}: mount must clear stale departed mark"
+                    );
+                    gate.set_location(c1_name, SpaceLocation::Here);
+                    gate.reset_counts();
+                    let cut3 = RuleCut {
+                        source,
+                        generation: 0,
+                        position: 3,
+                    };
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 3), &writer, &[c1].into())?;
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 3), &writer, &[c2].into())?;
+                    shared
+                        .catalog
+                        .queue_rules(source, (0, 3), &writer, &[c3].into())?;
+                    shared.resume_cut(cut3, None)?;
+                    gate.wait_admit_at_least(c1_name, 2, &format!("{ctx} remount wait"))
+                        .await;
+                    reservation_ends(shared, c1).await;
+                    spin_probe_zero_admits(&gate, c1_name, &format!("{ctx} remount spin")).await;
+                    assert_eq!(
+                        shared.catalog.pending_rules(Some(cut3))?.len(),
+                        3,
+                        "{ctx}: remounted consumer rule was dropped by stale departure state"
+                    );
+                    assert_eq!(shared.completed_rule_count(cut3, c1), 0);
+
+                    gate.table.open(c1_name, 2);
+                    wait_tasks_idle(shared, &format!("{ctx} remount reopen")).await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(
+                        (
+                            shared.completed_rule_count(cut3, c1),
+                            shared.completed_rule_count(cut3, c2),
+                            shared.completed_rule_count(cut3, c3),
+                        ),
+                        (1, 1, 1),
+                        "{ctx}: remounted c1 and later ranks must all complete cut3 after reopen"
+                    );
+                }
             }
-            fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
-                self.table.changes(space)
-            }
-            fn drained<'a>(
-                &'a self,
-                space: &str,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-                self.table.drained(space)
-            }
-            fn space_location(&self, space: &str) -> SpaceLocation {
-                self.locations
-                    .lock()
-                    .unwrap()
-                    .get(space)
-                    .copied()
-                    .unwrap_or(SpaceLocation::Unknown)
-            }
+            directory.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Regression test for Round 6 finding 2-1 and Round 7 P2 hook placement:
+    /// exercises the exact race window between the `departed_now` pre-check and
+    /// `tokio::select!` across:
+    /// 1. Forgotten consumer with `clear_departed_consumer` + `mark_departed`,
+    /// 2. Forgotten consumer with `mark_departed` alone (`Refreshed::Departed`),
+    /// 3. Forgotten `Parked` consumer flipped to `SpaceLocation::Elsewhere`,
+    /// 4. Forgotten source marked departed in the pre-select window,
+    /// 5. Sealed consumer marked departed in the pre-select window (no spin).
+    #[tokio::test]
+    async fn departure_between_precheck_and_select_wakes_refused_wave_for_later_ranks()
+    -> HostResult<()> {
+        use crate::interconnect::SpaceLocation;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+        let writer = RuleWriter::new(peer.session.principal, None);
+
+        // Cases 1 & 2: forgotten consumer marked departed between pre-check and
+        // `tokio::select!`, both with and without `clear_departed_consumer`.
+        for clear_catalog in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(InstrumentedGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            gate.table.open(&name(3), 1);
+            gate.table.open(&name(5), 1);
+            gate.table.open(&name(7), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            let (live, _) = create_seeded(&directory, &peer, 7)?;
+
+            // Forget the consumer before the wave starts so `admit_local` returns
+            // `GateClosed { current: None }`, while `has_departed` is still false
+            // when the pre-check runs.
+            gate.table.forget(&name(5));
+            gate.reset_counts();
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_ran_clone = hook_ran.clone();
+            let _guard = install_pre_select_refused_hook(
+                shared,
+                consumer,
+                Box::new(move |dir, space| {
+                    hook_ran_clone.store(true, Ordering::SeqCst);
+                    if clear_catalog {
+                        let _ = dir.catalog.clear_departed_consumer(space);
+                    }
+                    dir.mark_departed(space);
+                }),
+            );
+
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[live].into())?;
+            shared.resume_cut(cut, None)?;
+            shared.tasks.close();
+            tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "clear_catalog={clear_catalog}: waiting wave lost wake-up when consumer departed between pre-check and select"
+                    )
+                });
+            assert!(
+                hook_ran.load(Ordering::SeqCst),
+                "clear_catalog={clear_catalog}: test hook must execute between pre-check and select"
+            );
+            assert!(
+                shared.catalog.pending_rules(None)?.is_empty(),
+                "clear_catalog={clear_catalog}: later-rank consumer rule must settle after mid-window departure"
+            );
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(
+                shared.completed_rule_count(cut, live),
+                1,
+                "clear_catalog={clear_catalog}: later-rank live consumer must complete its rule"
+            );
         }
 
-        // Deterministic LCG driving 12 distinct multi-step interleavings across
-        // seal/forget/location-flips/reopen/departure endings.
-        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
-        let mut next_u64 = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
-        };
-
-        for trial in 0..12usize {
-            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-            let (_lease, peer, _out) = connect(&host);
+        // Case 3: forgotten Parked consumer flips to `SpaceLocation::Elsewhere`
+        // in the pre-check-to-select window -> `changed` wakes and settles later rank.
+        {
             let dir = tempfile::tempdir()?;
-            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
-            let gate = Arc::new(InstrumentedGate {
-                table: GateTable::default(),
-                locations: Default::default(),
-                admit_calls: AtomicUsize::new(0),
-                target: name(5),
-            });
+            let gate = Arc::new(InstrumentedGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            gate.table.open(&name(3), 1);
+            gate.table.open(&name(5), 1);
+            gate.table.open(&name(7), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            let (live, _) = create_seeded(&directory, &peer, 7)?;
+
+            gate.table.forget(&name(5));
+            gate.set_location(&name(5), SpaceLocation::Parked);
+            gate.reset_counts();
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_ran_clone = hook_ran.clone();
+            let gate_for_hook = gate.clone();
+            let consumer_name = name(5);
+            let _guard = install_pre_select_refused_hook(
+                shared,
+                consumer,
+                Box::new(move |_dir, _space| {
+                    hook_ran_clone.store(true, Ordering::SeqCst);
+                    gate_for_hook.set_location(&consumer_name, SpaceLocation::Elsewhere);
+                }),
+            );
+
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[live].into())?;
+            shared.resume_cut(cut, None)?;
+            wait_tasks_idle(shared, "case 3 elsewhere mid-window").await;
+            assert!(hook_ran.load(Ordering::SeqCst));
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
+        }
+
+        // Case 4: forgotten source marked departed in the pre-check-to-select
+        // window -> `source_departed` wakes and exits cleanly without hanging.
+        {
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(InstrumentedGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            gate.table.open(&name(3), 1);
+            gate.table.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+
+            gate.table.forget(&name(3));
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_ran_clone = hook_ran.clone();
+            let _guard = install_pre_select_refused_hook(
+                shared,
+                source,
+                Box::new(move |dir, space| {
+                    hook_ran_clone.store(true, Ordering::SeqCst);
+                    dir.mark_departed(space);
+                }),
+            );
+
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared
+                .catalog
+                .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
+            shared.resume_cut(cut, None)?;
+            wait_tasks_idle(shared, "case 4 source mid-window departure").await;
+            assert!(hook_ran.load(Ordering::SeqCst));
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+        }
+
+        // Case 5: sealed consumer (`current: Some(_)`) marked departed in the
+        // pre-check-to-select window -> wakes once, re-parks on a fresh
+        // uncancelled token with zero spin, then settles once forgotten.
+        {
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(InstrumentedGate::default());
             let directory = super::super::Directory::gated(
                 dir.path(),
                 super::super::CreationPolicy {
@@ -7070,163 +7739,763 @@ export const Work = pattern((s: PatternState<State>) => {
             let (live, _) = create_seeded(&directory, &peer, 7)?;
 
             gate.table.seal(&name(5));
-            let writer = RuleWriter::new(peer.session.principal, None);
+            gate.reset_counts();
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_ran_clone = hook_ran.clone();
+            let _guard = install_pre_select_refused_hook(
+                shared,
+                consumer,
+                Box::new(move |dir, space| {
+                    hook_ran_clone.store(true, Ordering::SeqCst);
+                    dir.mark_departed(space);
+                }),
+            );
+
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
             shared
                 .catalog
                 .queue_rules(source, (0, 1), &writer, &[live].into())?;
-            gate.admit_calls.store(0, Ordering::SeqCst);
-            shared.resume_cut(
-                RuleCut {
-                    source,
-                    generation: 0,
-                    position: 1,
-                },
-                None,
-            )?;
+            shared.resume_cut(cut, None)?;
+            // Wave 1 (2 calls) + hook cancels token -> Wave 2 (2 calls) -> parks!
+            gate.wait_admit_at_least(&name(5), 4, "case 5 sealed mid-window mark")
+                .await;
             reservation_ends(shared, consumer).await;
+            spin_probe_zero_admits(&gate, &name(5), "case 5 sealed mid-window mark").await;
+            assert!(hook_ran.load(Ordering::SeqCst));
+            assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 0);
 
-            // Perform 4 randomized non-resolving steps (seal, forget, non-Elsewhere
-            // locations, or mark while sealed) and verify no spin and no lost rule.
-            let mut forgotten = false;
-            let mut marked_while_sealed = false;
-            for _ in 0..4 {
-                match next_u64() % 5 {
-                    0 => {
-                        gate.table.seal(&name(5));
-                    }
-                    1 => {
-                        if !marked_while_sealed {
-                            gate.table.forget(&name(5));
-                            forgotten = true;
-                        }
-                    }
-                    2 => gate.set_location(&name(5), SpaceLocation::Parked),
-                    3 => gate.set_location(&name(5), SpaceLocation::Here),
-                    _ => {
-                        if !forgotten {
-                            shared.mark_departed(consumer);
-                            marked_while_sealed = true;
-                        } else {
-                            gate.set_location(&name(5), SpaceLocation::Unknown);
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            let mid_calls = gate.admit_calls.load(Ordering::SeqCst);
-            assert!(
-                mid_calls < 64,
-                "trial {trial}: spin detected during non-resolving interleaving ({mid_calls} calls)"
-            );
-            assert_eq!(
-                shared.catalog.pending_rules(None)?.len(),
-                2,
-                "trial {trial}: queued rules dropped before consumer opened or departed"
-            );
-
-            // Terminal resolution: half reopen locally, half depart cleanly.
-            if trial % 2 == 0 {
-                gate.table.open(&name(5), 2);
-            } else {
-                gate.table.forget(&name(5));
-                gate.set_location(&name(5), SpaceLocation::Elsewhere);
-            }
-            shared.tasks.close();
-            tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait())
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("trial {trial}: wave did not settle after terminal event")
-                });
-            assert!(
-                shared.catalog.pending_rules(None)?.is_empty(),
-                "trial {trial}: pending rules did not settle"
-            );
+            gate.table.forget(&name(5));
+            wait_tasks_idle(shared, "case 5 settle after forget").await;
+            assert!(shared.catalog.pending_rules(None)?.is_empty());
+            assert_eq!(shared.completed_rule_count(cut, consumer), 0);
+            assert_eq!(shared.completed_rule_count(cut, live), 1);
         }
+
         Ok(())
     }
 
-    /// Regression test for Round 6 finding 2-1: if a refused consumer is marked
-    /// departed in the window between the `departed_now` pre-check and entering
-    /// `tokio::select!`, the already-cancelled `refused_departed` token must
-    /// still wake the arm and settle later-rank consumers (since `mark_departed`
-    /// sends no gate `changed` event).
+    /// Multi-rank stateful property / state-machine test across 64 deterministic
+    /// seeds exercising arbitrary orderings of `seal`, bare `forget`, `open`,
+    /// `evict`, `unmount`, `remount`, `SpaceLocation::{Here, Parked, Elsewhere,
+    /// Unknown}`, and `mark_departed` (before wave start, between pre-check and
+    /// `select!`, mid-wait, and cleared after re-mount) over 3-rank rule chains
+    /// (`source -> c1 -> c2 -> c3`), verifying after every operation sequence:
+    /// 1. Zero busy-spin (bounded per-step admit delta + zero spin-probe calls),
+    /// 2. Zero dropped rules for surviving `Here` consumers,
+    /// 3. Zero hung waves when any consumer departs or moves `Elsewhere`,
+    /// 4. Zero accumulated stale waves after departure & clean post-remount
+    ///    wave execution.
     #[tokio::test]
-    async fn departure_between_precheck_and_select_wakes_refused_wave_for_later_ranks()
-    -> HostResult<()> {
-        use crate::interconnect::GateTable;
+    async fn stateful_multirank_gate_location_and_departure_invariants() -> HostResult<()> {
+        use crate::interconnect::SpaceLocation;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum GateMode {
+            Open,
+            Sealed,
+            Forgotten,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct SpaceModel {
+            gate: GateMode,
+            epoch: u64,
+            location: SpaceLocation,
+            mounted: bool,
+            has_mount_root: bool,
+            evicted: bool,
+            marked_departed: bool,
+            cleared_from_queue: bool,
+        }
+
+        impl SpaceModel {
+            fn is_departed(&self) -> bool {
+                self.gate == GateMode::Forgotten
+                    && (self.location == SpaceLocation::Elsewhere || self.marked_departed)
+            }
+
+            fn is_refused_waiting(&self) -> bool {
+                self.gate != GateMode::Open && !self.is_departed()
+            }
+        }
 
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _out) = connect(&host);
-        let dir = tempfile::tempdir()?;
-        let gate = Arc::new(GateTable::default());
-        let directory = super::super::Directory::gated(
-            dir.path(),
-            super::super::CreationPolicy {
-                default: Some(4),
-                ..Default::default()
-            },
-            Some(gate.clone()),
-        )?;
-        let shared = &directory.shared;
-        let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
-        gate.open(&name(3), 1);
-        gate.open(&name(5), 1);
-        gate.open(&name(7), 1);
-        let (source, _) = create_seeded(&directory, &peer, 3)?;
-        let (consumer, _) = create_seeded(&directory, &peer, 5)?;
-        let (live, _) = create_seeded(&directory, &peer, 7)?;
-
-        // Forget the consumer before the wave starts so `admit_local` returns
-        // `GateClosed { current: None }`, while `has_departed` is still false
-        // when the pre-check runs.
-        gate.forget(&name(5));
-
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let hook_ran_clone = hook_ran.clone();
-        let _guard = install_pre_select_refused_hook(
-            shared,
-            consumer,
-            Box::new(move |dir, space| {
-                hook_ran_clone.store(true, Ordering::SeqCst);
-                let _ = dir.catalog.clear_departed_consumer(space);
-                dir.mark_departed(space);
-            }),
-        );
-
+        let seeds: [u8; 4] = [11, 13, 17, 19];
+        let ids: Vec<SpaceId> = seeds
+            .iter()
+            .map(|&s| SigningKey::from_seed(&[s; 32]).did().digest())
+            .collect();
+        let names: Vec<String> = ids.iter().map(crate::auth::did).collect();
+        let geneses: Vec<commonfabric_core_abi::space::Genesis> = seeds
+            .iter()
+            .map(|&s| {
+                let key = SigningKey::from_seed(&[s; 32]);
+                let id = key.did().digest();
+                let mut g = commonfabric_core_abi::space::Genesis {
+                    space_id: id,
+                    first_owner: peer.session.principal.0,
+                    root: None,
+                    created_at_ms: 0,
+                    signature: vec![],
+                };
+                g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                g
+            })
+            .collect();
         let writer = RuleWriter::new(peer.session.principal, None);
-        shared
-            .catalog
-            .queue_rules(source, (0, 1), &writer, &[consumer].into())?;
-        shared
-            .catalog
-            .queue_rules(source, (0, 1), &writer, &[live].into())?;
-        shared.resume_cut(
-            RuleCut {
-                source,
+        let locations = [
+            SpaceLocation::Here,
+            SpaceLocation::Parked,
+            SpaceLocation::Elsewhere,
+            SpaceLocation::Unknown,
+        ];
+
+        for seed_idx in 0..64u64 {
+            let mut rng = SplitMix64(
+                0xD1B5_4A32_D192_ED03u64.wrapping_add(seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            let mut trace: Vec<String> = Vec::new();
+            let dir = tempfile::tempdir()?;
+            let mount_roots = [
+                tempfile::tempdir()?,
+                tempfile::tempdir()?,
+                tempfile::tempdir()?,
+                tempfile::tempdir()?,
+            ];
+            let gate = Arc::new(InstrumentedGate::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(8),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+
+            let mut model = [SpaceModel {
+                gate: GateMode::Open,
+                epoch: 1,
+                location: SpaceLocation::Unknown,
+                mounted: false,
+                has_mount_root: false,
+                evicted: false,
+                marked_departed: false,
+                cleared_from_queue: false,
+            }; 4];
+
+            // Mount a subset of consumers so unmount/remount paths are heavily
+            // interleaved with unmounted evict/bare-forget paths.
+            for idx in 1..4 {
+                if rng.gen_range(2) == 0 || (idx == 1 && seed_idx % 3 == 0) {
+                    shared.mount(ids[idx], mount_roots[idx].path()).await?;
+                    model[idx].mounted = true;
+                    model[idx].has_mount_root = true;
+                    trace.push(format!("mount(c{idx})"));
+                }
+            }
+            for idx in 0..4 {
+                gate.table.open(&names[idx], 1);
+                assert!(matches!(
+                    directory.create(peer.session.principal, &geneses[idx])?,
+                    CreateResult::Created { .. }
+                ));
+            }
+
+            // Initial randomized pre-wave setup on consumers (and occasionally
+            // sealing source on every 8th seed to cover source-refused waits).
+            if seed_idx % 8 == 7 {
+                gate.table.seal(&names[0]);
+                model[0].gate = GateMode::Sealed;
+                trace.push("init: seal(source)".into());
+            }
+            for idx in 1..4 {
+                let loc = locations[rng.gen_range(4)];
+                gate.set_location(&names[idx], loc);
+                model[idx].location = loc;
+                match rng.gen_range(5) {
+                    0 => {
+                        gate.table.seal(&names[idx]);
+                        model[idx].gate = GateMode::Sealed;
+                        trace.push(format!("init: seal(c{idx}), loc={loc:?}"));
+                    }
+                    1 => {
+                        gate.table.forget(&names[idx]);
+                        model[idx].gate = GateMode::Forgotten;
+                        trace.push(format!("init: bare_forget(c{idx}), loc={loc:?}"));
+                    }
+                    2 => {
+                        // Mark departed BEFORE wave start while sealed!
+                        gate.table.seal(&names[idx]);
+                        shared.mark_departed(ids[idx]);
+                        model[idx].gate = GateMode::Sealed;
+                        model[idx].marked_departed = true;
+                        trace.push(format!("init: seal+mark_departed(c{idx}), loc={loc:?}"));
+                    }
+                    3 => {
+                        // Depart before wave start (forgotten + marked_departed).
+                        gate.table.forget(&names[idx]);
+                        shared.mark_departed(ids[idx]);
+                        model[idx].gate = GateMode::Forgotten;
+                        model[idx].marked_departed = true;
+                        trace.push(format!("init: forget+mark_departed(c{idx}), loc={loc:?}"));
+                    }
+                    _ => {
+                        trace.push(format!("init: open(c{idx}), loc={loc:?}"));
+                    }
+                }
+            }
+            // Ensure at least rank 1 or 2 starts refused-waiting on most seeds
+            // so the wave exercises multi-step waiting, and keep rank 3 open
+            // as a surviving later-rank witness.
+            model[3].gate = GateMode::Open;
+            model[3].marked_departed = false;
+            gate.table.open(&names[3], 2);
+            model[3].epoch = 2;
+            if !model[0].is_refused_waiting()
+                && !model[1].is_refused_waiting()
+                && !model[2].is_refused_waiting()
+            {
+                model[1].epoch += 1;
+                gate.table.open(&names[1], model[1].epoch);
+                gate.table.seal(&names[1]);
+                model[1].gate = GateMode::Sealed;
+                trace.push(format!("init: force open+seal(c1, ep={})", model[1].epoch));
+            }
+
+            // Compute first blocking space in rank order [source, c1, c2, c3].
+            let active_blocker = |m: &[SpaceModel; 4]| -> Option<usize> {
+                if m[0].is_refused_waiting() {
+                    return Some(0);
+                }
+                if m[0].is_departed() {
+                    return None;
+                }
+                (1..4).find(|&i| !m[i].cleared_from_queue && m[i].is_refused_waiting())
+            };
+
+            // On 1/3 of seeds, inject a pre-check-to-select hook on the initial
+            // consumer blocker to cover mid-window departure / location flips.
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let mut hook_guard = None;
+            let mut hook_effect: Option<(usize, u8)> = None;
+            if let Some(b) = active_blocker(&model)
+                && b >= 1
+                && seed_idx % 3 == 1
+            {
+                let mode = (seed_idx / 3) % 2;
+                let hook_flag = hook_ran.clone();
+                if mode == 0 {
+                    // Mid-window mark_departed right between pre-check and select!
+                    hook_guard = Some(install_pre_select_refused_hook(
+                        shared,
+                        ids[b],
+                        Box::new(move |dir, space| {
+                            hook_flag.store(true, Ordering::SeqCst);
+                            dir.mark_departed(space);
+                        }),
+                    ));
+                    hook_effect = Some((b, 0));
+                    trace.push(format!("hook: pre_select mark_departed(c{b})"));
+                } else if model[b].gate == GateMode::Forgotten {
+                    // Mid-window SpaceLocation::Elsewhere between pre-check and select!
+                    let g = gate.clone();
+                    let target_name = names[b].clone();
+                    hook_guard = Some(install_pre_select_refused_hook(
+                        shared,
+                        ids[b],
+                        Box::new(move |_dir, _space| {
+                            hook_flag.store(true, Ordering::SeqCst);
+                            g.set_location(&target_name, SpaceLocation::Elsewhere);
+                        }),
+                    ));
+                    hook_effect = Some((b, 1));
+                    trace.push(format!("hook: pre_select set_location(c{b}, Elsewhere)"));
+                }
+            }
+
+            // Queue 3-rank cut 1: c1 (rank 1), c2 (rank 2), c3 (rank 3).
+            let cut1 = RuleCut {
+                source: ids[0],
                 generation: 0,
                 position: 1,
-            },
-            None,
-        )?;
-        shared.tasks.close();
-        tokio::time::timeout(Duration::from_secs(2), shared.tasks.wait())
-            .await
-            .expect(
-                "waiting wave lost wake-up when consumer departed between pre-check and select",
+            };
+            for idx in 1..4 {
+                shared
+                    .catalog
+                    .queue_rules(ids[0], (0, 1), &writer, &[ids[idx]].into())?;
+            }
+            gate.reset_counts();
+            shared.resume_cut(cut1, None)?;
+
+            // Apply the hook's model effect if we installed one on the blocker.
+            if let Some((b, mode)) = hook_effect {
+                if mode == 0 {
+                    model[b].marked_departed = true;
+                } else {
+                    model[b].location = SpaceLocation::Elsewhere;
+                }
+            }
+
+            let mut watched = active_blocker(&model);
+            if let Some(w) = watched {
+                // If a hook fired on a sealed blocker, Wave 1 + Wave 2 together
+                // perform 4 admit_local calls before parking cleanly.
+                let min_calls = if hook_effect.is_some_and(|(b, m)| b == w && m == 0) {
+                    4
+                } else {
+                    2
+                };
+                gate.wait_admit_at_least(
+                    &names[w],
+                    min_calls,
+                    &format!("seed {seed_idx} initial park trace={trace:?}"),
+                )
+                .await;
+                reservation_ends(shared, ids[w]).await;
+                spin_probe_zero_admits(
+                    &gate,
+                    &names[w],
+                    &format!("seed {seed_idx} initial spin trace={trace:?}"),
+                )
+                .await;
+            } else {
+                wait_tasks_idle(
+                    shared,
+                    &format!("seed {seed_idx} immediate settle trace={trace:?}"),
+                )
+                .await;
+            }
+            if hook_effect.is_some() {
+                assert!(
+                    hook_ran.load(Ordering::SeqCst),
+                    "seed {seed_idx}: pre-select hook did not run trace={trace:?}"
+                );
+            }
+            drop(hook_guard);
+
+            // Run up to 8 randomized state transitions while wave 1 is active.
+            for step in 0..8usize {
+                let Some(w) = watched else {
+                    break;
+                };
+                // Bias half the steps toward mutating the active blocker `w`
+                // and half toward mutating another consumer rank.
+                let target = if rng.gen_range(2) == 0 {
+                    w
+                } else {
+                    1 + rng.gen_range(3)
+                };
+                let mut before_all = [
+                    gate.admit_count(&names[0]),
+                    gate.admit_count(&names[1]),
+                    gate.admit_count(&names[2]),
+                    gate.admit_count(&names[3]),
+                ];
+                let action = rng.gen_range(8);
+                let mut wakes_watched = false;
+                let mut expected_delta = 0usize;
+                let mut source_abandoned = false;
+
+                match action {
+                    0 => {
+                        // `GateTable::seal` only closes an already-known view;
+                        // on a forgotten space `view` stays `None` while still
+                        // signaling `changed`.
+                        gate.table.seal(&names[target]);
+                        if model[target].gate == GateMode::Open {
+                            model[target].gate = GateMode::Sealed;
+                        }
+                        trace.push(format!("step {step}: seal({target})"));
+                        if target == w {
+                            wakes_watched = true;
+                            expected_delta = 3;
+                        }
+                    }
+                    1 => {
+                        // Bare forget target (without unmount).
+                        let was_known = model[target].gate != GateMode::Forgotten;
+                        gate.table.forget(&names[target]);
+                        model[target].gate = GateMode::Forgotten;
+                        trace.push(format!("step {step}: bare_forget({target})"));
+                        if target == w {
+                            wakes_watched = true;
+                            expected_delta = 3;
+                            if target == 0 && (was_known || model[0].is_departed()) {
+                                source_abandoned = true;
+                            }
+                        }
+                    }
+                    2 => {
+                        // Open target at next monotonic epoch. Note that
+                        // `departed_consumers` is cleared once `admit_local`
+                        // actually admits `target`, not on `gate.open` alone
+                        // if another rank is still blocking the wave.
+                        model[target].epoch += 1;
+                        let ep = model[target].epoch;
+                        gate.table.open(&names[target], ep);
+                        model[target].gate = GateMode::Open;
+                        model[target].evicted = false;
+                        if target == w {
+                            model[target].marked_departed = false;
+                            wakes_watched = true;
+                            expected_delta = 2;
+                        }
+                        trace.push(format!("step {step}: open({target}, ep={ep})"));
+                    }
+                    3..=4 => {
+                        // Flip SpaceLocation across all 4 variants.
+                        let loc = locations[rng.gen_range(4)];
+                        gate.set_location(&names[target], loc);
+                        model[target].location = loc;
+                        trace.push(format!("step {step}: set_location({target}, {loc:?})"));
+                        if target == w {
+                            wakes_watched = true;
+                            expected_delta = 3;
+                        }
+                    }
+                    5 => {
+                        // mark_departed mid-wait (works while sealed or forgotten).
+                        shared.mark_departed(ids[target]);
+                        model[target].marked_departed = true;
+                        trace.push(format!("step {step}: mark_departed({target})"));
+                        if target == w {
+                            wakes_watched = true;
+                            expected_delta = 2;
+                            if target == 0 {
+                                source_abandoned = true;
+                            }
+                        } else if target == 0 {
+                            wakes_watched = true;
+                            source_abandoned = true;
+                        }
+                    }
+                    6 => {
+                        // Evict if currently refused (and if unmounted + forgotten,
+                        // `close()` clears queue & marks departed!).
+                        if model[target].gate != GateMode::Open && target >= 1 {
+                            shared.evict(ids[target]).await?;
+                            model[target].evicted = true;
+                            if model[target].gate == GateMode::Forgotten && !model[target].mounted {
+                                model[target].cleared_from_queue = true;
+                                model[target].marked_departed = true;
+                                if target == w {
+                                    wakes_watched = true;
+                                }
+                            } else if target == w {
+                                // `evict` itself calls `admit_local(w)` to verify refusal;
+                                // snapshot post-evict count so the spin probe checks only
+                                // wave activity.
+                                before_all[w] = gate.admit_count(&names[w]);
+                            }
+                            trace.push(format!("step {step}: evict({target})"));
+                        } else {
+                            let loc = locations[rng.gen_range(4)];
+                            gate.set_location(&names[target], loc);
+                            model[target].location = loc;
+                            trace.push(format!("step {step}: set_location({target}, {loc:?})"));
+                            if target == w {
+                                wakes_watched = true;
+                                expected_delta = 3;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Unmount if mounted + refused (evicting first if needed).
+                        if target >= 1
+                            && model[target].mounted
+                            && model[target].gate != GateMode::Open
+                        {
+                            if !model[target].evicted {
+                                shared.evict(ids[target]).await?;
+                                model[target].evicted = true;
+                            }
+                            shared.unmount(ids[target]).await?;
+                            model[target].mounted = false;
+                            model[target].cleared_from_queue = true;
+                            model[target].marked_departed = true;
+                            trace.push(format!("step {step}: unmount({target})"));
+                            if target == w {
+                                wakes_watched = true;
+                            }
+                        } else {
+                            let loc = locations[rng.gen_range(4)];
+                            gate.set_location(&names[target], loc);
+                            model[target].location = loc;
+                            trace.push(format!("step {step}: set_location({target}, {loc:?})"));
+                            if target == w {
+                                wakes_watched = true;
+                                expected_delta = 3;
+                            }
+                        }
+                    }
+                }
+
+                let step_ctx = format!("seed {seed_idx} step {step} trace={trace:?}");
+                if source_abandoned {
+                    // Source departed or was forgotten after seal -> wave must exit cleanly.
+                    wait_tasks_idle(shared, &step_ctx).await;
+                    watched = None;
+                    // Reopen source and resume cut 1 so we still verify later-rank settlement.
+                    model[0].epoch += 1;
+                    let ep = model[0].epoch;
+                    gate.table.open(&names[0], ep);
+                    model[0].gate = GateMode::Open;
+                    model[0].marked_departed = false;
+                    trace.push(format!("step {step}: reopen_source(ep={ep}) & resume_cut"));
+                    if !shared.catalog.pending_rules(Some(cut1))?.is_empty() {
+                        shared.resume_cut(cut1, None)?;
+                        watched = active_blocker(&model);
+                        if let Some(nw) = watched {
+                            let base = gate.admit_count(&names[nw]);
+                            gate.wait_admit_at_least(&names[nw], base + 2, &step_ctx)
+                                .await;
+                            reservation_ends(shared, ids[nw]).await;
+                            spin_probe_zero_admits(&gate, &names[nw], &step_ctx).await;
+                        } else {
+                            wait_tasks_idle(shared, &step_ctx).await;
+                        }
+                    }
+                    continue;
+                }
+
+                if !wakes_watched {
+                    // Mutating a non-blocking space must not wake or spin `w`.
+                    spin_probe_zero_admits(&gate, &names[w], &step_ctx).await;
+                    assert_eq!(
+                        gate.admit_count(&names[w]),
+                        before_all[w],
+                        "{step_ctx}: mutating non-blocking space {target} should not wake {w}"
+                    );
+                } else {
+                    let next_w = active_blocker(&model);
+                    match next_w {
+                        Some(nw) if nw == w => {
+                            let after = gate
+                                .wait_admit_at_least(
+                                    &names[w],
+                                    before_all[w] + expected_delta,
+                                    &step_ctx,
+                                )
+                                .await;
+                            reservation_ends(shared, ids[w]).await;
+                            spin_probe_zero_admits(&gate, &names[w], &step_ctx).await;
+                            let settled_count = gate.admit_count(&names[w]);
+                            assert!(
+                                settled_count - before_all[w] <= 8,
+                                "{step_ctx}: spin on watched space {w} ({} -> {after} -> {settled_count})",
+                                before_all[w]
+                            );
+                        }
+                        Some(nw) => {
+                            // Blocker advanced to a different rank `nw`.
+                            gate.wait_admit_at_least(&names[nw], before_all[nw] + 2, &step_ctx)
+                                .await;
+                            reservation_ends(shared, ids[nw]).await;
+                            spin_probe_zero_admits(&gate, &names[nw], &step_ctx).await;
+                        }
+                        None => {
+                            // All blockers resolved -> wave must settle without hanging.
+                            wait_tasks_idle(shared, &step_ctx).await;
+                        }
+                    }
+                    watched = next_w;
+                }
+
+                // Invariant 2 (mid-flight): while a blocker remains, every
+                // non-cleared consumer's rule must remain in `rule_queue`.
+                if watched.is_some() {
+                    let expected_pending: BTreeSet<SpaceId> = (1..4)
+                        .filter(|&i| !model[i].cleared_from_queue)
+                        .map(|i| ids[i])
+                        .collect();
+                    let actual_pending: BTreeSet<SpaceId> = shared
+                        .catalog
+                        .pending_rules(Some(cut1))?
+                        .into_iter()
+                        .map(|p| p.consumer)
+                        .collect();
+                    assert_eq!(
+                        actual_pending, expected_pending,
+                        "{step_ctx}: pending rules diverged while wave was blocked"
+                    );
+                }
+            }
+
+            // Force terminal resolution for any still-blocking spaces on cut 1:
+            // alternate between reopening locally and departing cleanly.
+            if watched.is_some() {
+                if model[0].gate != GateMode::Open {
+                    model[0].epoch += 1;
+                    gate.table.open(&names[0], model[0].epoch);
+                    model[0].gate = GateMode::Open;
+                    model[0].marked_departed = false;
+                    trace.push("resolve: open(source)".into());
+                }
+                for idx in 1..4 {
+                    if !model[idx].cleared_from_queue && model[idx].is_refused_waiting() {
+                        if (seed_idx + idx as u64).is_multiple_of(2) {
+                            model[idx].epoch += 1;
+                            let ep = model[idx].epoch;
+                            gate.table.open(&names[idx], ep);
+                            model[idx].gate = GateMode::Open;
+                            model[idx].marked_departed = false;
+                            model[idx].evicted = false;
+                            trace.push(format!("resolve: open(c{idx}, ep={ep})"));
+                        } else {
+                            gate.table.forget(&names[idx]);
+                            gate.set_location(&names[idx], SpaceLocation::Elsewhere);
+                            model[idx].gate = GateMode::Forgotten;
+                            model[idx].location = SpaceLocation::Elsewhere;
+                            trace.push(format!("resolve: depart(c{idx})"));
+                        }
+                    }
+                }
+                wait_tasks_idle(
+                    shared,
+                    &format!("seed {seed_idx} terminal settle trace={trace:?}"),
+                )
+                .await;
+            }
+
+            // Verify Invariant 2 & 3 after cut 1 settles: 0 pending rules and
+            // every surviving `Open` consumer completed cut 1 (while departed
+            // or cleared consumers completed 0 times).
+            assert!(
+                shared.catalog.pending_rules(Some(cut1))?.is_empty(),
+                "seed {seed_idx}: cut 1 rules did not settle trace={trace:?}"
             );
-        assert!(
-            hook_ran.load(Ordering::SeqCst),
-            "test hook must execute between pre-check and select"
-        );
-        assert!(
-            shared.catalog.pending_rules(None)?.is_empty(),
-            "later-rank consumer rule must settle after mid-window departure"
-        );
+            for idx in 1..4 {
+                let expected = usize::from(
+                    !model[idx].cleared_from_queue && model[idx].gate == GateMode::Open,
+                );
+                assert_eq!(
+                    shared.completed_rule_count(cut1, ids[idx]),
+                    expected,
+                    "seed {seed_idx}: unexpected cut 1 rule completion count for c{idx} trace={trace:?}"
+                );
+            }
+
+            // Verify Invariant 4a: for any positively departed consumer, emitting
+            // 2 follow-up cuts settles immediately with 0 stale wave accumulation
+            // while surviving consumers complete every cut.
+            let departed_idx = (1..4).find(|&i| model[i].is_departed());
+            let open_idx = (1..4).find(|&i| model[i].gate == GateMode::Open);
+            if let (Some(dep), Some(live_i)) = (departed_idx, open_idx) {
+                for pos in 2..=3u64 {
+                    gate.reset_counts();
+                    let cut = RuleCut {
+                        source: ids[0],
+                        generation: 0,
+                        position: pos,
+                    };
+                    shared
+                        .catalog
+                        .queue_rules(ids[0], (0, pos), &writer, &[ids[dep]].into())?;
+                    shared
+                        .catalog
+                        .queue_rules(ids[0], (0, pos), &writer, &[ids[live_i]].into())?;
+                    shared.resume_cut(cut, None)?;
+                    wait_tasks_idle(
+                        shared,
+                        &format!("seed {seed_idx} post-depart cut {pos} trace={trace:?}"),
+                    )
+                    .await;
+                    assert!(
+                        shared.catalog.pending_rules(Some(cut))?.is_empty(),
+                        "seed {seed_idx}: post-depart cut {pos} left pending rules trace={trace:?}"
+                    );
+                    assert_eq!(
+                        shared.completed_rule_count(cut, ids[dep]),
+                        0,
+                        "seed {seed_idx}: departed c{dep} must not complete cut {pos}"
+                    );
+                    assert_eq!(
+                        shared.completed_rule_count(cut, ids[live_i]),
+                        1,
+                        "seed {seed_idx}: surviving c{live_i} must complete cut {pos}"
+                    );
+                }
+            }
+
+            // Verify Invariant 4b: if any mounted consumer was unmounted during
+            // the trial, re-mounting it clears stale departure state so a new
+            // wave waits while closed and then executes upon reopen.
+            if let Some(unmounted_i) =
+                (1..4).find(|&i| model[i].has_mount_root && !model[i].mounted)
+            {
+                gate.table.forget(&names[unmounted_i]);
+                shared
+                    .mount(ids[unmounted_i], mount_roots[unmounted_i].path())
+                    .await?;
+                assert!(
+                    !shared.is_marked_departed(ids[unmounted_i]),
+                    "seed {seed_idx}: remount must clear stale departed marker on c{unmounted_i}"
+                );
+                gate.set_location(&names[unmounted_i], SpaceLocation::Here);
+                gate.reset_counts();
+                let remount_cut = RuleCut {
+                    source: ids[0],
+                    generation: 0,
+                    position: 4,
+                };
+                shared
+                    .catalog
+                    .queue_rules(ids[0], (0, 4), &writer, &[ids[unmounted_i]].into())?;
+                shared.resume_cut(remount_cut, None)?;
+                gate.wait_admit_at_least(
+                    &names[unmounted_i],
+                    2,
+                    &format!("seed {seed_idx} remount c{unmounted_i} wait trace={trace:?}"),
+                )
+                .await;
+                reservation_ends(shared, ids[unmounted_i]).await;
+                spin_probe_zero_admits(
+                    &gate,
+                    &names[unmounted_i],
+                    &format!("seed {seed_idx} remount c{unmounted_i} spin trace={trace:?}"),
+                )
+                .await;
+                assert_eq!(
+                    shared.catalog.pending_rules(Some(remount_cut))?.len(),
+                    1,
+                    "seed {seed_idx}: remounted c{unmounted_i} rule dropped due to stale departure state"
+                );
+                assert_eq!(
+                    shared.completed_rule_count(remount_cut, ids[unmounted_i]),
+                    0,
+                    "seed {seed_idx}: remounted c{unmounted_i} must not complete while closed"
+                );
+                model[unmounted_i].epoch += 1;
+                gate.table
+                    .open(&names[unmounted_i], model[unmounted_i].epoch);
+                wait_tasks_idle(
+                    shared,
+                    &format!("seed {seed_idx} remount c{unmounted_i} settle trace={trace:?}"),
+                )
+                .await;
+                assert!(shared.catalog.pending_rules(Some(remount_cut))?.is_empty());
+                assert_eq!(
+                    shared.completed_rule_count(remount_cut, ids[unmounted_i]),
+                    1,
+                    "seed {seed_idx}: remounted c{unmounted_i} must complete once reopened"
+                );
+            }
+
+            directory.shutdown().await;
+        }
         Ok(())
     }
 
