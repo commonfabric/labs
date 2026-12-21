@@ -27,7 +27,10 @@ use commonfabric_core_store::{
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
-const MAGIC: &[u8; 5] = b"CRPW\x04";
+/// Opens every frame between peers. Its last byte is the version of the
+/// frame layout, which changes whenever a frame or its trailer does, so
+/// peers of different layouts refuse each other at the frame header.
+const MAGIC: &[u8; 5] = b"CRPW\x05";
 const HEADER: usize = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
