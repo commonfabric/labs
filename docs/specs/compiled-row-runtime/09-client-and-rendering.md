@@ -548,7 +548,10 @@ already supplied by the template and its checked holes. The scope is the
 mounted pattern, excluding nested pattern slots. A preview can replace
 ordinary text and the declared pressed states. It cannot affect a trusted
 surface, event arguments, editor contents, or the state used to run a
-subsequent handler. It starts on submission after any required confirmation.
+subsequent handler. After any required confirmation the host may show the
+preview as soon as it posts the gesture to the worker. If the worker returns
+no event, the host removes the preview. A second gesture conflicts with a
+pending preview only once it has an event ID.
 A busy reply keeps the submission pending. Settlement, unmount, or session
 interruption removes the preview. Ordinary handler prediction and dependency
 tracking still follow CLIENT-42 through CLIENT-51.
