@@ -40,6 +40,11 @@ def register(*, code="", noted=False):
     return dict(rows=rows, text="\n".join(rows))
 
 
+def replace(view, old, new):
+    rows = [row.replace(old, new) for row in view["rows"]]
+    return dict(rows=rows, text="\n".join(rows))
+
+
 class LiveUpgradeTests(unittest.TestCase):
     def test_mapping_can_only_name_exports_and_rename_payload_keys(self):
         values = mapping()
@@ -68,22 +73,29 @@ class LiveUpgradeTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
             trial.assert_not_called()
 
-    def test_register_requires_a_closed_drill_loan_and_two_active_loans_after_upgrade(self):
-        def check(view):
-            live_upgrade.verify_register(view, revision=3, returned=True, lent=True)
-
-        check(register())
+    def test_missing_or_ambiguous_records_leave_the_register_unverified(self):
         for old, new in (("Returned", "Not returned"), ("On loan", "Available / On loan"),
-                         ("On the shelf", "Not available"), ("Drill", "Level"), ("T1 · Returned", "T4 · Returned"),
-                         ("Returned", "Current loan"), ("Mei", "Lin"),
-                         ("2027-06-11", "2027-06-09"), ("Note []", "Note [stale]"),
-                         ("Shelf []", "Shelf [A1]"), ("Owen", "Owen Owen")):
+                         ("On loan", "Available\nOn loan"), ("On the shelf", "Not available"),
+                         ("Drill", "Level"), ("T1 · Returned", "T4 · Returned"),
+                         ("Mei", "Lin"), ("Owen", "Owen Owen"),
+                         ("2027-06-11", "Friday"), ("2027-06-11", "2027-06-09 or 2027-06-11"),
+                         ("Shelf []", "Shelf []\nShelf [A1]"), ("Note []", "")):
             with self.subTest(old=old, new=new):
-                view = register()
-                view["rows"] = [row.replace(old, new) for row in view["rows"]]
-                view["text"] = "\n".join(view["rows"])
-                with self.assertRaises((live_upgrade.Unverified, live_upgrade.Failed)):
-                    check(view)
+                view = replace(register(), old, new)
+                with self.assertRaises(live_upgrade.Unverified):
+                    live_upgrade.verify_register(view, revision=3, returned=True, lent=True)
+
+    def test_recognized_wrong_register_values_fail_the_live_check(self):
+        state = dict(revision=3, returned=True, lent=True)
+        live_upgrade.verify_register(register(), **state)
+        for old, new in (("2027-06-11", "2027-06-09"), ("2027-06-14", "June 11, 2027"),
+                         ("On loan", "Available"), ("On the shelf", "Checked out"),
+                         ("Current loan", "Returned"), ("Returned", "Current loan"),
+                         ("Shelf []", "Shelf [A1]"), ("Note []", "Note [stale]")):
+            with self.subTest(old=old, new=new):
+                view = replace(register(), old, new)
+                with self.assertRaises(live_upgrade.Failed):
+                    live_upgrade.verify_register(view, **state)
 
     def test_code_and_note_belong_only_to_the_rehearsal_and_the_right_records(self):
         view = register(code="B7", noted=True)
@@ -96,9 +108,18 @@ class LiveUpgradeTests(unittest.TestCase):
             a, av = rows[first].rsplit("[", 1)
             b, bv = rows[second].rsplit("[", 1)
             rows[first], rows[second] = a + "[" + bv, b + "[" + av
-            with self.assertRaises(live_upgrade.Unverified):
+            with self.assertRaises(live_upgrade.Failed):
                 live_upgrade.verify_register(dict(rows=rows, text="\n".join(rows)),
                                              code=True, noted=True, **state)
+
+    def test_stalled_capture_identifies_the_checkpoint(self):
+        with TemporaryDirectory() as tmp:
+            trial = local_trial(Path(tmp))
+            trial.ws = "ws://127.0.0.1"
+            trial.instance = "/register"
+            with patch.object(live_upgrade.runner_process, "run", side_effect=TimeoutError("stalled")):
+                with self.assertRaisesRegex(RuntimeError, "after-shelf"):
+                    trial.observe("after-shelf")
 
     def test_only_a_handler_refusal_establishes_the_duplicate_was_refused(self):
         with patch.object(live_upgrade.runner_process, "run") as run:

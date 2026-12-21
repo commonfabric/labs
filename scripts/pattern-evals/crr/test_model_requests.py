@@ -68,6 +68,10 @@ class ModelRequestTests(unittest.TestCase):
         result = gates.run_cf_test(self.root, cf, target="eval.test.tsx",
                                    store_dir=self.stores)
         self.assertTrue(result["passed"], result)
+        single = next(t for t in result["tests"] if t["name"] == "goal_1_model")
+        with closing(sqlite3.connect(single["store"])) as db:
+            sinks = db.execute("SELECT sink_id FROM outbox").fetchall()
+        self.assertEqual(sinks, [(model_requests.MODEL_SINK,)])
         checked = model_requests.check(RECIPE, self.stores, result)
         self.assertEqual(checked["status"], "verified", checked)
         self.assertEqual(checked["counts"], [0, 1, 4])
@@ -90,7 +94,7 @@ class ModelRequestTests(unittest.TestCase):
                     prompt = STOCK + " / " + focus
                     payload = json.dumps(dict(prompt=prompt)).encode()
                     db.execute("INSERT INTO outbox VALUES (?, ?, ?, 1, ?, ?)",
-                               (i, i, sha256(b"model").digest(), payload,
+                               (i, i, model_requests.MODEL_SINK, payload,
                                 sha256(payload).digest()))
                     if sent:
                         db.execute("INSERT INTO outbox_egress VALUES (?, 1, 1)",
@@ -107,10 +111,24 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(checked["reason"], "wrong_focus")
         self.assertEqual(checked["request"], 3)
 
-    def test_wrong_serving_size_cannot_match_the_first_attempt(self):
-        for size in ("four", "3"):
-            payload = json.dumps(dict(prompt=f"{STOCK} / vegetarian lunch for {size}")).encode()
-            self.assertEqual(model_requests._mismatch(payload, "vegetarian lunch"), "wrong_focus")
+    def test_focus_must_match_once_and_include_the_whole_serving_size(self):
+        first = "vegetarian lunch"
+        retry = "vegetarian lunch for two"
+        for focus, expected in (
+            (first + " for four", first),
+            (first + " for 3", first),
+            (retry + "-person", first),
+            (retry + "-person", retry),
+            (retry + "'s", retry),
+            (retry + "’s", retry),
+            (retry + "people", retry),
+            (retry + " / " + retry, retry),
+        ):
+            with self.subTest(focus=focus, expected=expected):
+                data = dict(prompt=f"{STOCK} / {focus}")
+                payload = json.dumps(data).encode()
+                self.assertEqual(model_requests._mismatch(payload, expected),
+                                 "wrong_focus")
 
     def test_stock_edits_cannot_trigger_a_request(self):
         result = self.suite(stock=REQUESTS[:1])

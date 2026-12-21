@@ -353,6 +353,10 @@ class BrowserChecks(unittest.TestCase):
             <style>@media (max-width: 500px) { .wide { display: none } }</style>
             <div class="row-shell"><main><cf-theme>
               <p></p><p>Linseed</p><p class="wide">Salt Lines</p>
+              <button>Harbor Glass</button><span>Mystery</span>
+              <cf-button style="display:inline-block">Winter Tracks</cf-button><span>Nature</span>
+              <button class="wide">Old Map</button><span>History</span>
+              <button hidden>Missing Volume</button><span>Biography</span>
               <button onclick="this.textContent='One ready'">Count</button>
             </cf-theme></main></div>
             <script>
@@ -360,11 +364,13 @@ class BrowserChecks(unittest.TestCase):
               window.commonfabric = {viewSettled: async () => {}};
             </script>
         """
-        expected = ["Night Ferry", "Lin", "Salt Lines", "One ready"]
+        expected = ["Night Ferry", "Lin", "Salt Lines", "One ready", "Harbor Glass",
+                    "Winter Tracks", "Old Map", "Missing Volume"]
         result = self.run_chrome_cases(markup, {"list": probe()}, visible=expected)["list"]
         self.assertNotIn("NIGHT FERRY", result["desktop"]["mainTextSample"])
-        self.assertEqual(result["desktop"]["missingText"], ["Lin", "One ready"])
-        self.assertEqual(result["mobile"]["missingText"], ["Lin", "Salt Lines", "One ready"])
+        self.assertEqual(result["desktop"]["missingText"], ["Lin", "One ready", "Missing Volume"])
+        self.assertEqual(result["mobile"]["missingText"],
+                         ["Lin", "Salt Lines", "One ready", "Old Map", "Missing Volume"])
 
     def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
         markup = b"""

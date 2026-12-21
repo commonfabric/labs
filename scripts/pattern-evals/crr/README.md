@@ -172,11 +172,11 @@ sequence. State changes and unrelated requests need no server.
 
 Independent tests replay requests on fresh instances using the latest source.
 The runner uses `replay_only` unless it also selects a live inventory check
-(`replay_and_live`). Step N (starting at one) requires `change_<N>_...` and
-`keeps_<N>_<i>_...` tests. State steps must perform an action and observe its
-result in both. Review the chosen actions and payloads against the requests. The
-browser smoke test opens the original submission, even when a later revision
-introduces a guest.
+(`replay_and_live`). The summary reports `mixed` when both modes occur. Step N
+(starting at one) requires `change_<N>_...` and `keeps_<N>_<i>_...` tests. State
+steps must perform an action and observe its result in both. Review the chosen
+actions and payloads against the requests. The browser smoke test opens the
+original submission, even when a later revision introduces a guest.
 
 ### Required evidence
 
@@ -189,8 +189,12 @@ When changes are required, `evolution_status` is `disabled`, `incomplete` or
 `replayed`. A failed step keeps its own diagnosis alongside the coverage gap.
 The `evidence` summary counts each required check as `verified`, `failed`,
 `unverified` or `infra`. A skipped check, an unsupported curriculum item or a
-missing observation remains unverified. A change to the trusted task needs
-matching checks. Builder-only runs still report the builder gates alone.
+missing observation remains unverified. With `--labs` or `--curriculum`, the
+runner uses the selected task. Its ID, goals, changes, first-open fixture and
+evidence requirements must match the observer's reference task in the runner
+checkout. Other differences such as titles and notes are fine. An unsupported
+check records `unsupported_requirements`. Builder-only runs still report the
+builder gates alone.
 
 For `t2-recipe-assistant`, the runner gives the independent evaluator exact
 focus strings for each goal. It uses `cf test --store-dir` on that same suite
@@ -347,8 +351,10 @@ infrastructure error.
 Leave defaulted lists to the pattern. An empty `Default<Tool[], []>` is an array
 of row references and does not accept records at creation. A pattern can also
 supply its own catalog and keep a separate ledger for later loans. In both cases
-the runner still checks the visible text. Use the same curriculum for deferred
-checks. The builder receives only the public spec.
+the runner still checks the visible text. It matches whole words in the page and
+in individual visible button captions, since an adjacent label can run into a
+button title in the page text. Use the same curriculum for deferred checks. The
+builder receives only the public spec.
 
 The browser summary records `first_open_status` separately from rendering and
 interaction. Missing text at either width fails the first-open check and the

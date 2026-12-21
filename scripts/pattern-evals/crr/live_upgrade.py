@@ -13,7 +13,7 @@ import browser_smoke
 import first_open
 import runner_process
 import upgrade_check
-from staging import CURRICULUM, DEFAULT_LABS
+from staging import DEFAULT_LABS, matches_task
 
 
 NOTE = "Cord frayed near plug"
@@ -77,8 +77,6 @@ def verify_register(view, *, returned=False, lent=False, revision=1, code=False,
     text = view["text"]
     if set(re.findall(r"\bT\d+\b", text)) != {"T1", "T2", "T3", "T4", "T5"}:
         raise Unverified("Expected five numbered tools")
-    if text.count("B7") != int(code) or text.count(NOTE) != int(noted):
-        raise Failed("Unexpected shelf code or return note")
     loans = {"T1": ("Lin", 9, returned), "T3": ("Owen", 11, noted)}
     if lent:
         loans["T2"] = ("Mei", 14, False)
@@ -92,41 +90,52 @@ def verify_register(view, *, returned=False, lent=False, revision=1, code=False,
             raise Unverified(f"Cannot identify a single {name} record on {tool}")
         record = tools[0]
         out = tool in loans and not loans[tool][2]
-        groups = [statuses(row) for row in rows]
+        count = sum(len(statuses(row)) for row in rows)
         tool_labels = statuses(record)
-        if not tool_labels or tool_labels[0] not in (BORROWED if out else AVAILABLE):
+        if not tool_labels or tool_labels[0] not in AVAILABLE | BORROWED:
             raise Unverified(f"Cannot confirm availability of {tool}")
-        if tool not in loans and (sum(map(len, groups)) != 1 or any(DATE.search(r) for r in rows)):
+        if tool not in loans and (count != 1 or any(DATE.search(r) for r in rows)):
             raise Unverified(f"Extra record for {tool}")
         if revision >= 2:
             value = "B7" if code and tool == "T2" else ""
-            if not labelled(record, "shelf(?: code)?", value):
-                raise Unverified(f"Cannot confirm shelf code on {tool}")
+            if labelled(record, "shelf(?: code)?") != value:
+                raise Failed(f"Incorrect shelf code on {tool}")
         if tool not in loans:
+            if tool_labels[0] not in AVAILABLE:
+                raise Failed(f"Incorrect availability of {tool}")
             continue
         borrower, day, closed = loans[tool]
         matches = [r for r in rows if re.search(rf"\b{borrower}\b", r)]
         if len(matches) != 1 or len(re.findall(rf"\b{borrower}\b", text)) != 1:
             raise Unverified(f"Cannot identify one loan for {borrower} on {tool}")
         loan = matches[0]
-        dates = [date for row in rows for date in DATE.findall(row)]
-        if (len(dates) != 1 or dates != DATE.findall(loan)
-                or dates[0] not in (f"2027-06-{day:02}", f"June {day}, 2027", f"June {day} 2027")):
-            raise Unverified(f"Cannot confirm due date on {tool}")
         loan_labels = statuses(loan)
-        if (not loan_labels or loan_labels[-1] not in (CLOSED if closed else ACTIVE)
-                or sum(map(len, groups)) != (1 if record == loan and not closed else 2)):
+        if (not loan_labels or loan_labels[-1] not in CLOSED | ACTIVE
+                or count != (1 if record == loan and not closed else 2)):
             raise Unverified(f"Cannot confirm loan status on {tool}")
+        if tool_labels[0] not in (BORROWED if out else AVAILABLE):
+            raise Failed(f"Incorrect availability of {tool}")
+        if loan_labels[-1] not in (CLOSED if closed else ACTIVE):
+            raise Failed(f"Incorrect loan status on {tool}")
+        dates = [date for row in rows for date in DATE.findall(row)]
+        if len(dates) != 1 or dates != DATE.findall(loan):
+            raise Unverified(f"Cannot confirm due date on {tool}")
+        if dates[0] not in (f"2027-06-{day:02}", f"June {day}, 2027", f"June {day} 2027"):
+            raise Failed(f"Incorrect due date on {tool}")
         if revision == 3 and closed:
-            if not labelled(loan, "(?:condition )?note", NOTE if tool == "T3" else ""):
-                raise Unverified(f"Cannot confirm condition note on {tool}")
+            if labelled(loan, "(?:condition )?note") != (NOTE if tool == "T3" else ""):
+                raise Failed(f"Incorrect condition note on {tool}")
+    if text.count("B7") != int(code) or text.count(NOTE) != int(noted):
+        raise Unverified("Cannot associate the shelf code or return note with a single record")
 
 
-def labelled(record, field, value):
-    """Require the displayed field even when the expected value is empty."""
+def labelled(record, field):
+    """Return the single displayed field, including an explicit blank."""
     pattern = rf"\b{field}[ \t]*(?::?[ \t]*\[([^\]\n]*)\]|:[ \t]*([^\n]*?))[ \t]*$"
     values = re.findall(pattern, record, re.M | re.I)
-    return len(values) == 1 and "".join(values[0]) == value
+    if len(values) != 1:
+        raise Unverified("Missing or ambiguous register field")
+    return "".join(values[0])
 
 
 class Trial:
@@ -224,7 +233,11 @@ class Trial:
                    "--allow-env", "--allow-sys", "--allow-run", "--allow-ffi", "--cached-only",
                    "--frozen", "--node-modules-dir=none", "--config", str(DEFAULT_LABS / "deno.jsonc"),
                    str(script), str(config), str(output)]
-        if runner_process.run(command, cwd=DEFAULT_LABS).returncode:
+        try:
+            result = runner_process.run(command, cwd=DEFAULT_LABS)
+        except TimeoutError as exc:
+            raise RuntimeError(f"Register capture stalled at {label}. {exc}") from exc
+        if result.returncode:
             raise RuntimeError("Cannot capture both inventory sessions")
         screens = json.loads(output.read_text())
         self.data["screens"][label] = {actor: screens[actor]["text"] for actor in ROLES}
@@ -310,10 +323,7 @@ def check(cf, assets, item, revisions, adapter):
     start = time.monotonic()
     data = dict(installs=[], calls=[], screens={})
     try:
-        task = "t2-inventory-evolution"
-        reference = json.loads((DEFAULT_LABS / CURRICULUM / "tier2" / (task + ".json")).read_text())
-        if (item["id"] != task or any(item["evaluation"].get(k) != reference["evaluation"][k]
-                                     for k in ("changes", "liveUpgrade", "firstOpen"))):
+        if not matches_task(item, "t2-inventory-evolution"):
             raise Unverified("No live check for these requirements")
         if len(revisions) != 3 or len({plan for _, plan in revisions}) != 3:
             raise Unverified("Expected the original plan and both upgrades")

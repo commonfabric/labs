@@ -96,6 +96,25 @@ class DiverseTests(Temporary):
         inventory["evaluation"]["liveUpgrade"] = "A different task"
         self.assertNotIn("mapInventoryVerbs", runner.evaluation_input(inventory, changes))
 
+    def test_alternate_curriculum_selects_checks_by_requirements(self):
+        for name, phase in [("t2-inventory-evolution", "live_upgrade"),
+                            ("t2-recipe-assistant", "model_requests")]:
+            path = self.root / (name + ".json")
+            item = st.load(LABS / st.CURRICULUM / "tier2" / path.name)
+            item["title"] = "Another title"
+            item["evaluation"]["notes"] = "Custom context"
+            path.write_text(json.dumps(item))
+            args = runner.options(["--labs", str(self.root), "--curriculum", str(path),
+                                   "--with-evaluator", "--run-evolution"])
+            selected, = st.load_curriculum(args.curriculum)
+            data = runner.evaluation_input(selected, selected["evaluation"]["changes"])
+            self.assertIn("recipeRequests" if phase == "model_requests" else "mapInventoryVerbs", data)
+            selected["evaluation"]["goals"].pop()
+            report = runner.Attempt(args, {}, selected, 1, self.root, self.root).report
+            runner.finish_report(report)
+            self.assertEqual(report["phases"][phase]["reason"], "unsupported_requirements")
+            self.assertIn("unverified_" + phase, report["failures"])
+
     def test_live_check_receives_only_the_three_compiled_revisions_after_replay(self):
         item, = st.load_curriculum(LABS / st.CURRICULUM, item_id="t2-inventory-evolution")
         options = runner.options(["--with-evaluator", "--run-evolution", "--existing-pattern", str(COUNTER)])

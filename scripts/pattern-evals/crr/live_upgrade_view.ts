@@ -48,6 +48,8 @@ try {
       state: "attached",
     });
     if (await refusal.count()) throw new Error("Register mount refused");
+    // runner_process.run bounds the whole capture, including shutdown.
+    // A stalled view is an infrastructure error at this checkpoint.
     await page.evaluate(async () => {
       const shell: typeof globalThis & {
         commonfabric?: { viewSettled: () => Promise<void> };

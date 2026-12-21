@@ -67,6 +67,14 @@ class EvaluationSummaryTests(unittest.TestCase):
                     self.assertIn("goal_fail", r["failures"])
                     self.assertFalse(r["passed"])
 
+    def test_evolution_summary_distinguishes_mixed_batches(self):
+        args = runner.options(["--run-evolution"])
+        live = dict(self.report, evolution_mode="replay_and_live")
+        replay = dict(self.report, evolution_mode="replay_only", id="another")
+        for reports, mode in [([live], "replay_and_live"), ([replay], "replay_only"),
+                              ([live, replay], "mixed")]:
+            self.assertEqual(runner.evaluation_summary(reports, args)["evolution_mode"], mode)
+
     def test_every_selected_check_has_to_pass(self):
         for field in ("render_status", "first_open_status", "interaction_status", "visual_status"):
             for verdict in ("failed", "unverified", "infra"):

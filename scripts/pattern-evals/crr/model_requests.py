@@ -9,6 +9,13 @@ import sqlite3
 import time
 
 
+# The `model` sink ID observed in a native test store. The integration
+# test checks this against `content_hash` in the Rust test connector.
+# Python reads the stored ID without implementing the connector's naming.
+MODEL_SINK = bytes.fromhex(
+    "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4"
+)
+
 # Each goal starts with a fresh space. The retry goal replays both cooks.
 FOCUSES = (
     (),
@@ -27,8 +34,8 @@ def _requests(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         # A custom sink can also handle model requests. Without a contract
         # for its payload we cannot certify the entire sequence.
-        sink = sha256(b"model").digest()
-        other = db.execute("SELECT 1 FROM outbox WHERE sink_id != ?", (sink,))
+        other = db.execute("SELECT 1 FROM outbox WHERE sink_id != ?",
+                           (MODEL_SINK,))
         if other.fetchone():
             return None
         return db.execute("""
@@ -61,11 +68,11 @@ def _mismatch(payload, expected):
     other = "vegetarian" if expected == "vegan lunch" else "vegan"
     if other in words:
         return "other_focus"
-    # Capture even an unexpected serving size. A shorter prefix would
-    # accept "vegetarian lunch for four" as the first request.
-    pattern = r"\b(?:vegan|vegetarian) lunch(?:[ \t]+for[ \t]+\w+)?\b"
-    focuses = re.findall(pattern, prompt)
-    if set(focuses) != {expected}:
+    # Keep the serving size attached. A partial match of "lunch" alone
+    # must not conceal an invalid suffix on "lunch for two".
+    pattern = (r"(?<![\w-])(?:vegan|vegetarian) lunch(?:\s+for\s+\w+)?"
+               r"(?![\w-]|['’]\w|\s+for\b)")
+    if re.findall(pattern, prompt) != [expected]:
         return "wrong_focus"
     return None
 

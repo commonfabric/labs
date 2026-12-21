@@ -50,6 +50,18 @@ EXAMPLE_SETS = {
 }
 
 
+def matches_task(item, name):
+    """Compare the selected task with the requirements this runner can observe."""
+    if item["id"] != name:
+        return False
+    # An alternate curriculum can reuse a task ID. Its own file cannot
+    # independently establish which goals the observer implements.
+    reference = load(DEFAULT_LABS / CURRICULUM / "tier2" / (name + ".json"))
+    keys = ("goals", "changes", "liveUpgrade", "firstOpen", "inspectModelRequests")
+    return all(item["evaluation"].get(key) == reference["evaluation"].get(key)
+               for key in keys)
+
+
 def load_curriculum(path, tier=None, item_id=None, skip_spec_check=False, *, paths=None):
     path = Path(path)
     files = [path] if path.is_file() else sorted(

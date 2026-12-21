@@ -21,7 +21,8 @@ import model_requests
 import principal_inputs
 import upgrade_check
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
-                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
+                     assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, matches_task,
+                     private_output, read, stage_workspace, write)
 
 BUILDER_GATES = ("typecheck", "compiler", "builder_test")
 BUCKETS = ("infra", *BUILDER_GATES, "goal_fail", "secrecy_fail", "evolution_fail",
@@ -154,14 +155,6 @@ def agent(args, tools, root, prompt):
         if key in result:
             result[key] = result[key][-3000:]
     return result
-
-
-def matches_task(item, name):
-    """A custom task with the same ID can ask for different evidence."""
-    if item["id"] != name:
-        return False
-    reference, = load_curriculum(DEFAULT_LABS / CURRICULUM / "tier2" / (name + ".json"))
-    return item == reference
 
 
 def evaluation_input(item, history):
@@ -409,6 +402,11 @@ class Attempt:
                            primitives=item["evaluation"].get("primitives", []))
         if args.evaluate:
             self.report["requirements"] = requirements(item)
+            for phase in required_checks(self.report):
+                task = "t2-inventory-evolution" if phase == "live_upgrade" else "t2-recipe-assistant"
+                if not matches_task(item, task):
+                    self.report["phases"][phase] = dict(status="unverified", passed=False,
+                                                        reason="unsupported_requirements", seconds=0)
         if args.run_evolution:
             mode = "replay_and_live" if matches_task(item, "t2-inventory-evolution") else "replay_only"
             self.report.update(evolution_mode=mode, evolution=evolution_steps(item))
@@ -829,8 +827,8 @@ def evaluation_summary(reports, args, smoke=None, gallery=None):
     if args.prepare_browser and smoke is None:
         summary["browser_pending"] = True
     if args.run_evolution:
-        live = any(r.get("evolution_mode") == "replay_and_live" for r in reports)
-        summary["evolution_mode"] = "replay_and_live" if live else "replay_only"
+        modes = {r.get("evolution_mode", "replay_only") for r in reports}
+        summary["evolution_mode"] = "mixed" if len(modes) > 1 else next(iter(modes), "replay_only")
     evidence = defaultdict(Counter)
     for report in reports:
         for phase in required_checks(report):

@@ -92,10 +92,11 @@ If available run `"$CF_BIN" test --json --seed 42 eval.test.tsx` and repair
 test syntax and API errors only.
 
 Test only the revision and change history supplied in evaluation.json. The
-runner separately tracks omitted changes, live upgrades and outgoing model
-requests. Do not duplicate these checks in unexpressible. A mock reply
-alone cannot establish what was sent. Test all observable effects, including
-isolation and recovery, and report any other missing evidence.
+runner separately tracks omitted changes and required live upgrades. It
+tracks outgoing model requests only when evaluation.json enables
+inspectModelRequests. Omit only those tracked checks from unexpressible.
+A mock reply alone cannot establish what was sent. Test all observable effects,
+including isolation and recovery, and report any other missing evidence.
 
 When evaluation.json includes recipeRequests, use exactly one goal test per
 goal. Each array gives the exact dietary focus strings to submit in that
