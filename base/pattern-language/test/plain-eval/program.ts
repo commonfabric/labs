@@ -5,7 +5,7 @@ import ts from "typescript";
 import { normalize } from "@std/path/posix";
 
 const authoringDirectory = new URL(
-  "../../../pattern-language/src/",
+  "../../src/",
   import.meta.url,
 );
 const typeDirectory = new URL("../../../static/assets/types/", import.meta.url);

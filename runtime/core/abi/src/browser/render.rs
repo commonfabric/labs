@@ -213,7 +213,11 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
     write.u32(registration.id.0)?;
     write.u32(registration.definition.view.0)?;
     let hash = template_hash(&registration.definition).map_err(|_| Error::Encoding)?;
-    node(write, &registration.definition.root, &hash)?;
+    let mut windows = registration.list_windows.iter();
+    node(write, &registration.definition.root, &hash, &mut windows)?;
+    if windows.next().is_some() {
+        return Err(Error::Encoding);
+    }
     super::count(write, registration.definition.holes.len())?;
     for (id, hole) in &registration.definition.holes {
         write.u32(id.0)?;
@@ -249,7 +253,12 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
     Ok(())
 }
 
-fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> {
+fn node(
+    write: &mut Writer,
+    node: &TemplateNode,
+    hash: &[u8; 32],
+    windows: &mut std::slice::Iter<'_, u32>,
+) -> Result<()> {
     match node {
         TemplateNode::Element {
             tag,
@@ -288,7 +297,7 @@ fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> 
                 write.text(&name.to_utf16())?;
                 event(write, binding, hash)?;
             }
-            child_nodes(write, children, hash)
+            child_nodes(write, children, hash, windows)
         }
         TemplateNode::Guest { frame, events } => {
             write.byte(9)?;
@@ -341,9 +350,11 @@ fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> 
             optional_number(write, default.map(|id| id.0))
         }
         TemplateNode::List { view, item, .. } => {
-            write.byte(4)?;
+            // A distinct tag keeps decoders without window IDs from misreading the next node.
+            write.byte(10)?;
             write.u32(view.0)?;
-            write.u32(item.0)
+            write.u32(item.0)?;
+            write.u32(*windows.next().ok_or(Error::Encoding)?)
         }
         TemplateNode::Application { sub_plan, .. } => {
             write.byte(5)?;
@@ -351,7 +362,7 @@ fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> 
         }
         TemplateNode::Fragment { children } => {
             write.byte(6)?;
-            child_nodes(write, children, hash)
+            child_nodes(write, children, hash, windows)
         }
         TemplateNode::MemberView {
             member,
@@ -384,10 +395,15 @@ fn guest_shape(write: &mut Writer, shape: &GuestShape) -> Result<()> {
     Ok(())
 }
 
-fn child_nodes(write: &mut Writer, children: &[TemplateNode], hash: &[u8; 32]) -> Result<()> {
+fn child_nodes(
+    write: &mut Writer,
+    children: &[TemplateNode],
+    hash: &[u8; 32],
+    windows: &mut std::slice::Iter<'_, u32>,
+) -> Result<()> {
     super::count(write, children.len())?;
     for child in children {
-        node(write, child, hash)?;
+        node(write, child, hash, windows)?;
     }
     Ok(())
 }

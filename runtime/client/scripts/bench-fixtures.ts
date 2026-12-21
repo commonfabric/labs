@@ -7,13 +7,19 @@ import { searchText } from "@commonfabric/pattern-language";
 
 import { connectDirectory } from "../demo/session.ts";
 import { chatLayout, messages, roomEntry, roomRows } from "./bench-chat.ts";
-import { compile, install, type SeedRow, tools } from "./bench-install.ts";
+import {
+  compile,
+  install,
+  type SeedRow,
+  tools,
+} from "../bench/bench-install.ts";
 import { checkVotes, type Scenario, seedPoll } from "./bench-stress.ts";
 import {
-  readTopics,
+  parseTopics,
   seed,
   type SnapshotTopic,
-} from "../../../base/pattern-language/topics/test/snapshot.ts";
+  topicsEntry,
+} from "../bench/bench-topics-snapshot.ts";
 
 /** Cargo workspace for the server, compiler and workload targets. */
 export const core = resolve(import.meta.dirname!, "../../core");
@@ -43,7 +49,7 @@ async function snapshot(path?: string, quick = false) {
     const limit = quick
       ? Math.min(100, JSON.parse(new TextDecoder().decode(bytes)).topics.length)
       : undefined;
-    const topics = await readTopics(path, limit);
+    const topics = parseTopics(new TextDecoder().decode(bytes), limit);
     if (topics.length < 50) throw new Error("At least 50 topics are required");
     return {
       topics,
@@ -53,25 +59,42 @@ async function snapshot(path?: string, quick = false) {
   }
   console.error("No Topics snapshot found. Using 200 synthetic public topics.");
   return {
-    topics: generate(200),
+    topics: generateTopics(200),
     source: "synthetic",
     digest: "synthetic-200",
   };
 }
 
-/** Generates public topics with a deterministic search order and cross-references. */
-function generate(length: number): SnapshotTopic[] {
-  return Array.from({ length }, (_, i) => ({
-    numericId: i + 1,
-    id: "top/" + (i + 1),
-    author: { name: "Taylor" },
-    confidentiality: "public",
-    title: (i % 2 ? "SQLite" : "Topics") + " meeting " + i,
-    body: "Meeting agenda",
-    comments: [],
-    links: [],
-    mentions: i === length - 1 ? ["top/1"] : [],
-  }));
+/** Mixed threads keep a long discussion and its neighbors in the activity window. */
+export function generateTopics(length: number): SnapshotTopic[] {
+  const author = { name: "Taylor" };
+  return Array.from({ length }, (_, i) => {
+    const number = i + 1;
+    // Tied filing times can put the start of a batch ahead of the last topic.
+    const replies = number % 50 === 0 ? 87 : i % 4;
+    return {
+      numericId: number,
+      id: "top/" + number,
+      author,
+      confidentiality: "public",
+      title: (i % 2 ? "SQLite" : "Topics") + " meeting " + number,
+      body: ("Meeting agenda " + number + ". ").repeat(48).trim(),
+      comments: Array.from({ length: replies }, (_, j) => ({
+        author,
+        body: ("Reply " + (j + 1) + " to meeting " + number + ". ").repeat(24)
+          .trim(),
+      })),
+      links: i % 10
+        ? [{
+          url: "https://example.org/meeting/" + number,
+          kind: "web",
+          label: "Minutes",
+          addedBy: author,
+        }]
+        : [],
+      mentions: i % 2 ? ["top/" + i] : [],
+    };
+  });
 }
 
 const home = [
@@ -96,12 +119,12 @@ const home = [
   },
 ];
 const chat = roomRows(true);
-const entries = {
+export const entries = {
   home: "system/home/main.tsx",
   chat: "system/fabrichat/main.tsx",
   poll: "apps/lunch-poll/main.tsx",
   note: "apps/shared-note/main.tsx",
-  topics: "../base/pattern-language/topics/main.tsx",
+  topics: topicsEntry,
 };
 
 const emptyRoom = roomRows(false);
@@ -147,28 +170,6 @@ async function windowedChat(temp: string, partitioned: boolean) {
   }
   await Deno.writeTextFile(path, changed);
   return entry;
-}
-
-/** Chooses a new edge available through the first page and title picker. */
-function reference(topics: SnapshotTopic[]) {
-  const first = topics.slice(0, 50);
-  const source = first.find((t) => !t.mentions.length) ?? first[0];
-  for (const candidate of first) {
-    const term = candidate.title.match(/[\p{L}\p{N}]+/u)?.[0];
-    if (!term) continue;
-    const hits = searchText(topics, term, {
-      fields: (row) => [row.title],
-      weights: [1],
-      prefix: true,
-    });
-    const target = hits.slice(0, 10).find(({ row }) =>
-      row.numericId !== source.numericId && !source.mentions.includes(row.id)
-    )?.row;
-    if (target) {
-      return { from: source.numericId, to: target.numericId, term };
-    }
-  }
-  throw new Error("No new reference available in the Topics picker");
 }
 
 /** Computes the independent ordered search result for each board. */
@@ -232,7 +233,7 @@ export async function prepare(
       compiled.set(target, app);
     }
     const topics = name === "topics"
-      ? (kind === "scale" ? generate(scenario.size) : board.topics)
+      ? (kind === "scale" ? generateTopics(scenario.size) : board.topics)
       : [];
     const users = kind === "burst"
       ? scenario.users
@@ -289,9 +290,10 @@ export async function prepare(
     let options: string[] = [];
     let root!: { instanceId: string; rootViewId: number; planHash: string };
     const { dir, hash } = app;
+    let topicIds: string[] = [];
     const prepared = await installed.seed(async (url) => {
       const origin = url + "/spaces/" + space;
-      if (topics.length) await seed(origin, dir, topics, signers);
+      if (topics.length) topicIds = await seed(origin, dir, topics, signers);
       const { socket, metadata } = await connectDirectory(origin, 0, signers);
       socket.close();
       root = metadata.instances[0];
@@ -316,12 +318,10 @@ export async function prepare(
       optionRelation,
       voteView,
       root,
-      linked: new Set(
-        topics.filter((t) => t.mentions.length).map((t) => t.numericId),
-      ),
+      topics,
+      topicIds,
       topicRelation: topics.length ? app.relation("topics") : 0,
       topicViews: app.lock.views.active,
-      reference: topics.length ? reference(topics) : undefined,
       ...search(topics),
     };
   }

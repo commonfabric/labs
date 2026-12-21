@@ -2,19 +2,29 @@
 
 import { button, test } from "@commonfabric/pattern-language/test";
 
-import { RosterCheck } from "./lunch-poll.tsx";
+import { LunchPoll } from "./main.tsx";
+import { ProfileFixture } from "./profile.fixture.tsx";
 
 export const roster = test("Lunch Poll distinguishes namesakes", (t) => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
-  const poll = RosterCheck({});
+  const profile = ProfileFixture({});
+  const poll = LunchPoll({ profile });
   return [
-    ada.sends(poll.join, { name: "Alex" }),
-    ben.sees(poll.firstIsMine, false),
-    ben.presses(button("Join poll")),
-    ada.sees(poll.names, ["Alex", "Alex"]),
-    ada.sees(poll.firstIsMine, true),
-    ada.sees(poll.lastIsMine, false),
-    ben.sees(poll.lastIsMine, true),
+    ada.sends(profile.rename, { displayName: "Alex" }),
+    ben.presses(button("Join poll", poll)).refused("handler"),
+    ben.sees(poll.joined, false),
+    ada.presses(button("Join poll", poll)),
+    ada.sees(poll.joined, true),
+    ben.sees(poll.joined, false),
+    ben.sends(poll.join, { name: "Alex" }),
+    ben.sees(poll.joined, true),
+    ada.sees(
+      poll.people,
+      (people) =>
+        people.length === 2 && people[0].joinedName === "Alex" &&
+        people[1].joinedName === "Alex" &&
+        people[0].principal !== people[1].principal,
+    ),
   ];
 });

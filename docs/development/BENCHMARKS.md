@@ -4,6 +4,42 @@ How the repository's `deno bench` files run in CI, where their results are
 charted, and the constraints a bench file must satisfy for that tracking to
 work.
 
+## First verify the pattern users open
+
+Before timing a user interaction, follow the user-facing link to its installed
+instance. Identify the deployed revision, pattern entry point and plan hash.
+Trace the benchmark build to the same source and compare the installed plan
+with the build manifest. A fresh instance can have a different lock and plan
+hash. Account for that difference before attributing results to the deployment.
+If the source or workload cannot be verified, label the measurement as a
+synthetic workload and keep it out of user-facing comparisons.
+
+For Watershed Topics, check [the board address](../../tasks/topics/board.ts)
+and [the application](../../patterns/apps/topics/ui.tsx) against the
+[benchmark fixture](../../runtime/client/scripts/bench-fixtures.ts). Use a
+disposable board with a representative distribution of replies, links and
+mentions. Check the selected heading and rendered replies when switching from
+one open discussion to another. Record network latency separately. The Rust
+Topics workload in CI measures engine operations. The
+[fidelity board](../../base/pattern-language/topics/main.tsx) exercises a
+separate layout, schema and set of controls. Keep its results separate from
+the team board's timings.
+
+For a full page load, start at navigation and end after a rendering frame
+with a visible, hit-testable discussion in the sidebar. Record when the
+key prompt appears, when the file input changes, when the initial snapshot
+arrives and when the worker and WebAssembly finish loading. Measure a
+fresh browser with automatic sign-in separately from a signed-in reload.
+Report server startup and cache state. Count physical WebSockets, logical
+session proofs and server description requests separately. Count only
+serial exchanges when estimating the effect of network latency.
+
+Run a local browser and wire smoke test with
+`deno task bench-row-demos --suite topics --quick --no-record`. For a
+comparison, pass the same public export with `--topics-snapshot FILE` and
+record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
+Keep loopback, simulated latency and measurements on the deployed site separate.
+
 ## Report the measured boundary
 
 Record the revision, resolved runtime posture, machine and tool versions, fixture

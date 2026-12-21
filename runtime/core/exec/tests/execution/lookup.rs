@@ -414,9 +414,26 @@ fn compare(
     needle: i64,
     budget: u64,
 ) -> (ResultRows, EvalCounters) {
+    compare_for(
+        plan,
+        world,
+        labels,
+        needle,
+        budget,
+        session(labels, "reader", 0),
+    )
+}
+
+fn compare_for(
+    plan: &ExecutablePlan,
+    world: &World,
+    labels: &mut LabelDictionary,
+    needle: i64,
+    budget: u64,
+    viewer: Session,
+) -> (ResultRows, EvalCounters) {
     let verified = verify_plan(plan).unwrap();
     let identity = SpaceIdentity::new(&[11; 32]);
-    let viewer = session(labels, "reader", 0);
     let bindings = Default::default();
     let authority = Default::default();
     let mut e = Evaluator::new(&verified, world, &viewer, &identity, &bindings, &authority);
@@ -887,6 +904,103 @@ fn misses_observe_exact_text_sources_and_tombstones() {
     assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_ok());
     w.tombstones.insert(holder.0, hidden);
     assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_err());
+}
+
+#[test]
+fn policy_refresh_keeps_lookups_only_for_clock_changes() {
+    use commonfabric_core_kernel::IntegrityPattern;
+    let mut labels = LabelDictionary::new();
+    let mut w = data(&labels, 32);
+    let mut plan = plan(Form::Direct);
+    let id = PolicyId(1);
+    plan.policies.insert(
+        id,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    plan.relations.get_mut(&REL).unwrap().policies.write_ceiling = Some(id);
+    let mut policy = BrowserPolicy::default();
+    policy.floors.insert(
+        id,
+        vec![IntegrityPattern::PolicyCertified {
+            policy_id: None,
+            enforcer: None,
+        }],
+    );
+    // The expiring row misses the equality. Its read still matters.
+    w.rows
+        .get_mut(&key(&SpaceIdentity::new(&[11; 32]), 3))
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(10)]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut refresh = |policy: &BrowserPolicy| {
+        labels.advance_positions(policy.position).unwrap();
+        commonfabric_core_exec::cfc::resolve(
+            &plan,
+            policy,
+            &Default::default(),
+            &mut labels,
+            &mut w,
+        )
+        .unwrap();
+        let expected = Clearance::new(
+            &make_principal(policy.time, &policy.access.facts),
+            &policy.floors[&id],
+            policy.position,
+        );
+        assert_eq!(w.integrity[&id], expected);
+        assert_eq!(
+            w.destinations[&Destination::Membership(REL)]
+                .integrity
+                .as_ref(),
+            Some(&expected)
+        );
+        let viewer = Session::authenticated(
+            "reader".into(),
+            labels.public(),
+            Clearance::new(
+                &make_principal(policy.time, &[Atom::User("reader".into())]),
+                &[],
+                policy.position,
+            ),
+            vec![0],
+            vec![],
+            policy.time as i64,
+        );
+        let (outcome, counts) = compare_for(&plan, &w, &mut labels, 19, 10000, viewer);
+        assert_eq!(outcome.is_ok(), policy.time <= 10);
+        counts.index_rows
+    };
+    assert_eq!(refresh(&policy), 32);
+    policy.time = 10;
+    assert_eq!(refresh(&policy), 0);
+    policy.time = 11;
+    assert_eq!(refresh(&policy), 0);
+    policy
+        .floors
+        .get_mut(&id)
+        .unwrap()
+        .push(IntegrityPattern::AuthoredBy {
+            sender: None,
+            message_id: None,
+        });
+    assert_eq!(refresh(&policy), 32);
+    policy.position.grants += 1;
+    assert_eq!(refresh(&policy), 32);
 }
 
 #[test]

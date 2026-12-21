@@ -1862,15 +1862,25 @@ fn configure_demand(
     instance: Space,
     ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> HostResult<()> {
+    let assets = live.application.assets(live.core.store(), hash)?;
+    let plan = assets.entries[&hash].installed.verified();
+    live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn model_registry(
+    plan: &VerifiedPlan,
+    instance: Space,
+    ceiling: commonfabric_core_kernel::Confidentiality,
+) -> HostResult<crate::connectors::Registry> {
     use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
     use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
     use commonfabric_core_store::events::PrincipalId;
     use std::time::Duration;
 
-    let assets = live.application.assets(live.core.store(), hash)?;
-    let plan = assets.entries[&hash].installed.verified();
     let rule = *plan.executable().rules.keys().next().unwrap();
-    let site = Site::from_plan(&plan, instance, rule, "model")?;
+    let site = Site::from_plan(plan, instance, rule, "model")?;
     let mut registry = Registry::default();
     let sink_id = [7; 32];
     struct Model(usize);
@@ -1905,7 +1915,7 @@ fn configure_demand(
         },
         Model(0),
         vec![SinkBinding {
-            plan: hash,
+            plan: plan.hash(),
             effect: EffectId(rule.0),
             name: "model".into(),
             site: site.call_site,
@@ -1914,8 +1924,7 @@ fn configure_demand(
             demand_installer: Some(PrincipalId(socket::key(1).did().digest())),
         }],
     )?;
-    live.application.effects = Arc::new(registry);
-    Ok(())
+    Ok(registry)
 }
 
 #[cfg(test)]

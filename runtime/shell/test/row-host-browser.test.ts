@@ -11,9 +11,9 @@ import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
 import {
-  createPlanLock,
-  serializePlanLock,
-} from "@commonfabric/pattern-compiler/plan";
+  createPlanLockForTestingOnly as createPlanLock,
+  serializePlanLockForTestingOnly as serializePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 import {
   type Bytes,
   type Control,
@@ -61,6 +61,7 @@ interface HostPage {
   mount(id: string, address: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
   restyle(id: string): void;
+  settled(): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
@@ -133,6 +134,7 @@ globalThis.host = {
     }
   },
   restyle: (id) => mounts.get(id).setTheme({colorScheme:"light",density:"spacious",colors:{text:"#654321"}}),
+  settled: async () => { await Promise.all([...mounts.values()].map(m => m.whenSettled())); },
   close: (id) => mounts.get(id).close(),
   async readable(path) {
     try {
@@ -211,7 +213,7 @@ function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
 
 /** One session socket of the page, as its route saw it. */
 interface Session {
-  /** `row` for a directory session, `engine` for a pattern's. */
+  /** The client kind in the opening message. */
   kind: string;
 
   /** The hex of the delegation the session opened with. */
@@ -406,6 +408,7 @@ async function drive(page: Page) {
         await mount("first");
         await mount("second");
         await both(1);
+        expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);
         await counter("first", 1).click();
         await both(2);
         expect(
@@ -439,27 +442,29 @@ async function drive(page: Page) {
             .toBe(200);
         }
 
-        // A renewal moves both views onto sessions under the newer
-        // statement without drawing them again: the elements, and the focus
-        // in one of them, stay.
+        // Each mount spends request IDs on directory reads when it opens.
+        // Renewals skip those reads and must still advance the core's IDs.
         await stale(2);
         await counter("first", 2).focus();
-        const closedBefore = sessions.filter((s) => !s.open).length;
-        const newer = delegation(owner, did, 1_200_000n);
-        await page.evaluate((s) => host.renew(s), newer);
-        await closedAt(closedBefore + 2);
-        expect(engines(newer)).toHaveLength(2);
-        expect(engines(first).map((s) => s.open)).toEqual([false, false]);
-        expect(
-          sessions.filter((s) => s.kind === "row" && s.chain === newer),
-        ).toEqual([]);
-        expect(
-          await page.evaluate(() =>
-            document.activeElement instanceof HTMLElement
-              ? document.activeElement.dataset.stale
-              : undefined
-          ),
-        ).toBe("true");
+        let previous = first;
+        for (const lifetime of [1_200_000n, 1_800_000n]) {
+          const closedBefore = sessions.filter((s) => !s.open).length;
+          const newer = delegation(owner, did, lifetime);
+          await page.evaluate((s) => host.renew(s), newer);
+          await closedAt(closedBefore + 2);
+          await page.evaluate(() => host.settled());
+          expect(sessions.filter((s) => s.chain === newer).map((s) => s.kind))
+            .toEqual(["engine", "engine"]);
+          expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
+          expect(
+            await page.evaluate(() =>
+              document.activeElement instanceof HTMLElement
+                ? document.activeElement.dataset.stale
+                : undefined
+            ),
+          ).toBe("true");
+          previous = newer;
+        }
         await counter("second", 2).click();
         await both(3);
 
@@ -486,6 +491,7 @@ async function drive(page: Page) {
         await redrawn(4);
         await counter("second", 4).click();
         await both(5);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
         await page.reload();

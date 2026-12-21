@@ -32,7 +32,7 @@ subdirectory.
 
 ```sh
 deno run -A runtime/client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/lunch-poll.json --cache-assets
-deno run -A runtime/client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/topics.json --cache-assets
+deno run -A runtime/client/scripts/build-browser.ts patterns/apps/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/client/demo/topics.json --cache-assets
 deno test -A runtime/client/integration/rust-compiled.browser.test.ts
 deno run -A runtime/client/scripts/two-browser.ts
 deno run -A runtime/client/scripts/check-flows.ts
@@ -153,7 +153,7 @@ one-use cookie scoped to `/<space>/<slug>/live/<session>`.
 Run from the repository root. Set `snapshot` to a public board export containing
 at least 4,222 consecutively numbered topics. To start with an empty board,
 replace the import command with
-`deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/topics/ui.tsx "$d/topics" --bootstrap "$r/demo/topics.json"`.
+`deno run -A "$r/scripts/build-browser.ts" patterns/apps/topics/ui.tsx "$d/topics" --bootstrap "$r/demo/topics.json"`.
 
 ```sh
 r=runtime/client
@@ -322,6 +322,10 @@ prediction metadata stay opaque to the renderer.
   visiting fragment children in their declared order. Applications and member
   views share the slot index space. On an element, bindings follow the canonical
   event map's iteration order.
+- Each registered list carries the core's positive `windowId`. A reviewed action
+  uses its owning list's window to select the displayed row's labels. The
+  subscription itself uses slot zero. Lists with equal window definitions share
+  a slot even when their positions in the template differ.
 - `Mount` assigns a core instance ID. Mount a list item with a `list-item`
   parent referring to its list, then place it with `ListInsert`. Items can
   receive hole updates and submounts while staged. Use stable primitive keys for

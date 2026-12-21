@@ -15,7 +15,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
+use commonfabric_core_abi::session::{
+    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+};
 
 use commonfabric_core_identity::{SigningKey, verify_principal_signature};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
@@ -98,7 +100,7 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse"
+                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | RELEASE_SESSION
             )
         });
         if !unsupported.is_empty() {
@@ -324,6 +326,7 @@ impl Deployment {
         }
     }
 
+    #[cfg(test)]
     pub fn open(
         &self,
         nonce: &Nonce,
@@ -331,10 +334,23 @@ impl Deployment {
         m: Open,
         reads_for: Option<&[u8]>,
     ) -> Result<(Lease, Control), Box<Control>> {
+        self.open_with_home(nonce, authority, m, reads_for, None)
+    }
+
+    /// A device can supply the issuer's signed personal genesis at enrollment.
+    pub(crate) fn open_with_home(
+        &self,
+        nonce: &Nonce,
+        authority: &str,
+        m: Open,
+        reads_for: Option<&[u8]>,
+        home: Option<&commonfabric_core_abi::space::Genesis>,
+    ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
         let verified = chain::verify_session(
             &m,
             reads_for,
+            home,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),
@@ -375,6 +391,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -441,12 +458,12 @@ impl Deployment {
             ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
         };
         let welcome = Control::Welcome {
-            // Only a transport with a presence dispatcher can advertise it.
+            // The socket adds negotiated transport features after authentication.
             offers: registry
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE)
+                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
                 .cloned()
                 .collect(),
             principal: acting,
@@ -475,6 +492,7 @@ impl Deployment {
                 live_edits,
                 restore_gap,
                 mount_reuse,
+                release_session,
                 interaction,
                 presence,
                 authority: authority.to_owned(),
@@ -498,6 +516,7 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    pub release_session: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

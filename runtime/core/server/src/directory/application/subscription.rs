@@ -241,6 +241,7 @@ impl Subscription {
         options: &ReadOptions,
     ) -> Option<Self> {
         let browser = if peer.engine
+            && !options.rows
             && crate::http::root_view(&plan.plan) == Some(ViewId(request.view))
             && plan
                 .plan

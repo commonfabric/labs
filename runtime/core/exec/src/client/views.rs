@@ -23,27 +23,50 @@ pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
 
-pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal> {
-    let mut index = 0;
-    for template in plan.templates.values() {
-        let mut nodes = vec![&template.root];
+/// Visits list windows in the plan's slot order, rightmost child first.
+fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+    let mut nodes = vec![root];
+    std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
             match node {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => nodes.extend(children),
-                TemplateNode::List { window: w, .. } => {
-                    index += 1;
-                    if w == window {
-                        return Ok(index);
-                    }
-                }
+                TemplateNode::List { window, .. } => return Some(window),
                 _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Returns the first matching slot across all templates in the plan.
+pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal> {
+    let mut index = 0;
+    for template in plan.templates.values() {
+        for candidate in windows(&template.root) {
+            index += 1;
+            if candidate == window {
+                return Ok(index);
             }
         }
     }
     Err(Refusal::Missing)
 }
+
+/// Pairs each list occurrence in renderer order with its projection slot.
+pub(super) fn list_windows(
+    plan: &ExecutablePlan,
+    root: &TemplateNode,
+) -> Result<Vec<u32>, Refusal> {
+    let mut slots = Vec::new();
+    for window in windows(root) {
+        slots.push(window_id(plan, window)?);
+    }
+    slots.reverse();
+    Ok(slots)
+}
+
 pub type Frames = PlanTable<u32, Changes>;
 
 /// With an absent argument record this marks an ephemeral view refresh.

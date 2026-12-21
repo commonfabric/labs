@@ -29,10 +29,16 @@ fn observe_decoder(
 
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
-// All viewers share one allowance, including active subscriptions.
+// All viewers share one allowance for ordinary projections.
 const MAX_CACHED_PROJECTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_PROJECTION_ROWS: usize = 24_576;
 const MAX_CACHED_PROJECTIONS: usize = 8;
+// Larger projections are eligible only while subscribed. All spaces and
+// workers compete for the same bytes without waiting for permits.
+const MAX_ACTIVE_ROWS: usize = 49_152;
+const MAX_ACTIVE_BYTES: usize = 128 * 1024 * 1024;
+const ACTIVE_BUDGET: usize = 2 * MAX_ACTIVE_BYTES;
+static ACTIVE_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ACTIVE_BUDGET);
 
 type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
@@ -42,7 +48,7 @@ pub struct Worlds {
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
-    entries: BTreeMap<Viewer, Box<Projection>>,
+    entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,
     touched: BTreeSet<StoredKey>,
 }
@@ -53,11 +59,12 @@ pub(super) struct Projection {
     session: Option<SessionId>,
     last_use: u64,
     retained_bytes: usize,
+    reservation: Option<tokio::sync::SemaphorePermit<'static>>,
     pub history: collaborative::History,
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
-    loaded: BTreeSet<RelationId>,
+    pub(super) loaded: BTreeSet<RelationId>,
     references: BTreeMap<[u8; 32], RelationId>,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
@@ -532,6 +539,39 @@ impl Drop for Projected<'_> {
 }
 
 impl Worlds {
+    /// Connector settlements can retire subscriptions on a temporary projection.
+    /// Restore only demand that survived the commit, with no retained rows.
+    pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
+        *self = Self::default();
+        host.bindings.restore_subscriptions(self);
+    }
+
+    fn subscribed(&self, viewer: Viewer, session: Option<SessionId>) -> bool {
+        self.active
+            .iter()
+            .any(|(&(id, _), &key)| key == viewer && session.is_none_or(|current| current == id))
+    }
+
+    pub(super) fn set_subscription(&mut self, sub: (SessionId, u32), viewer: Option<Viewer>) {
+        let previous = match viewer {
+            Some(key) => self.active.insert(sub, key),
+            None => self.active.remove(&sub),
+        };
+        if let Some(previous) = previous {
+            for session in [Some(sub.0), None] {
+                let key = (previous, session);
+                if self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| e.reservation.is_some())
+                    && !self.subscribed(previous, session)
+                {
+                    self.entries.remove(&key);
+                }
+            }
+        }
+    }
+
     fn retain_projection(
         &mut self,
         plan: &ExecutablePlan,
@@ -544,8 +584,13 @@ impl Worlds {
         }
         projection.world.instance_roles = Default::default();
         roots::Roots::detach(plan, &mut projection.world);
-        self.entries.remove(&key);
+        self.entries.remove(&(key, projection.session));
         let mut rows = projection.world.rows.len();
+        if rows > MAX_ACTIVE_ROWS {
+            return;
+        }
+        // The row table accounts for only dirty rows after the first read.
+        // Secondary indexes may grow even on a read with no changed rows.
         projection.retained_bytes = projection.world.projection_bytes()
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
@@ -555,9 +600,25 @@ impl Worlds {
             + projection.local_classes.len() * 128;
         let mut bytes = projection.retained_bytes;
         if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
-            return;
+            if bytes > MAX_ACTIVE_BYTES
+                || (projection.session.is_none() && columns::session_local(plan))
+                || !self.subscribed(key, projection.session)
+            {
+                return;
+            }
+            if !projection.reserve() {
+                return;
+            }
+            rows = 0;
+            bytes = 0;
+        } else {
+            projection.reservation = None;
         }
-        for entry in self.entries.values() {
+        for entry in self
+            .entries
+            .values()
+            .filter(|entry| entry.reservation.is_none())
+        {
             rows += entry.world.rows.len();
             bytes += entry.retained_bytes;
         }
@@ -565,18 +626,24 @@ impl Worlds {
             || rows > MAX_CACHED_PROJECTION_ROWS
             || bytes > MAX_CACHED_PROJECTION_BYTES
         {
-            let (&oldest, _) = self
+            let Some((&oldest, _)) = self
                 .entries
                 .iter()
-                .min_by_key(|(key, p)| (self.active.values().any(|v| v == *key), p.last_use))
-                .expect("cache over budget");
+                .filter(|(_, entry)| entry.reservation.is_none())
+                .min_by_key(|((viewer, session), p)| {
+                    (self.subscribed(*viewer, *session), p.last_use)
+                })
+            else {
+                // Every slot already belongs to a subscribed large reader.
+                return;
+            };
             let evicted = self.entries.remove(&oldest).unwrap();
             rows -= evicted.world.rows.len();
             bytes -= evicted.retained_bytes;
         }
         self.clock += 1;
         projection.last_use = self.clock;
-        self.entries.insert(key, projection);
+        self.entries.insert((key, projection.session), projection);
     }
 
     /// A binding change can replace seeded rows without a row edit.
@@ -586,7 +653,8 @@ impl Worlds {
     }
 
     pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
-        self.entries.retain(|(_, owner, _), _| *owner != instance);
+        self.entries
+            .retain(|((_, owner, _), _), _| *owner != instance);
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
@@ -603,7 +671,7 @@ impl Worlds {
     pub(super) fn mark_changed(&mut self, rows: impl Iterator<Item = StoredKey>) {
         for k in rows {
             self.touched.insert(k);
-            self.entries.retain(|(lineage, _, _), entry| {
+            self.entries.retain(|((lineage, _, _), _), entry| {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
                 }
@@ -658,12 +726,10 @@ impl Worlds {
         } else {
             None
         };
-        // Discard a different connection's scoped world before consulting
-        // even its dirty keys. All sessions share the cache allowance.
+        // Session-scoped worlds never share decoded rows or dirty keys.
         let mut projection = self
             .entries
-            .remove(&cache_key)
-            .filter(|entry| entry.session == session)
+            .remove(&(cache_key, session))
             .unwrap_or_default();
         let entry = &mut *projection;
         let head = (root.positions().generation, root.positions().batch);
@@ -817,6 +883,25 @@ impl Worlds {
 }
 
 impl Projection {
+    // Hold the reservation through evaluation. A larger result competes
+    // only for the additional bytes and cannot evict another reader.
+    fn reserve(&mut self) -> bool {
+        let bytes = self.retained_bytes;
+        let held = self.reservation.as_ref().map_or(0, |r| r.num_permits());
+        if bytes > held {
+            let Ok(extra) = ACTIVE_BYTES.try_acquire_many((bytes - held) as u32) else {
+                return false;
+            };
+            match &mut self.reservation {
+                Some(permit) => permit.merge(extra),
+                None => self.reservation = Some(extra),
+            }
+        } else if bytes < held {
+            drop(self.reservation.as_mut().unwrap().split(held - bytes));
+        }
+        true
+    }
+
     fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy, labels: &LabelStore) {
         self.instance = policy.instance;
         self.dirty.clear();
@@ -1854,7 +1939,8 @@ mod tests {
                 Box::new(projection),
             );
             assert_eq!(cache.entries.len(), 1);
-            assert_eq!(cache.entries.keys().next().unwrap().2[0], viewer.min(2));
+            let ((_, _, principal), _) = cache.entries.keys().next().unwrap();
+            assert_eq!(principal[0], viewer.min(2));
         }
     }
 
@@ -1873,7 +1959,7 @@ mod tests {
             (1, MAX_CACHED_PROJECTION_ROWS / 2),
             (2, MAX_CACHED_PROJECTION_ROWS / 2),
             (3, 1),
-            (4, MAX_CACHED_PROJECTION_ROWS + 1),
+            (4, MAX_ACTIVE_ROWS + 1),
         ] {
             let mut image = MemoryImage::new(Default::default());
             let rows = (0..count).map(|n| {
@@ -1912,10 +1998,141 @@ mod tests {
             );
         }
         assert_eq!(
-            cache.entries.keys().map(|key| key.2[0]).collect::<Vec<_>>(),
+            cache
+                .entries
+                .keys()
+                .map(|(viewer, _)| viewer.2[0])
+                .collect::<Vec<_>>(),
             [2, 3]
         );
         Ok(())
+    }
+
+    #[test]
+    fn oversized_world_is_reused_only_until_the_last_subscription_leaves() -> HostResult<()> {
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut image = MemoryImage::new(Default::default());
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let rows = (0..=MAX_CACHED_PROJECTION_ROWS).map(|n| {
+            let mut row = fixture::confirmed(1, 1).row;
+            row.id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            row
+        });
+        let relation =
+            image
+                .accounting()
+                .build_relation(key(&source, fixture::REL), &columns, rows)?;
+        image.install_relation(relation, &Default::default(), &[])?;
+        let principal = PrincipalId([1; 32]);
+        let viewer = (source.header.lineage, policy.instance, principal.0);
+        let read = |cache: &mut Worlds| -> HostResult<_> {
+            let projection =
+                cache.project(&plan, principal, &policy, &labels, image.sequenced(), None)?;
+            Ok(
+                projection.world.rows.values().next().unwrap().fields[&fixture::KEY]
+                    .value
+                    .clone(),
+            )
+        };
+        let mut cache = Worlds::default();
+        read(&mut cache)?;
+        assert!(cache.entries.is_empty());
+        let first = (SessionId(1), 1);
+        let second = (SessionId(1), 2);
+        cache.set_subscription(first, Some(viewer));
+        cache.set_subscription(second, Some(viewer));
+        let saved = read(&mut cache)?;
+        let entry = &cache.entries[&(viewer, None)];
+        assert_eq!(
+            entry.reservation.as_ref().unwrap().num_permits(),
+            entry.retained_bytes
+        );
+        cache.set_subscription(first, None);
+        assert!(std::rc::Rc::ptr_eq(&saved, &read(&mut cache)?));
+        cache.set_subscription(second, None);
+        assert!(cache.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn large_session_world_needs_its_own_subscription_and_releases_its_slot() {
+        let plan = fixture::seek_plan();
+        let viewer = (plan.header.lineage, [1; 32], [9; 32]);
+        let other = (plan.header.lineage, [2; 32], [9; 32]);
+        let mut cache = Worlds::default();
+        let first = (SessionId(1), 1);
+        let second = (SessionId(2), 1);
+        cache.set_subscription(first, Some(viewer));
+        let text = Value::Text(Text::from("a".repeat(1024 * 1024).as_str()));
+        let large = |session| {
+            let mut entry = Box::new(Projection {
+                session: Some(session),
+                ..Default::default()
+            });
+            let public = entry.dictionary.public();
+            let row = commonfabric_core_exec::Row {
+                existence: public.clone(),
+                fields: [(
+                    fixture::KEY,
+                    commonfabric_core_exec::Datum::new(text.clone(), public),
+                )]
+                .into(),
+            };
+            for n in 0..=MAX_CACHED_PROJECTION_BYTES / (1024 * 1024) {
+                entry.world.rows.insert(
+                    RowKey {
+                        relation: fixture::REL,
+                        id: Id::from_bytes([n as u8; 32]),
+                    },
+                    row.clone(),
+                );
+            }
+            entry
+        };
+        cache.retain_projection(&plan, viewer, large(second.0));
+        assert!(cache.entries.is_empty());
+        cache.set_subscription(second, Some(viewer));
+        cache.retain_projection(&plan, viewer, large(second.0));
+        assert!(
+            cache.entries[&(viewer, Some(second.0))]
+                .reservation
+                .is_some()
+        );
+        cache.set_subscription(second, Some(other));
+        assert!(cache.entries.is_empty());
+        cache.retain_projection(&plan, other, large(second.0));
+        cache.retain_projection(&plan, viewer, large(first.0));
+        assert_eq!(cache.entries.len(), 2);
+        cache.set_subscription(second, Some(viewer));
+        cache.retain_projection(&plan, viewer, large(second.0));
+        assert_eq!(cache.entries.len(), 2);
+        cache.set_subscription(first, None);
+        assert!(cache.entries.contains_key(&(viewer, Some(second.0))));
+        assert_eq!(cache.entries.len(), 1);
+        // Growth competes for the remaining bytes. Shrinking returns only
+        // the surplus, leaving the original reservation intact.
+        let mut entry = cache.entries.remove(&(viewer, Some(second.0))).unwrap();
+        let original = entry.retained_bytes;
+        for bytes in [original + 1024, original] {
+            entry.retained_bytes = bytes;
+            assert!(entry.reserve());
+            assert_eq!(entry.reservation.as_ref().unwrap().num_permits(), bytes);
+        }
+        let mut competing = Projection {
+            retained_bytes: ACTIVE_BUDGET,
+            ..Default::default()
+        };
+        assert!(!competing.reserve());
+        cache.retain_projection(&plan, viewer, entry);
+        assert_eq!(cache.entries.len(), 1);
+        cache.invalidate_bindings();
+        assert!(cache.entries.is_empty());
     }
 
     #[test]
@@ -2008,7 +2225,7 @@ mod tests {
         assert!(
             !cache
                 .entries
-                .contains_key(&(source.header.lineage, policy.instance, reader.0))
+                .contains_key(&((source.header.lineage, policy.instance, reader.0), None))
         );
         let rebuilt =
             cache.project(&plan, reader, &policy, &labels, at(4096)?.sequenced(), None)?;

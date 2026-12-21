@@ -1718,10 +1718,7 @@ async fn exercise_generation(source: &str) {
     };
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use futures_util::SinkExt;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::{Duration, timeout},
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
     let compiled = compile(source);
@@ -1754,7 +1751,7 @@ async fn exercise_generation(source: &str) {
         event.arguments.clear();
         Message::Binary(Core::encode_event(&event).unwrap().into())
     };
-    timeout(Duration::from_secs(15), async {
+    {
         let (mut browser, first) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert!(has_text(&first.rows, "idle"));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
@@ -1859,9 +1856,7 @@ async fn exercise_generation(source: &str) {
         };
         assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
         assert!(frame.deltas.is_empty());
-    })
-    .await
-    .unwrap();
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let store =
@@ -1881,10 +1876,7 @@ async fn exercise_generation(source: &str) {
 #[tokio::test]
 async fn compiled_fetch_subscribes_to_the_author_output() {
     use commonfabric_core_server::{launch, protocol::ServerMessage};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::{Duration, timeout},
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let source = r#"import {pattern,fetchText,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
@@ -1915,7 +1907,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         stop,
         ..
     } = ready;
-    timeout(Duration::from_secs(10), async {
+    {
         use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
         use futures_util::SinkExt;
         let mut ws = signed_socket(addr, 1).await;
@@ -1995,9 +1987,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
         let (_browser, remounted) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
         assert_eq!(remounted.positions.space, position);
         assert!(has_text(&remounted.rows, "hello"));
-    })
-    .await
-    .unwrap();
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

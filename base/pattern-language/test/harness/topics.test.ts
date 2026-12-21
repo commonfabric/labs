@@ -2,13 +2,13 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { createPatternProgram } from "../../src/plain-eval/program.ts";
+import { createPatternProgram } from "../plain-eval/program.ts";
 import { fixtureView, runPlainProbe } from "./plain-module.ts";
 
 const entry = "/survey/topics/ui.tsx";
 const files = {
   [entry]: Deno.readTextFileSync(
-    new URL("../../../pattern-language" + entry, import.meta.url),
+    new URL("../.." + entry, import.meta.url),
   ),
 };
 

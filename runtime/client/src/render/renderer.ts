@@ -123,6 +123,7 @@ interface Region extends MountSlot {
 }
 
 interface List {
+  readonly windowId: number;
   readonly anchor: DomNode;
   readonly items: Map<ListKey, Mounted>;
 }
@@ -230,7 +231,10 @@ export interface RendererOptions {
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
-    list?: { parent: TemplateKey; index: number };
+
+    /** Projection slot of the owning list, or zero for the subscription. */
+    windowId: number;
+
     handler: number;
     node: number;
     owningRow?: string;
@@ -540,8 +544,12 @@ export class Renderer {
           !this.#root.contains(element)
         ) return;
         pending = true;
-        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
-          pending = false
+        element.setAttribute("aria-busy", "true");
+        void act(structuredClone(proposal), templateKey.planHash).finally(
+          () => {
+            pending = false;
+            element.setAttribute("aria-busy", "false");
+          },
         );
       };
       element.addEventListener("click", invoke);
@@ -664,7 +672,8 @@ export class Renderer {
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map((path) => ({
+    const lists = blueprint.lists.map(({ path, windowId }) => ({
+      windowId,
       anchor: atPath(fragment, path),
       items: new Map<ListKey, Mounted>(),
     }));
@@ -712,12 +721,7 @@ export class Renderer {
         }
         challenge = this.#options.onReview?.({
           ...review,
-          list: owner?.list && owner.owner
-            ? {
-              parent: owner.owner.templateKey,
-              index: owner.owner.lists.indexOf(owner.list),
-            }
-            : undefined,
+          windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
           disclosed,

@@ -3,7 +3,7 @@
 
 use commonfabric_core_abi::{
     Core,
-    session::{Control, FURTHER, Further, Routing},
+    session::{Control, FURTHER, Further, RELEASE, Routing, release},
 };
 use serde_json::Value;
 
@@ -27,6 +27,11 @@ fn shared_session_vectors() {
             case["maxSessions"].as_u64(),
             route.max_sessions.map(u64::from)
         );
+        if frame[5] == RELEASE {
+            assert_eq!(case["kind"], "release");
+            assert_eq!(release(route.session).unwrap(), frame);
+            continue;
+        }
         let base = match frame[5] {
             FURTHER => Further::decode(&frame).unwrap().encode(),
             13..=19 => Control::decode(&frame).unwrap().encode().unwrap(),

@@ -41,13 +41,13 @@ unchecked escape.
   root and linked plans. A flow deferred to runtime still needs a refusal test.
   The task checks a sibling `root.lock` when present.
 - **Plain evaluation.** Use `runPlainProbe` in
-  `base/pattern-compiler/test/harness/plain-module.ts` with the rewrite's source
+  `base/pattern-language/test/harness/plain-module.ts` with the rewrite's source
   and deterministic viewer, event, row and integrity fixtures.
-  `base/pattern-compiler/test/lunch-poll.test.ts` shows the binding. Pass the
-  actual rewrite from `patterns/` to `createPatternProgram` in
-  `base/pattern-compiler/src/plain-eval/program.ts`. The example loads a survey.
-  For individual expressions see `base/pattern-compiler/README.md`. Run the
-  focused fixture with
+  `base/pattern-language/test/harness/lunch-poll.test.ts` shows the binding.
+  Pass the actual rewrite from `patterns/` to `createPatternProgram` in
+  `base/pattern-language/test/plain-eval/program.ts`. The example loads a
+  survey. For individual expressions see `base/pattern-language/test/README.md`.
+  Run the focused fixture with
   `deno test -A --frozen --shuffle=$(deno task -q test-seed) <test-file>`. Plain
   evaluation exercises logic. The installed plan decides access.
 - **Parity.** Commit a map beside the rewrite covering every original test with

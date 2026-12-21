@@ -1,6 +1,6 @@
 //! Signed sessions on the production directory listener.
 use super::*;
-use commonfabric_core_abi::session::{Closing, Further, Routing};
+use commonfabric_core_abi::session::{Closing, Further, RELEASE_SESSION, Routing, release};
 use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation};
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
@@ -35,6 +35,16 @@ pub(super) async fn further_at(
     chain: Vec<Vec<u8>>,
     reads_for: Option<&[u8]>,
 ) -> (u32, Control) {
+    further_with_features(s, addr, chain, reads_for, vec![]).await
+}
+
+async fn further_with_features(
+    s: &mut Socket,
+    addr: SocketAddr,
+    chain: Vec<Vec<u8>>,
+    reads_for: Option<&[u8]>,
+    requires: Vec<String>,
+) -> (u32, Control) {
     let reply = exchange(s, Further.encode()).await;
     let Control::Challenge {
         nonce, identity, ..
@@ -44,8 +54,10 @@ pub(super) async fn further_at(
     };
     let open = Control::Open(Open {
         kind: ClientKind::Row,
-        understands: vec!["base".into()],
-        requires: vec![],
+        understands: std::iter::once("base".into())
+            .chain(requires.iter().cloned())
+            .collect(),
+        requires,
         client_nonce: [7; 16],
         signing_key: did(&id(1)),
         signature: key(1)
@@ -171,6 +183,107 @@ async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
         }
     }
     seen
+}
+
+#[tokio::test]
+async fn release_session_drains_the_route_and_reuses_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let features = vec!["base".into(), RELEASE_SESSION.into()];
+    let (mut socket, first) = open_features(server.addr, 1, vec![], None, vec![], features).await;
+    let Control::Welcome {
+        offers,
+        renewal_nonce,
+        ..
+    } = first
+    else {
+        panic!()
+    };
+    assert!(offers.iter().any(|name| name == RELEASE_SESSION));
+    assert!(matches!(
+        further_with_features(&mut socket, server.addr, vec![], None, vec![RELEASE_SESSION.into()]).await,
+        (1, Control::Welcome { offers, .. }) if offers.iter().any(|name| name == RELEASE_SESSION)
+    ));
+
+    assert_eq!(server.sessions.active(), 2);
+    let released = Control::Closing {
+        reason: Closing::Restart,
+        retry_after_ms: None,
+    };
+    let reply = exchange(&mut socket, release(1).unwrap()).await;
+    assert_eq!(Routing::decode(&reply).unwrap().session, 1);
+    assert_eq!(Control::decode(&reply), Some(released.clone()));
+    assert_eq!(server.sessions.active(), 1);
+    // The first session can still renew. Its reply precedes the last release.
+    let renewal = Control::Renew {
+        signature: key(1)
+            .try_sign(&renew_bytes(&renewal_nonce))
+            .unwrap()
+            .to_vec(),
+    };
+    socket
+        .send(Message::Binary(renewal.encode().unwrap().into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Binary(release(0).unwrap().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        Control::decode(&receive(&mut socket).await),
+        Some(Control::Renewed { .. })
+    ));
+    assert_eq!(Control::decode(&receive(&mut socket).await), Some(released));
+
+    assert_eq!(server.sessions.active(), 0);
+    // A close can race requests already on the wire. The next response
+    // must be the challenge for the new handshake, even for slot zero.
+    for bytes in [
+        release(1).unwrap(),
+        renewal.encode().unwrap(),
+        release(0).unwrap(),
+    ] {
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+    // A connection without leases accepts another handshake with a fresh slot.
+    assert!(matches!(
+        further_at(&mut socket, server.addr, vec![], None).await,
+        (2, Control::Welcome { .. })
+    ));
+    drop(socket);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn release_session_requires_negotiation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut socket, first) = open_at(server.addr, 1, vec![], None).await;
+    let Control::Welcome {
+        offers,
+        renewal_nonce,
+        ..
+    } = first
+    else {
+        panic!()
+    };
+    assert!(!offers.iter().any(|name| name == RELEASE_SESSION));
+    socket
+        .send(Message::Binary(release(0).unwrap().into()))
+        .await
+        .unwrap();
+    let renewal = Control::Renew {
+        signature: key(1)
+            .try_sign(&renew_bytes(&renewal_nonce))
+            .unwrap()
+            .to_vec(),
+    };
+    assert!(matches!(
+        Control::decode(&exchange(&mut socket, renewal.encode().unwrap()).await),
+        Some(Control::Renewed { .. })
+    ));
+    drop(socket);
+    server.stop().await;
 }
 
 #[tokio::test]

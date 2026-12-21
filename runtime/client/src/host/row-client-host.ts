@@ -1,10 +1,6 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
-import {
-  decodeExecutablePlan,
-  type Window as ListWindow,
-} from "@commonfabric/pattern-compiler/plan";
 
 import {
   ReviewLabels,
@@ -101,6 +97,8 @@ export interface RowClientHostOptions {
   readonly root: DomContainer;
   readonly sessionId: string;
   readonly transport: RowTransport;
+  /** Allocates across all hosts sharing an engine session. */
+  readonly nextRequestId?: () => number;
   readonly core: CoreBridge;
   readonly codec: HostCoreCodec;
   readonly entryCounter: EntryCounter;
@@ -254,7 +252,6 @@ export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
   readonly #renderSequences = new WeakMap<Bytes, bigint>();
-  readonly #reviewPlans = new Map<string, Bytes | Map<number, number[]>>();
   readonly #guestCalls = new Map<
     string,
     (reply: Awaited<ReturnType<SubmitGuest>>) => void
@@ -424,7 +421,7 @@ export class RowClientHost {
    * subscribed space. A disconnect or sequence gap rejects the request.
    */
   async fetchSource(planHash: string, space?: string): Promise<SourceResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const bytes = encodeMessage({
       kind: "source",
       requestId,
@@ -448,7 +445,7 @@ export class RowClientHost {
    * On reconnect, a signed save first queries its installation receipt.
    */
   async savePattern(bundle: PatternSave): Promise<PatternSaveResult> {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const space = this.#sourceSpace(bundle.space);
     const baseline = Array.from(this.#subscriptions.values()).find(
       (sub) => sub.view.space === space && sub.positions,
@@ -503,34 +500,6 @@ export class RowClientHost {
     });
   }
 
-  /** Mirrors views::window_id. Slot zero belongs to the subscription.
-   * The core visits lists right to left and shares equal window definitions. */
-  #windowIndex(hash: string, parent: number, list: number) {
-    const plan = this.#reviewPlans.get(hash);
-    if (!plan || list < 0) return;
-    if (plan instanceof Map) return plan.get(parent)?.[list];
-    const { templates } = decodeExecutablePlan(plan);
-    const slots = new Map<number, number[]>();
-    const windows: ListWindow[] = [];
-    for (const [id, definition] of [...templates].sort(([a], [b]) => a - b)) {
-      const nodes = [definition.root];
-      const indices: number[] = [];
-      while (nodes.length) {
-        const node = nodes.pop()!;
-        if ("children" in node) {
-          for (const child of node.children) nodes.push(child);
-        } else if (node.variant === "List") {
-          windows.push(node.window);
-          indices.push(windows.findIndex((w) => deepEqual(w, node.window)) + 1);
-        }
-      }
-      // The renderer numbers lists in document order.
-      if (indices.length) slots.set(id, indices.reverse());
-    }
-    this.#reviewPlans.set(hash, slots);
-    return slots.get(parent)?.[list];
-  }
-
   /** Pin the displayed row and positions at focus. Confirmation signs only this challenge. */
   #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
     const confirm = this.#options.confirmReview;
@@ -542,17 +511,11 @@ export class RowClientHost {
     const { space, instance } = sub.view;
     const { positions } = sub;
     const owningRow = target.owningRow ?? instance;
-    const requestId = ++this.#nextRequest;
     const transport = this.#options.transport;
-    const template = target.list
-      ? this.#windowIndex(
-        target.list.parent.planHash,
-        target.list.parent.templateId,
-        target.list.index,
-      )
-      : 0;
-    if (template === undefined) return;
-    const bindings = sub.render?.labels.bindings({ ...target, template });
+    const bindings = sub.render?.labels.bindings({
+      ...target,
+      template: target.windowId,
+    });
     const render = sub.render && bindings
       ? { seq: sub.render.seq, bindings }
       : undefined;
@@ -563,6 +526,7 @@ export class RowClientHost {
       // time and validity are checked independently by the server.
       reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
     } else {
+      const requestId = this.#requestId();
       const bytes = encodeSpaceMessage({
         kind: "review",
         requestId,
@@ -1068,7 +1032,7 @@ export class RowClientHost {
     for (const [id, pending] of this.#sourceRequests) {
       if (pending.kind !== "save" || !pending.install) continue;
       const { space, clientEventId } = pending.install;
-      const query = saveOutcomeQuery(++this.#nextRequest, space, clientEventId);
+      const query = saveOutcomeQuery(this.#requestId(), space, clientEventId);
       this.#lookup(query, id);
     }
     const epoch = this.#recoveryEpoch;
@@ -1129,7 +1093,7 @@ export class RowClientHost {
   }
 
   async #queryOutcome(event: EventMessage, epoch: number) {
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const query = await outcomeQuery(requestId, event);
     if (this.#closing || epoch !== this.#recoveryEpoch) return;
     this.#lookup(query, event);
@@ -1202,7 +1166,7 @@ export class RowClientHost {
                 : this.#pending.spaceFor(origin.clientEventId)
             ) {
               this.#lookup(
-                { ...query, requestId: ++this.#nextRequest },
+                { ...query, requestId: this.#requestId() },
                 origin,
               );
             }
@@ -1710,16 +1674,6 @@ export class RowClientHost {
 
   #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
-    if (
-      this.#options.confirmReview && transport.welcome?.interaction &&
-      (message.kind === "first" || message.kind === "frame") &&
-      message.plans.length
-    ) {
-      const plans = new FrameReader(message.plans, "payload");
-      plans.list(() =>
-        this.#reviewPlans.set(plans.bytes(32).toHex(), plans.blob().slice())
-      );
-    }
     const render = (projection: Bytes, previous?: ReviewLabels) => {
       if (
         !transport.welcome?.interaction ||
@@ -1968,6 +1922,10 @@ export class RowClientHost {
     }
   }
 
+  #requestId() {
+    return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
+  }
+
   #request(sub: Subscription, kind: Request["kind"]): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -1981,7 +1939,7 @@ export class RowClientHost {
       return;
     }
 
-    const requestId = ++this.#nextRequest;
+    const requestId = this.#requestId();
     const { window, positions } = sub;
     const request: Request = kind === "subscribe"
       ? {

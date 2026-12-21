@@ -173,6 +173,21 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
+    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands).await;
+    (socket, token)
+}
+
+async fn open_session(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    reads_for: Option<&[u8]>,
+    understands: Vec<String>,
+) -> (
+    Socket,
+    [u8; 32],
+    Option<commonfabric_core_protocol::interaction::Session>,
+) {
     let mut request = url.into_client_request().unwrap();
     let authority = request.uri().authority().unwrap().to_string();
     request
@@ -211,9 +226,8 @@ pub(super) async fn open_with_features(
         .unwrap();
     }
     socket.send(Message::Binary(bytes.into())).await.unwrap();
-    let Some(Control::Welcome { token, .. }) =
-        Control::decode(&socket.next().await.unwrap().unwrap().into_data())
-    else {
+    let reply = socket.next().await.unwrap().unwrap().into_data();
+    let Some(Control::Welcome { token, .. }) = Control::decode(&reply) else {
         panic!("Expected welcome")
     };
     (
@@ -222,7 +236,45 @@ pub(super) async fn open_with_features(
             instance: [0; 32],
         },
         token,
+        commonfabric_core_protocol::interaction::Session::decode(&reply).ok(),
     )
+}
+
+#[allow(dead_code)]
+pub(super) async fn signed_view(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (Socket, commonfabric_core_protocol::interaction::Session) {
+    let (socket, token, session) = open_session(
+        format!("ws://{addr}/ws"),
+        signer,
+        ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+        None,
+        vec!["base".into(), "d52".into(), "d52-compact".into()],
+    )
+    .await;
+    let instance = lookup(
+        addr,
+        &format!("/spaces/{}", hex(&[n; 32])),
+        Some(hash),
+        token,
+    )
+    .await;
+    let (socket, _) = subscription(
+        socket,
+        key(n).did().digest().to_vec(),
+        instance.to_vec(),
+        false,
+        view,
+    )
+    .await;
+    (socket, session.unwrap())
 }
 
 pub(super) async fn connect(

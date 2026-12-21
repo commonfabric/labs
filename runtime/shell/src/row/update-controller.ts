@@ -91,8 +91,12 @@ export async function startSession(runtime: Runtime) {
   const { peer, deployment, device } = runtime;
   const tab = history.state?.cfTab ?? crypto.randomUUID();
   history.replaceState({ cfTab: tab }, "");
+  let connected = false;
   const session = new RowSession(deployment, device.principal, tab, {
-    connect: (principal) => peer.connect(principal),
+    async connect(principal) {
+      await peer.connect(principal);
+      connected = true;
+    },
     subscribeFresh: (space) => peer.subscribeFresh(space),
     queryOutcome: peer.queryOutcome,
     report: peer.report,
@@ -103,10 +107,22 @@ export async function startSession(runtime: Runtime) {
     warn: showUnconfirmed,
   });
   const stop = runtime.listen(session);
-  globalThis.addEventListener("pagehide", () => {
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    globalThis.removeEventListener("pagehide", close);
     session.close();
     stop();
-  }, { once: true });
-  await session.boot();
+  }
+  globalThis.addEventListener("pagehide", close);
+  try {
+    await session.boot();
+  } catch (error) {
+    // Enrollment can open a socket before the primary takes ownership.
+    // Once connected, the primary handles transport loss during recovery.
+    if (!connected) close();
+    throw error;
+  }
   return session;
 }

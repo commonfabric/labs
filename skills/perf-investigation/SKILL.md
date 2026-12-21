@@ -5,6 +5,12 @@ description: Investigate Common Fabric slowness end to end — measure it, attri
 
 # Performance Investigation
 
+**First verify the pattern users open.** Follow the deployed link and trace the
+benchmark entry point to the same application. Check the plan, data distribution
+and visible interaction as described in `docs/development/BENCHMARKS.md`. For
+Topics the application is `patterns/apps/topics/ui.tsx`. A named workload or
+survey example alone cannot establish user-visible latency.
+
 Compiled patterns run as verified IR plans over labeled rows inside the Rust
 `cf` server (`runtime/core/`), backed by per-space SQLite stores, with a thin
 browser/Wasm projection client (`runtime/core/wasm/`, `runtime/core/abi/`,
@@ -236,7 +242,10 @@ row stack:
   probing lives in `runtime/core/exec/src/eval/indexed.rs`. When a pattern
   misses those paths, reads scan the whole relation — the tell in `CF_WORK_LOG`
   is `rows_read` growing linearly with table size while `rows_decoded` or the
-  returned window stays fixed.
+  returned window stays fixed. A sort over rows already in the viewer’s
+  projection can still take O(N log N) work with flat storage counters. Check
+  the CPU profile and whether the installed instance can actually use the index
+  in `runtime/core/server/src/exec_core/projection.rs`.
 - **Browser mount breadth.** Named indexed window loads live in
   `runtime/core/server/src/exec_core/cursor.rs` and
   `runtime/core/server/src/exec_core/window.rs`. Compare a mounted UI with the
