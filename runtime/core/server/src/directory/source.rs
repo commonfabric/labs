@@ -335,6 +335,19 @@ fn oversized_notices_cannot_hide_a_committed_receipt() {
         severity: wire::Severity::Notice,
         message: "x".repeat(commonfabric_core_protocol::MAX_STRING_UNITS + 1),
     };
+    let (mut check, _) = receipt_reply();
+    check.options.check = true;
+    check.options.report = Some(Report {
+        plan_hash: Some(saved.plan_hash.0),
+        ..Default::default()
+    });
+    check.options.check_notices = vec![notice.clone()];
+    let preview = check.encode(SaveResult::Refused, None).unwrap();
+    let (_, options) = SourceMessage::decode_with(&preview).unwrap();
+    assert!(options.checked());
+    assert_eq!(options.check_notices[0].rule, "D16");
+    assert_eq!(options.check_notices[0].severity, wire::Severity::Notice);
+
     let bytes = reply
         .accepted(saved, vec![1], vec![], vec![notice])
         .unwrap();
@@ -371,6 +384,7 @@ fn a_near_limit_receipt_always_leaves_room_for_the_session() {
     };
     for with_notice in [false, true] {
         let (mut reply, saved) = receipt_reply();
+        reply.options.client_event_id = Some(vec![7; 32]);
         if !with_notice {
             reply.options.report = Some(Report {
                 plan_hash: Some(saved.plan_hash.0),
@@ -417,6 +431,7 @@ fn a_near_limit_receipt_always_leaves_room_for_the_session() {
         assert_eq!(options.revision, Some(saved.revision));
         assert_eq!(outcome.request, Some(9));
         assert!(options.report.is_none());
+        assert_eq!(options.client_event_id, (!with_notice).then(|| vec![7; 32]));
         assert_eq!(
             options.bundle_id,
             if with_notice { None } else { saved.bundle_id }
@@ -1088,6 +1103,45 @@ impl Live {
     }
 }
 
+// Replay and system publication consume compiler responses without a save
+// reply. An error still rules out installation, even alongside an executable.
+fn checked_response(response: CompileResponse) -> CompileResponse {
+    match response {
+        CompileResponse::Analyzed { diagnostics, .. }
+            if diagnostics.iter().any(|d| d.severity == Severity::Error) =>
+        {
+            CompileResponse::Rejected(diagnostics)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn replay_and_system_publication_refuse_analyzed_errors_but_allow_notices() {
+    let diagnostic = |severity| Diagnostic {
+        file: "main.tsx".into(),
+        line: 2,
+        column: 1,
+        rule: "D18".into(),
+        severity,
+        message: "Refused path".into(),
+    };
+    let response = |diagnostics| CompileResponse::Analyzed {
+        lineage: String::new(),
+        bundle_hash: [0; 32],
+        analysis: Default::default(),
+        executable: None,
+        diagnostics,
+    };
+    let notice = response(vec![diagnostic(Severity::Notice)]);
+    assert_eq!(checked_response(notice.clone()), notice);
+    let mixed = vec![diagnostic(Severity::Notice), diagnostic(Severity::Error)];
+    assert_eq!(
+        checked_response(response(mixed.clone())),
+        CompileResponse::Rejected(mixed)
+    );
+}
+
 pub(super) fn replay(
     save: Box<core::ReplaySave<'_>>,
     compiled: &Compilations,
@@ -1111,7 +1165,7 @@ pub(super) fn replay(
         executable,
         bundle_hash,
         ..
-    } = response
+    } = checked_response(response)
     else {
         return Err(AdminError::Save(SaveRefusal::Compile));
     };
@@ -1207,7 +1261,7 @@ impl Live {
         let compiled = if let Some(lock) = &request.lock {
             request.lock_mode = LockMode::Update;
             request.edits = pattern.edits_for(lock);
-            match commonfabric_core_compiler::compile_in_process(&request) {
+            match checked_response(commonfabric_core_compiler::compile_in_process(&request)) {
                 CompileResponse::Analyzed {
                     executable: Some(compiled),
                     ..
