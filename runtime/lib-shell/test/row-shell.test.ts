@@ -362,9 +362,34 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    const wrapped: Described = {
+      ...api,
+      delegated: true,
+      exports: [view, {
+        ...view,
+        name: "[UI]",
+        kind: "query",
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, wrapped)?.instance).toBe("provider");
+    expect(interfaceView(page, wrapped, "terminal")?.instance).toBe("page");
     expect(interfaceView(page, api, "web")?.view).toBe(5);
     const web = { ...view, id: 6, name: "[UI.web]" };
     const both = { ...api, exports: [...api.exports, web] };
+    const projected = {
+      ...wrapped,
+      exports: [...wrapped.exports, {
+        ...web,
+        origin: { instance: "provider", lineage: "line", planHash: "owner" },
+      }],
+    };
+    expect(interfaceView(page, projected)?.view).toBe(6);
+    expect(interfaceView(page, projected)?.instance).toBe("provider");
+    expect(interfaceView({
+      ...page,
+      target: { kind: "export", export: 6, what: "view" },
+    }, projected)).toBeUndefined();
     expect(interfaceView(page, both)?.view).toBe(6);
     expect(interfaceView(page, both, "web")?.view).toBe(6);
     expect(interfaceView(page, { ...api, exports: [web] })?.view).toBe(6);

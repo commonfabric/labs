@@ -610,6 +610,7 @@ impl Worker {
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
                 let description = Described {
+                    origins: None,
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),

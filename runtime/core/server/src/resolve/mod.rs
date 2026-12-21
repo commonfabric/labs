@@ -1,6 +1,6 @@
 //! Authenticated resolution over a space's current store and membership.
 
-mod lock;
+pub(crate) mod lock;
 mod session;
 pub use session::SessionIds;
 pub(crate) use session::{MountIdentity, checked_event_arguments, valid_principals};
@@ -33,6 +33,65 @@ use lock::Declarations;
 use sha2::{Digest, Sha256};
 
 pub type Identifier = [u8; 32];
+
+/// Bounds a lookup to sixteen installed edges. A repeated instance or a
+/// missing authenticated endpoint terminates the path.
+#[derive(Default)]
+pub(crate) struct ExportPath(std::collections::BTreeSet<Identifier>);
+
+impl ExportPath {
+    pub(crate) fn visit(&mut self, id: Identifier) -> bool {
+        self.0.len() < 16 && self.0.insert(id)
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        store: &Store,
+        id: Identifier,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
+    ) -> HostResult<Option<Identifier>> {
+        use commonfabric_core_store::instances::Source;
+        let Some(input) = plan.interface.delegate else {
+            return Ok(None);
+        };
+        if !self.visit(id) {
+            return Ok(None);
+        }
+        let Some(TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        }) = plan
+            .inputs
+            .get(&input)
+            .and_then(|def| plan.types.get(def.ty.0 as usize))
+        else {
+            return Ok(None);
+        };
+        Ok(store.read(|s| {
+            let Some(child) = s.instance(Id::from_bytes(id))? else {
+                return Ok(None);
+            };
+            if child.plan != hash || child.lineage != plan.header.lineage {
+                return Ok(None);
+            }
+            let bindings = s.authenticated_bindings(child)?;
+            let Some(Source::Instance(edge)) = bindings.get(&input).map(|b| &b.source) else {
+                return Ok(None);
+            };
+            // Instance arguments admit public links to public instances.
+            // A private edge cannot become an unlabelled routing identifier.
+            if edge.interface != interface.0
+                || edge.label != 0
+                || self.0.contains(&edge.instance)
+                || s.instance_label(Id::from_bytes(edge.instance))?
+                    .is_some_and(|c| c != 0)
+            {
+                return Ok(None);
+            }
+            Ok(Some(edge.instance))
+        })?)
+    }
+}
 
 /// The location and space ID are supplied by the deployment's routing table.
 pub struct Resolver<'a> {
@@ -108,7 +167,7 @@ impl Resolver<'_> {
             Entity::Name(name) => store.read(|s| s.resolve_name(access, name))?,
         };
         let Some(id) = id else { return Ok(None) };
-        let Some(target) = self.target(store, id)? else {
+        let Some(mut target) = self.target(store, id)? else {
             return Ok(None);
         };
         if access == Role::Sender && !matches!(target, Target::Row(..)) {
@@ -139,11 +198,32 @@ impl Resolver<'_> {
                 },
                 vec![],
             ),
-            (Target::Instance(i), [name]) => {
-                let Some((kind, current)) = Declarations::load(store, i.plan)?.export(name) else {
+            (Target::Instance(_), [name]) => {
+                if !self.active_owner(store, *id.as_bytes())? {
                     return Ok(None);
-                };
-                (kind, vec![current])
+                }
+                let mut path = ExportPath::default();
+                loop {
+                    let Target::Instance(i) = &target else {
+                        return Ok(None);
+                    };
+                    let declarations = Declarations::load(store, i.plan)?;
+                    if let Some((kind, current)) = declarations.export(name)? {
+                        break (kind, vec![current]);
+                    }
+                    let Some(next) =
+                        path.next(store, *i.id.as_bytes(), i.plan, &declarations.plan)?
+                    else {
+                        return Ok(None);
+                    };
+                    if !self.active_owner(store, next)? {
+                        return Ok(None);
+                    }
+                    let Some(provider) = self.target(store, Id::from_bytes(next))? else {
+                        return Ok(None);
+                    };
+                    target = provider;
+                }
             }
             (Target::Row(key, row, _), []) => {
                 // A configured installation stores the writer in owner.
@@ -189,7 +269,11 @@ impl Resolver<'_> {
         let Ok(canonical) = Address::new(
             self.authority.clone(),
             Some(did(&self.space)),
-            Some(Entity::Row(*id.as_bytes())),
+            Some(Entity::Row(if matches!(target, Target::Instance(_)) {
+                entity
+            } else {
+                *id.as_bytes()
+            })),
             names,
         ) else {
             return Ok(None);
@@ -423,7 +507,22 @@ pub(crate) fn instance_kind(
             },
             vec![],
         )),
-        [name] => lock::export(plan, &[], name).map(|(kind, current)| (kind, vec![current])),
+        [name] => lock::export(plan, &[], name)
+            .ok()?
+            .map(|(kind, current)| (kind, vec![current])),
         _ => None,
     }
+}
+
+#[test]
+fn export_paths_stop_at_cycles_and_at_the_edge_limit() {
+    let mut cycle = ExportPath::default();
+    assert!(cycle.visit([1; 32]));
+    assert!(cycle.visit([2; 32]));
+    assert!(!cycle.visit([1; 32]));
+    let mut deep = ExportPath::default();
+    for i in 0..16 {
+        assert!(deep.visit([i; 32]));
+    }
+    assert!(!deep.visit([16; 32]));
 }

@@ -332,7 +332,8 @@ export function interfaceView(
   if (!ui) return;
   return {
     space: result.space,
-    instance: designation.kind === "row" ? designation.instance : result.entity,
+    instance: ui.origin?.instance ??
+      (designation.kind === "row" ? designation.instance : result.entity),
     view: ui.id,
     subId: 1,
     parameters: new Uint8Array(),

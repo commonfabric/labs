@@ -6,7 +6,7 @@ use crate::{
     wire::{Reader, Writer, text},
 };
 use commonfabric_core_ir::plan::{LineageId, PlanHash, RelationId, WorkCounts};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const DESCRIBE: u8 = 22;
 pub const DESCRIBED: u8 = 23;
@@ -18,8 +18,19 @@ pub struct Describe {
     pub instance: [u8; 32],
 }
 
+/// The installation owning a delegated export's identifiers in this space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExportOrigin {
+    pub instance: [u8; 32],
+    pub lineage: LineageId,
+    pub plan_hash: PlanHash,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Described {
+    /// Present even when every inherited declaration is shadowed. A wrapper's
+    /// plan hash alone cannot validate this description on a subsequent read.
+    pub origins: Option<BTreeMap<String, ExportOrigin>>,
     pub existence: Option<crate::outcome::ObservationLabel>,
     pub seq: u64,
     pub request_id: u32,
@@ -359,22 +370,48 @@ impl Export {
 }
 
 impl Described {
+    /// Returns the provider when the export's identifiers belong to another instance.
+    pub fn origin(&self, name: &str) -> Option<ExportOrigin> {
+        self.origins.as_ref()?.get(name).copied()
+    }
+
     pub fn encode(&self) -> Option<Vec<u8>> {
         let mut w = Writer::payload();
-        count(&mut w, self.exports.len()).ok()?;
+        let mut inherited = Writer::payload();
         let mut seen = BTreeSet::new();
+        let mut names = BTreeSet::new();
         let mut evidence = Vec::new();
+        let mut remaining = self.origins.as_ref().map_or(0, BTreeMap::len);
+        count(&mut inherited, remaining).ok()?;
+        count(&mut w, self.exports.len().checked_sub(remaining)?).ok()?;
         for export in &self.exports {
-            if export.kind == ExportKind::Verb {
-                evidence.push(u8::from(export.needs_person));
-            } else if export.needs_person {
+            let origin = self.origins.as_ref().and_then(|o| o.get(&export.name));
+            if !seen.insert((origin.map(|o| o.instance), export.kind as u8, export.id))
+                || self.origins.is_some() && !names.insert(&export.name)
+                || export.kind != ExportKind::Verb && export.needs_person
+            {
                 return None;
             }
-            if !seen.insert((export.kind as u8, export.id)) {
-                return None;
+            // Keep origin-dependent identifiers out of the local list so a
+            // reader that skips extensions can only address local exports.
+            if let Some(origin) = origin {
+                remaining = remaining.checked_sub(1)?;
+                inherited.bytes(&origin.instance).ok()?;
+                inherited.bytes(&origin.lineage.0).ok()?;
+                inherited.bytes(&origin.plan_hash.0).ok()?;
+                inherited.byte(export.needs_person.into()).ok()?;
+                export.write(&mut inherited).ok()?;
+                continue;
+            }
+            if export.kind == ExportKind::Verb {
+                evidence.push(u8::from(export.needs_person));
             }
             export.write(&mut w).ok()?;
         }
+        if remaining != 0 || self.exports.len() > 65536 {
+            return None;
+        }
+        let inherited = self.origins.as_ref().map(|_| inherited.finish());
         let body = w.finish();
         let indexes = if self.indexes.is_empty() {
             None
@@ -410,6 +447,7 @@ impl Described {
                 encoded.as_deref(),
                 (!evidence.is_empty()).then_some(&evidence),
                 indexes.as_deref(),
+                inherited.as_deref(),
             ],
         )
     }
@@ -430,6 +468,7 @@ impl Described {
             entry,
             evidence,
             indexes,
+            inherited,
         ] = r.optional_fields().ok()?
         else {
             return None;
@@ -441,7 +480,7 @@ impl Described {
         let mut r = Reader::payload(body);
         let mut seen = BTreeSet::new();
         let mut evidence = evidence.map(Reader::payload);
-        let exports = list(&mut r, |r| {
+        let mut exports = list(&mut r, |r| {
             let mut e = Export::read(r)?;
             if e.kind == ExportKind::Verb
                 && let Some(flags) = &mut evidence
@@ -456,6 +495,41 @@ impl Described {
         .ok()?;
         r.finish().ok()?;
         evidence.map(Reader::finish).transpose().ok()?;
+        let origins = if let Some(bytes) = inherited {
+            let mut r = Reader::payload(bytes);
+            let mut origins = BTreeMap::new();
+            let mut identities = BTreeSet::new();
+            let local = exports
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<BTreeSet<_>>();
+            let count = r.count(65536, 1).ok()?;
+            if local.len() != exports.len() || exports.len() + count > 65536 {
+                return None;
+            }
+            for _ in 0..count {
+                let origin = ExportOrigin {
+                    instance: r.take(32).ok()?.try_into().ok()?,
+                    lineage: LineageId(r.take(32).ok()?.try_into().ok()?),
+                    plan_hash: PlanHash(r.take(32).ok()?.try_into().ok()?),
+                };
+                let needs_person = flag(&mut r).ok()?;
+                let mut e = Export::read(&mut r).ok()?;
+                if needs_person && e.kind != ExportKind::Verb
+                    || local.contains(&e.name)
+                    || origins.insert(e.name.clone(), origin).is_some()
+                    || !identities.insert((origin.instance, e.kind as u8, e.id))
+                {
+                    return None;
+                }
+                e.needs_person = needs_person;
+                exports.push(e);
+            }
+            r.finish().ok()?;
+            Some(origins)
+        } else {
+            None
+        };
         let indexes = if let Some(bytes) = indexes {
             let mut r = Reader::payload(bytes);
             let reads = list(&mut r, |r| {
@@ -474,6 +548,7 @@ impl Described {
             vec![]
         };
         Some(Self {
+            origins,
             seq,
             existence,
             request_id: request(id)?,
@@ -866,6 +941,81 @@ mod tests {
         let mut reader = Reader::payload(&bytes);
         assert_eq!(Type::read(&mut reader, 0).unwrap(), ty);
         reader.finish().unwrap();
+    }
+
+    #[test]
+    fn instance_spread_keeps_origin_and_person_evidence_together() {
+        let local = Export {
+            name: "local".into(),
+            id: 1,
+            kind: ExportKind::Output,
+            description: None,
+            parameters: Vec::new(),
+            rows: Some(Type::Record(Vec::new())),
+            event: None,
+            result: None,
+            effects: Vec::new(),
+            requirements: Vec::new(),
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person: false,
+            callable: None,
+        };
+        let origin = ExportOrigin {
+            instance: [2; 32],
+            lineage: LineageId([3; 32]),
+            plan_hash: PlanHash([4; 32]),
+        };
+        let verb = Export {
+            name: "apply".into(),
+            kind: ExportKind::Verb,
+            rows: None,
+            event: local.rows.clone(),
+            result: local.rows.clone(),
+            callable: Some(Callable::Meets),
+            needs_person: true,
+            ..local.clone()
+        };
+        let mut description = Described {
+            origins: Some([("apply".into(), origin), ("title".into(), origin)].into()),
+            existence: None,
+            seq: 1,
+            request_id: 3,
+            lineage: LineageId([5; 32]),
+            plan_hash: PlanHash([6; 32]),
+            exports: vec![
+                verb,
+                local.clone(),
+                Export {
+                    name: "title".into(),
+                    ..local
+                },
+            ],
+            indexes: Vec::new(),
+        };
+        let bytes = description.encode().unwrap();
+        // The wire puts local declarations first so older readers can consume them.
+        description.exports.swap(0, 1);
+        assert_eq!(Described::decode(&bytes), Some(description));
+        let mut collision = bytes;
+        let encoded = |name| {
+            let mut writer = Writer::payload();
+            put(&mut writer, name).unwrap();
+            writer.finish()
+        };
+        let title = encoded("title");
+        let start = collision
+            .windows(title.len())
+            .position(|s| s == title)
+            .unwrap();
+        collision[start..start + title.len()].copy_from_slice(&encoded("local"));
+        assert!(Described::decode(&collision).is_none());
     }
 
     #[test]

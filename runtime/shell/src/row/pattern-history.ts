@@ -38,7 +38,7 @@ export function projectionFor(
     app.append(element("h2", view.name), rows);
   }
   return projectedHistoryView(driver, {
-    instance,
+    instance: view.origin?.instance ?? instance,
     view: view.id,
     subId: 1,
   }, projectedRows(rows, readOnly));

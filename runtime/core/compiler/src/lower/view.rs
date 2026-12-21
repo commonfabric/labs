@@ -1674,6 +1674,7 @@ impl<'a> Lower<'a, '_> {
         root: &str,
         outputs: Map<String, &'a Expression<'a>>,
         declared: &Fields,
+        delegate: Option<&'a Expression<'a>>,
     ) -> Result<()> {
         let mut f = self.frame(file, true);
         let mut parameters = vec![];
@@ -1921,11 +1922,45 @@ impl<'a> Lower<'a, '_> {
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
+        if let Some(source) = delegate {
+            let Some(Binding::Field(name)) = self.binding(&f, source) else {
+                return Err(self.graph.error(
+                    file,
+                    source.span(),
+                    "PLAN-61",
+                    "spread a bound InstanceRef input",
+                ));
+            };
+            let input = self.state[&name].input;
+            let def = &self.plan.inputs[&input];
+            if def.wish.is_some()
+                || !matches!(
+                    self.plan.types[def.ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Instance { .. }
+                    }
+                )
+            {
+                return Err(f.fail("spread a bound InstanceRef input"));
+            }
+            self.plan.interface.delegate = Some(input);
+        }
         let base = f;
         let mut first = true;
         let title = outputs.get("[TITLE]").copied();
-        for (name, e) in outputs {
-            let path = format!("{root}.{name}");
+        // A nested mount must keep the wrapper as the parent of its provider.
+        // Give it a private member template, outside the public export set.
+        let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
+        let projections = outputs
+            .into_iter()
+            .map(|(name, e)| (name, e, false))
+            .chain(fallback.map(|source| ("[UI]".into(), source, true)));
+        for (name, e, forwarding) in projections {
+            let path = if forwarding {
+                format!("{root}/delegate")
+            } else {
+                format!("{root}.{name}")
+            };
             if declared.get(&name).is_some_and(|field| {
                 field
                     .attributes
@@ -1956,7 +1991,11 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             let verb = self.verb(&base, e)?;
-            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let key = if forwarding {
+                format!("delegate:{root}")
+            } else {
+                export_path(Some(&self.lock), &path, verb.is_some())
+            };
             let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
                 self.graph.error(
                     file,
@@ -2099,7 +2138,8 @@ impl<'a> Lower<'a, '_> {
             let mut template = None;
             let mut collection_type = None;
             let (value, dynamic) = if presentation {
-                if (target.is_none() || name == UiTarget::WEB)
+                if !forwarding
+                    && (target.is_none() || name == UiTarget::WEB)
                     && let Some(title) = title
                     && !self.undefined(&f, title)
                 {
@@ -2576,6 +2616,10 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
+            if forwarding {
+                self.plan.interface.delegate_mount = Some(view);
+                continue;
+            }
             if let Some(target) = target {
                 self.plan.interface.presentations.insert(view, target);
                 continue;

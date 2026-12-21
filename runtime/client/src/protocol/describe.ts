@@ -51,6 +51,12 @@ export type InterfaceExport =
   & {
     readonly id: number;
     readonly name: string;
+    /** Identifiers in an inherited declaration belong to its provider. */
+    readonly origin?: {
+      readonly instance: string;
+      readonly lineage: string;
+      readonly planHash: string;
+    };
     readonly description?: string;
     readonly parameters: readonly InterfaceField[];
     readonly effects: readonly string[];
@@ -89,6 +95,8 @@ export interface Described extends Session {
   readonly lineage: string;
   readonly planHash: string;
   readonly exports: readonly InterfaceExport[];
+  /** Provider upgrades can change this interface without changing planHash. */
+  readonly delegated?: true;
   /** The ordered keys used by the exported query expressions. */
   readonly indexes?: readonly {
     readonly relation: number;
@@ -238,8 +246,34 @@ function readExport(r: FrameReader, evidence?: FrameReader): InterfaceExport {
   return { ...common, ...types, callable: types.callable };
 }
 
+function writeExport(body: FrameWriter, e: InterfaceExport): void {
+  body.u32(e.id);
+  body.text(e.name);
+  body.u8(kinds.indexOf(e.kind));
+  body.bool(e.description !== undefined);
+  if (e.description !== undefined) body.text(e.description);
+  writeFields(body, e.parameters, 0);
+  if (e.kind === "verb") {
+    writeType(body, e.event);
+    if (e.result.kind === "opened") {
+      body.u8(7);
+      writeType(body, e.result.element, 1);
+    } else writeType(body, e.result);
+    body.u8(calls.indexOf(e.callable));
+  } else writeType(body, e.rows);
+  for (const items of [e.effects, e.requirements]) {
+    body.list(items, (item) => body.text(item));
+  }
+  body.bool(e.work.rowsReturned);
+  body.bool(e.work.changesSinceRead);
+  body.list(scans(e.work.relationsScanned), (id) => body.u32(id));
+  body.u32(e.work.referenceHops);
+  body.u32(e.work.otherSpaces);
+  body.u32(e.work.firstResultRoundTrips);
+}
+
 function exportKey(e: InterfaceExport): string {
-  return e.kind + "." + e.id;
+  return (e.origin?.instance ?? "") + "." + e.kind + "." + e.id;
 }
 
 /** Encodes the interface without compiler or execution data. */
@@ -266,34 +300,11 @@ export function encodeDescription(m: Describe | Described): Bytes {
     hash(2, m.lineage);
     hash(3, m.planHash);
     const body = new FrameWriter("payload");
-    body.list(unique(m.exports, exportKey), (e) => {
-      body.u32(e.id);
-      body.text(e.name);
-      body.u8(kinds.indexOf(e.kind));
-      body.bool(e.description !== undefined);
-      if (e.description !== undefined) body.text(e.description);
-      writeFields(body, e.parameters, 0);
-      if (e.kind === "verb") {
-        writeType(body, e.event);
-        if (e.result.kind === "opened") {
-          body.u8(7);
-          writeType(body, e.result.element, 1);
-        } else writeType(body, e.result);
-        body.u8(calls.indexOf(e.callable));
-      } else writeType(body, e.rows);
-      for (const items of [e.effects, e.requirements]) {
-        body.list(items, (item) => body.text(item));
-      }
-      body.bool(e.work.rowsReturned);
-      body.bool(e.work.changesSinceRead);
-      body.list(scans(e.work.relationsScanned), (id) => body.u32(id));
-      body.u32(e.work.referenceHops);
-      body.u32(e.work.otherSpaces);
-      body.u32(e.work.firstResultRoundTrips);
-    });
+    const local = unique(m.exports, exportKey).filter((e) => !e.origin);
+    body.list(local, (e) => writeExport(body, e));
     fields.push([4, body.finish()]);
     if (m.existence) fields.push([5, writeObservation(m.existence)]);
-    const verbs = m.exports.filter((e) => e.kind === "verb");
+    const verbs = local.filter((e) => e.kind === "verb");
     if (verbs.length) {
       fields.push([
         6,
@@ -310,6 +321,21 @@ export function encodeDescription(m: Describe | Described): Bytes {
         reads.list(read.keys, (key) => reads.text(key));
       });
       fields.push([7, reads.finish()]);
+    }
+    if (m.delegated || local.length !== m.exports.length) {
+      if (m.exports.length > 65536) throw new RangeError("Too many exports");
+      const inherited = new FrameWriter("payload");
+      inherited.list(
+        unique(m.exports, (e) => e.name).filter((e) => e.origin),
+        (e) => {
+          writeHash(inherited, e.origin!.instance);
+          writeHash(inherited, e.origin!.lineage);
+          writeHash(inherited, e.origin!.planHash);
+          inherited.bool(e.kind === "verb" && e.needsPerson);
+          writeExport(inherited, e);
+        },
+      );
+      fields.push([8, inherited.finish()]);
     }
     if (m.spaceKey) fields.push([16, m.spaceKey]);
   }
@@ -330,7 +356,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
     if (kind === 23 && tag === 16) {
       if (b.length !== 1952) throw new TypeError("Invalid space key");
-    } else if (tag < 1 || tag > (kind === 23 ? 7 : 3)) return;
+    } else if (tag < 1 || tag > (kind === 23 ? 8 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -357,10 +383,27 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const entries = new FrameReader(payload, "payload");
   const flags = fields.get(6);
   const evidence = flags && new FrameReader(flags, "payload");
-  const exports = unique(
-    entries.list(() => readExport(entries, evidence)),
-    exportKey,
-  );
+  const exports = entries.list(() => readExport(entries, evidence));
+  const inherited = fields.get(8);
+  if (inherited) {
+    const r = new FrameReader(inherited, "payload");
+    const items = r.list(() => {
+      const origin = {
+        instance: r.bytes(32).toHex(),
+        lineage: r.bytes(32).toHex(),
+        planHash: r.bytes(32).toHex(),
+      };
+      const needsPerson = r.bool();
+      const e = readExport(r);
+      if (e.kind === "verb") return { ...e, origin, needsPerson };
+      if (needsPerson) throw new TypeError("Unexpected evidence requirement");
+      return { ...e, origin };
+    }, 65536 - exports.length);
+    r.end();
+    for (const item of items) exports.push(item);
+    unique(exports, (e) => e.name);
+  }
+  unique(exports, exportKey);
   const declarations = fields.get(7);
   const reads = declarations && new FrameReader(declarations, "payload");
   const indexes = reads?.list(() => ({
@@ -383,6 +426,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     lineage: a.toHex(),
     planHash: b.toHex(),
     ...(indexes && { indexes }),
+    ...(inherited && { delegated: true as const }),
     exports,
   };
 }

@@ -440,9 +440,57 @@ impl VerifiedPlan<'_> {
         let Some(contract) = self.interface.requires.get(&interface) else {
             return false;
         };
+        self.accepts_minimum(contract, provider)
+    }
+
+    /// A member mount may rely on the verified minimum of the wrapper's
+    /// instance input. A local declaration still has to satisfy the slot.
+    pub fn accepts_mount(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+        let Some(input) = provider.interface.delegate else {
+            return self.accepts_slot(interface, provider);
+        };
+        let TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: inherited,
+            },
+        } = provider.types[provider.inputs[&input].ty.0 as usize]
+        else {
+            return false;
+        };
+        let Some(required) = self.interface.requires.get(&interface) else {
+            return false;
+        };
+        let minimum = &provider.interface.requires[&inherited];
+        self.slot_members(required, provider, Some(minimum))
+    }
+
+    /// Check the portion of a slot supplied by a single declaring plan.
+    pub fn accepts_minimum(
+        &self,
+        contract: &MinimumInterface,
+        provider: &VerifiedPlan<'_>,
+    ) -> bool {
+        self.slot_members(contract, provider, None)
+    }
+
+    fn slot_members(
+        &self,
+        contract: &MinimumInterface,
+        provider: &VerifiedPlan<'_>,
+        inherited: Option<&MinimumInterface>,
+    ) -> bool {
+        let forwarded =
+            |name: &ExportName| inherited.filter(|_| !provider.interface.declares_member(name));
         contract.outputs.values().all(|f| {
             f.ty.optional
                 || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+                || forwarded(&f.name).is_some_and(|m| {
+                    m.outputs.values().any(|p| {
+                        p.name.accepts(&f.name)
+                            && !p.ty.optional
+                            && self.accepts_export(f.ty.ty, provider, p.ty.ty)
+                    })
+                })
                 || provider.interface.outputs.values().any(|out| {
                     out.name.accepts(&f.name)
                         && out.fields.values().any(|field| {
@@ -451,11 +499,12 @@ impl VerifiedPlan<'_> {
                         })
                 })
         }) && contract.verbs.values().all(|v| {
-            provider
-                .interface
-                .verbs
-                .values()
-                .any(|p| p.name.accepts(&v.name))
+            forwarded(&v.name).is_some_and(|m| m.verbs.values().any(|p| p.name.accepts(&v.name)))
+                || provider
+                    .interface
+                    .verbs
+                    .values()
+                    .any(|p| p.name.accepts(&v.name))
         })
     }
 

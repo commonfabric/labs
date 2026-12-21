@@ -645,7 +645,7 @@ export async function displayPanels(
     }
     const requested = designation.kind === "export"
       ? description.exports.find((e) =>
-        e.id === designation.export && e.kind === designation.what
+        !e.origin && e.id === designation.export && e.kind === designation.what
       )
       : undefined;
     let view = requested;
@@ -689,7 +689,11 @@ export async function displayPanels(
       const event = driver.event(handler, args, undefined, binding);
       return await session.invoke(
         event,
-        description.exports.find((e) => e.kind === "verb" && e.id === handler)
+        description.exports.find((e) =>
+          e.kind === "verb" && e.id === handler &&
+          (e.origin?.instance ?? instance) ===
+            (view.origin?.instance ?? instance)
+        )
           ?.name ?? "Action",
       );
     }, () => {});

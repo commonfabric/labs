@@ -267,14 +267,14 @@ impl Engine {
             )
         } else {
             let generic = name == "fabric_call";
-            let (address, plan, e) = if generic {
+            let (address, plan, e, origin) = if generic {
                 let address = instance(call, "instance")?;
                 let previous = self
                     .others
                     .get(&address.to_string())
                     .ok_or_else(|| client::usage("Describe the instance before calling a verb"))?;
                 let fresh = self.client.describe_labeled(&address).await?;
-                if previous.plan_hash != fresh.plan_hash {
+                if previous.plan_hash != fresh.plan_hash || previous.origins != fresh.origins {
                     return self.changed(call).await.map(Some);
                 }
                 let e = fresh
@@ -287,7 +287,8 @@ impl Engine {
                     })
                     .ok_or_else(|| client::usage("Unknown verb"))?
                     .clone();
-                (address, fresh.plan_hash.0, e)
+                let origin = fresh.origin(&e.name);
+                (address, fresh.plan_hash.0, e, origin)
             } else {
                 let Some(e) = self.catalog.exports.get(name).cloned() else {
                     return Ok(Some(failed(Class::plan_changed(), false, &self.ceiling)));
@@ -298,7 +299,25 @@ impl Engine {
                 {
                     return self.changed(call).await.map(Some);
                 }
-                (self.catalog.address.clone(), self.catalog.plan, e)
+                let origin = if let Some(origins) = &self.catalog.origins {
+                    let fresh = self.client.describe_labeled(&self.catalog.address).await?;
+                    if fresh.plan_hash.0 != self.catalog.plan
+                        || fresh.origins.as_ref() != Some(origins)
+                    {
+                        return self.changed(call).await.map(Some);
+                    }
+                    fresh.origin(&e.name)
+                } else {
+                    None
+                };
+                (self.catalog.address.clone(), self.catalog.plan, e, origin)
+            };
+            let (address, plan) = match origin {
+                Some(owner) => (
+                    client::at(&address, Entity::Row(owner.instance), vec![])?,
+                    owner.plan_hash.0,
+                ),
+                None => (address, plan),
             };
             let args = arguments(
                 call,

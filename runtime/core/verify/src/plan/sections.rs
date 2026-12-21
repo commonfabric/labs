@@ -519,6 +519,34 @@ impl Schema<'_> {
 
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
+        if let Some(input) = interface.delegate {
+            let def = self.input(input)?;
+            let RefKind::Instance { interface: id } = self.reference(def.ty)? else {
+                return Err(InvalidBinding);
+            };
+            require(
+                def.wish.is_none() && interface.requires.contains_key(id),
+                InvalidBinding,
+            )?;
+            if let Some(mount) = interface.delegate_mount {
+                let view = self.view(mount)?;
+                let template = self.template(view.template.ok_or(InvalidTemplate)?)?;
+                require(
+                    matches!(&template.root, TemplateNode::MemberView { interface, .. } if interface == id)
+                        && !interface.presentations.contains_key(&mount)
+                        && !interface.outputs.contains_key(&mount)
+                        && !interface.queries.contains_key(&ExportQueryId(mount.0))
+                        && self
+                            .query(view.query)?
+                            .parameters
+                            .iter()
+                            .all(|p| p.source != ParameterSource::Caller),
+                    InvalidTemplate,
+                )?;
+            }
+        } else {
+            require(interface.delegate_mount.is_none(), InvalidBinding)?;
+        }
         let mut targets = std::collections::BTreeSet::new();
         for (&id, target) in &interface.presentations {
             let view = self.view(id)?;

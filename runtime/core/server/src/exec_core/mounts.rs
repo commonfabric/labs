@@ -210,13 +210,13 @@ pub(crate) fn collect<'a>(
                     let assets = source.assets(hash)?;
                     let asset = assets.installed_plan(hash)?;
                     let provider = asset.installed.verified();
-                    if !host.accepts_slot(*interface, &provider) || !query.parameters.is_empty() {
+                    if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
                         return None;
                     }
                     if query.name.current.index_key() != b"[UI]" {
                         return None;
                     }
-                    let view = web_view(&provider)?;
+                    let view = web_view(&provider).or(provider.interface.delegate_mount)?;
                     (hash, id, view, member.world, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
@@ -317,7 +317,7 @@ pub(crate) fn collect<'a>(
                         };
                         view
                     } else {
-                        let Some(view) = web_view(&child) else {
+                        let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
                             continue;
                         };
                         view

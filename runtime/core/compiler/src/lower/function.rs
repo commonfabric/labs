@@ -647,6 +647,17 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    fn instance_input(&self, slot: &Slot) -> bool {
+        self.plan.inputs.get(&slot.input).is_some_and(|input| {
+            matches!(
+                self.plan.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )
+        })
+    }
+
     /// Represents a possibly absent column by its payload type and presence bit.
     pub(super) fn sparse_field(&self, ty: TypeId) -> FieldType {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
@@ -1070,6 +1081,7 @@ impl<'a> Lower<'a, '_> {
                 if let Binding::Field(name) = b
                     && let Some(slot) = self.state.get(name)
                     && !slot.explicit_ref
+                    && !(f.pure && self.instance_input(slot))
                     && slot.field.is_some()
                 {
                     return Some((key.clone(), name.clone()));
@@ -2847,7 +2859,11 @@ impl<'a> Lower<'a, '_> {
                     } else if matches!(self.binding(f, e), Some(Binding::State)) {
                         Binding::State
                     } else if let Some(Binding::Field(name)) = self.binding(f, e)
-                        && self.state.get(&name).is_some_and(|s| s.explicit_ref)
+                        && self.state.get(&name).is_some_and(|s| {
+                            s.explicit_ref
+                                || (decl.id.get_binding_identifier().is_some()
+                                    && self.instance_input(s))
+                        })
                     {
                         Binding::Field(name)
                     } else if decl.type_annotation.is_some()
