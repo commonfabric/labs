@@ -1,0 +1,162 @@
+import { expect } from "@std/expect";
+
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { Channel } from "../src/channel.ts";
+
+function object(value: unknown) {
+  if (!isObjectNotArray(value)) throw new Error("Expected an object");
+  return value;
+}
+
+/** Receive one response or callback at a time, including nested requests. */
+function pipes() {
+  const frames: unknown[] = [];
+  let waiting = Promise.withResolvers<void>();
+  const channel = new Channel((frame) => {
+    frames.push(frame);
+    waiting.resolve();
+  });
+  return {
+    channel,
+    async next() {
+      if (!frames.length) await waiting.promise;
+      waiting = Promise.withResolvers<void>();
+      return object(frames.shift());
+    },
+  };
+}
+
+const person = "did:key:owner";
+const verified = { labelAssumed: false, label: { confidentiality: [] } };
+const page = { url: "https://bakery.example/shop", title: "Today" };
+
+describe("Browsing on private pipes", () => {
+  it("withdraws a pending model and rejects its subsequent calls", async () => {
+    const { channel, next } = pipes();
+    channel.receive({
+      id: "one",
+      method: "open",
+      params: {
+        person,
+        job: "a",
+        taskRole: "direct-command",
+        task: "Check hours",
+        browsingScope: "shop",
+        browserHost: { sessions: true },
+        givenMore: false,
+        authorizedBy: "intent-1",
+      },
+    });
+    expect((await next()).id).toBe("one");
+    channel.receive({
+      id: "two",
+      method: "start",
+      params: {
+        ...verified,
+        call: "first",
+        observedOutput: false,
+        input: { request: true },
+      },
+    });
+    const receipt = await next();
+    expect(receipt.method).toBe("receipt");
+    channel.receive({ id: receipt.id, result: true });
+    const model = await next();
+    expect(model.method).toBe("run");
+    channel.receive({
+      id: "three",
+      method: "message",
+      params: { words: "Stop", authorizedBy: "intent-2" },
+    });
+    expect(await next()).toEqual({ withdraw: model.id });
+    expect(await next()).toEqual({ id: "three", result: "Stop" });
+    expect(JSON.stringify((await next()).result)).toContain("interrupted");
+    channel.receive({
+      id: model.id,
+      result: { status: "completed", labelAssumed: false, answer: "late" },
+    });
+    channel.receive({
+      id: "four",
+      method: "tool",
+      params: {
+        run: object(model.params).run,
+        tool: "browser_sessions",
+        input: { action: "list" },
+        labelAssumed: false,
+      },
+    });
+    expect(await next()).toEqual({ id: "four", error: "refused" });
+    channel.close();
+  });
+
+  it("allows only public handles on an unnamed page and stops reading at handoff", async () => {
+    const { channel, next } = pipes();
+    channel.receive({ id: "one", method: "openConsole", params: { person } });
+    expect((await next()).result).toMatchObject({
+      tools: [{ name: "browser" }],
+    });
+    const handle = "cfh:v:address";
+    const input = { action: "open", urlHandle: handle };
+    const referent = { ...verified, handle, text: page.url };
+    channel.receive({
+      id: "private",
+      method: "browser",
+      params: {
+        ...verified,
+        input,
+        referent: {
+          ...referent,
+          label: {
+            confidentiality: [{ type: CFC_ATOM_TYPE.User, subject: person }],
+          },
+        },
+      },
+    });
+    expect(await next()).toEqual({ id: "private", error: "refused" });
+    channel.receive({
+      id: "public",
+      method: "browser",
+      params: { ...verified, input, referent },
+    });
+    const open = await next();
+    expect(open.params).toMatchObject({
+      operation: {
+        action: "open",
+        url: { kind: "handle-value", text: page.url },
+      },
+    });
+    expect(open.params).not.toHaveProperty("session");
+    channel.receive({ id: open.id, result: { status: "ok", page } });
+    expect(JSON.stringify((await next()).result)).toContain("Today");
+    channel.receive({
+      id: "handoff",
+      method: "browser",
+      params: {
+        ...verified,
+        input: { action: "handoff", reason: "challenge" },
+      },
+    });
+    const handoff = await next();
+    expect(handoff.method).toBe("browser");
+    channel.receive({
+      id: handoff.id,
+      result: {
+        status: "ok",
+        page: { ...page, title: "Private title" },
+        handoff: "done",
+      },
+    });
+    const reply = await next();
+    expect(JSON.stringify(reply.result)).not.toContain("Private title");
+    channel.receive({
+      id: "snapshot",
+      method: "browser",
+      params: { ...verified, input: { action: "snapshot" } },
+    });
+    expect(JSON.stringify((await next()).result)).toContain("owner has taken");
+    channel.close();
+  });
+});

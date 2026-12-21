@@ -1,0 +1,402 @@
+import { expect } from "@std/expect";
+
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import type { BrowsingReceipt } from "../src/contracts/browsing-receipt.ts";
+import { BrowsingJob, type JobHost } from "../src/job.ts";
+import { FakeBrowserHost } from "./browsing/fake-browser-host.ts";
+
+const open = {
+  person: "did:key:owner",
+  browsingScope: "errand-1",
+  job: "job-1",
+  taskRole: "direct-command",
+  task: "Check the hours",
+  authorizedBy: "intent-1",
+  givenMore: false,
+  browserHost: { sessions: true, scopes: true },
+};
+const start = {
+  call: "call-1",
+  observedOutput: false,
+  labelAssumed: false,
+  label: { confidentiality: [] },
+  input: { request: true },
+};
+const site = "https://bakery.example";
+const research = {
+  action: "open",
+  kind: "read-only",
+  url: site + "/hours#fragment",
+};
+
+function fixture(run: JobHost["run"], options: unknown = open) {
+  const receipts: BrowsingReceipt[] = [];
+  const browser = new FakeBrowserHost();
+  const host = {
+    browser,
+    run,
+    receipt: (r: BrowsingReceipt) => {
+      receipts.push(r);
+      return Promise.resolve();
+    },
+  };
+  return { job: new BrowsingJob(options, host), host, browser, receipts };
+}
+
+function session(value: unknown) {
+  if (!isObjectNotArray(value) || typeof value.name !== "string") {
+    throw new Error("Expected an open session");
+  }
+  return value.name;
+}
+
+describe("Weaver browsing jobs", () => {
+  it("gives each of two research agents one page and returns only a typed passage reference", async () => {
+    const both = Promise.withResolvers<void>();
+    let active = 0;
+    const { job, receipts, browser } = fixture(async (spec, call) => {
+      if (spec.role === "research") {
+        expect(spec.tools.map((t) => t.toolId)).toEqual(["answer", "browse"]);
+        if (++active === 2) both.resolve();
+        await both.promise;
+        const snapshot = await call("browse", { action: "snapshot" });
+        expect(snapshot.view.output).toBe("The bakery opens at nine");
+        const refused = await call("answer", { value: "invented quote" });
+        expect(refused.done).toBe(false);
+        expect((await call("answer", { value: "opens at nine" })).done).toBe(
+          true,
+        );
+        return "subagent prose";
+      }
+      expect(spec.role).toBe("main");
+      const names = [];
+      for (let i = 0; i < 2; i++) {
+        const opened = await call("browser_sessions", research);
+        const name = session(opened.view.session);
+        browser.setText(name, "The bakery opens at nine");
+        names.push(name);
+      }
+      const answers = await Promise.all(
+        names.map((session) =>
+          call("ask_agent", {
+            role: "research",
+            session,
+            question: "When?",
+            answer: { type: "passage" },
+          })
+        ),
+      );
+      expect(JSON.stringify(answers)).not.toContain("opens at nine");
+      expect(answers[0].view.status).toBe("answered");
+      return "[[" + answers[0].view.value + "]]";
+    });
+    const result = await job.start(start);
+    expect(result.view.status).toBe("answered");
+    expect(JSON.stringify(result)).not.toContain("subagent prose");
+    expect(JSON.stringify(result)).not.toContain("opens at nine");
+    expect(receipts.map((r) => r.type)).toContain("answer");
+    expect(
+      job.passages(String("answer" in result.view ? result.view.answer : "")),
+    ).toMatchObject([{
+      text: "opens at nine",
+      labelAssumed: false,
+      site,
+      address: { url: site + "/hours" },
+      label: { integrity: [{ view: "passage" }] },
+    }]);
+  });
+
+  it("requires consent for a locked session, and restores only that scope's labeled history", async () => {
+    const { job, host } = fixture(async (spec, call) => {
+      if (spec.role === "consent-checker") {
+        expect(spec.tools.map((t) => t.toolId)).toEqual(["answer"]);
+        await call("answer", { value: "request 1" });
+        return;
+      }
+      if (spec.history) {
+        expect(JSON.stringify(spec.history)).toContain("still open");
+        return "continued";
+      }
+      const result = await call("browser_sessions", {
+        ...research,
+        kind: "locked-down",
+        purpose: "Check hours",
+      });
+      const name = session(result.view.session);
+      await call("browser_sessions", { action: "locate", session: name });
+      return "still open";
+    });
+    const { checkpoint } = await job.start(start);
+    expect(checkpoint?.sessions).toHaveLength(1);
+    expect(() =>
+      new BrowsingJob({
+        ...open,
+        checkpoint: { ...checkpoint, labelAssumed: undefined },
+      }, host)
+    ).toThrow();
+    expect(() =>
+      new BrowsingJob({ ...open, person: "another", checkpoint }, host)
+    ).toThrow();
+    expect(() =>
+      new BrowsingJob({ ...open, browsingScope: "other", checkpoint }, host)
+    ).toThrow();
+    const second = new BrowsingJob({ ...open, job: "job-2", checkpoint }, host);
+    expect(
+      (await second.start({
+        ...start,
+        input: { request: true, continues: true },
+      })).view,
+    ).toMatchObject({ answer: "continued" });
+    second.revoke(true);
+    expect(second.checkpoint()).toBeNull();
+  });
+
+  it("does not admit missing consent, replay, an assumed label or a revoked grant", async () => {
+    const unconsented = { ...open, authorizedBy: undefined };
+    const unexpected = () => Promise.reject(new Error("Unexpected model call"));
+    expect(() => fixture(unexpected, unconsented)).toThrow();
+    expect(() => fixture(unexpected, { ...open, taskRole: "quoted" }))
+      .toThrow();
+    expect(() =>
+      fixture(unexpected, {
+        ...unconsented,
+        grant: { want: "w", text: "different" },
+      })
+    ).toThrow();
+    const { job, browser } = fixture(unexpected, {
+      ...unconsented,
+      grant: { want: "w", text: open.task },
+    });
+    await expect(job.start({ ...start, labelAssumed: true })).rejects.toThrow();
+    job.revoke(false);
+    expect((await job.start(start)).view).toMatchObject({
+      status: "error",
+      code: "refused",
+    });
+    await expect(job.start(start)).rejects.toThrow();
+    expect(browser.requests).toHaveLength(0);
+  });
+
+  it("keeps card digits out of agent prompts, receipts and history", async () => {
+    const card = "4111 1111 1111 1111";
+    const { job, receipts } = fixture((spec) => {
+      expect(spec.task).toContain("card-");
+      expect(spec.task).not.toContain(card);
+      return Promise.resolve("done");
+    }, { ...open, task: "Use " + card });
+    expect(job.opening.task).not.toContain(card);
+    expect(job.mask(card)).not.toContain(card);
+    expect(job.message("Use " + card, "intent-2")).not.toContain(card);
+    const result = await job.start(start);
+    expect(JSON.stringify([receipts, result])).not.toContain(card);
+  });
+
+  it("retires the running capability when a message interrupts the model", async () => {
+    const started = Promise.withResolvers<void>();
+    const { job } = fixture((_spec, _call, signal) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+        started.resolve();
+      })
+    );
+    const pending = job.start(start);
+    await started.promise;
+    job.message("Stop", "intent-2");
+    expect((await pending).view.status).toBe("interrupted");
+  });
+
+  it("closes a reading scope even when the reader fails", async () => {
+    const { job, browser } = fixture((spec) => {
+      if (spec.role === "reading") throw new Error("Reader failed");
+      return Promise.resolve("done");
+    });
+    await expect(
+      job.start({
+        ...start,
+        input: {
+          request: true,
+          needs: [{
+            what: "loaves",
+            level: "exact",
+            schema: { type: "boolean" },
+            why: "Check stock",
+            to: "task",
+            at: site,
+          }],
+        },
+      }),
+    ).rejects.toThrow();
+    expect(browser.requests.map((r) => r.operation.action)).toEqual([
+      "session-open",
+      "session-close",
+    ]);
+    expect(browser.requests[0].scope).toMatch(/^reading-/);
+  });
+
+  it("checks a sign-in before exposing the session to a logged-in agent", async () => {
+    const checks: string[] = [];
+    const { job, browser } = fixture(async (spec, call) => {
+      switch (spec.role) {
+        case "consent-checker":
+          await call("answer", { value: "request 1" });
+          return;
+        case "checker":
+          checks.push(spec.task);
+          await call("answer", {
+            value: spec.task.startsWith("Will taking this action"),
+          });
+          return;
+        case "logged-in":
+          expect(spec.tools.map((t) => t.toolId)).toEqual(["answer", "page"]);
+          await call("answer", { value: true });
+          return;
+        case "main": {
+          const purpose = "Check hours";
+          const locked = await call("browser_sessions", {
+            ...research,
+            kind: "locked-down",
+            purpose,
+          });
+          const name = session(locked.view.session);
+          const signed = await call("browser_sessions", {
+            action: "sign-in",
+            session: name,
+            from: "weaver-profile",
+            purpose,
+          });
+          expect(signed.view).toMatchObject({ status: "ok", signIn: {} });
+          const answer = await call("ask_agent", {
+            role: "logged-in",
+            session: name,
+            question: "Open today?",
+            answer: { type: "boolean" },
+          });
+          expect(answer.view).toMatchObject({
+            status: "answered",
+            value: true,
+          });
+          return "Open today";
+        }
+        default:
+          throw new Error("Unexpected role " + spec.role);
+      }
+    });
+    expect((await job.start(start)).view.status).toBe("answered");
+    expect(checks.length).toBeGreaterThanOrEqual(3);
+    expect(browser.requests.filter((r) => r.operation.action === "sign-in"))
+      .toHaveLength(1);
+  });
+
+  it("gives the reading run only a typed answer from its own temporary session", async () => {
+    const { job, browser, receipts } = fixture(async (spec, call) => {
+      if (spec.role === "reader") {
+        await call("answer", { value: true });
+        return;
+      }
+      if (spec.role === "reading") {
+        const question = await call("ask_agent", {
+          role: "logged-in",
+          session: browser.requests[0].session,
+          question: "Is there stock?",
+          answer: { type: "boolean" },
+        });
+        expect(question.view).toMatchObject({
+          status: "answered",
+          value: true,
+        });
+        const result = await call("give_value", {
+          found: true,
+          answer: question.view.outputId,
+        });
+        expect(result.view.status).toBe("ok");
+        return;
+      }
+      expect(spec.role).toBe("main");
+      return "done";
+    });
+    const result = await job.start({
+      ...start,
+      input: {
+        request: true,
+        needs: [{
+          what: "loaves",
+          level: "exact",
+          schema: { type: "boolean" },
+          why: "Check stock",
+          to: "task",
+          at: site,
+        }],
+      },
+    });
+    expect(result.view.status).toBe("answered");
+    expect(receipts.find((r) => r.type === "reading")).toMatchObject({
+      outcome: "found",
+    });
+    expect(browser.requests.at(-1)?.operation.action).toBe("session-close");
+  });
+
+  it("shows labeled search hits to the finder and gives the main agent a reference", async () => {
+    const { host } = fixture(async (spec, call) => {
+      if (spec.role === "finder") {
+        expect(spec.task).toContain("94110 San Francisco");
+        expect(spec.tools.map((t) => t.toolId)).toEqual(["answer"]);
+        await call("answer", { value: { found: true, value: "94110" } });
+        return;
+      }
+      expect(spec.role).toBe("main");
+      const released = await call("state_need", {
+        what: "the place where the person works",
+        level: "postal code",
+        schema: { type: "string", pattern: "^[0-9]{5}$", maxLength: 5 },
+        why: "to search nearby",
+        to: "task",
+      });
+      expect(released.view).toMatchObject({ status: "released" });
+      expect(JSON.stringify(released.view)).not.toContain("94110");
+      return "done";
+    });
+    const job = new BrowsingJob({
+      ...open,
+      task: "Find a bakery near my office",
+    }, {
+      ...host,
+      search: (args) => {
+        expect(args.peek).toBe(true);
+        return Promise.resolve({
+          ok: true,
+          outputs: {
+            source_status: { "apple.contacts": { status: "ok", hits: 1 } },
+            hits: [{
+              sourceSystem: "apple.contacts",
+              title: "Work",
+              snippet: "Office: 1 Main St, 94110 San Francisco",
+              ifc: {
+                confidentiality: [{
+                  type: CFC_ATOM_TYPE.User,
+                  subject: open.person,
+                }],
+              },
+            }],
+          },
+        });
+      },
+    });
+    expect((await job.start(start)).view.status).toBe("answered");
+  });
+
+  it("fails the job if a receipt cannot be committed", async () => {
+    const { host } = fixture(() => Promise.resolve("unused"));
+    const job = new BrowsingJob(open, {
+      ...host,
+      receipt: () => Promise.reject(new Error("Storage")),
+    });
+    await expect(job.start(start)).rejects.toThrow("Storage");
+    expect(job.checkpoint()).toBeNull();
+    await expect(job.start({ ...start, call: "retry" })).rejects.toThrow();
+  });
+});
