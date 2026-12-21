@@ -288,7 +288,7 @@ fn binding(writer: &WriterBinding) -> Json {
 
 /// A malformed retained plan leaves its update unverifiable. Propagate
 /// storage failures so an unreadable database cannot appear complete.
-fn retained(result: binding::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+pub(super) fn retained(result: binding::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
     match result {
         Err(binding::Error::Format(_)) => Ok(None),
         other => Ok(other?),
@@ -399,12 +399,26 @@ fn succession(
         "SELECT DISTINCT lineage FROM owner_state
          WHERE site=lineage AND partition=? ORDER BY lineage",
     )?;
+    let mut generations = Vec::new();
     let mut wanted = BTreeSet::new();
     for entry in heads.query_map([b"CF/upgrade/head/1".as_slice()], |r| r.get::<_, Hash>(0))? {
         let lineage = entry?;
+        // A standalone cutover leaves the layout in the home store. The
+        // published generation identifies the executable that runs now.
         let chain = UpgradeSpace::open(store, space.unwrap_or_default(), LineageId(lineage))
-            .and_then(|upgrades| upgrades.succession_chain());
+            .and_then(|upgrades| {
+                let chain = upgrades.succession_chain()?;
+                let execution = match commonfabric_core_verify::verify_plan(upgrades.plan()) {
+                    Ok(_) => json!({"executable":true}),
+                    Err(reason) => json!({"executable":false,"plan":hex(&upgrades.hash().0),"reason":reason.to_string()}),
+                };
+                generations.push(json!({"lineage":hex(&lineage),"hash":hex(&upgrades.hash().0),
+                    "revision":position(chain.len() as u64 + 1),"execution":execution}));
+                Ok(chain)
+            });
         let Ok(chain) = chain else {
+            generations.push(json!({"lineage":hex(&lineage),"hash":null,"revision":null,
+                "execution":{"executable":null,"reason":"Missing or invalid upgrade generation"}}));
             links.push(json!({"lineage":hex(&lineage),"valid":false,"error":"Missing or invalid upgrade generation"}));
             continue;
         };
@@ -438,6 +452,11 @@ fn succession(
             }
             links.push(row);
         }
+    }
+    let revisions = report["revisions"].as_array_mut().unwrap();
+    for head in generations {
+        revisions.retain(|row| row["lineage"] != head["lineage"]);
+        revisions.push(head);
     }
     if wanted.is_empty() {
         return Ok(plans);

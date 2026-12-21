@@ -102,6 +102,10 @@ describe("Compiled space inspection", () => {
     ]);
     const report = inspect();
     expect(report.followHistoryValid).toBe(true);
+    expect(report.revisions[0]).toMatchObject({
+      hash: report.succession[1].plan,
+      execution: { executable: true },
+    });
     const owner = report.succession[0].owner;
     expect(report.succession[0].admittedBy).toBe("owner");
     expect(report.succession[1]).toMatchObject({
@@ -290,6 +294,7 @@ describe("Compiled space inspection", () => {
         lineage: "01".repeat(32),
         hash: inspection.plans[0].hash,
         revision: 1,
+        execution: { executable: true },
       });
       expect(inspection.sources[0]).toMatchObject({
         entry: "main.ts",
@@ -488,6 +493,27 @@ describe("Compiled space inspection", () => {
         error: "Missing or invalid retained executable",
       });
       expect(hashes(damaged.dir)).toEqual(damagedBefore);
+      for (
+        const [mode, executable, reason] of [
+          ["--rejected-child", false, "EventPrediction"],
+          ["--missing-child", null, "Missing retained plan"],
+        ] as const
+      ) {
+        using imported = backup();
+        const child = new Deno.Command(fixture, {
+          args: [imported.file, mode],
+        }).outputSync();
+        if (!child.success) {
+          throw new Error(new TextDecoder().decode(child.stderr));
+        }
+        const entry = inspectCompiledRowSpace(imported.file, undefined, decoder)
+          .revisions[0];
+        expect(entry.execution).toMatchObject({
+          executable,
+          plan: expect.not.stringMatching(String(entry.hash)),
+          reason: expect.stringContaining(reason),
+        });
+      }
       using bare = backup();
       const created = new Deno.Command(fixture, {
         args: [bare.file, "--no-source"],

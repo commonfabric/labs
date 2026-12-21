@@ -236,6 +236,25 @@ cf read "$app/count"
   without giving the visitor any update rights. This changes no stored
   value, read permission or required integrity floor. An action on the
   installed plan still needs its own evidence.
+- An installation with a handler-only trusted gesture can supply the
+  schema of an existing field. The plan cannot run until upgraded. Use a
+  runtime that supports both paired controls and writer reauthorization.
+  On a checkpointed backup, run
+  `deno task inspect summary <db> --json` in `runtime/state-inspector/`.
+  Check `revisions[].execution` for the affected lineage and the hash of
+  any rejected dependency. For a directly managed lineage with a retained
+  lock, preview and save the successor with that lock and current revision.
+  An active follow takes a verified release under its update settings.
+  A new local lock cannot recover a missing installation lock. Check a
+  fresh backup after the update.
+  The comparison reads saved imports as schemas. Every executable in
+  the successor must pass current verification.
+- A scalar field whose lock reserves a separate `:uiContract` keeps that
+  condition when its writer changes. Preserve its action, surface and
+  ordered integrity requirements. Changing them can produce
+  `LoosenedIntegrity`. Neither `--rename` nor `--retire` converts the
+  reservation into a paired writer. A different contract needs a new
+  field or lineage and an explicit decision about existing values.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,

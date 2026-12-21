@@ -255,16 +255,6 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let Some(saved) = core.running(lineage) else {
         return Ok(None);
     };
-    let mut imports = Vec::new();
-    for hash in core.lineage_imports(saved)? {
-        let bytes = core
-            .executable_bytes(PlanHash(hash))?
-            .ok_or("Missing prior import")?;
-        imports.push((
-            PlanHash(hash),
-            commonfabric_core_ir::plan::decode_executable(&bytes)?,
-        ));
-    }
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
@@ -273,9 +263,9 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
+        imports: core.schema_imports(saved, &plan)?,
         plan,
         hash: saved.plan_hash,
-        imports,
     }))
 }
 

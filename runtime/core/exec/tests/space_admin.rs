@@ -639,7 +639,9 @@ fn with_note(note: &str) -> ExecutablePlan {
 #[test]
 fn source_save_supplies_the_introduced_default_on_populated_rows_after_reopen() {
     let f = Fixture::new("add-default");
-    let mut s = populated(&f);
+    // Complete the setup checkpoint before comparing durable bytes.
+    populated(&f).into_store().unwrap().park().unwrap();
+    let mut s = f.open();
     let req = SaveRequest {
         check: true,
         ..request(&[2; 16], SaveCondition::Revision(1))
@@ -756,7 +758,9 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
 #[test]
 fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
     let f = Fixture::new("blob-default");
-    let mut s = populated(&f);
+    // Complete the setup checkpoint before comparing durable bytes.
+    populated(&f).into_store().unwrap().park().unwrap();
+    let mut s = f.open();
     let p = with_note(&"x".repeat(1024));
     let req = request(&[2; 16], SaveCondition::Revision(1));
     let before = f.bytes();

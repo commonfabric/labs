@@ -745,3 +745,241 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         assert!(links.iter().all(|link| link.owner_applied == Some(manual)));
     }
 }
+
+// The store can contain a verified predecessor whose child identifies a
+// gesture by handler alone. Its schema must survive current admission rules.
+#[test]
+fn save_repairs_an_import_with_a_handler_only_writer() {
+    use commonfabric_core_compiler::CompileRequest;
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{SubPlanTarget, atom_kind},
+    };
+    use commonfabric_core_store::{
+        binding::{SourceFiles, SourceInstall},
+        events::{Admission, AdmissionConfig, EventTarget, IngressReservations, ReadAdmission},
+        kept::{Element, SaveReceipt},
+        schema::Value,
+        sequencer::Sequencer,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [
+            ("main.tsx".into(), r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+import {Child} from "./child";
+export const Host = pattern((s:PatternState<{}>) => ({[UI]:<section><Child/></section>}));"#.into()),
+            ("child.tsx".into(), r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type Default} from "@commonfabric/pattern-language";
+type Note = {text:string};
+type State = {title:Default<string,"Room">; notes:TrustedActionWrite<Default<Note[],[]>,typeof append,"Append","Room">};
+const append = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+export const Child = pattern((s:PatternState<State>) => ({
+    [UI]:<div>{s.title}<cf-submit-input discloses={[s.title]} data-ui-action="Append" data-ui-pattern="Room" data-ui-event-integrity="Room" onSubmit={append(s)} /></div>
+}));"#.into()),
+        ].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    };
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&request)
+    else {
+        panic!("Cannot compile the paired successor")
+    };
+    let [link] = compiled.links.as_slice() else {
+        panic!()
+    };
+    let mut child = decode_executable(&link.plan_bytes).unwrap();
+    for writers in child
+        .policies
+        .values_mut()
+        .filter_map(|p| p.authorized_writers.as_mut())
+    {
+        writers.clauses = writers
+            .clauses
+            .iter()
+            .cloned()
+            .map(|mut clause| {
+                clause.alternatives = clause
+                    .alternatives
+                    .iter()
+                    .cloned()
+                    .map(|mut atom| {
+                        if atom.kind == atom_kind::REVIEWED_HANDLER {
+                            atom.parameters.truncate(1);
+                        }
+                        atom
+                    })
+                    .collect();
+                clause
+            })
+            .collect();
+    }
+    assert_eq!(
+        verify_plan(&child).unwrap_err(),
+        PlanRejection::InvalidPolicy
+    );
+    let dependency = executable_hash(&child).unwrap();
+    let mut host = decode_executable(&compiled.plan_bytes).unwrap();
+    host.sub_plans.values_mut().next().unwrap().target = SubPlanTarget::Plan { hash: dependency };
+    let hash = executable_hash(&host).unwrap();
+    PlanSchema::stored_bundle(&host, hash, &[(dependency, child.clone())]).unwrap();
+
+    let files = SourceFiles {
+        entry: request.entry,
+        modules: request
+            .modules
+            .into_iter()
+            .map(|(name, code)| (name, code.into_bytes()))
+            .collect(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    for (name, bytes) in &files.modules {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    fs::write(root.join("room.lock"), &files.lock).unwrap();
+    let source = files.record("fixture").unwrap();
+    let s = Server::start(root, &cli);
+    let created = s.call(1, &["create"]);
+    let address = created["address"].as_str().unwrap();
+    let path = database(root, address);
+    drop(s);
+    let mut db = Store::open(&path).unwrap();
+    let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
+    let config = AdmissionConfig::default();
+    let block = IngressReservations::open(&mut db, config.block_size, 0, |_| Ok(()))
+        .unwrap()
+        .take_block(&mut db)
+        .unwrap();
+    let target = EventTarget {
+        instance: [4; 32],
+        handler: 0,
+        owning_row: None,
+    };
+    let Admission::New(event) = ReadAdmission::open(&db, config, block)
+        .unwrap()
+        .admit(owner, target, None, 100, 100)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let batch = db.read(|s| Ok(s.image_positions()?.batch + 1)).unwrap();
+    let mut bytes = [
+        owner.0,
+        host.header.lineage.0,
+        [53; 32],
+        hash.0,
+        source.bundle_hash,
+    ]
+    .concat();
+    bytes.extend(event.ingress().to_le_bytes());
+    let receipt = SaveReceipt::new(&Element {
+        id: Id::from_bytes(content_hash(&batch.to_le_bytes())),
+        position: batch,
+        existence: 0,
+        fields: [
+            (1, Value::Bytes(bytes)),
+            (2, Value::Bytes(files.lock.clone())),
+            (3, Value::Bytes(dependency.0.to_vec())),
+        ]
+        .into(),
+        field_labels: Default::default(),
+        text: Default::default(),
+    })
+    .unwrap();
+    let plans = [
+        SourcePlan {
+            plan: &child,
+            entry: "child.tsx",
+            export: "Child",
+            debug: None,
+        },
+        SourcePlan {
+            plan: &host,
+            entry: "main.tsx",
+            export: "Host",
+            debug: None,
+        },
+    ];
+    let prior =
+        SourceInstall::with_receipt(event, 100, &plans, &source, &files, Some(receipt)).unwrap();
+    Sequencer::open(&mut db, Default::default())
+        .unwrap()
+        .save_source(prior, None)
+        .unwrap();
+    db.park().unwrap();
+    let s = Server::start(root, &cli);
+    let space = s.address(address);
+    let apply = |command| {
+        s.call(
+            1,
+            &[
+                command,
+                &space,
+                "main.tsx",
+                "--lock",
+                "room.lock",
+                "--update-lock",
+                "--revision",
+                "1",
+            ],
+        )
+    };
+    apply("check");
+    let installed = apply("save");
+    assert_eq!(installed["revision"], 2);
+    assert_eq!(installed["plan_hash"], hex::encode(compiled.plan_hash));
+
+    // The next private version needs the exact child from its rehearsal.
+    // Neither the branch base nor the new candidate carries that hash.
+    let branch = s.call(1, &["branch", &space, &(batch + 1).to_string()])["branch"].to_string();
+    let rehearse = |server: &Server<'_>, revision, suffix| {
+        let script = std::str::from_utf8(&files.modules["child.tsx"]).unwrap();
+        fs::write(
+            root.join("child.tsx"),
+            script.replace(
+                "push({text})",
+                &format!(r#"push({{text:text+"{suffix}"}})"#),
+            ),
+        )
+        .unwrap();
+        server.call(
+            1,
+            &[
+                "save",
+                &server.address(address),
+                "main.tsx",
+                "--revision",
+                revision,
+                "--lock",
+                "room.lock",
+                "--update-lock",
+                "--branch",
+                &branch,
+            ],
+        )
+    };
+    let second = rehearse(&s, "2", "!");
+    assert_ne!(installed["sub_plans"], second["sub_plans"]);
+    assert_eq!(second["revision"], 3);
+    drop(s);
+    let s = Server::start(root, &cli);
+    let third = rehearse(&s, "3", "?");
+    assert_ne!(second["sub_plans"], third["sub_plans"]);
+    assert_eq!(third["revision"], 4);
+    let space = s.address(address);
+    let merged = s.call(1, &["merge", &space, &branch]);
+    assert!(
+        s.call(1, &["lineages", &space])
+            .to_string()
+            .contains(third["plan_hash"].as_str().unwrap()),
+        "{merged}"
+    );
+}

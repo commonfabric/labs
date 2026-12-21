@@ -59,7 +59,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?
     .into_store()?;
-    let plan = fixture::fixture();
+    let mut plan = fixture::fixture();
+    if let Some(mode @ ("--rejected-child" | "--missing-child")) =
+        std::env::args().nth(2).as_deref()
+    {
+        use commonfabric_core_ir::plan::{
+            Prediction, SiteId, SubPlanMode, SubPlanTarget, SubPlanUse, SubPlanUseId, TemplateNode,
+            encode_executable,
+        };
+        let mut child = fixture::fixture();
+        let TemplateNode::Element { events, .. } =
+            &mut child.templates.values_mut().next().unwrap().root
+        else {
+            unreachable!()
+        };
+        events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
+        let hash = executable_hash(&child)?;
+        if mode == "--rejected-child" {
+            commonfabric_core_exec::space_instance::following::retain_imports(
+                &mut store,
+                vec![(hash, encode_executable(&child)?)],
+            )?;
+        }
+        plan.sub_plans.insert(
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SiteId([4; 32]),
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+        commonfabric_core_verify::PlanSchema::stored_bundle(
+            &plan,
+            executable_hash(&plan)?,
+            &[(hash, child)],
+        )?;
+    }
     let lineage = plan.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),

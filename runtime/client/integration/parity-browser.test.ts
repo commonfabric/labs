@@ -437,7 +437,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             await reader.getByRole("button", { name: "Obliterate" }).count(),
           ).toBe(0);
           await owner.click("Obliterate");
-          await owner.click("Confirm removal");
+          await owner.click("Remove message and author details");
           await article.getByText("Message deleted", exact).waitFor();
           await peer.reload();
           await article.getByText("Message deleted", exact).waitFor();
@@ -554,13 +554,15 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           const last = (name: string) =>
             alice.page.getByRole("button", { name, exact: true }).last();
           await alice.commit(() => last("Delete").click());
-          await alice.click("Confirm removal");
+          await alice.click("Delete message and keep author name");
           const removed = bob.page.locator("article").last();
           await removed.getByText("Message deleted", exact).waitFor();
           expect(await removed.locator("strong").innerText()).toBe("Member 1");
           await alice.commit(() => last("Obliterate").click());
-          await alice.page.getByText("Remove “Message deleted” from").waitFor();
-          await alice.click("Confirm removal");
+          await alice.page.getByText(
+            "Remove “Message deleted” and its author details from",
+          ).waitFor();
+          await alice.click("Remove message and author details");
           await removed.locator("strong").filter({ hasText: /^$/ }).waitFor({
             state: "attached",
           });

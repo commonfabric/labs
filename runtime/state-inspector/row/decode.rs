@@ -2,7 +2,9 @@
 //! recover journals on open, so the input backup never enters this process.
 
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::executable_hash;
+use commonfabric_core_ir::plan::{
+    PlanHash, SubPlanTarget, decode_hashed_executable, executable_hash,
+};
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
     binding::{Row, Store},
@@ -13,6 +15,7 @@ use commonfabric_core_store::{
     outbox::{Egress, Reservation},
     schema::Value,
 };
+use commonfabric_core_verify::InstalledPlan;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, error::Error};
@@ -22,6 +25,52 @@ mod sections;
 use commonfabric_core_identity::MlDsa65Did;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// Visit only executable references. A bundle can also contain unused
+// declarations whose admission has no bearing on the active root.
+fn execution(space: &SpaceInstance, root: PlanHash) -> Result<Json> {
+    let mut stack = vec![(root, None::<Vec<u8>>)];
+    let mut checked = BTreeMap::new();
+    while let Some((hash, pending)) = stack.pop() {
+        if checked.contains_key(&hash) {
+            continue;
+        }
+        if let Some(bytes) = pending {
+            let dependencies = checked.values().collect::<Vec<_>>();
+            match InstalledPlan::install_with_imports(&bytes, hash, &dependencies) {
+                Ok(plan) => {
+                    checked.insert(hash, plan);
+                }
+                Err(reason) => {
+                    return Ok(
+                        json!({"executable":false,"plan":hex(&hash.0),"reason":reason.to_string()}),
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(bytes) = following::retained(space.executable_bytes(hash))? else {
+            return Ok(
+                json!({"executable":null,"plan":hex(&hash.0),"reason":"Missing retained plan"}),
+            );
+        };
+        let Ok((plan, actual)) = decode_hashed_executable(&bytes) else {
+            return Ok(
+                json!({"executable":false,"plan":hex(&hash.0),"reason":"Invalid executable"}),
+            );
+        };
+        if actual != hash {
+            return Ok(json!({"executable":false,"plan":hex(&hash.0),"reason":"Hash mismatch"}));
+        }
+        stack.push((hash, Some(bytes)));
+        for sub in plan.sub_plans.values() {
+            if let SubPlanTarget::Plan { hash } = sub.target {
+                stack.push((hash, None));
+            }
+        }
+    }
+    Ok(json!({"executable":true}))
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -109,7 +158,7 @@ fn main() -> Result<()> {
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
         {
-            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision}));
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(&space,item.plan_hash)?}));
         }
         for item in space
             .instances(actor)
