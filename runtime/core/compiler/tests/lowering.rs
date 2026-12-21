@@ -5382,6 +5382,21 @@ fn collection_replay_rejects_stateful_keyed_callbacks() {
 }
 
 #[test]
+fn a_list_cannot_capture_its_earlier_stage_after_an_alias_writes_to_it() {
+    let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { n: number }[] }>) => {
+        const excluded = new Set<number>();
+        const alias = excluded;
+        const rows = s.items.filter(r => !excluded.has(r.n)).map(r => ({ n: r.n }));
+        const ranked = rows.toSorted((a, b) => a.n - b.n);
+        alias.add(4);
+        return { [UI]: <ul>{ranked.map(r => <li>{rows.length + r.n}</li>)}</ul> };
+    });"#;
+    let error = refused(&request(source), "PLAN-61");
+    assert!(error.message.contains("collection mutation"), "{error:?}");
+}
+
+#[test]
 fn keyed_lists_reject_replaying_a_filter_after_a_captured_set_changes() {
     let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
