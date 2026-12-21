@@ -431,6 +431,14 @@ impl<'a> Checker<'a, '_> {
                             actual.wide()
                         })
                     };
+                    if self
+                        .facts
+                        .presentations
+                        .contains_key(&(self.file.clone(), p.key.span().start))
+                        && !matches!(field.ty, T::View)
+                    {
+                        return Err(self.error(p.span, "expected JSX for a named presentation"));
+                    }
                     if k == "[TITLE]"
                         && (!p.computed
                             || !matches!(field.ty.present().wide(), T::String | T::Undefined))

@@ -9186,9 +9186,25 @@ export const App=pattern((s:PatternState<{title:string}>)=>({
     refused(
         &request(&src.replace(
             "[UI.terminal]:<Leaf value={s.title}/>",
-            "nested:{[UI.terminal]:s.title}",
+            "nested:{[UI.terminal]:<span>{s.title}</span>}",
         )),
         "PLAN-61",
+    );
+}
+
+#[test]
+fn named_presentations_never_become_verbs() {
+    let src = r#"
+import {pattern,handler,UI,type PatternState} from '@commonfabric/pattern-language';
+type State={count:number};
+const increment=handler<void,State>((_,s)=>{s.count=s.count+1;});
+export const App=pattern((s:PatternState<State>)=>({[UI.kiosk]:increment(s)}));
+"#;
+    let diagnostic = refused(&request(src), "Type error");
+    assert!(diagnostic.message.contains("JSX"));
+    refused(
+        &request(&src.replace("increment(s)", "s.count")),
+        "Type error",
     );
 }
 

@@ -8,6 +8,7 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Record(fields) | Ty::Row(_, fields) => {
             let parts = fields
                 .iter()
+                .filter(|(name, _)| UiTarget::from_export(name).is_none())
                 .map(|(n, f)| {
                     let mut wrappers = f
                         .attributes
@@ -124,7 +125,7 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     }
     for (name, field) in output.fields().into_iter().flatten() {
         if UiTarget::from_export(name).is_some() {
-            if input.is_some() {
+            if input.is_some() && matches!(field.ty, Ty::View) {
                 continue;
             }
             return Err(Error::error(
@@ -173,7 +174,12 @@ impl<'a> Lower<'a, '_> {
                 },
             );
         }
-        for (i, (name, field)) in output.fields().ok_or_else(fail)?.iter().enumerate() {
+        let fields = output
+            .fields()
+            .ok_or_else(fail)?
+            .iter()
+            .filter(|(name, _)| UiTarget::from_export(name).is_none());
+        for (i, (name, field)) in fields.enumerate() {
             if let Ty::Verb(event) = &field.ty {
                 let verb = VerbId(self.lock.handlers.active[&format!("provide:{path}.{name}")]);
                 let mut fields = Map::new();
@@ -204,7 +210,7 @@ impl<'a> Lower<'a, '_> {
                         caller_requirements: None,
                     },
                 );
-            } else if name != "[UI]" && UiTarget::from_export(name).is_none() {
+            } else if name != "[UI]" {
                 let writable = matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text);
                 let optional_text = matches!(&field.ty,Ty::Optional(t) if **t==Ty::Text);
                 let mut ty = if writable || field.ty == Ty::Text || optional_text {
@@ -484,4 +490,17 @@ impl<'a> Lower<'a, '_> {
             event: event.id,
         });
     }
+}
+
+#[test]
+fn a_presentation_does_not_change_the_contract_identity() {
+    let mut fields = Fields::new();
+    fields.insert("title".into(), Field::new(Ty::String));
+    let original = Ty::Record(fields.clone().into());
+    let path = contract_path(Some(&original), &original);
+    fields.insert("[UI.terminal]".into(), Field::new(Ty::View));
+    assert_eq!(
+        contract_path(Some(&original), &Ty::Record(fields.into())),
+        path
+    );
 }
