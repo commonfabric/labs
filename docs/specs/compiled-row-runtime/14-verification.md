@@ -193,6 +193,13 @@ the domains listed there. A passing run covers only the selected revision,
 cases and projections. The public correspondence check reads the committed
 snapshot and never needs the private checkout.
 
+A separate Lean package in that repository checks the extracted native
+functions for atom order, CNF order, store updates, integrity join and label
+join at its pinned revision. The last three exclude pending claims. Label
+join also bounds the combined clause count. These results rely on the
+translation and standard library models. They cover the simple decisions
+and make no claim about host inputs or compiled machine code.
+
 ## Failure modes this design rules out
 
 | Failure | Prevented by | Found by | Evidence |
@@ -300,6 +307,6 @@ workload from the milestone in which the workload first exists.
   timing difference the engine does not report. The timing design in
   [Labels and policy](08-labels-and-policy.md#timing) is checked by review
   and by the bound it states, not by this test.
-- **Coverage of the kernel.** The shared vectors and differential tests
-  leave equivalence for arbitrary inputs open, including agreement between
-  optimized and simple decisions and between native and WebAssembly builds.
+- **Coverage of the kernel.** The remaining decisions, the optimized paths
+  and the WebAssembly build still need refinement proofs. The private native
+  proofs are revision-specific. The public gate checks the snapshot only.

@@ -15,31 +15,32 @@ pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
 }
 
 /// Retains hereditary integrity witnesses present in both operands.
-/// @spec 03-core-concepts.md §3.1.6.2 joinIntegrity sha256:2f94b090c52c363040faf44fdb43aba29cc1e8ec2d97b7abdd97e4c1bdfde4bc
+/// @spec 03-core-concepts.md §3.1.6.2 join_integrity sha256:28d8990b0df9ea94c16a55f7678865beb60b8aa6ec90e3b9425a5b9321e1cc25
 pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<IntegrityAtom> {
-    a.iter()
-        .filter(|atom| {
-            let hereditary = match atom {
-                IntegrityAtom::PolicyCertified { .. } => true,
-                // Value-bound claims under §15.
-                IntegrityAtom::RepresentsPrincipal { .. }
-                | IntegrityAtom::AuthoredBy { .. }
-                | IntegrityAtom::ExternalIngest(_)
-                | IntegrityAtom::TransformedBy(_) => false,
-                // Environment provenance under §15.
-                IntegrityAtom::RuntimeImage { .. } => false,
-                // RULING-PENDING(LABEL-101) One invocation only.
-                #[cfg(not(target_arch = "wasm32"))]
-                IntegrityAtom::PromptSlotInfluence(_) => false,
-            };
-            hereditary && b.contains(atom)
-        })
-        .cloned()
-        .collect()
+    let mut result = Vec::new();
+    for atom in a {
+        let hereditary = match atom {
+            IntegrityAtom::PolicyCertified { .. } => true,
+            // Value-bound claims under §15.
+            IntegrityAtom::RepresentsPrincipal { .. }
+            | IntegrityAtom::AuthoredBy { .. }
+            | IntegrityAtom::ExternalIngest(_)
+            | IntegrityAtom::TransformedBy(_) => false,
+            // Environment provenance under §15.
+            IntegrityAtom::RuntimeImage { .. } => false,
+            // RULING-PENDING(LABEL-101) One invocation only.
+            #[cfg(not(target_arch = "wasm32"))]
+            IntegrityAtom::PromptSlotInfluence(_) => false,
+        };
+        if hereditary && b.contains(atom) {
+            result.push(atom.clone());
+        }
+    }
+    result
 }
 
 /// Computes both components of a joined label.
-/// @spec 03-core-concepts.md §3.1.7 joinLabels sha256:83343e87261fc50eae2f56a60aaa6a34a96b8395aac5175315b871dff7856d34
+/// @spec 03-core-concepts.md §3.1.7 join_labels sha256:643756c76f7e44229f09f303e5c4e198fc80772578409efcf79af9d747936af8
 pub fn join_labels(a: &Label, b: &Label) -> Label {
     Label {
         confidentiality: join_confidentiality(&a.confidentiality, &b.confidentiality),
@@ -70,7 +71,7 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
 }
 
 /// Tests whether satisfying the proposed atom also satisfies the current atom.
-/// @spec 08-12-store-label-monotonicity.md §8.12.1 atomLe sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 atom_le sha256:d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441
 pub fn atom_le(proposed: &Atom, current: &Atom) -> bool {
     match (proposed, current) {
         (Atom::Expires(proposed), Atom::Expires(current)) => proposed <= current,
@@ -79,7 +80,7 @@ pub fn atom_le(proposed: &Atom, current: &Atom) -> bool {
 }
 
 /// Tests the pinned sufficient confidentiality ordering for storage labels.
-/// @spec 08-12-store-label-monotonicity.md §8.12.1 isMoreRestrictiveCNF sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 is_more_restrictive_cnf sha256:d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441
 pub fn is_more_restrictive_cnf(current: &[Clause], proposed: &[Clause]) -> bool {
     current.iter().all(|old| {
         proposed.iter().any(|new| {
@@ -90,7 +91,7 @@ pub fn is_more_restrictive_cnf(current: &[Clause], proposed: &[Clause]) -> bool 
 }
 
 /// Checks that a declaration only tightens readers and removes claims.
-/// @spec 08-12-store-label-monotonicity.md §8.12.1 canUpdateStoreLabel sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 can_update_store_label sha256:d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441
 pub fn can_update_store_label(current: &Label, proposed: &Label) -> bool {
     is_more_restrictive_cnf(&current.confidentiality, &proposed.confidentiality)
         && proposed

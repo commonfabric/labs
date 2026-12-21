@@ -1,5 +1,5 @@
 {
-  "specsCommit": "051dab7adc260668d871572c1a7095d5a83d69b8",
+  "specsCommit": "63510ac9a1eb61799d1c4ed858a3049771e68a60",
   "sections": [
     "1",
     "1.1",
@@ -710,14 +710,14 @@
     {
       "file": "03-core-concepts.md",
       "section": "3.1.6.2",
-      "name": "joinIntegrity",
-      "sha256": "2f94b090c52c363040faf44fdb43aba29cc1e8ec2d97b7abdd97e4c1bdfde4bc"
+      "name": "join_integrity",
+      "sha256": "28d8990b0df9ea94c16a55f7678865beb60b8aa6ec90e3b9425a5b9321e1cc25"
     },
     {
       "file": "03-core-concepts.md",
       "section": "3.1.7",
-      "name": "joinLabels",
-      "sha256": "83343e87261fc50eae2f56a60aaa6a34a96b8395aac5175315b871dff7856d34"
+      "name": "join_labels",
+      "sha256": "643756c76f7e44229f09f303e5c4e198fc80772578409efcf79af9d747936af8"
     },
     {
       "file": "04-label-representation.md",
@@ -1274,20 +1274,20 @@
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.1",
-      "name": "canUpdateStoreLabel",
-      "sha256": "dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89"
+      "name": "can_update_store_label",
+      "sha256": "d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.1",
-      "name": "isMoreRestrictiveCNF",
-      "sha256": "dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89"
+      "name": "is_more_restrictive_cnf",
+      "sha256": "d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.1",
-      "name": "atomLe",
-      "sha256": "dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89"
+      "name": "atom_le",
+      "sha256": "d74b2ec0efd4c76208eccd40e9def2602cc47761bbe95342910242e88c57e441"
     },
     {
       "file": "08-12-store-label-monotonicity.md",

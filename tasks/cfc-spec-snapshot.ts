@@ -22,15 +22,15 @@
  * `~/src/specs/cfc`; `--rev` names the revision, defaulting to `HEAD`.
  *
  * A pseudocode block is a fenced code block whose info string opens with
- * `typescript` or `ts`. Every fence is tracked, whatever its language and
- * whether it is written with backticks or tildes, so a heading or a fence
- * written inside another block is text rather than structure. A block's hash
+ * `typescript`, `ts` or `rust`. The scanner tracks every fence in any language,
+ * including tildes and backticks. It treats headings and fences written
+ * inside another block as text. A block's hash
  * is taken over its lines with the indentation they share and their trailing
  * whitespace removed, joined by `\n`, with no trailing newline, so moving a
  * fence into or out of a list and a line-ending change are not changes to the
  * block and an edit to its code is. Every block defining a function
- * contributes one entry per `function NAME(` it defines, each carrying the
- * block's hash; a block defining several functions gives them one hash.
+ * contributes one entry per function declaration. All declarations in a
+ * block share its hash.
  *
  * The function entries cover the normative chapters that state pseudocode a
  * runtime executes: 03 through 08-*, 10, 17 and 18. The section list covers
@@ -110,7 +110,10 @@ const NUMBERED_HEADING = /^#{1,6}\s+(\d+(?:\.\d+)*)\.?\s/;
 const FENCE_OPEN = /^\s*(`{3,}|~{3,})(.*)$/;
 
 /** An info string naming the pseudocode language. */
-const PSEUDOCODE_INFO = /^(?:typescript|ts)(?:\s|$)/;
+const PSEUDOCODE_INFO = /^(typescript|ts|rust)(?:\s|$)/;
+
+/** The Rust pilot uses free functions with the name and opening parenthesis on one line. */
+const RUST_FUNCTION = /^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)\s*\(/;
 
 /**
  * A function declaration at the start of a line, allowing `export` and
@@ -160,6 +163,9 @@ export function sha256Hex(text: string): string {
 
 /** A pseudocode block, under the nearest numbered heading above it. */
 export interface PseudocodeBlock {
+  /** Selects the declaration syntax independently of the block hash. */
+  readonly language: "typescript" | "rust";
+
   /** The section number heading the block, or `""` above the first. */
   readonly section: string;
 
@@ -191,16 +197,20 @@ export function chapterStructure(
   const blocks: PseudocodeBlock[] = [];
   let section = "";
   let fence:
-    | { closer: RegExp; lines: string[] | null; openedAt: number }
+    | {
+      closer: RegExp;
+      block: { language: PseudocodeBlock["language"]; lines: string[] } | null;
+      openedAt: number;
+    }
     | null = null;
   const lines = text.split("\n");
   for (const [index, line] of lines.entries()) {
     if (fence !== null) {
       if (fence.closer.test(line)) {
-        if (fence.lines !== null) blocks.push({ section, lines: fence.lines });
+        if (fence.block !== null) blocks.push({ section, ...fence.block });
         fence = null;
       } else {
-        fence.lines?.push(line);
+        fence.block?.lines.push(line);
       }
       continue;
     }
@@ -213,12 +223,15 @@ export function chapterStructure(
     const opener = FENCE_OPEN.exec(line);
     if (opener) {
       const [, marker, info] = opener;
+      const language = PSEUDOCODE_INFO.exec(info.trim())?.[1];
       fence = {
         openedAt: index + 1,
         closer: new RegExp(
           `^\\s*${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`,
         ),
-        lines: PSEUDOCODE_INFO.test(info.trim()) ? [] : null,
+        block: language
+          ? { language: language === "rust" ? "rust" : "typescript", lines: [] }
+          : null,
       };
     }
   }
@@ -244,10 +257,13 @@ export function sectionsOf(text: string, file = "chapter"): string[] {
  */
 export function functionsOf(file: string, text: string): SnapshotFunction[] {
   const found: SnapshotFunction[] = [];
-  for (const { section, lines } of chapterStructure(file, text).blocks) {
+  for (
+    const { section, lines, language } of chapterStructure(file, text).blocks
+  ) {
+    const pattern = language === "rust" ? RUST_FUNCTION : FUNCTION_DECLARATION;
     const sha256 = sha256Hex(normalizeBlock(lines));
     for (const line of lines) {
-      const declaration = FUNCTION_DECLARATION.exec(line);
+      const declaration = pattern.exec(line);
       if (declaration) {
         found.push({ file, section, name: declaration[1], sha256 });
       }

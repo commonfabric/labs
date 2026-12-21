@@ -9,16 +9,15 @@ records implementation coverage and unresolved decisions.
 
 ## Where the specification lives
 
-The specification is the `cfc/` directory of the `commonfabric/specs`
-repository. It is three artifacts kept equivalent, and the implementation in
-this repository is the fourth thing held consistent with them:
+The `cfc/` directory of `commonfabric/specs` holds three equivalent
+artifacts. The implementation in this repository must agree with all three.
 
-- the prose chapters `cfc/NN-*.md`, whose critical parts are stated as
-  TypeScript pseudocode;
-- the Lean 4 development under `cfc/formal/`, which mechanizes that pseudocode
-  and proves properties of it, with `cfc/formal/FORMALIZATION.md` holding the
-  table from each pseudocode function to its Lean definition;
-- the paper under `cfc/paper/`, whose claims name both.
+- The prose chapters `cfc/NN-*.md` state critical decisions in TypeScript
+  and Rust pseudocode.
+- The Lean 4 development under `cfc/formal/` mechanizes that pseudocode
+  and proves properties of it. The table in `cfc/formal/FORMALIZATION.md`
+  maps pseudocode functions to Lean definitions.
+- The paper under `cfc/paper/` refers to both in its claims.
 
 A change to the design is a change to all three, in one specs change: the
 prose, the pseudocode, and the proof land together, and the implementation
@@ -68,7 +67,10 @@ The vocabulary:
   The snapshot holds the commit, every section number of the numbered
   chapters, and for every function a pseudocode block of chapters 03 through
   08-*, 10, 17 and 18 defines its chapter file, section, name and the SHA-256
-  of the block; it holds no spec text.
+  of the block. It holds no spec text. The generator reads TypeScript
+  declarations in `ts` and `typescript` fences. In `rust` fences it reads
+  `fn` and `pub fn` declarations with the opening parenthesis on the same
+  line as the name. Each declaration shares the hash of its whole block.
 - **Ruling.** A specs pull request that settles a question the specification
   did not answer, in the form `cfc/13-11-decisions.md` uses: the question, why
   it is open, the options, the proposed text, who ruled, who reviewed.
@@ -283,11 +285,17 @@ it. The procedure still applies; what changes is who completes which step.
   outside those files is not counted, and the rule does not reach there.
 
 The specification repository separately pins a Labs revision in
-`cfc/formal-rust/labs.rev` for native differential tests. That pin selects the
+`cfc/formal-rust/labs.rev` for native tests and proofs. That pin selects the
 kernel under test. It is independent of the `specsCommit` that selects the
 source of this repository's headers. Consult the test's coverage table in
 the private repository for the compared domains and unsupported inputs.
 A passing differential test gives evidence for those cases only.
+
+The private proof package at `cfc/formal-rust/proofs` checks five native
+decisions at its selected revision. Read the build configuration, domain
+conditions and trusted library models in its report before relying on a
+result. A passing snapshot check establishes neither extraction freshness
+nor a proof for this checkout.
 
 ## Enforcement sites
 
