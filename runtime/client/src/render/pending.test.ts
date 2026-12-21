@@ -52,6 +52,25 @@ function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
 }
 
 describe("pending", () => {
+  it("keeps the first preview until a second gesture gets an event ID", () => {
+    const { target, pending, capture } = setup();
+    const first = capture();
+    pending.start(first);
+    pending.start(first, "one");
+    const declined = capture();
+    pending.start(declined);
+    pending.discard(declined);
+    expect(target.textContent).toBe("first");
+    const second = capture();
+    pending.start(second);
+    expect(target.textContent).toBe("first");
+    pending.start(second, "two");
+    expect(target.textContent).toBe("");
+    pending.clear((id) => id === "one" || id === "two");
+    pending.start(capture(), "three");
+    expect(target.textContent).toBe("first");
+  });
+
   it("keeps a submitted value while typing and releases it on refusal", () => {
     const { target, pending, capture, edit } = setup();
     const event = capture();

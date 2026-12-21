@@ -257,6 +257,7 @@ function fixture(
     & {
       callerOwnedCore?: boolean;
       paired?: boolean;
+      pendingDisplay?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
     },
@@ -266,6 +267,7 @@ function fixture(
     releaseCore,
     onLoadingChange,
     paired,
+    pendingDisplay,
     prepare,
     commit,
     ...limits
@@ -289,6 +291,24 @@ function fixture(
   let nextBatch = 0;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
+  if (pendingDisplay) {
+    const group = { kind: "Constant", value: 0 } as const;
+    const button = element("button", [], [
+      ["data-pending-group", group],
+      ["data-pending-text", { kind: "Constant", value: 1 }],
+    ], [["click", binding()]]);
+    const output = element("span", [{ kind: "Hole", hole: 0 }], [
+      ["data-pending-output", group],
+    ]);
+    templates[0] = {
+      ...templates[0]!,
+      definition: template({
+        kind: "Fragment",
+        children: [button, output],
+      }, [{ kind: "Text" }]),
+      constants: new Map([[0, "choice"], [1, "pending"]]),
+    };
+  }
   if (options?.confirmReview) {
     const definition = structuredClone(rootTemplate);
     if (definition.root.kind !== "Fragment") throw new Error();
@@ -382,7 +402,7 @@ function fixture(
       if (commit) return commit(bytes, now, mode, dispatched);
       dispatched?.();
       const result = gestures.shift()!;
-      if (!prepare) return reply(result);
+      if (!prepare && !pendingDisplay) return reply(result);
       return committedReply.promise.then(() =>
         reply(
           result.event
@@ -523,6 +543,64 @@ function fixture(
 }
 
 describe("host", () => {
+  describe("pending displays", () => {
+    it("previews on dispatch and sends only after the worker replies", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("choice"), changes: [] });
+      expect(f.text()).toBe("pending");
+      expect(f.transport.events()).toEqual([]);
+      f.committedReply.resolve();
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.text()).toBe("pending");
+      f.transport.setConnected(false);
+      expect(f.text()).toBe("confirmed");
+      await f.host.close();
+    });
+
+    it("clears a retiring view before the worker replies", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("choice"), changes: [] });
+      expect(f.text()).toBe("pending");
+      f.host.unmount(1);
+      expect(f.text()).toBe("confirmed");
+      f.committedReply.resolve();
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      expect(f.transport.events()).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("drops the preview on disconnect before the reply", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("choice"), changes: [] });
+      expect(f.text()).toBe("pending");
+      f.transport.setConnected(false);
+      expect(f.text()).toBe("confirmed");
+      f.committedReply.resolve();
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      expect(f.text()).toBe("confirmed");
+      expect(f.transport.events()).toEqual([]);
+      await f.host.close();
+    });
+
+    it("restores the choice when the worker declines the gesture", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ changes: [refused("choice", { class: "invalid" })] });
+      expect(f.text()).toBe("pending");
+      f.committedReply.resolve();
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      expect(f.text()).toBe("confirmed");
+      expect(f.transport.events()).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+  });
+
   it("keeps only a single declared session text refresh local", () => {
     const writer = new FrameWriter("payload");
     writer.u32(1);

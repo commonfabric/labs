@@ -49,7 +49,7 @@ export class PendingDisplays {
   readonly #controls = new Map<DomElement, Display>();
   readonly #outputs = new Set<Display>();
   readonly #origins = new WeakMap<RenderEvent, Capture>();
-  readonly #pending = new Map<string, Preview>();
+  readonly #pending = new Map<RenderEvent | string, Preview>();
 
   constructor(document: DomHost, root: DomNode) {
     this.#document = document;
@@ -112,30 +112,47 @@ export class PendingDisplays {
     });
   }
 
-  /** Starts only after submission, including any required confirmation. */
-  start(event: RenderEvent, id: string) {
+  /** Shows a dispatched gesture and adopts its event ID when the core replies. */
+  start(event: RenderEvent, id?: string) {
     const capture = this.#origins.get(event);
+    if (!capture) return;
+    const early = this.#pending.get(event);
     if (
-      !capture || !this.#matches(capture) ||
+      !this.#matches(capture) ||
       capture.source.read("data-pending-text") !== capture.text
-    ) return;
+    ) return this.discard(event);
+    if (early) {
+      this.#pending.delete(event);
+      this.#pending.set(id ?? event, early);
+      return;
+    }
     const preview: Preview = { ...capture, conflict: false };
     // Two gestures from one confirmed state may compose differently.
     // Keep both IDs until settlement so a third cannot revive the preview.
     for (const other of this.#pending.values()) {
       if (other.output !== capture.output) continue;
+      // A gesture the core declines must leave the first preview intact.
+      if (id === undefined) return;
       other.restore?.();
       other.restore = undefined;
       other.conflict = preview.conflict = true;
     }
-    this.#pending.set(id, preview);
+    this.#pending.set(id ?? event, preview);
     if (!preview.conflict) preview.restore = this.#paint(preview);
   }
 
-  /** Drops settled, retired, or interrupted previews. */
+  /** Restores the display when a dispatch produces no event. */
+  discard(event: RenderEvent) {
+    this.#pending.get(event)?.restore?.();
+    this.#pending.delete(event);
+  }
+
+  /** Drops matching events and any dispatch still awaiting its owner. */
   clear(matches: (id: string) => boolean = () => true) {
     for (const [id, preview] of this.#pending) {
-      if (!matches(id)) continue;
+      // Until the worker identifies the subscription, any retiring view
+      // could own this display. A surviving event can start it again by ID.
+      if (typeof id === "string" && !matches(id)) continue;
       preview.restore?.();
       this.#pending.delete(id);
     }

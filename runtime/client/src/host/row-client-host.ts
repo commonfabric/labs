@@ -835,10 +835,10 @@ export class RowClientHost {
         }
         : undefined;
       let dispatched = false;
-      const onDispatch = preview ? () => dispatched = true : undefined;
+      const displays = this.#renderer.pendingDisplays;
       const reply = this.#enter(
         "submit",
-        () => core.submit(bytes, now, undefined, onDispatch),
+        () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
           const result = codec.decodeSubmit(payload);
           if (preview && dispatched) {
@@ -848,21 +848,28 @@ export class RowClientHost {
             ) {
               throw new Error("Reviewed invocation changed during commit");
             }
-          } else if (result.event) {
-            if (!this.#subscriptions.has(result.subId)) return submitted?.();
+          } else if (result.event && this.#subscriptions.has(result.subId)) {
             register(result.subId, result.event);
+          } else {
+            displays.discard(event);
+            if (result.event) return submitted?.();
           }
           submitted?.(result);
           trackEditReply(event, result.changes);
           this.#apply(result);
-          if (!dispatched) this.#flushEvents();
+          if (!preview || !dispatched) this.#flushEvents();
         },
       );
-      // Only a confirmed review reaches this point. The commit is already
-      // queued in the worker, ahead of any receipt for this invocation.
       if (preview && dispatched) {
+        // A confirmed review already identifies the exact invocation.
         register(preview.subId, preview.event);
         this.#flushEvents();
+      } else if (
+        dispatched && reply && this.#connected &&
+        epoch === this.#recoveryEpoch && (!mounted || mounted())
+      ) {
+        // Show only the captured display until the worker creates an event.
+        displays.start(event);
       }
       return reply;
     });
