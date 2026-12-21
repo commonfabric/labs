@@ -4,8 +4,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# Leave room for matches across adjacent clusters and for length prefixes.
-CLUSTER_BYTES = 29 * 1024
+# Use the full deflate history window as the target for a group of bodies.
+CLUSTER_BYTES = 32 * 1024
 HEADER = b"\0asm\1\0\0\0"
 
 
@@ -344,8 +344,8 @@ def reorder(module, choose_order):
 
 
 def features(body):
-    """Returns distinct seven-byte strings, long enough to span several opcodes."""
-    return {body[i : i + 7] for i in range(len(body) - 6)}
+    """Include short instruction sequences shared by small wrappers."""
+    return {body[i : i + 6] for i in range(len(body) - 5)}
 
 
 def neighbors(bodies):
