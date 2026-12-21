@@ -1317,13 +1317,13 @@ impl super::Directory {
         accept_gap: bool,
     ) -> HostResult<u64> {
         use super::{
-            create::{Registration, read_registration},
+            create::{Registration, WriterLock, read_registration},
             layout,
         };
-        let lock = fs::File::options()
+        let file = fs::File::options()
             .write(true)
             .open(root.join("writer.lock"))?;
-        lock.try_lock()?;
+        let _lock = WriterLock::acquire(file)?;
         let Registration::Active {
             owner,
             genesis,
