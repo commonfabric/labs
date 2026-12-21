@@ -1,8 +1,8 @@
 //! Connects each use to its child and preserves its own actual arguments.
 use super::*;
 
-/// A static use points to every matching declaration in the bundle. A
-/// reference selects its provider at run time and has no static target.
+/// A static use points to every matching declaration that precedes it in
+/// installation order. A reference selects its provider at run time.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Application {
     pub targets: Vec<usize>,

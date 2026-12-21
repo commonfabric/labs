@@ -173,25 +173,41 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     assert_eq!(errors[0].rule, "D18");
     assert_eq!(errors[0].severity, Severity::Error);
     assert!(errors[0].message.contains("gate"), "{errors:?}");
+
+    // The child's skipped secret and its required guard both come from
+    // one parent field. The guard still brings that field to the write.
+    let shared = source
+        .replace("Confidential<number", "Confidential<boolean")
+        .replace("s.secret>0", "s.secret")
+        .replace("gate={s.gate}", "gate={s.secret}");
+    req.modules.insert(req.entry.clone(), shared);
+    assert!(matches!(
+        check_types(&req),
+        CompileResponse::Analyzed { .. }
+    ));
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("both child inputs inherit the same confidential read");
+    };
+    assert_eq!(errors[0].rule, "D18", "{errors:?}");
+    assert!(errors[0].message.contains("secret"), "{errors:?}");
 }
 
 #[test]
 fn a_returning_arm_cannot_taint_the_only_path_that_reaches_the_write() {
     let req = request("if(s.gate){const n=read(s);return;} s.visible=1;");
-    for response in [check_types(&req), compile_in_process(&req)] {
-        let CompileResponse::Analyzed {
-            diagnostics,
-            executable,
-            ..
-        } = response
-        else {
-            panic!("{response:?}");
-        };
-        assert!(diagnostics.is_empty());
-        if let Some(plan) = executable {
-            assert_ne!(plan.flows[0].decision, Decision::Refused);
-        }
-    }
+    assert!(matches!(check_types(&req), CompileResponse::Analyzed {
+        executable: None, diagnostics, ..
+    } if diagnostics.is_empty()));
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        diagnostics,
+        ..
+    } = compile_in_process(&req)
+    else {
+        panic!("the assignment runs only on the public path");
+    };
+    assert!(diagnostics.is_empty());
+    assert_eq!(plan.flows[0].decision, Decision::DecidedAtRunTime);
 }
 
 #[test]
@@ -234,10 +250,101 @@ fn completed_batches_include_late_reads_and_abandoned_writes() {
     assert_eq!(w.paths[0].completions, [0, 1, 2]);
     assert_eq!(r.completions[0].observed, [0, 1]);
     assert!(matches!(r.completions[0].exit, Exit::Fault(_)));
+    assert!(r.completions[0].admission.is_empty());
     assert!(matches!(r.completions[1].exit, Exit::Return(_)));
     assert_eq!(r.completions[1].staged, [0]);
+    assert_eq!(r.completions[1].admission[&0], Decision::Refused);
     assert_eq!(r.completions[2].staged, [0, 1]);
+    assert_eq!(r.completions[2].admission[&0], Decision::Allowed);
     assert_eq!(r.writes[1].paths[0].completions, [2]);
+}
+
+fn one_notice(req: &CompileRequest) -> String {
+    let CompileResponse::Analyzed {
+        diagnostics: checked,
+        ..
+    } = check_types(req)
+    else {
+        panic!("expected a successful check");
+    };
+    let compiled = compile_in_process(req);
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        diagnostics,
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}");
+    };
+    assert_eq!(diagnostics, checked);
+    assert_eq!(plan.diagnostics, checked);
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    assert_eq!(checked[0].rule, "D18");
+    assert_eq!(checked[0].severity, Severity::Notice);
+    assert_eq!(plan.flows.len(), 1);
+    assert_eq!(plan.flows[0].decision, Decision::DecidedAtRunTime);
+    checked.into_iter().next().unwrap().message
+}
+
+#[test]
+fn a_later_confidential_read_explains_which_completion_refuses_a_write() {
+    let req = request("s.visible=1; if(s.gate){if(read(s)>0)return;}");
+    let message = one_notice(&req);
+    assert!(
+        message.contains("later branch observation reads secret"),
+        "{message}"
+    );
+    assert!(
+        message.contains("true at") && message.contains("via"),
+        "{message}"
+    );
+
+    let req = request("s.visible=1; if(s.gate){const n=read(s);throw new Error('stop');}");
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        diagnostics,
+        ..
+    } = compile_in_process(&req)
+    else {
+        panic!("a fault discards the staged write");
+    };
+    assert!(diagnostics.is_empty());
+    assert_eq!(plan.flows[0].decision, Decision::Allowed);
+}
+
+#[test]
+fn a_live_guard_does_not_make_a_conditional_refusal_unconditional() {
+    let req = request("if(event.flag){if(read(s)>0)return;} s.visible=1;");
+    assert!(one_notice(&req).contains("refused on some paths"));
+    let req = request("if(event.flag){return;} s.visible=read(s);");
+    for response in [check_types(&req), compile_in_process(&req)] {
+        assert!(matches!(response, CompileResponse::Rejected(ds)
+            if ds[0].rule == "D18" && ds[0].severity == Severity::Error));
+    }
+}
+
+#[test]
+fn helper_writes_keep_their_enclosing_calls_and_argument_policies() {
+    let request = |body: &str| {
+        let mut req = request(body);
+        let source = req.modules.get_mut("main.tsx").unwrap();
+        *source = source.replace(
+            "const copy=",
+            "
+            function save(x:State,v:number):void{x.visible=v;}
+            function forward(x:State,v:number):void{save(x,v);}
+            const copy=",
+        );
+        req
+    };
+    let req = request("if(s.gate){if(read(s)>0)return;} forward(s,1);");
+    let message = one_notice(&req);
+    assert!(message.matches(" via ").count() >= 2, "{message}");
+    let req = request("if(s.gate){forward(s,read(s));}else{forward(s,1);}");
+    for response in [check_types(&req), compile_in_process(&req)] {
+        assert!(matches!(response, CompileResponse::Rejected(ds)
+            if ds[0].rule == "D18" && ds[0].severity == Severity::Error));
+    }
 }
 
 #[test]

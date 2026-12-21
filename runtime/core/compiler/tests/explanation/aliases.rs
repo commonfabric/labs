@@ -186,6 +186,35 @@ fn each_owning_pattern_has_its_own_state_even_when_a_handler_is_bound_twice() {
 }
 
 #[test]
+fn a_shared_handler_names_the_owner_of_each_diagnostic_at_the_same_span() {
+    let mut req = request("");
+    req.modules.insert(
+        req.entry.clone(),
+        r#"
+import {handler,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type Loose={secret:number;visible:number;gate:boolean};
+type A={secret:Confidential<number,Team>;visible:number;gate:boolean};
+type B={secret:Confidential<number,Team>;visible:number;gate:Confidential<boolean,Team>};
+const copy=handler<void,Loose>((_,s)=>{if(s.gate){if(s.secret>0)return;}s.visible=1;});
+export default pattern((s:PatternState<A>)=>({copy:copy(s)}));
+export const Second=pattern((s:PatternState<B>)=>({copy:copy(s)}));"#
+            .into(),
+    );
+    for response in [check_types(&req), compile_in_process(&req)] {
+        let CompileResponse::Rejected(ds) = response else {
+            panic!("expected two diagnostics")
+        };
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert_eq!((ds[0].line, ds[0].column), (ds[1].line, ds[1].column));
+        assert_eq!(ds[0].severity, Severity::Error);
+        assert_eq!(ds[1].severity, Severity::Notice);
+        assert!(ds[0].message.contains("Bound by Second at"), "{ds:?}");
+        assert!(ds[1].message.contains("Bound by default at"), "{ds:?}");
+    }
+}
+
+#[test]
 fn handler_captures_reach_the_owning_pattern_but_unused_declarations_keep_their_schema() {
     let req = binding_request(
         "Public",

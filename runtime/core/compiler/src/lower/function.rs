@@ -87,7 +87,7 @@ pub(super) struct Frame {
     pub types: Vec<TypeId>,
     pub block: Block,
     pub path: Vec<u32>,
-    pub calls: Vec<String>,
+    pub calls: Vec<(String, Rc<crate::explanation::SourceRange>)>,
     pub branch: Trace,
     pub pure: bool,
     pub returns: Option<TypeId>,
@@ -627,7 +627,7 @@ impl<'a> Lower<'a, '_> {
         id: HandlerId,
         body: Body<'a>,
         args: &[Ty],
-    ) -> Result<()> {
+    ) -> Result<Trace> {
         let mut f = self.frame(file, false);
         let event = match &args[0] {
             Ty::Void | Ty::Undefined => Map::new(),
@@ -885,6 +885,7 @@ impl<'a> Lower<'a, '_> {
                 })
                 .collect();
         }
+        let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
         self.plan.handlers.insert(
@@ -899,7 +900,7 @@ impl<'a> Lower<'a, '_> {
                 effects,
             },
         );
-        Ok(())
+        Ok(observations)
     }
 
     pub(super) fn binding(&self, f: &Frame, e: &Expression) -> Option<Binding> {
@@ -934,7 +935,11 @@ impl<'a> Lower<'a, '_> {
             function: f.id.0,
             read: name.into(),
             location: flow::location(&self.graph.error(&f.file, span, "D18", "read")),
-            calls: f.calls.clone(),
+            calls: f
+                .calls
+                .iter()
+                .map(|(location, _)| location.clone())
+                .collect(),
             input: None,
             policy: policy.map(|id| id.0),
             dynamic,
@@ -1186,8 +1191,13 @@ impl<'a> Lower<'a, '_> {
         let policies = rel.policies.clone();
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
-        self.sink(f, span, name, value.trace, &policies, Some(&def))
-            .direct = Some((span, name.into()));
+        self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def));
+        sink.direct = Some(flow::Assignment {
+            span,
+            field: name.into(),
+            calls: f.calls.iter().map(|(_, at)| at.clone()).collect(),
+        });
         f.effect(Operation::FieldSet {
             reference,
             value: value.id,
@@ -2439,7 +2449,13 @@ impl<'a> Lower<'a, '_> {
         let mut inner = self.frame(&key.0, f.pure);
         inner.branch = f.branch.clone();
         inner.calls = f.calls.clone();
-        inner.calls.push(loc);
+        self.graph
+            .budget
+            .charge(&f.file, 48 + f.file.len() + 8 * f.calls.len())?;
+        inner.calls.push((
+            loc,
+            Rc::new(crate::explanation::SourceRange::new(&f.file, span)),
+        ));
         Ok(inner)
     }
 

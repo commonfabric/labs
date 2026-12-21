@@ -1003,11 +1003,15 @@ pub(crate) fn analyze_with(
                 Ok(plan) => executable = plan.map(Box::new),
                 Err(error) if error.rule == "D16" => return Err(vec![error]),
                 Err(error) => {
-                    // Keep a lowering error and the findings for its siblings.
+                    // A source error already names the binding and call path.
+                    // A notice at the same site can still fail after linking.
                     if let Some(i) = diagnostics.iter().position(|d| {
                         (d.file.as_str(), d.line, d.column, &d.rule)
                             == (error.file.as_str(), error.line, error.column, &error.rule)
                     }) {
+                        if diagnostics[i].severity == crate::Severity::Error {
+                            return Err(diagnostics);
+                        }
                         diagnostics.remove(i);
                     }
                     diagnostics.insert(0, error);

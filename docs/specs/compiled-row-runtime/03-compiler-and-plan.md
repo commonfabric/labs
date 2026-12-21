@@ -670,7 +670,13 @@ error: this write to a field anyone in the space may read reveals whether
   | --- | --- | --- |
   | Refused | Every term of the three derivations and the destination's label are declared, and the kernel refuses the flow | A diagnostic, as PLAN-80 says |
   | Allowed | The same, and the kernel allows the flow | The site compiles, and its pairs are known before the handler runs (LABEL-21) |
-  | Decided at run time | A term depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink, or is `Dynamic` | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+  | Decided at run time | Paths disagree, the final batch can change the verdict, or a term is `Dynamic` or depends on a row's label, a grant, the acting principal, the label of an argument, a time such as an expiry, or the ceiling of a sink | The site compiles, the check runs at commit, and the site's influences are kept to explain a refusal (PLAN-82) |
+
+  A write's reaching paths describe the assignment. Admission can also
+  depend on subsequent observations and the prior labels of other fields
+  overwritten in the same batch. An early return can commit the batch.
+  A fault abandons it. A static allowance must cover the observations at
+  admission on every normal completion that includes the write.
 
 - **PLAN-87.** A field has two declared labels, and the analysis keeps them
   apart, as the authoring types define them. The _declared floor_ is what
@@ -692,9 +698,11 @@ error: this write to a field anyone in the space may read reveals whether
   readers of the source and of the destination in the words of the author's
   declarations, and at least one rewrite: a destination whose readers are
   the source's readers, or a decision taken from a value the destination's
-  readers may read. A site refused on some paths and allowed on others is a
-  notice that names a refused path, because the analysis cannot tell
-  whether that path can run.
+  readers may read. A site refused on some paths and allowed or undecided
+  on others gets a notice naming a refused path. The analysis cannot tell
+  whether that path can run. When a later observation makes the kernel
+  refuse an earlier staged write at completion, a notice at that write
+  identifies the observation.
 - **PLAN-81.** No annotation in source turns a flow diagnostic off. A flow
   is permitted only by a policy declaration to which the CFC specification
   gives that meaning, and such a declaration reaches the kernel like any
@@ -727,6 +735,10 @@ error: this write to a field anyone in the space may read reveals whether
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
   checked even when another body of its module is not yet in the language.
+  A check without diagnostics does not establish an allowance. The checker
+  can skip path enumeration when no fixed read floor can force a refusal.
+  The detailed report identifies bodies where syntax or precision limits
+  prevented a complete analysis.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
   (PLAN-79). The native compiler checks patterns written in the
   compiled-row language (LANG-99).
@@ -849,7 +861,7 @@ know about a plan without reading its body.
 ### Diagnostics
 
 A diagnostic is an error or a notice. An error stops the build. A notice
-reports a cost and does not.
+reports a cost or a possible flow refusal and allows the build to proceed.
 
 | Class | Reported when | Kind |
 | --- | --- | --- |
@@ -872,7 +884,7 @@ reports a cost and does not.
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
-| Flow refused on a path | The same, on some paths to the site and not on others | Notice |
+| Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
@@ -889,9 +901,11 @@ reports a cost and does not.
 - **PLAN-63.** An error names the construct, gives the file, line, and
   column, and where one exists gives the typed rewrite that is in the
   language.
-- **PLAN-64.** A notice is recorded in the plan's interface as a count of
-  work, so it is visible to whoever installs the plan and not only to
-  whoever compiled it.
+- **PLAN-64.** The plan's interface records cost notices as counts of
+  work. Flow notices appear in the compiler response and the corresponding
+  plan's debug section (PLAN-60). The compiler manifest records their
+  bundle count in `flowNotices` when nonzero. A replayed installation
+  receipt need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than
   a click, and a handler with a block body are each lowered completely or

@@ -24,11 +24,17 @@ impl Walk<'_> {
         &mut self,
         request: &CompileRequest,
     ) -> Result<Vec<Diagnostic>, Diagnostic> {
-        if !self
+        let refused_at_write = self
             .report
             .writes
             .iter()
-            .any(|w| w.paths.iter().any(|p| p.decision == Decision::Refused))
+            .any(|w| w.paths.iter().any(|p| p.decision == Decision::Refused));
+        if !refused_at_write
+            && !self
+                .report
+                .completions
+                .iter()
+                .any(|end| end.admission.values().any(|d| *d == Decision::Refused))
         {
             return Ok(vec![]);
         }
@@ -48,13 +54,24 @@ impl Walk<'_> {
         }
         let mut diagnostics = vec![];
         for ((at, field, calls), visits) in sites {
-            let severity = match outcome(visits.iter().map(|(_, p)| *p)) {
-                Outcome::Refused => Severity::Error,
-                Outcome::Mixed => Severity::Notice,
-                _ => continue,
-            };
-            let Some(&(id, path)) = visits.iter().find(|(_, p)| p.decision == Decision::Refused)
-            else {
+            let refused = visits.iter().find(|(_, p)| p.decision == Decision::Refused);
+            let (id, path, late, severity) = if let Some(&(id, path)) = refused {
+                let severity = if outcome(visits.iter().map(|(_, p)| *p)) == Outcome::Refused {
+                    Severity::Error
+                } else {
+                    Severity::Notice
+                };
+                (id, path, None, severity)
+            } else if let Some((id, path, end)) = visits.iter().find_map(|&(id, path)| {
+                path.completions.iter().find_map(|&i| {
+                    let end = &self.report.completions[i];
+                    (end.admission.get(&id) == Some(&Decision::Refused)).then_some((id, path, end))
+                })
+            }) {
+                // A later observation affects the batch at commit. It
+                // cannot turn a permitted assignment into a source error.
+                (id, path, Some(end), Severity::Notice)
+            } else {
                 continue;
             };
             let mut d = location(request, at, self.budget)?;
@@ -69,9 +86,9 @@ impl Walk<'_> {
                 ));
             }
             let mut reads = Map::<usize, [bool; 3]>::new();
-            let mut include = |p: &Witness| -> Result<(), Diagnostic> {
-                self.budget.charge(self.entry, 64 * p.observed.len())?;
-                for &i in &p.observed {
+            let mut include = |p: &Witness, observed: &[usize]| -> Result<(), Diagnostic> {
+                self.budget.charge(self.entry, 64 * observed.len())?;
+                for &i in observed {
                     let roles = reads.entry(i).or_default();
                     roles[0] |= p.value.binary_search(&i).is_ok();
                     roles[1] |= p.destination.binary_search(&i).is_ok();
@@ -80,11 +97,18 @@ impl Walk<'_> {
                 Ok(())
             };
             if severity == Severity::Notice {
-                include(path)?;
-                message.push_str(" refused on some paths.");
-                if !path.choices.is_empty() {
+                let choices = if let Some(end) = late {
+                    include(path, &end.observed)?;
+                    message.push_str(" refused at commit after a later observation.");
+                    &end.choices
+                } else {
+                    include(path, &path.observed)?;
+                    message.push_str(" refused on some paths.");
+                    &path.choices
+                };
+                if !choices.is_empty() {
                     message.push_str(" One refused path takes");
-                    for (i, choice) in path.choices.iter().enumerate() {
+                    for (i, choice) in choices.iter().enumerate() {
                         let test = &self.report.tests[choice.test];
                         let test = location(request, &test.at, self.budget)?;
                         if i != 0 {
@@ -101,7 +125,7 @@ impl Walk<'_> {
             } else {
                 message.push_str(" refused on every reaching path.");
                 for (_, p) in visits {
-                    include(p)?;
+                    include(p, &p.observed)?;
                 }
             }
             message.push_str(&format!(
@@ -126,7 +150,9 @@ impl Walk<'_> {
                         kinds.push(kind);
                     }
                 }
-                if kinds.is_empty() {
+                if late.is_some() && path.observed.binary_search(&i).is_err() {
+                    kinds.push("later branch observation");
+                } else if kinds.is_empty() {
                     kinds.push("prior branch observation");
                 }
                 let loc = location(request, &read.origin.at, self.budget)?;
@@ -161,45 +187,92 @@ impl Walk<'_> {
 /// Source module, start byte, byte length and resolved input field.
 type StateRead<'a> = (&'a str, u32, u32, &'a str);
 
+#[derive(Clone, Copy)]
+pub(crate) struct CheckedWrite<'a> {
+    report: &'a Report,
+    id: usize,
+}
+
 impl Report {
-    /// Only a single direct site with a fully declared allowed witness can
-    /// distinguish a conditional influence from an unconditional one.
-    /// If a helper reads the same field at the same span in two calls,
-    /// observing either occurrence retains both.
-    pub(crate) fn skipped_reads(
+    /// Each helper invocation has its own lowered body. Repeated visits
+    /// with the same source coordinates cannot identify a unique witness.
+    pub(crate) fn assignment(
         &self,
         file: &str,
-        span: Span,
-        field: &str,
+        site: &flow::Assignment,
         budget: &mut Budget,
-    ) -> Result<Option<Set<StateRead<'_>>>, Diagnostic> {
-        budget.charge(file, self.writes.len() + 64 * self.reads.len())?;
-        let mut sites = self.writes.iter().filter(|w| {
+    ) -> Result<Option<CheckedWrite<'_>>, Diagnostic> {
+        budget.charge(file, self.writes.len() * (1 + site.calls.len()))?;
+        let mut sites = self.writes.iter().enumerate().filter(|(_, w)| {
             !w.indirect
-                && w.calls.is_empty()
-                && w.field == field
+                && w.field == site.field
                 && w.at.file == file
-                && (w.at.start, w.at.end) == (span.start, span.end)
+                && (w.at.start, w.at.end) == (site.span.start, site.span.end)
+                && w.calls
+                    .iter()
+                    .map(|&i| &self.calls[i].at)
+                    .eq(site.calls.iter().map(Rc::as_ref))
         });
-        let Some(w) = sites.next() else {
+        let Some((id, _)) = sites.next() else {
             return Ok(None);
         };
-        if sites.next().is_some() || !matches!(w.outcome, Outcome::Allowed | Outcome::Mixed) {
+        Ok(sites
+            .next()
+            .is_none()
+            .then_some(CheckedWrite { report: self, id }))
+    }
+}
+
+impl<'a> CheckedWrite<'a> {
+    pub(crate) fn admitted(self) -> bool {
+        let mut normal = false;
+        for path in &self.report.writes[self.id].paths {
+            for &i in &path.completions {
+                if let Some(decision) = self.report.completions[i].admission.get(&self.id) {
+                    normal = true;
+                    if *decision != Decision::Allowed {
+                        return false;
+                    }
+                }
+            }
+        }
+        normal
+    }
+
+    /// A live argument can prevent a static allowance without forcing a
+    /// refusal. Keep every unresolved read and every origin observed on
+    /// the selected path, including aliases at the same helper span.
+    pub(crate) fn skipped_reads(
+        self,
+        budget: &mut Budget,
+    ) -> Result<Option<Set<StateRead<'a>>>, Diagnostic> {
+        let w = &self.report.writes[self.id];
+        if w.runtime_ceiling {
             return Ok(None);
         }
-        let Some(path) = w.paths.iter().find(|p| p.decision == Decision::Allowed) else {
+        let Some(path) = w
+            .paths
+            .iter()
+            .find(|p| p.decision == Decision::Allowed)
+            .or_else(|| {
+                w.paths
+                    .iter()
+                    .find(|p| p.decision == Decision::DecidedAtRunTime)
+            })
+        else {
             return Ok(None);
         };
+        budget.charge(&w.at.file, 64 * self.report.reads.len())?;
         let state = |i: usize| {
-            let read = &self.reads[i];
+            let read = &self.report.reads[i];
             let Input::State(name) = &read.input else {
                 return None;
             };
             let at = &read.origin.at;
             Some((at.file.as_str(), at.start, at.end - at.start, name.as_str()))
         };
-        let mut skipped: Set<_> = (0..self.reads.len()).filter_map(state).collect();
-        for &i in path.observed.iter().chain(&self.runtime_reads) {
+        let mut skipped: Set<_> = (0..self.report.reads.len()).filter_map(state).collect();
+        for &i in path.observed.iter().chain(&self.report.runtime_reads) {
             if let Some(key) = state(i) {
                 skipped.remove(&key);
             }

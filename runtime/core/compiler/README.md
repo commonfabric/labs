@@ -22,7 +22,7 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. When the checker finds a mixed flow it also includes the
+installation order. When the checker reports a flow notice it also includes the
 bundle's `flowNotices` count. The command prints notices to standard error and
 the manifest path to standard output. Append a plan's debug frame to its
 executable to decode it with `decode_plan`.
@@ -348,8 +348,10 @@ produce no executable, plan hash, updated lock, or flow report.
 
 `check_types` and compilation both check declared handler flows. The checker
 follows references from each pattern through captured handlers. Each binding
-uses the owning pattern's fields and write policies. An unbound declaration uses
-its own state for this check, even in a bundle with only one pattern.
+uses the owning pattern's fields and write policies. For a handler with multiple
+owners, the diagnostic names the pattern and its location. An unbound
+declaration uses its own state for this check, even in a bundle with only one
+pattern.
 
 A single-pattern plan reserves IDs and emits bodies for all reachable handler
 declarations, including unbound actions. Lowering checks those bodies against
@@ -359,12 +361,13 @@ another. For a supported write the kernel's answer on the paths reaching it
 determines the diagnostic (PLAN-80).
 
 - If every reaching path is refused, D18 stops the check or build.
-- If some paths are refused and others allowed, a D18 notice names one refused
-  path. Successful checks return notices in
+- If some paths are refused and others allowed or live, a D18 notice names one
+  refused path. A later observation that causes a refusal at commit also
+  produces a notice at the staged write. Successful checks return notices in
   `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries
   notices for its bound handlers in its debug frame.
-- A live or unresolved path leaves the source result open. Lowering still checks
-  the emitted policies, including any influences from linked inputs.
+- A live path alone supplies no refusal to report. Lowering still checks the
+  emitted policies, including any influences from linked inputs.
 
 For example, suppose a public condition guards a confidential test. If the test
 succeeds the handler returns. Otherwise it continues to a write of a constant to
@@ -374,21 +377,23 @@ completion with no write. If the handler always returns after the confidential
 test, only the path that skips the test reaches the write.
 
 For a direct field assignment, a joined trace can include reads skipped on an
-allowed path. The compiler matches the handler, assignment, field and read
-locations, retains any ambiguous influences and asks the kernel to check the
-remaining emitted policies against the actual ceiling. For linked inputs the
-compiler checks the child first, then includes the parent's contributions for
-each retained read and checks again. If those checks succeed, the joined site is
-decided at run time. The plan keeps the full trace. This refinement excludes
-guest writes and indirect destinations.
+allowed or live path. The compiler matches the handler, each helper call,
+assignment, field and read locations. It retains unresolved and ambiguous
+influences and asks the kernel to check the remaining declared policies against
+the actual ceiling. For linked inputs the compiler checks the child first, then
+includes the parent's contributions for each retained read and checks again. If
+those checks succeed, the joined site is decided at run time. The plan keeps the
+full trace. This refinement excludes guest writes, indirect destinations,
+unresolved ceilings and assignments with multiple visits at the same call path.
 
 The checker first looks for a fixed confidentiality clause in the effective read
 floors. When there is none, the source check has no declared restriction to
-report and skips building path histories. Lowering and live checks still run.
-Call `explain_flows(&request)` for the witnesses behind the diagnostics,
-including definite refusals. A handler outside the supported subset reports a
-source range and the reason analysis stopped. A type error or a hard limit
-rejects the request.
+report and skips building path histories. A check with no diagnostics can also
+have a residual. Lowering and live checks still run. Call
+`explain_flows(&request)` for the witnesses behind the diagnostics, including
+definite refusals. A handler outside the supported subset reports a source range
+and the reason analysis stopped. A type error or a hard limit rejects the
+request.
 
 - Each write path names the reads of the value, destination and control.
   `observed` also includes earlier reads, even when their result is discarded.
@@ -396,9 +401,14 @@ rejects the request.
   table. Each source range uses half-open UTF-8 byte offsets in its own file. A
   helper summary can serve several invocations with different actual arguments.
   Allocation IDs in `mutations` are local to one handler report.
-- Follow `completions` to see later observations and the other staged writes. An
-  early return can commit earlier writes. A fault abandons the batch. Runtime
-  resource faults and the actual outcome of admission stay live.
+- Follow `completions` to see later observations and the other staged writes.
+  Each write's `outcome` describes its reaching paths at the assignment. A
+  normal completion's `admission` maps staged write indices to the kernel's
+  verdicts with the final observations, including on early return. A fault
+  abandons the batch and has no admission entries. The emitted verdict stays
+  live when the final label can change the result, including when overwrites
+  with different ceilings share a batch. Without a path history the compiler
+  conservatively considers the final branch and all staged operands together.
 - The kernel compares the fixed parts of declared confidentiality labels.
   `Allowed` and `Refused` describe these pairs on the paths considered. A known
   floor can suffice for a refusal. `Runtime` includes live inputs, selected
@@ -424,7 +434,8 @@ source reads to the original executable and debug frame. This opt-in Rust API
 checks each hash, verifies each executable with its imports and checks trace
 roles and byte ranges against the debug frame. The report lists the linked plans
 in dependency order, then the selected root. Keep the plan index when joining
-results. Two declarations can have identical bytes.
+results. Two declarations can have identical bytes. An application's static
+targets are the matching declarations that precede it in installation order.
 
 - Look up a file and byte range in `origins`. Each occurrence names the plan,
   verdict, trace kind, position within that trace and debug span. Use
@@ -436,9 +447,11 @@ results. Two declarations can have identical bytes.
   even when its predicate contributes no returned field. A search returns only
   its hits, so its target, ranking function and index observe membership as well
   as order. A length read in a helper counts the source array passed to that
-  helper. Query `flow_indices` include possible consumers from verified function
-  read summaries. A read's candidate query roles say whether the match came from
-  a callback, an input ID or a lock name. Name matches can be ambiguous when a
+  helper. This trace follows array identity through copies, branches, calls and
+  returns. It stops at mutable locals and operations that create another array.
+  Query `flow_indices` include possible consumers from verified function read
+  summaries. A read's candidate query roles say whether the match came from a
+  callback, an input ID or a lock name. Name matches can be ambiguous when a
   trace omits the input ID.
 - Follow `contexts` to query callbacks, handlers, effect requests and responses.
   Each view in `outputs` identifies its final query node. Each application keeps
@@ -447,6 +460,11 @@ results. Two declarations can have identical bytes.
   static target. Use `inputs` and `policies` to locate declarations for local
   and inherited reads in the bundle.
 
+The tables cover direct operands. They omit the marker lookup for `Issue`, the
+sink for `Embedding`, live clearance for `PrincipalOf`, row existence behind
+field reads, the absence that selects a numeric aggregate's empty default and
+fault exits.
+
 The compiler checks local flows and checks them again after substituting bound
 influences. The report preserves those influences and records the verifier's
 answer separately in `bounds`. A declaration can be dynamic, fall back to
@@ -454,7 +472,8 @@ dynamic or retain its proposed bound. Source annotations are diagnostic
 evidence. The verifier checks executable claims, while names and source
 correspondence remain unauthenticated. The report grants no authority. The
 kernel still checks live labels, grants and integrity. Analysis uses its own
-`work_budget` and `max_nesting_depth` limits. D16 discards the entire report on
+`work_budget` and `max_nesting_depth` limits. The default budget is 4,194,304
+work units and the maximum is 8,388,608. D16 discards the entire report on
 exhaustion.
 
 ## Measuring verifier demand

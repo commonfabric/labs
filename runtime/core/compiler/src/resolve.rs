@@ -25,7 +25,7 @@ pub(crate) type PatternHandlers = BTreeMap<CallSite, BTreeSet<CallSite>>;
 /// Effective storage for one binding of a handler. Standalone declarations
 /// keep their own schema when no pattern supplies the state.
 pub(crate) struct HandlerState {
-    pub pattern: Option<Site>,
+    pub pattern: Option<CallSite>,
     pub fields: Rc<Fields>,
 }
 
@@ -271,7 +271,7 @@ impl<'a> Graph<'a, '_> {
                     .entry((file.clone(), *start))
                     .or_default()
                     .push(HandlerState {
-                        pattern: Some((site.0.clone(), site.1)),
+                        pattern: Some(site.clone()),
                         fields: state.clone(),
                     });
             }

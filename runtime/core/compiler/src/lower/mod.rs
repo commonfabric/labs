@@ -402,19 +402,25 @@ pub(crate) fn build(
         for (key, name, callback, ts) in handlers {
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
-            l.handler(&key.0, id, callback, &ts)?;
-            if let Some(h) = reports
+            let start = l.sinks.len();
+            let branch = l.handler(&key.0, id, callback, &ts)?;
+            let handler = reports
                 .get(&origin)
-                .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)))
-            {
+                .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)));
+            if let Some(h) = handler {
                 l.notices.extend(
                     h.diagnostics
                         .iter()
                         .filter(|d| d.severity == Severity::Notice)
                         .cloned(),
                 );
-                if let Ok(report) = &h.body {
-                    sources.insert(l.plan.handlers[&id].function, report);
+            }
+            let writes = &l.sinks[start..];
+            if !writes.is_empty() {
+                let report = handler.and_then(|h| h.body.as_ref().ok());
+                let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;
+                for sink in writes {
+                    sources.insert(sink.site.function, batch);
                 }
             }
             for (&symbol, names) in &l.graph.sources[key.0.as_str()].value_exports {

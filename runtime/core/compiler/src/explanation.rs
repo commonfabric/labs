@@ -10,6 +10,7 @@ mod control;
 mod diagnostics;
 mod values;
 
+pub(crate) use diagnostics::CheckedWrite;
 use values::Value;
 type Reads = Set<usize>;
 type Paths = Vec<Path>;
@@ -105,6 +106,9 @@ pub struct Completion {
     pub observed: Vec<usize>,
     pub control: Vec<usize>,
     pub staged: Vec<usize>,
+    /// Declared flow of each staged write under the final observations.
+    /// A fault abandons the batch before admission.
+    pub admission: Map<usize, Decision>,
 }
 
 fn scalar(ty: &Ty) -> bool {
@@ -181,6 +185,7 @@ pub(crate) fn handlers(
     let mut handlers = vec![];
     let mut floors = Map::new();
     for (module, call, owners, has_state) in pending {
+        let shared = owners.len() > 1;
         for owner in owners {
             let restricted = if let Some(key) = &owner.pattern {
                 if let Some(&known) = floors.get(key) {
@@ -216,13 +221,32 @@ pub(crate) fn handlers(
                     graph.request,
                 )
             })();
-            let (body, diagnostics) = match result {
+            let (body, mut diagnostics) = match result {
                 Ok((report, diagnostics)) => (Ok(report), diagnostics),
                 Err(Failure::Limit(error)) => return Err(error),
                 Err(Failure::Residual(reason)) => (Err(reason), vec![]),
             };
+            if shared
+                && !diagnostics.is_empty()
+                && let Some(site @ (file, offset, _)) = &owner.pattern
+            {
+                graph.budget.charge(
+                    entry,
+                    *offset as usize + 128 + file.len() + graph.sources[file.as_str()].decls.len(),
+                )?;
+                let name = graph.declaration(file, graph.facts.calls[site].0);
+                let pattern = graph.error(file, Span::new(*offset, *offset), "D18", "");
+                let location = crate::flow::location(&pattern);
+                for d in &mut diagnostics {
+                    graph
+                        .budget
+                        .charge(entry, 64 + name.len() + location.len())?;
+                    d.message
+                        .push_str(&format!(" Bound by {name} at {location}."));
+                }
+            }
             handlers.push(Handler {
-                pattern: owner.pattern,
+                pattern: owner.pattern.map(|(file, start, _)| (file, start)),
                 at,
                 diagnostics,
                 work: start - graph.budget.0,
@@ -398,7 +422,20 @@ impl Walk<'_> {
         self.budget
             .charge(self.entry, path.work() + self.calls.len() * 8)?;
         let mut staged = vec![];
+        let mut admission = Map::new();
         for (site, index) in path.staged {
+            if !matches!(exit, Exit::Fault(_)) {
+                self.budget.charge(self.entry, 48)?;
+                let witness = &self.report.writes[site].paths[index];
+                // Observations only grow. Each normal return checks all
+                // writes staged on this path, including those in helpers.
+                let decision = if witness.observed.len() == path.observed.len() {
+                    witness.decision.clone()
+                } else {
+                    self.decision(site, &path.observed)?
+                };
+                admission.insert(site, decision);
+            }
             self.report.writes[site].paths[index]
                 .completions
                 .push(self.report.completions.len());
@@ -411,6 +448,7 @@ impl Walk<'_> {
             observed: path.observed.into_iter().collect(),
             control: path.control.into_iter().collect(),
             staged,
+            admission,
         });
         Ok(())
     }

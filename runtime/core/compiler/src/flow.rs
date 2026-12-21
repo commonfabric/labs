@@ -1,7 +1,11 @@
 //! Propagates source influences independently of the verifier. Static
 //! confidentiality decisions belong to the kernel, including public joins.
 
-use crate::{Diagnostic as Error, Severity};
+use crate::{
+    Diagnostic as Error, Severity,
+    explanation::{Report, SourceRange},
+    limits::Budget,
+};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 use serde::{Deserialize, Serialize};
@@ -54,10 +58,17 @@ pub(crate) fn location(d: &Error) -> String {
 }
 
 #[derive(Clone)]
+pub(crate) struct Assignment {
+    pub span: crate::spans::Span,
+    pub field: String,
+    pub calls: Vec<Rc<SourceRange>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct Sink {
     pub write: bool,
     /// Only a direct assignment to the current handler's state.
-    pub direct: Option<(crate::spans::Span, String)>,
+    pub direct: Option<Assignment>,
     pub site: InstructionSite,
     pub name: String,
     pub at: Error,
@@ -66,6 +77,52 @@ pub(crate) struct Sink {
     pub branch: Trace,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
+}
+
+/// All the writes of a handler, including its helper invocations, share
+/// admission. A handler without a path report still has a final branch
+/// trace and the operands of its staged changes.
+#[derive(Clone, Copy)]
+pub(crate) struct Batch<'a> {
+    report: Option<&'a Report>,
+    restricted: bool,
+    live_admission: bool,
+}
+
+impl<'a> Batch<'a> {
+    pub(crate) fn new(
+        report: Option<&'a Report>,
+        branch: &Trace,
+        sinks: &[Sink],
+        bindings: &BTreeMap<InputId, Trace>,
+        budget: &mut Budget,
+    ) -> Result<Self, Error> {
+        let mut restricted = false;
+        // Admission observes the prior labels of overwritten fields.
+        // Different ceilings can make even two constant writes depend
+        // on live storage. The source report sees only declared reads.
+        let mut writes = sinks.iter().filter(|s| s.write);
+        let mut live_admission = writes
+            .next()
+            .is_some_and(|first| writes.any(|s| s.ceiling != first.ceiling));
+        for read in branch.iter().chain(
+            sinks
+                .iter()
+                .flat_map(|s| s.value.iter().chain(&s.destination).chain(&s.branch)),
+        ) {
+            budget.charge(&read.file, 1)?;
+            restricted |= read.dynamic || read.policy.is_some();
+            if let Some(origins) = read.input.and_then(|id| bindings.get(&InputId(id))) {
+                budget.charge(&read.file, origins.len())?;
+                live_admission |= origins.iter().any(|i| i.dynamic || i.policy.is_some());
+            }
+        }
+        Ok(Self {
+            report,
+            restricted,
+            live_admission,
+        })
+    }
 }
 
 /// The declared part of a source read or write. A variable read can have
@@ -206,12 +263,17 @@ pub(crate) fn check(
     sinks: Vec<Sink>,
     guest: bool,
     bindings: &BTreeMap<InputId, Trace>,
-    sources: &BTreeMap<FunctionId, &crate::explanation::Report>,
+    sources: &BTreeMap<FunctionId, Batch<'_>>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Vec<Verdict>, Error> {
     let mut out = vec![];
     for mut sink in sinks {
-        let source = sources.get(&sink.site.function).copied();
+        let batch = sources.get(&sink.site.function);
+        let source = match (batch.and_then(|b| b.report), &sink.direct) {
+            (Some(report), Some(site)) => report.assignment(&sink.at.file, site, budget)?,
+            _ => None,
+        };
+        let write = sink.write;
         let linked = sink
             .value
             .iter()
@@ -231,14 +293,22 @@ pub(crate) fn check(
         } else {
             None
         };
-        out.push(verdict(
+        let mut result = verdict(
             definitions,
             sink,
             guest,
             source,
             local.as_ref().map(|v| (v, bindings)),
             budget,
-        )?);
+        )?;
+        if write
+            && result.decision == Decision::Allowed
+            && let Some(batch) = batch
+            && (batch.live_admission || source.map_or(batch.restricted, |w| !w.admitted()))
+        {
+            result.decision = Decision::DecidedAtRunTime;
+        }
+        out.push(result);
     }
     Ok(out)
 }
@@ -247,7 +317,7 @@ fn verdict(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sink: Sink,
     guest: bool,
-    report: Option<&crate::explanation::Report>,
+    source_write: Option<crate::explanation::CheckedWrite<'_>>,
     linked: Option<(&Verdict, &BTreeMap<InputId, Trace>)>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {
@@ -332,11 +402,11 @@ fn verdict(
     // assignment. Ask the kernel again with the emitted policies on a
     // reaching path. The full traces and executable claims stay intact.
     if decision == Decision::Refused
-        && let (Some(report), Some((span, field))) = (report, sink.direct)
+        && let Some(write) = source_write
         && !guest
         && !sink.dynamic
         && sink.destination.is_empty()
-        && let Some(skipped) = report.skipped_reads(&at.file, span, &field, budget)?
+        && let Some(skipped) = write.skipped_reads(budget)?
     {
         // Select in the child's source coordinates before expanding the
         // bindings. Two reads may inherit the same origin from a parent.

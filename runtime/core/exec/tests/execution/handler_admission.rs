@@ -1,15 +1,30 @@
-//! Exercise the compiler's write sites against verified handlers. Each pair
-//! runs the same plan with different live labels on a field or event.
+//! Exercise the compiler's write sites against verified handlers under
+//! different live labels and control paths.
 
 use super::*;
-use commonfabric_core_compiler::{CompiledPlan, flow::Decision};
+use Expected::*;
+use commonfabric_core_compiler::{
+    Diagnostic, PlanLock, Severity,
+    flow::{Decision, Verdict},
+};
 use commonfabric_core_exec::runtime::RunFault;
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_verify::InstalledPlan;
 
 struct Handler {
-    compiled: Box<CompiledPlan>,
+    root: String,
+    lock: PlanLock,
+    flows: Vec<Verdict>,
+    diagnostics: Vec<Diagnostic>,
     installed: InstalledPlan,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expected {
+    PublicWrites(usize),
+    ReturnAfterRead,
+    WriteRefused,
+    Throw,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -18,15 +33,15 @@ enum Observation {
     Event,
 }
 
-const SKIP_READ: Observation = Observation::State {
+const CLOSED: Observation = Observation::State {
     gate: false,
     secret: 0.,
 };
-const READ_AND_CONTINUE: Observation = Observation::State {
+const OPEN_ZERO: Observation = Observation::State {
     gate: true,
     secret: 0.,
 };
-const READ_AND_RETURN: Observation = Observation::State {
+const OPEN_ONE: Observation = Observation::State {
     gate: true,
     secret: 1.,
 };
@@ -39,14 +54,13 @@ type Team = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject:
 DECLARATION
 export const App = pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
         let compiled = compile_pattern(&source.replace("DECLARATION", declaration));
-        let installed = InstalledPlan::install_with_imports(
-            &compiled.plan_bytes,
-            PlanHash(compiled.plan_hash),
-            &[],
-        )
-        .unwrap();
+        let installed =
+            InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
         Self {
-            compiled,
+            root: compiled.root,
+            lock: compiled.updated_lock,
+            flows: compiled.flows,
+            diagnostics: compiled.diagnostics,
             installed,
         }
     }
@@ -60,11 +74,23 @@ export const App = pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 type State = { secret: POLICY<number, Team>; visible: number; gate: boolean };
 function lookup(s: State): number { return s.secret; }
 function read(s: State): number { return lookup(s); }
+function save(s: State, value: number): void { s.visible = value; }
 const run = handler<void, State>((_, s) => { BODY });"#;
         Self::new(&declaration.replace("POLICY", policy).replace("BODY", body))
     }
 
-    fn check(&self, input: Observation, private: bool, expected: Result<usize, Refusal>) {
+    #[track_caller]
+    fn check_mixed(&self, closed: Expected, zero: Expected, one: Expected) {
+        assert_eq!(self.diagnostics[0].rule, "D18");
+        assert_eq!(self.diagnostics[0].severity, Severity::Notice);
+        assert_eq!(self.flows[0].decision, Decision::DecidedAtRunTime);
+        self.check(CLOSED, true, closed);
+        self.check(OPEN_ZERO, true, zero);
+        self.check(OPEN_ONE, true, one);
+    }
+
+    #[track_caller]
+    fn check(&self, input: Observation, private: bool, expected: Expected) {
         let verified = self.installed.verified();
         let plan = verified.executable();
         let (&handler, def) = plan.handlers.iter().next().unwrap();
@@ -95,7 +121,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
             &mut world,
         )
         .unwrap();
-        let lock = &self.compiled.updated_lock;
+        let lock = &self.lock;
         let mut fields = BTreeMap::new();
         for (name, &id) in &lock.fields[&relation.0].active {
             let field = FieldId(id);
@@ -110,7 +136,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
             };
             fields.insert(field, Datum::new(value, label));
             for prefix in ["state", "input"] {
-                let key = format!("{prefix}:{}.{name}", self.compiled.root);
+                let key = format!("{prefix}:{}.{name}", self.root);
                 world
                     .inputs
                     .insert(InputId(lock.exports.active[&key]), (row.clone(), field));
@@ -143,20 +169,32 @@ const run = handler<void, State>((_, s) => { BODY });"#;
             .trace_handler(handler, args.clone(), 1, &mut labels, 65_536)
             .unwrap();
         let admitted = evaluator.run_handler(handler, args, 1, &mut labels, 65_536);
-        let skipped = matches!(input, Observation::State { gate: false, .. });
         assert_eq!(
             run.branch_label,
-            if skipped { public } else { actual },
-            "{input:?}"
+            if matches!(expected, PublicWrites(_)) {
+                public
+            } else {
+                actual
+            },
+            "{input:?} {expected:?}"
         );
         match expected {
-            Ok(count) => {
+            PublicWrites(_) | ReturnAfterRead => {
                 assert_eq!(admitted.unwrap(), run, "{input:?}");
+                let count = if let PublicWrites(n) = expected { n } else { 0 };
                 assert_eq!(run.changes.len(), count, "{input:?}");
             }
-            Err(refusal) => {
-                assert_eq!(admitted, Err(refusal), "{input:?}");
-                let first = &self.compiled.flows[0];
+            Throw => {
+                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                assert_eq!(
+                    run.result.unwrap_err().fault,
+                    RunFault::FailedAssertion("stop".into())
+                );
+                assert!(run.changes.is_empty());
+            }
+            WriteRefused => {
+                assert_eq!(admitted, Err(Refusal::Refused), "{input:?}");
+                let first = &self.flows[0];
                 let site = InstructionSite {
                     function: FunctionId(first.function),
                     block_path: first.block_path.clone(),
@@ -174,41 +212,101 @@ const run = handler<void, State>((_, s) => { BODY });"#;
 
 #[test]
 fn a_mixed_notice_preserves_live_admission_on_all_three_paths() {
-    let handler = Handler::guarded_by(
-        "Confidential",
-        "if (s.gate) { if (read(s) > 0) return; } s.visible = 1;",
+    let guarded = |body| Handler::guarded_by("Confidential", body);
+    let write = PublicWrites(1);
+    guarded("if (s.gate) { if (read(s) > 0) return; } s.visible = 1;").check_mixed(
+        write,
+        WriteRefused,
+        ReturnAfterRead,
     );
-    assert_eq!(handler.compiled.diagnostics[0].rule, "D18");
-    assert_eq!(
-        handler.compiled.flows[0].decision,
-        Decision::DecidedAtRunTime
+    guarded("if (s.gate) { if (read(s) > 0) return; } save(s, 1);").check_mixed(
+        write,
+        WriteRefused,
+        ReturnAfterRead,
     );
-    handler.check(SKIP_READ, true, Ok(1));
-    handler.check(READ_AND_CONTINUE, true, Err(Refusal::Refused));
-    handler.check(READ_AND_RETURN, true, Ok(0));
+    guarded("const b = s.gate && s.secret > 0; s.visible = 1;").check_mixed(
+        write,
+        WriteRefused,
+        WriteRefused,
+    );
+    guarded("if (s.gate) { if (s.secret > 0) throw new Error('stop'); } s.visible = 1;")
+        .check_mixed(write, WriteRefused, Throw);
+    guarded("s.visible = s.gate ? 1 : (s.secret > 0 ? 2 : 3);").check_mixed(
+        WriteRefused,
+        write,
+        write,
+    );
+    guarded("let n = 0; if (s.gate) { n = s.secret; } s.visible = n;").check_mixed(
+        write,
+        WriteRefused,
+        WriteRefused,
+    );
+}
+
+#[test]
+fn a_linked_child_checks_the_write_at_its_own_instruction_site() {
+    let mut compiled = compile_pattern(
+        r#"
+import { UI, pattern, handler, type PatternState, type Default, type Confidential }
+  from "@commonfabric/pattern-language";
+type Team = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }];
+type State = { secret: Confidential<number, Team>; visible: Default<number, 0>; gate: boolean };
+const copy = handler<void, State>((_, s) => {
+  if (s.gate) { if (s.secret > 0) return; }
+  s.visible = 1;
+});
+export const Button = pattern((s: PatternState<State>) => ({
+  [UI]: <button onClick={copy(s)}>Save</button>
+}));
+export const App = pattern((s: PatternState<State>) => ({
+  [UI]: <Button gate={s.gate} visible={s.visible} secret={s.secret} />
+}));"#,
+    );
+    assert_eq!(compiled.links.len(), 1);
+    let child = compiled.links.pop().unwrap();
+    let installed = InstalledPlan::install(&child.plan_bytes, PlanHash(child.plan_hash)).unwrap();
+    InstalledPlan::install_with_imports(
+        &compiled.plan_bytes,
+        PlanHash(compiled.plan_hash),
+        &[&installed],
+    )
+    .unwrap();
+    Handler {
+        root: child.root,
+        lock: compiled.updated_lock,
+        flows: child.flows,
+        diagnostics: child.diagnostics,
+        installed,
+    }
+    .check_mixed(PublicWrites(1), WriteRefused, ReturnAfterRead);
 }
 
 #[test]
 fn an_early_return_can_skip_the_public_write() {
     let handler = Handler::guarded("if (s.gate) { if (read(s) > 0) return; } s.visible = 1;");
-    assert_eq!(
-        handler.compiled.flows[0].decision,
-        Decision::DecidedAtRunTime
-    );
-    handler.check(SKIP_READ, true, Ok(1));
-    handler.check(READ_AND_CONTINUE, false, Ok(1));
-    handler.check(READ_AND_CONTINUE, true, Err(Refusal::Refused));
-    handler.check(READ_AND_RETURN, true, Ok(0));
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    handler.check(OPEN_ONE, true, ReturnAfterRead);
 }
 
 #[test]
 fn a_late_observation_affects_a_write_staged_before_the_guard() {
     let handler = Handler::guarded("s.visible = 1; if (s.gate) { if (read(s) > 0) return; }");
-    assert_eq!(handler.compiled.flows[0].decision, Decision::Allowed);
-    handler.check(SKIP_READ, true, Ok(1));
-    handler.check(READ_AND_CONTINUE, false, Ok(1));
-    handler.check(READ_AND_CONTINUE, true, Err(Refusal::Refused));
-    handler.check(READ_AND_RETURN, true, Err(Refusal::Refused));
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    handler.check(OPEN_ONE, true, WriteRefused);
+}
+
+#[test]
+fn admission_observes_the_previous_label_of_another_overwritten_field() {
+    let handler = Handler::guarded("s.visible = 1; s.secret = 2;");
+    handler.check(CLOSED, false, PublicWrites(2));
+    handler.check(CLOSED, true, WriteRefused);
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
 }
 
 #[test]
@@ -216,16 +314,16 @@ fn admission_checks_both_orders_of_an_event_write_and_a_public_write() {
     let declaration = r#"
 type State = { target: MaxConfidentiality<number, Team>; reply: string };
 const run = handler<{ id: number }, State>(({ id }, s) => { BODY });"#;
-    for (body, public) in [
-        ("s.target = id; s.reply = '';", 1),
-        ("s.reply = ''; s.target = id;", 0),
+    for body in [
+        "s.target = id; s.reply = '';",
+        "s.reply = ''; s.target = id;",
     ] {
         let handler = Handler::new(&declaration.replace("BODY", body));
-        let flows = &handler.compiled.flows;
-        assert_eq!(flows.len(), 2);
-        assert_eq!(flows[public].decision, Decision::Allowed);
-        assert_eq!(flows[1 - public].decision, Decision::DecidedAtRunTime);
-        handler.check(Observation::Event, false, Ok(2));
-        handler.check(Observation::Event, true, Err(Refusal::Refused));
+        assert_eq!(handler.flows.len(), 2);
+        for flow in &handler.flows {
+            assert_eq!(flow.decision, Decision::DecidedAtRunTime, "{body}");
+        }
+        handler.check(Observation::Event, false, PublicWrites(2));
+        handler.check(Observation::Event, true, WriteRefused);
     }
 }
