@@ -1173,6 +1173,25 @@ describe("Row shell browser", () => {
     expect(page.location.href).toBe("https://shell.invalid/join");
   });
 
+  it("removes a saved copy that does not parse", () => {
+    const session = new Map([["cf-row-join", "{"]]);
+    using _page = browser("https://shell.invalid/join", session);
+    expect(() => consumeRowJoin(invitations().client, globalThis, undefined, 0))
+      .toThrow("Invalid invitation");
+    expect(session.size).toBe(0);
+  });
+
+  it("refuses a link whose address is not a space instance", () => {
+    using page = browser(
+      link.replace(encodeURIComponent("~space"), encodeURIComponent("~root")) +
+        "#" + fragment,
+    );
+    expect(() => consumeRowJoin(invitations().client)).toThrow(
+      "Invalid invitation target",
+    );
+    expect(page.session.size).toBe(0);
+  });
+
   it("removes a saved copy that fails its checks on the first reload", () => {
     const session = new Map([[
       "cf-row-join",
