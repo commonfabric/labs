@@ -2,6 +2,8 @@
 //! writer lock before routing any messages or evaluating stored plans.
 
 pub mod admin;
+mod collections;
+pub use collections::{collection_defaults, initial_occurrence};
 mod evidence;
 pub mod following;
 mod invitations;

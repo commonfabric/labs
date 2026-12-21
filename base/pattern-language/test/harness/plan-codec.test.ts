@@ -255,6 +255,30 @@ describe("plan-codec", () => {
       ).toThrow("InvalidInteger");
     });
 
+    it("encodes ordered collection defaults only when present", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const row = {
+        variant: "Record",
+        fields: [{ field: 5, value: { variant: "Bool", value: true } }],
+      } as const;
+      const executable = {
+        ...plan,
+        interface: {
+          ...plan.interface,
+          collectionDefaults: new Map([[3, { input: 4, rows: [row] }]]),
+        },
+      };
+      const bytes = concat(
+        RUST_EXECUTABLE,
+        Uint8Array.of(0xf5, 1, 3, 4, 1, 12, 1, 5, 1, 1),
+      );
+      expect(encodeExecutablePlan(executable).bytes).toEqual(bytes);
+      expect(decodeExecutablePlan(bytes)).toEqual(executable);
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf5, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
     it("keeps opened handlers separate from owner authority", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       for (const owner of [false, true]) {

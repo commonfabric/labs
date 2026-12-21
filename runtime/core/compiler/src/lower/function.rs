@@ -714,6 +714,34 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
+    /// Keeps the event, authored arguments and explicit bindings. Only an
+    /// implicit reference to an initialized state column can be omitted.
+    fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
+        let mut candidates = Set::new();
+        for (name, value) in &f.slots {
+            let Some(slot) = self.state.get(name) else {
+                continue;
+            };
+            let Some(field) = slot.field else { continue };
+            let input = &self.plan.inputs[&slot.input];
+            let column = &self.plan.relations[&slot.relation].fields[&field];
+            if !slot.explicit_ref
+                && slot
+                    .writable
+                    .is_some_and(|id| !self.providers.is_forwarded(id))
+                && !self.policy_inputs.contains_key(name)
+                && input.kind == InputKind::Value
+                && input.wish.is_none()
+                && input.requires_integrity.is_none()
+                && column.storage == StorageClass::Column
+                && (column.default.is_some() || column.ty.optional)
+            {
+                candidates.insert(value.id);
+            }
+        }
+        view::compact_arguments(&mut f.block, candidates)
+    }
+
     pub(super) fn handler(
         &mut self,
         file: &str,
@@ -969,6 +997,15 @@ impl<'a> Lower<'a, '_> {
             Ty::Void
         };
         self.tool_signatures.insert(id, (args[0].clone(), returned));
+        if let Some(ids) = self.compact_state(&mut f)? {
+            state = state
+                .into_iter()
+                .filter_map(|(param, input)| {
+                    ids.get(&ValueId(param.0))
+                        .map(|id| (ParameterId(id.0), input))
+                })
+                .collect();
+        }
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
         self.plan.handlers.insert(
@@ -2633,6 +2670,10 @@ impl<'a> Lower<'a, '_> {
         // by the helper so callers inherit its actual input scopes.
         if inner.pure && !inner.slots.is_empty() {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+        } else if !inner.pure
+            && let Some(ids) = self.compact_state(&mut inner)?
+        {
+            view::prune(&mut arguments, &ids);
         }
         f.branch.extend(inner.branch.clone());
         let ty = result

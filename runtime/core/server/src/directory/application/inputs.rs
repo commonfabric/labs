@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::{exec_core, protocol::ReasonClass};
+use commonfabric_core_exec::space_instance::initial_occurrence;
 use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
-use commonfabric_core_ir::identity::{Cause, mint};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{Instance, InstanceSource},
@@ -129,13 +129,30 @@ impl Inputs {
                 );
             }
             TypeDef::Reference {
-                kind: RefKind::Collection { row_type },
-            } => {
-                let (&relation, rel) = plan
-                    .relations
-                    .iter()
-                    .find(|(_, r)| r.row_type == row_type)
-                    .ok_or_else(invalid)?;
+                kind: RefKind::Collection { .. },
+            }
+            | TypeDef::Array { .. } => {
+                let relation = if let TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                } = plan.types[def.ty.0 as usize]
+                {
+                    plan.relations
+                        .iter()
+                        .find_map(|(&id, r)| (r.row_type == row_type).then_some(id))
+                        .ok_or_else(invalid)?
+                } else {
+                    // A defaulted collection has a live array of references,
+                    // but its creation argument supplies row records.
+                    let Some(id) = plan.interface.collection_defaults.iter().find_map(
+                        |(&relation, default)| (default.input == input).then_some(relation),
+                    ) else {
+                        return Ok(false);
+                    };
+                    self.derived.insert(input);
+                    id
+                };
+                let rel = &plan.relations[&relation];
+                let row_type = rel.row_type;
                 if !self.derived.contains(&input)
                     || rel.scope != Scope::PerSpace
                     || !matches!(rel.kind, RowKind::Record)
@@ -350,19 +367,15 @@ impl Inputs {
             let rel = &plan.relations[&relation];
             let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
             for (i, fields) in seeds.iter().enumerate() {
-                let id = mint(
+                let mut row = initial_occurrence(
                     &identity,
-                    &Cause::Occurrence {
-                        collection: instance.id,
-                        ingress: relation.0.into(),
-                        ordinal: i as u64,
-                    },
+                    instance,
+                    relation,
+                    i as u64,
+                    fields.clone(),
+                    &indexes,
+                    label,
                 );
-                let mut row =
-                    exec_core::empty(*id.as_bytes(), *instance.id.as_bytes(), 0, &indexes);
-                row.occurrence = Some((i as u64).to_be_bytes().to_vec());
-                row.labels.existence = label;
-                row.fields = fields.clone();
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
                         row.field_labels.insert(id.0, stamp(policy.bindings[&p]));

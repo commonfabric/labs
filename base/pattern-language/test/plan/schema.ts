@@ -1900,6 +1900,10 @@ const interfaceExports = record({
 const collectionReadSites = map(digest, collectionRead);
 const relationWorkSites = map(digest, workCounts);
 const senderHandlers = set(u32);
+const collectionDefaults = map(
+  u32,
+  record({ input: u32, rows: list(literal) }),
+);
 const refSites = map(u32, binding);
 const refOutputs = map(u32, u32);
 const indexReads = map(u32, record({ relation: u32, index: u32 }));
@@ -1915,6 +1919,8 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
   readonly indexReads?: Value<typeof indexReads>;
   /** Handlers that return a reference for the gesturing client to open. */
   readonly openedHandlers?: ReadonlySet<HandlerId>;
+  /** Ordered initial records for each stored collection. */
+  readonly collectionDefaults?: Value<typeof collectionDefaults>;
   /** Handlers that require space ownership at admission and commit. */
   readonly ownerHandlers?: ReadonlySet<HandlerId>;
   readonly reviewedWriters?: ReadonlySet<HandlerId>;
@@ -1956,6 +1962,10 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.openedHandlers?.size) {
       writer.tag(0xf6);
       senderHandlers.write(writer, value.openedHandlers);
+    }
+    if (value.collectionDefaults?.size) {
+      writer.tag(0xf5);
+      collectionDefaults.write(writer, value.collectionDefaults);
     }
   },
   read(reader) {
@@ -2022,6 +2032,14 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty opened handler set");
       }
       exports = { ...exports, openedHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf5) {
+      reader.tag();
+      const defaults = collectionDefaults.read(reader);
+      if (!defaults.size) {
+        reader.fail("InvalidInteger", "empty collection default map");
+      }
+      exports = { ...exports, collectionDefaults: defaults };
     }
     return exports;
   },
