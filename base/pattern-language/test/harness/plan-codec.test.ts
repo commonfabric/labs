@@ -24,8 +24,8 @@ import {
   reconcilePlanLock,
   serializePlanLock,
   type TypeDef,
-} from "../src/plan/mod.ts";
-import { text as wireText, utf8, Writer } from "../src/plan/wire.ts";
+} from "../plan/mod.ts";
+import { text as wireText, utf8, Writer } from "../plan/wire.ts";
 
 // Seed 0 of ir::plan::tests::generated_plan. The Rust
 // encode_executable, plan_hash, and encode_plan functions produced these bytes.
@@ -252,6 +252,30 @@ describe("plan-codec", () => {
       expect(decoded.interface.ownerHandlers).toEqual(new Set([1]));
       expect(() =>
         decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf8, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
+    it("encodes ordered collection defaults only when present", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const row = {
+        variant: "Record",
+        fields: [{ field: 5, value: { variant: "Bool", value: true } }],
+      } as const;
+      const executable = {
+        ...plan,
+        interface: {
+          ...plan.interface,
+          collectionDefaults: new Map([[3, { input: 4, rows: [row] }]]),
+        },
+      };
+      const bytes = concat(
+        RUST_EXECUTABLE,
+        Uint8Array.of(0xf5, 1, 3, 4, 1, 12, 1, 5, 1, 1),
+      );
+      expect(encodeExecutablePlan(executable).bytes).toEqual(bytes);
+      expect(decodeExecutablePlan(bytes)).toEqual(executable);
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf5, 0)))
       ).toThrow("InvalidInteger");
     });
 

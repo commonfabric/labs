@@ -391,6 +391,8 @@ export const spaceVerbs = {
   merge: 14,
   discard: 15,
   undo: 16,
+  recordDelegation: 19,
+  revokeDelegation: 20,
 } as const;
 
 /** Encodes a reserved event with the field IDs returned by describe. */

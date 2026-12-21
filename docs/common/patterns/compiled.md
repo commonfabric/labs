@@ -53,10 +53,13 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
-Declare a stored collection as `Default<Row[], []>`. Supply starting rows
-through creation inputs or an initializer handler. In a handler, append an
-inline object literal with `rows.push({ flavor: "plum" })` or remove a row
-with `rows.remove(row)`. Never reassign the collection field.
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
+can start a shared collection with public literals such as
+`Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
+policies, scope overrides or field defaults. Passing rows at creation replaces
+the starting rows. Passing `[]` starts empty. In a handler, append an inline
+object literal with `rows.push({ flavor: "pear" })` or remove a row with
+`rows.remove(row)`. Never reassign the collection field.
 
 ## Choose the lifetime and the readers
 
@@ -66,6 +69,14 @@ with `rows.remove(row)`. Never reassign the collection field.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+**Model requests.** `generateText` and `generateObject` use a rule whose
+response persists. Neither the request nor the condition that triggers it
+can read `PerSession` state. For example, a bakery can ask about its shared
+menu while each tab keeps separate notes. Leave the notes out of the request.
+If the question or answer needs to stay in one tab, these calls do not
+support that. Moving the question to `PerUser` makes it follow the person
+across tabs. Scope alone does not set confidentiality.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,

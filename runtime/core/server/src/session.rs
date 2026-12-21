@@ -384,6 +384,13 @@ impl Session {
         kind
     }
 
+    /// Check the writer state as well as the receiver. A single wake can
+    /// stand for several queued packets or a response still being prepared.
+    pub(crate) fn output_drained(&self) -> bool {
+        let output = self.output.lock().expect("session output lock");
+        output.replies_due == 0 && output.pending.is_empty() && output.handoff.is_none()
+    }
+
     /// Counts subscription slots held until the writer takes a terminal frame.
     pub fn clearing(&self) -> usize {
         self.output.lock().expect("session output lock").clearing

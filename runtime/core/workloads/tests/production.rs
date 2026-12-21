@@ -211,6 +211,16 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
         original[3][0].fields[&module.field("/PerSpace", "host")],
         Stored::Ref(_)
     ));
+    // The 100 votes can fill one directory admission window. Finish the
+    // retry and rejoin before starting either replay from the same snapshot.
+    let service = module.start().await;
+    let mut again = service.socket(1).await;
+    again.subscribe(3).await;
+    assert_eq!(again.commit(module.add(5, "Noodles")).await, receipt);
+    again.commit(module.event(13, "join", [])).await;
+    drop(again);
+    service.stop().await;
+
     let serial_dir = module.dir.path().join("serial");
     let space = support::installed::id(support::SPACE);
     let path = |tree: &str| {
@@ -229,8 +239,6 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     let service = module.start().await;
     let mut again = service.socket(1).await;
     again.subscribe(3).await;
-    assert_eq!(again.commit(module.add(5, "Noodles")).await, receipt);
-    again.commit(module.event(13, "join", [])).await;
     let outcomes = again.pipeline(turns().collect()).await;
     assert!(
         outcomes
@@ -248,7 +256,6 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(after_batch[1], original[1]);
     let serial = module.start_at(&serial_dir).await;
     let mut actor = serial.socket(1).await;
-    actor.commit(module.event(13, "join", [])).await;
     for (event, expected) in turns().zip(&outcomes) {
         assert_eq!(actor.commit(event).await, expected.kind);
     }

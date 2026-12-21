@@ -1662,6 +1662,7 @@ impl Live {
         let installed = self.instance_plan(peer, instance, branch)?;
         let bound = HandlerId(m.handler);
         if peer.engine
+            && !peer.verified.calls_export(m)
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
                 || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
@@ -3823,6 +3824,7 @@ impl Live {
         worker_deadline: &mut Option<i64>,
     ) -> HostResult<Self> {
         use commonfabric_core_store::events::reserved_bound;
+        self = self.activate_missing(settings)?;
         let registry = self.application.effects.clone();
         let mut spare = None;
         let space = self.core.space_id();
@@ -3851,7 +3853,8 @@ impl Live {
         }
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
-        self.application.pending = more
+        self.application.pending = !self.application.refresh_demand.is_empty()
+            || more
             || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay

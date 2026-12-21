@@ -206,13 +206,21 @@ pub(super) fn instantiate(
         SiteId(content_hash(b"CF/admin/instance")),
         0,
     );
-    let (bindings, rows) = initial.bind(store, plan, id, entry.ingress())?;
+    let public = initial.public;
+    let (bindings, mut rows) = initial.bind(store, plan, id, entry.ingress())?;
     let row = Instance {
         id,
         lineage: plan.header.lineage,
         plan: executable_hash(plan)?,
         owner: None,
     };
+    rows.extend(space::collection_defaults(
+        store,
+        row,
+        plan,
+        public,
+        |input, _| bindings.contains_key(&input),
+    )?);
     let mut change = vec![7];
     change.extend(id.as_bytes());
     change.extend(row.lineage.0);

@@ -102,6 +102,8 @@ fn decode<T>(
 /// Subscription extensions are kept separate from the worker's view request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReadOptions {
+    /// Use the exported row interface even on a mounted engine session.
+    pub rows: bool,
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
@@ -211,6 +213,11 @@ fn decode_extended<T>(
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
+            } else if kind == 0 && tag == 9 {
+                if options.rows || value.as_slice() != [1] {
+                    return Err(CodecError("Invalid row delivery flag").into());
+                }
+                options.rows = true;
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -607,6 +614,9 @@ impl SubscribeMessage {
         }
         if let Some(b) = branch {
             fields.push((6, b.to_le_bytes().to_vec()));
+        }
+        if options.rows {
+            fields.push((9, vec![1]));
         }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());

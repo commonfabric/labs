@@ -1,0 +1,440 @@
+/** Verifies the browser's session routing and connection lifetime. */
+
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { SessionSockets } from "../../src/host/session-sockets.ts";
+import { PresenceBridge } from "../../src/presence/bridge.ts";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeControl,
+  decodePresence,
+  encodeControl,
+  encodeMessage,
+  encodePresence,
+  FrameReader,
+  FrameWriter,
+  type Welcome,
+} from "../../src/protocol/mod.ts";
+import { encodeMicro } from "../../src/trusted/interaction.ts";
+
+const url = new URL("wss://example.test/session");
+const principal = "a".repeat(57);
+const nonce = new Uint8Array(16);
+const signature = new Uint8Array(5261);
+const challenge = encodeControl({
+  kind: "challenge",
+  nonce,
+  identity: principal,
+  time: 1n,
+  offers: ["base"],
+  requires: ["base"],
+});
+const proof = encodeControl({
+  kind: "open",
+  clientKind: "row",
+  understands: ["base", "release-session"],
+  requires: ["base"],
+  clientNonce: nonce,
+  signingKey: principal,
+  signature,
+  chain: [],
+});
+const welcome: Welcome = {
+  kind: "welcome",
+  offers: ["base", "release-session"],
+  maxSessions: 3,
+  principal,
+  expires: 100n,
+  renewalNonce: nonce,
+  retryWindowMs: 100n,
+  limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+  token: new Uint8Array(32),
+  serverSignature: signature,
+};
+
+/** Records real envelopes and supplies each handshake message separately. */
+function peer(url: string) {
+  const sent: Bytes[] = [];
+  const socket = Object.assign(new EventTarget(), {
+    url,
+    readyState: Number(WebSocket.OPEN),
+    send(bytes: Bytes) {
+      sent.push(bytes);
+    },
+    close() {
+      if (socket.readyState === WebSocket.CLOSED) return;
+      socket.readyState = WebSocket.CLOSED;
+      socket.dispatchEvent(new CloseEvent("close"));
+    },
+  });
+  const deliver = (bytes: Bytes) =>
+    socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+  return {
+    socket,
+    sent,
+    deliver,
+    authenticate(session: number, options: Partial<Welcome> = {}) {
+      deliver(challenge);
+      expect(sent.at(-1)).toEqual(proof);
+      deliver(encodeControl({ ...welcome, session, ...options }));
+    },
+    acknowledge(session: number) {
+      deliver(encodeControl({ kind: "closing", reason: "restart", session }));
+    },
+  };
+}
+
+/** Creates a deployment and a driver that answers each challenge. */
+function fixture() {
+  const peers: ReturnType<typeof peer>[] = [];
+  const pool = new SessionSockets((url) => {
+    const remote = peer(url);
+    peers.push(remote);
+    return remote.socket as WebSocket;
+  });
+  function open(login = false) {
+    const channel = pool.open(url, login);
+    const received: Bytes[] = [];
+    channel.onmessage = ({ data }) => {
+      const bytes = new Uint8Array(data);
+      if (bytes[5] === 13) channel.send(proof);
+      else received.push(bytes);
+    };
+    return { channel, received };
+  }
+  return { open, peers, pool };
+}
+
+describe("SessionSockets", () => {
+  describe("instance members", () => {
+    describe("open()", () => {
+      it("waits for the login release before using its connection for a device", () => {
+        const { open, peers } = fixture();
+        const { channel } = open(true);
+        const [remote] = peers;
+        remote.authenticate(0);
+        let closed = false;
+        channel.onclose = () => closed = true;
+        channel.close();
+        expect(closed).toBe(false);
+        expect(remote.sent.at(-1)?.[5]).toBe(44);
+        remote.acknowledge(0);
+        expect(closed).toBe(true);
+        const device = open();
+        expect(peers.length).toBe(1);
+        expect(remote.sent.at(-1)).toEqual(encodeControl({ kind: "further" }));
+        remote.authenticate(1);
+        expect(decodeControl(device.received[0]).session).toBe(1);
+        open(true);
+        expect(peers.length).toBe(2);
+      });
+
+      it("serializes concurrent opens and isolates sequences, renewals and releases", () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open(), c = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        expect(remote.sent.map((x) => x[5])).toEqual([14, 30]);
+        remote.authenticate(1);
+        expect(remote.sent.map((x) => x[5])).toEqual([14, 30, 14, 30]);
+        const frame = {
+          kind: "stream",
+          seq: 1n,
+          subId: 4,
+          hole: new Uint8Array([13, 4, 0, 0, 0, 2, 0, 0, 0]),
+          text: "data",
+        } as const;
+        remote.deliver(encodeMessage({ ...frame, session: 1 }));
+        remote.deliver(encodeMessage(frame));
+        expect(a.received[1]).toEqual(encodeMessage(frame));
+        expect(b.received[1]).toEqual(encodeMessage(frame));
+        expect(c.received.length).toBe(0);
+        remote.authenticate(2);
+        expect(peers.length).toBe(1);
+        c.channel.send(encodeMessage({ kind: "unsubscribe", subId: 4 }));
+        expect(decodeClientMessage(remote.sent.at(-1)!)).toEqual({
+          kind: "unsubscribe",
+          subId: 4,
+          session: 2,
+        });
+        b.channel.send(encodeControl({ kind: "renew", signature }));
+        expect(decodeControl(remote.sent.at(-1)!).session).toBe(1);
+        remote.deliver(
+          encodeControl({
+            kind: "renewed",
+            expires: 200n,
+            renewalNonce: nonce,
+            session: 1,
+          }),
+        );
+        expect(b.received.length).toBe(3);
+        b.channel.close();
+        const release = new FrameReader(remote.sent.at(-1)!);
+        expect(release.u8()).toBe(44);
+        expect(new FrameReader(release.blob(), "payload").endMessage()).toEqual(
+          { session: 1 },
+        );
+        remote.acknowledge(1);
+        expect(b.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(a.channel.readyState).toBe(WebSocket.OPEN);
+        expect(c.channel.readyState).toBe(WebSocket.OPEN);
+        open();
+        remote.authenticate(3);
+        expect(peers.length).toBe(1);
+      });
+
+      it("routes presence writes and clears once on each channel", () => {
+        const { open, peers } = fixture();
+        const devices = [open(), open()];
+        const [remote] = peers;
+        for (const [slot, device] of devices.entries()) {
+          remote.authenticate(slot, {
+            offers: [...welcome.offers!, "presence"],
+            limits: {
+              ...welcome.limits,
+              presence: {
+                maxPresenceBytes: 16,
+                maxPresenceRatePerSec: 20,
+                maxRoomEntries: 4,
+                maxPrincipalRoomEntries: 2,
+                presenceFlushIntervalMs: 8,
+              },
+            },
+          });
+          const session = decodeControl(device.received[0]);
+          if (session.kind !== "welcome") throw new Error("Expected welcome");
+          const frames: ((time: number) => void)[] = [];
+          const bridge = new PresenceBridge(
+            session,
+            (bytes) => {
+              device.channel.send(bytes);
+              return true;
+            },
+            () => {},
+            () => {},
+            (frame) => frames.push(frame),
+          );
+          const publication = {
+            kind: "present",
+            room: {
+              space: "01".repeat(32),
+              ownerKind: "instance",
+              owner: "02".repeat(32),
+              field: 7,
+              channel: "field",
+            },
+            subId: 1,
+            label: Uint8Array.of(1),
+          } as const;
+          const route = slot ? { session: slot } : {};
+          const value = Uint8Array.of(slot);
+          const before = remote.sent.length;
+          bridge.update([{ ...publication, value }]);
+          frames.shift()!(0);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+            value,
+          });
+          bridge.update([publication]);
+          frames.shift()!(50);
+          expect(decodePresence(remote.sent.at(-1)!)).toEqual({
+            ...publication,
+            ...route,
+          });
+          expect(() =>
+            device.channel.send(
+              encodePresence({ ...publication, session: 1 }),
+            )
+          ).toThrow();
+          expect(remote.sent).toHaveLength(before + 2);
+        }
+      });
+
+      it("preserves the authenticated interaction bytes and rejects a foreign slot", () => {
+        const { open, peers } = fixture();
+        const first = open(), next = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const micro = encodeMicro({
+          sessionSlot: 1,
+          burstSlot: 2,
+          burstSeq: 2,
+          stepBytes: new Uint8Array([1]),
+          mac: nonce,
+        });
+        next.channel.send(micro);
+        expect(remote.sent.at(-1)).toEqual(micro);
+        expect(() => first.channel.send(micro)).toThrow();
+        expect(() =>
+          first.channel.send(
+            encodeMessage({ kind: "unsubscribe", subId: 3, session: 1 }),
+          )
+        ).toThrow();
+      });
+
+      it("isolates a refused proof and continues with the next queued session", () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open(), c = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.deliver(challenge);
+        remote.deliver(
+          encodeControl({
+            kind: "refused",
+            reason: "authentication",
+            features: [],
+          }),
+        );
+        expect(b.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(a.channel.readyState).toBe(WebSocket.OPEN);
+        remote.authenticate(1);
+        expect(c.channel.readyState).toBe(WebSocket.OPEN);
+      });
+
+      it("ignores late refusals for a retired slot even during another proof", () => {
+        for (const duringProof of [false, true]) {
+          const { open, peers } = fixture();
+          const a = open(), b = open();
+          const [remote] = peers;
+          remote.authenticate(0);
+          remote.authenticate(1);
+          remote.acknowledge(1);
+          expect(b.channel.readyState).toBe(WebSocket.CLOSED);
+          const pending = duringProof ? open() : undefined;
+          if (pending) remote.deliver(challenge);
+          remote.deliver(encodeControl({
+            kind: "refused",
+            reason: "authentication",
+            features: [],
+            session: 1,
+          }));
+          expect(a.channel.readyState).toBe(WebSocket.OPEN);
+          if (pending) {
+            remote.deliver(encodeControl({ ...welcome, session: 2 }));
+            expect(pending.channel.readyState).toBe(WebSocket.OPEN);
+            expect(decodeControl(pending.received[0]).session).toBe(2);
+          }
+        }
+      });
+
+      it("skips unknown message kinds and preserves extension bytes around a route", () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.authenticate(1);
+        const unknown = new FrameWriter();
+        unknown.messageKind(238);
+        remote.deliver(unknown.finishMessage([], 1));
+        const reply = (session: number) => {
+          const writer = new FrameWriter();
+          writer.messageKind(21);
+          writer.u64(2n);
+          return writer.finishMessage([[
+            101,
+            Uint8Array.of(13, 4, 0, 0, 0, 1, 0, 0, 0),
+          ]], session);
+        };
+        remote.deliver(reply(1));
+        expect(a.received.length).toBe(1);
+        expect(b.received).toHaveLength(2);
+        expect(b.received[1]).toEqual(reply(0));
+      });
+
+      it("drains a cancelled proof before granting the next session slot", () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        remote.deliver(challenge);
+        b.channel.close();
+        expect(b.channel.readyState).toBe(WebSocket.CLOSING);
+        remote.deliver(encodeControl({ ...welcome, session: 1 }));
+        expect(remote.sent.at(-1)?.[5]).toBe(44);
+        remote.acknowledge(1);
+        expect(b.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(b.received).toHaveLength(0);
+        const next = open();
+        remote.authenticate(2);
+        expect(next.channel.readyState).toBe(WebSocket.OPEN);
+        expect(a.channel.readyState).toBe(WebSocket.OPEN);
+      });
+
+      it("keeps active siblings on a connection with an abandoned challenge", () => {
+        const { open, peers } = fixture();
+        const a = open(), b = open();
+        const [remote] = peers;
+        remote.authenticate(0);
+        b.channel.close();
+        remote.deliver(challenge);
+        const next = open();
+        expect(peers.length).toBe(2);
+        peers[1].authenticate(0);
+        expect(next.channel.readyState).toBe(WebSocket.OPEN);
+        expect(b.channel.readyState).toBe(WebSocket.CLOSED);
+        a.channel.send(encodeMessage({ kind: "unsubscribe", subId: 4 }));
+        expect(remote.sent.at(-1)?.[5]).toBe(2);
+      });
+
+      it("uses separate sockets at the limit and without the release feature", () => {
+        for (const options of [{ maxSessions: 1 }, { offers: ["base"] }]) {
+          const { open, peers } = fixture();
+          const a = open(), b = open();
+          peers[0].authenticate(0, options);
+          expect(peers.length).toBe(2);
+          peers[1].authenticate(0, options);
+          a.channel.close();
+          expect(a.channel.readyState).toBe(WebSocket.CLOSED);
+          expect(b.channel.readyState).toBe(WebSocket.OPEN);
+        }
+      });
+
+      it("ends an outstanding handshake when a disconnect retires the active pool", () => {
+        const { open, peers, pool } = fixture();
+        const primary = open();
+        peers[0].authenticate(0);
+        const sibling = open();
+        primary.channel.onclose = () => pool.close();
+        peers[0].socket.close();
+        expect(sibling.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(peers.length).toBe(1);
+      });
+
+      it("recovers an expired idle connection only before the challenge", () => {
+        const { open, peers } = fixture();
+        const login = open(true);
+        peers[0].authenticate(0);
+        login.channel.close();
+        peers[0].acknowledge(0);
+        const device = open();
+        peers[0].socket.close();
+        expect(peers.length).toBe(2);
+        peers[1].authenticate(0);
+        expect(device.channel.readyState).toBe(WebSocket.OPEN);
+        const next = open();
+        peers[1].deliver(challenge);
+        peers[1].socket.close();
+        expect(next.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(device.channel.readyState).toBe(WebSocket.CLOSED);
+        expect(peers.length).toBe(2);
+      });
+    });
+    describe("close()", () => {
+      it("ends active and pending sessions together", () => {
+        const { pool, open, peers } = fixture();
+        const sessions = [open(), open(), open()];
+        peers[0].authenticate(0);
+        pool.close();
+        for (const { channel } of sessions) {
+          expect(channel.readyState).toBe(WebSocket.CLOSED);
+        }
+        expect(() => open()).toThrow();
+      });
+    });
+  });
+});

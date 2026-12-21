@@ -203,6 +203,31 @@ pub struct Event {
     pub dependencies: Vec<Vec<u8>>,
 }
 
+// The evaluator can keep a labeled presence wrapper on an optional column.
+// CLIENT-53 sends the field's declared value or undefined. Keep a real
+// optional type's tag and leave the original values in the pending overlay.
+fn session_payload(
+    plan: &ExecutablePlan,
+    mut fields: PlanTable<(crate::RowKey, FieldId), Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<PlanTable<(crate::RowKey, FieldId), Datum>, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        let ty = &plan.relations[&row.relation].fields[field].ty;
+        if ty.optional
+            && let Value::Some(inner) = &*value.value
+            && !matches!(
+                plan.types[ty.ty.0 as usize],
+                TypeDef::Optional { .. } | TypeDef::Available { .. }
+            )
+        {
+            let mut payload = inner.clone();
+            payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
+            *value = payload;
+        }
+    }
+    Ok(fields)
+}
+
 /// The immediate effect of entering one gesture.
 #[derive(Default)]
 pub struct Submission {
@@ -326,7 +351,7 @@ pub struct BrowserCore {
     // names the new session, even across several interrupted reconnects.
     session_id_pending: bool,
     last_sequence: u64,
-    last_event: u64,
+    last_event: u32,
     // A remote submission can reuse only a fully published paint at this cut.
     painted: Option<(u64, i64)>,
     counters: EvalCounters,
@@ -1262,9 +1287,14 @@ impl BrowserCore {
         )];
         crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
             .map_err(|_| Refusal::Refused)?;
-        let ordinal = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
+        let next_event = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
+        let ordinal = u64::from(next_event);
+        // Cores sharing a session count gestures independently. The host
+        // assigns each mount a distinct subscription for the session's life.
+        // Number its namespace from zero for the default subscription (1).
         let mut event_id = browser.id.clone();
-        event_id.extend_from_slice(&ordinal.to_le_bytes());
+        event_id.extend_from_slice(&next_event.to_le_bytes());
+        event_id.extend_from_slice(&id.wrapping_sub(1).to_le_bytes());
         // The owning-row identifier must also fit the event, site and ordinal.
         if event_id.len() + 4 + 32 + 8 > MAX_IDENTIFIER_BYTES {
             return Err(Refusal::Limit);
@@ -1393,6 +1423,7 @@ impl BrowserCore {
                     values.insert((key.clone(), *field), value.clone());
                 }
             }
+            let values = session_payload(verified.executable(), values, &mut self.labels)?;
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
                 id: event_id,
@@ -1444,6 +1475,11 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
+            let payload = session_payload(
+                verified.executable(),
+                session_values.clone(),
+                &mut self.labels,
+            )?;
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1459,7 +1495,7 @@ impl BrowserCore {
                         session_reset(&verified, id, &world, &fields, &self.labels.public())
                     }),
                     args,
-                    session_values: session_values.clone(),
+                    session_values,
                     template,
                     holes: match &binding.prediction {
                         Prediction::Predict { holes } => holes.clone(),
@@ -1491,7 +1527,7 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values,
+                session_values: payload,
             })
         };
         // A remote handler has no predicted edits. Keep its dependencies and
@@ -1524,7 +1560,7 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
-        self.last_event = ordinal;
+        self.last_event = next_event;
         Ok(reply)
     }
 
@@ -1609,6 +1645,16 @@ impl BrowserCore {
             ..Default::default()
         };
         self.refresh(&mut subscriptions, &mut trees, &mut batch, now, only)?;
+        // Only new registrations need the host's list-to-projection mapping.
+        for template in &mut batch.roots.templates {
+            let plan = self
+                .plans
+                .get(&template.plan)
+                .ok_or(Refusal::Missing)?
+                .verified();
+            template.list_windows =
+                views::list_windows(plan.executable(), &template.definition.root)?;
+        }
         Ok((subscriptions, trees, batch))
     }
 
@@ -2547,6 +2593,56 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_optional_draft_observes_both_presence_and_payload() {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_kernel::Label;
+        let source = include_str!("../../../../shell/test/optional-draft.fixture.tsx");
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        })
+        else {
+            panic!("expected the draft pattern to compile")
+        };
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let (&relation, definition) = plan
+            .relations
+            .iter()
+            .find(|(_, r)| r.scope == Scope::PerSession)
+            .unwrap();
+        let (&field, column) = definition.fields.first_key_value().unwrap();
+        let slot = (session_key([1; 32], relation, 0), field);
+        let mut labels = LabelDictionary::new();
+        let private = |name: &str| Label {
+            confidentiality: vec![vec![Atom::User(name.into())]],
+            ..Label::default()
+        };
+        let presence = labels.intern(private("alice")).unwrap();
+        let content = labels.intern(private("bob")).unwrap();
+        let text = Value::Text("Milk".into());
+        let draft = Datum::new(
+            Value::Some(Datum::new(text.clone(), content.clone())),
+            presence.clone(),
+        );
+        assert!(!valid_input(&plan, &column.ty, &draft));
+        let fields = session_payload(&plan, [(slot.clone(), draft)].into(), &mut labels).unwrap();
+        let sent = &fields[&slot];
+        assert!(valid_input(&plan, &column.ty, sent));
+        assert_eq!(*sent.value, text);
+        assert_eq!(sent.label, labels.join_ids(&presence, &content).unwrap());
+    }
 
     /// CLIENT-50 rules out a prediction from unseen state. Only the public
     /// branch arguments can prove which of two drafts a commit clears.

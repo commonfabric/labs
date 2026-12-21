@@ -12,8 +12,11 @@ import {
   spaceArguments,
   type SpaceRequest,
   spaceVerbs,
+  type Welcome,
 } from "@commonfabric/client/protocol";
 
+import { browserSupport } from "../../../client/src/boot/manifest.ts";
+import { EngineSession } from "../../../client/src/driver/engine.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -30,7 +33,10 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
-import { type Deployment, sessionSocket } from "./reload.ts";
+import { type Deployment, deviceChannel } from "./reload.ts";
+
+/** The transport closed before the server accepted or refused the device. */
+export class DeviceHandshakeInterrupted extends Error {}
 
 /** Starts control handling before the first challenge and keeps it through renewal. */
 export async function connectDevice(
@@ -40,9 +46,9 @@ export async function connectDevice(
   end: (message: EndSession) => Promise<void>,
 ) {
   const { identity, base } = deployment;
-  const socket = await sessionSocket(base.href, identity);
+  const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
-  const ready = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<Welcome>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
   let active = false;
   let ending = false;
@@ -52,7 +58,9 @@ export async function connectDevice(
   let expires = 0n;
   socket.addEventListener("close", () => {
     clearTimeout(renewal);
-    if (!ending) ready.reject(new Error("Connection closed"));
+    if (!ending) {
+      ready.reject(new DeviceHandshakeInterrupted("Connection closed"));
+    }
   }, { once: true });
   socket.addEventListener("message", (event) => {
     try {
@@ -73,8 +81,10 @@ export async function connectDevice(
       if (message.kind === "challenge" && !proof) {
         serverTime = message.time;
         started = performance.now();
-        // The directory driver decodes projected rows, including panel baselines.
-        proof = device.open(base, identity, message);
+        proof = device.open(base, identity, message, browserSupport, [
+          "base",
+          "presence",
+        ], homeRoot);
         socket.send(encodeControl(proof.message));
         return;
       }
@@ -97,19 +107,29 @@ export async function connectDevice(
           socket.send(encodeControl(device.renew(message.renewalNonce)));
         }
       }, remaining / 2);
-      ready.resolve();
+      if (message.kind === "welcome") ready.resolve(message);
     } catch (error) {
-      socket.close();
       ready.reject(error);
+      socket.close();
     }
   });
-  await ready.promise;
-  const driver = device.driver(socket, did);
+  const welcome = await ready.promise;
+  const engine = new EngineSession(socket);
+  const driver = device.driver(socket, did, engine);
   // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;
   const exchange = (request: Extract<SpaceRequest, { kind: "create" }>) =>
     exchangeGenesis(socket, driver, request);
-  return { socket, driver, exchange, nextRequest: () => requestId-- };
+  return {
+    socket,
+    homeRoot,
+    profileRoot,
+    driver,
+    exchange,
+    engine,
+    welcome,
+    nextRequest: () => requestId--,
+  };
 }
 
 /** A connection owns one driver's subscription and request sequence. */
@@ -138,50 +158,79 @@ async function exchangeGenesis(
  * Only this short-lived session signs as the principal.
  */
 export async function registerHome(
-  { base, identity }: Deployment,
+  { base, identity, channels }: Deployment,
   key: SigningKey,
 ) {
   const space = spaceDigest(key.did);
-  const { socket, homeRoot, profileRoot } = await directorySocket(
-    base.href,
-    identity,
-  );
+  const { socket, homeRoot, profileRoot } = await channels?.open(true) ??
+    await directorySocket(
+      base.href,
+      identity,
+    );
   let driver: RowDriver | undefined;
   try {
-    driver = await RowDriver.authenticate(socket, space, key, identity);
-    const result = await driver.resolve(`cf://${base.host}/${key.did}/~space`);
+    driver = await RowDriver.authenticate(socket, space, key, identity, {
+      releaseSession: !!channels,
+    });
+    const [result, existing] = await Promise.all([
+      driver.resolve(`cf://${base.host}/${key.did}/~space`),
+      homeRoot
+        ? driver.resolve(`cf://${base.host}/${key.did}/~root`)
+        : undefined,
+    ]);
     if (result.kind === "notFound") {
       await exchangeGenesis(socket, driver, {
         kind: "create",
-        requestId: 2,
+        requestId: 0xffff_ffff,
         genesis: signGenesis(key, key.did, homeRoot),
       });
     }
-    // Another tab can win creation between resolution and genesis.
-    const instance = await driver.spaceInstance();
-    if (!homeRoot) return;
-    const address = `cf://${base.host}/${key.did}/~root`;
-    const root = await driver.resolve(address);
-    if (root.kind === "found") return;
-    if (root.kind === "unavailable") throw new Error("Home unavailable");
-    // A personal space can have a custom lineage or no declared root.
-    const metadata = await driver.read(2, { instance });
-    const declared = metadata.edits.find((e) => e.kind === "update")?.fields
-      .get(2)?.value;
-    if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
-      return;
-    }
-    await installHome(driver, instance, homeRoot, identity, profileRoot);
-    const installed = await driver.resolve(address);
-    if (
-      installed.kind !== "found" || installed.target.kind !== "instance" ||
-      installed.space !== space || installed.target.lineage !== homeRoot
-    ) {
-      throw new Error("Home installation failed");
-    }
+    // A miss can race another tab creating Home. Check again after genesis.
+    await Promise.all([
+      driver.spaceInstance(),
+      result.kind === "found" && existing?.kind === "found"
+        ? undefined
+        : ensurePersonalRoot({ base, identity }, {
+          driver,
+          homeRoot,
+          profileRoot,
+        }),
+    ]);
   } finally {
     if (driver) await driver.close();
     else socket.close();
+  }
+}
+
+/** Completes installation for a personal space with the advertised Home lineage. */
+export async function ensurePersonalRoot(
+  { base, identity }: Deployment,
+  { driver, homeRoot, profileRoot }: Pick<
+    DeviceConnection,
+    "driver" | "homeRoot" | "profileRoot"
+  >,
+) {
+  if (!homeRoot) return;
+  const address = `cf://${base.host}/${driver.principal}/~root`;
+  const root = await driver.resolve(address);
+  if (root.kind === "found") return;
+  if (root.kind === "unavailable") throw new Error("Home unavailable");
+  const instance = await driver.spaceInstance();
+  // A personal space can have a custom lineage or no declared root.
+  const metadata = await driver.read(2, { instance });
+  const declared = metadata.edits.find((e) => e.kind === "update")?.fields
+    .get(2)?.value;
+  if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
+    return;
+  }
+  await installHome(driver, instance, homeRoot, identity, profileRoot);
+  const installed = await driver.resolve(address);
+  if (
+    installed.kind !== "found" || installed.target.kind !== "instance" ||
+    installed.space !== spaceDigest(driver.principal) ||
+    installed.target.lineage !== homeRoot
+  ) {
+    throw new Error("Home installation failed");
   }
 }
 
@@ -194,65 +243,52 @@ export async function stagedFollowRelease(
     | { kind: "match"; lineage: string; source: string; publisher: string },
 ): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
   const description = await driver.describe(instance);
-  const sub = 1;
-  let index = driver.messages.length;
-  const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
-  if (first.kind !== "first") throw new Error("Follows unavailable");
   let followId = target.kind === "id" ? target.follow : undefined;
-  try {
-    while (true) {
-      const message = await driver.receive(index++);
-      if (
-        message.kind !== "first" &&
-        (message.kind !== "frame" ||
-          !message.deltas.some((d) => d.subId === sub))
-      ) continue;
-      const rows = decodeRows(message, sub, description);
-      if (rows.hasMore) throw new Error("Incomplete follows");
-      if (
-        target.kind === "id" && message.kind === "first" &&
-        !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
-      ) {
-        throw new Error("Missing follow");
-      }
-      for (const edit of rows.edits) {
-        if (edit.kind !== "update") continue;
-        if (!followId && target.kind === "match") {
-          const active = edit.fields.get(3)?.value;
-          const id = edit.fields.get(4)?.value;
-          const from = edit.fields.get(5)?.value;
-          const pub = edit.fields.get(6)?.value;
-          if (
-            active?.kind === "bool" && active.value &&
-            id?.kind === "bytes" && id.value.toHex() === target.lineage &&
-            from?.kind === "bytes" && from.value.toHex() === target.source &&
-            pub?.kind === "bytes" && pub.value.toHex() === target.publisher
-          ) {
-            followId = edit.id;
-          }
-        }
-        if (!followId || edit.id !== followId) continue;
-        // A staging delta carries only changed columns. The follow ID
-        // binds it to the publisher and lineage in the original event.
-        const active = edit.fields.get(3)?.value;
-        if (active?.kind === "bool" && !active.value) {
-          throw new Error("Follow withdrawn");
-        }
-        const state = edit.fields.get(17)?.value;
-        if (state?.kind !== "text" || state.value === "unavailable") continue;
-        const number = edit.fields.get(22)?.value;
-        if (state.value !== "staged" || number?.kind !== "bytes") {
-          throw new Error("Release unavailable");
-        }
-        return { kind: "bytes", value: number.value };
-      }
-      if (message.kind === "first" && !followId) {
-        throw new Error("Missing follow");
-      }
+  for await (const { subId: sub, message } of driver.follow(instance, 17)) {
+    const rows = decodeRows(message, sub, description);
+    if (rows.hasMore) throw new Error("Incomplete follows");
+    if (
+      target.kind === "id" && message.kind === "first" &&
+      !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
+    ) {
+      throw new Error("Missing follow");
     }
-  } finally {
-    driver.unsubscribe(sub);
+    for (const edit of rows.edits) {
+      if (edit.kind !== "update") continue;
+      if (!followId && target.kind === "match") {
+        const active = edit.fields.get(3)?.value;
+        const id = edit.fields.get(4)?.value;
+        const from = edit.fields.get(5)?.value;
+        const pub = edit.fields.get(6)?.value;
+        if (
+          active?.kind === "bool" && active.value &&
+          id?.kind === "bytes" && id.value.toHex() === target.lineage &&
+          from?.kind === "bytes" && from.value.toHex() === target.source &&
+          pub?.kind === "bytes" && pub.value.toHex() === target.publisher
+        ) {
+          followId = edit.id;
+        }
+      }
+      if (!followId || edit.id !== followId) continue;
+      // A staging delta carries only changed columns. The follow ID
+      // binds it to the publisher and lineage in the original event.
+      const active = edit.fields.get(3)?.value;
+      if (active?.kind === "bool" && !active.value) {
+        throw new Error("Follow withdrawn");
+      }
+      const state = edit.fields.get(17)?.value;
+      if (state?.kind !== "text" || state.value === "unavailable") continue;
+      const number = edit.fields.get(22)?.value;
+      if (state.value !== "staged" || number?.kind !== "bytes") {
+        throw new Error("Release unavailable");
+      }
+      return { kind: "bytes", value: number.value };
+    }
+    if (message.kind === "first" && !followId) {
+      throw new Error("Missing follow");
+    }
   }
+  throw new Error("Follows unavailable");
 }
 
 /** A review follow stages the deployment's release without enabling automatic upgrades. */
@@ -415,7 +451,7 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await registerHome(deployment, personaKey);
+  await registerHome({ ...deployment, channels: undefined }, personaKey);
   // Record the control statement in the persona's Home space while the key exists.
   const { socket: setupSocket, profileRoot } = await directorySocket(
     deployment.base.href,

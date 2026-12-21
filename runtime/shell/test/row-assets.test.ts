@@ -9,6 +9,9 @@ import { spaceDigest, verifiedBuild } from "@commonfabric/lib-shell/row";
 import { type BuildManifest, decodeServerMessage } from "@commonfabric/client";
 import {
   decodeClientMessage,
+  decodeControl,
+  decodeResolution,
+  encodeControl,
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
@@ -26,7 +29,11 @@ import { buildFixture } from "../../client/scripts/native-fixture.ts";
 import { compileRust } from "../../client/scripts/rust-compiler.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
-import { didFromPublicKey, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
@@ -1100,6 +1107,9 @@ it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", ()
         timeout: 9000,
       });
       await page.locator("cf-space-act button").click();
+      // The proposal reads membership asynchronously. Keep the caller a
+      // writer until its proposal has actually finished without a dialog.
+      await page.locator('cf-space-act[aria-busy="false"]').waitFor();
       expect(await page.getByRole("dialog").count()).toBe(0);
       await promote();
       await page.getByText("Owner controls", { exact: true }).waitFor({
@@ -1251,7 +1261,11 @@ async function approve(page: Page, ...values: string[]) {
 }
 
 /** Waits for a signed space mutation, which outlives the room's subscription. */
-function spaceReceipt(page: Page, verb: number) {
+function spaceReceipt(
+  page: Page,
+  verb: number,
+  authority: "space" | "export" = "space",
+) {
   const committed = Promise.withResolvers<string>();
   page.on("websocket", (socket) => {
     let target: { id: string; space: string } | undefined;
@@ -1260,7 +1274,7 @@ function spaceReceipt(page: Page, verb: number) {
       const event = decodeSigned(new Uint8Array(payload));
       if (
         event.kind === "event" && event.target.handler === verb &&
-        event.authority.kind === "space"
+        event.authority.kind === authority
       ) {
         target = {
           id: event.clientEventId.toHex(),
@@ -1784,7 +1798,107 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
     expect(sizedBoxes.unsizedFallback).toBeGreaterThanOrEqual(400);
   }, true));
 
+it("discards an untouched preview on exit after opening History from a live view", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const room = await install("patterns/examples/counter/main.tsx", "root");
+    const roomDigest = spaceDigest(room.split("/")[3]);
+    const discard = Promise.withResolvers<void>();
+    let exiting = false;
+    page.on("websocket", (socket) => {
+      socket.on("framesent", ({ payload }) => {
+        if (!exiting || typeof payload === "string" || payload[5] !== 41) {
+          return;
+        }
+        const event = decodeSigned(new Uint8Array(payload));
+        if (
+          event.kind === "event" &&
+          event.target.handler === spaceVerbs.discard &&
+          spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
+        ) discard.resolve();
+      });
+    });
+    await open(room);
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true });
+    await button("+ Increment").click();
+    await page.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    await page.getByRole("link", { name: "History" }).click();
+    await button("Step back").click();
+    await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
+      .waitFor();
+    exiting = true;
+    await page.goto("about:blank");
+    await withStuckNet(discard.promise, "History preview discard on page exit");
+  }));
+
 describe("row-assets", () => {
+  it("shares one engine session and recovers once when it restarts", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const increment = page.getByRole("button", { name: "+ Increment" });
+      let discoveries = 0;
+      let sockets = 0;
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/.well-known/cf-server") {
+          discoveries++;
+        }
+      });
+      page.on("websocket", () => sockets++);
+      await open(room);
+      await increment.waitFor();
+      await settled(page);
+      expect([discoveries, sockets]).toEqual([1, 1]);
+
+      // Home, directory lookups and the counter share the same lease.
+      const recovered = Promise.withResolvers<void>();
+      let connections = 0;
+      const sessions: number[] = [];
+      let restart: (() => void) | undefined;
+      await page.routeWebSocket("**/*", (socket) => {
+        if (++connections === 2) {
+          // Lose the first replacement before its welcome.
+          return socket.close();
+        }
+        const peer = socket.connectToServer();
+        if (connections === 1) {
+          peer.onMessage((bytes) => {
+            if (typeof bytes !== "string" && bytes[5] === 15) {
+              sessions.push(decodeControl(new Uint8Array(bytes)).session ?? 0);
+            }
+            socket.send(bytes);
+          });
+          restart = () => {
+            for (const session of sessions) {
+              socket.send(Buffer.from(encodeControl({
+                kind: "closing",
+                reason: "restart",
+                session,
+              })));
+            }
+          };
+        } else recovered.resolve();
+      });
+      await page.reload();
+      await increment.waitFor();
+      await settled(page);
+      expect(sessions).toEqual([0]);
+      if (!restart) throw new Error("Missing directory connection");
+      // A transient outage can outlast the socket and the first discovery.
+      await page.route(
+        "**/.well-known/cf-server",
+        (route) => route.fulfill({ status: 503 }),
+        { times: 1 },
+      );
+      restart();
+      await withStuckNet(recovered.promise, "Directory reconnect");
+      await increment.click();
+      await page.getByText("Counter is the 1st number").waitFor();
+      await settled(page);
+      expect([discoveries, connections]).toEqual([5, 3]);
+    }, true));
+
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");
@@ -1838,9 +1952,26 @@ describe("row-assets", () => {
       await writer(room);
       const did = room.split("/")[3];
       const events: string[] = [];
+      const clients: string[] = [];
+      let homeDid = "";
+      const lookups = new Map<string, number>();
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
-          if (typeof payload !== "string" && payload[5] === 41) {
+          if (typeof payload === "string") return;
+          if (payload[5] === 14) {
+            const proof = decodeControl(new Uint8Array(payload));
+            if (proof.kind === "open") {
+              clients.push(proof.clientKind);
+              homeDid = decodeDelegation(proof.chain[0]).issuer;
+            }
+          }
+          if (payload[5] === 20) {
+            const read = decodeResolution(new Uint8Array(payload));
+            if (read.kind === "resolve") {
+              lookups.set(read.address.split("/")[3], read.session ?? 0);
+            }
+          }
+          if (payload[5] === 41) {
             const event = decodeSigned(new Uint8Array(payload));
             if (event.kind === "event") {
               events.push(spaceDigest(didFromPublicKey(event.spaceId)));
@@ -1870,12 +2001,20 @@ describe("row-assets", () => {
       );
       expect(events.length).toBeGreaterThan(0);
       expect(events).not.toContain(spaceDigest(did));
+      expect(clients).toEqual(["engine"]);
+      clients.length = 0;
+      lookups.clear();
       events.length = 0;
       await page.setViewportSize({ width: 375, height: 740 });
       await page.reload();
       await counter.waitFor();
       await picker.click();
       await listing.waitFor();
+      expect(clients).toEqual(["engine"]);
+      expect(lookups.has(did)).toBe(true);
+      expect(homeDid).not.toBe(did);
+      expect(lookups.has(homeDid)).toBe(true);
+      expect(new Set(lookups.values())).toEqual(new Set([0]));
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);
       await page.getByRole("link", { name: "Personal space" }).click();
@@ -1925,6 +2064,58 @@ describe("row-assets", () => {
       await page.getByRole("button", { name: "Remove budget Food" }).click();
       await settled(page);
       await page.getByText("Budgets (0)").waitFor();
+    }));
+
+  it("opens a rootless space after losing the Home registration receipt", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const held = Promise.withResolvers<void>();
+      let submissions = 0;
+      await page.routeWebSocket("**/*", (socket) => {
+        const server = socket.connectToServer();
+        let record: string | undefined;
+        socket.onMessage((payload) => {
+          if (typeof payload !== "string" && payload[5] === 41) {
+            const event = decodeSigned(new Uint8Array(payload));
+            if (
+              event.kind === "event" && event.authority.kind === "export" &&
+              event.target.handler === spaceVerbs.recordDelegation
+            ) {
+              record = event.clientEventId.toHex();
+              submissions++;
+            }
+          }
+          server.send(payload);
+        });
+        server.onMessage((payload) => {
+          if (
+            record && submissions === 1 && typeof payload !== "string" &&
+            payload[5] === 5
+          ) {
+            const frame = decodeServerMessage(new Uint8Array(payload));
+            if (
+              frame.kind === "frame" &&
+              frame.outcomes.some((reply) =>
+                reply.clientEventId === record && reply.kind === "committed"
+              )
+            ) {
+              held.resolve();
+              return;
+            }
+          }
+          socket.send(payload);
+        });
+      });
+      await open(address + "/~root");
+      await held.promise;
+      await page.reload();
+      const heading = page.getByRole("heading", { name: /no root instance/i });
+      await heading.or(page.getByText(/Device registration failed/)).waitFor();
+      expect(await heading.isVisible()).toBe(true);
+      expect(submissions).toBe(2);
+      await page.reload();
+      await heading.waitFor();
+      expect(submissions).toBe(2);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>
@@ -1991,8 +2182,16 @@ describe("row-assets", () => {
         const prompt = page.getByText(
           "Set a display name in your home profile to send messages.",
         );
+        // A direct link can render while the browser is installing Home.
+        // Let it finish before the CLI tries to install the same root.
+        const recorded = spaceReceipt(
+          page,
+          spaceVerbs.recordDelegation,
+          "export",
+        );
         await open(chat);
         await prompt.waitFor();
+        await withStuckNet(recorded, "Record the device in Home");
         const home = await cli("home", "setup", entry);
         await open(chat);
         await prompt.waitFor();
@@ -2219,3 +2418,116 @@ describe("row-assets", () => {
     }
   });
 });
+
+it("shares Home's engine with two inline counters and retires only the removed view", () =>
+  withPatterns(async ({ page, cli, install, open }) => {
+    const home = await cli("home", "setup", entry);
+    const left = await install("patterns/examples/counter/main.tsx", "root");
+    const right = await install("patterns/examples/counter/main.tsx", "root");
+    const spaces = [left, right].map((address) =>
+      spaceDigest(address.split("/")[3])
+    );
+    const clients: string[] = [];
+    const events = new Map<string, string>();
+    const committed = new Set<string>();
+    const held = Promise.withResolvers<() => void>();
+    const removed = Promise.withResolvers<void>();
+    let sockets = 0;
+    let leftSub: number | undefined;
+    let holdLeft = false;
+    await page.routeWebSocket("**/*", (socket) => {
+      sockets++;
+      const server = socket.connectToServer();
+      const queued: Array<() => void> = [];
+      socket.onMessage((payload) => {
+        server.send(payload);
+        if (typeof payload === "string") return;
+        const bytes = new Uint8Array(payload);
+        if (bytes[5] === 14) {
+          const proof = decodeControl(bytes);
+          if (proof.kind === "open") clients.push(proof.clientKind);
+        }
+        if (bytes[5] === 0 || bytes[5] === 2) {
+          const request = decodeClientMessage(bytes);
+          if (request.kind === "subscribe" && request.space === spaces[0]) {
+            leftSub = request.subId;
+          }
+          if (request.kind === "unsubscribe" && request.subId === leftSub) {
+            removed.resolve();
+          }
+        }
+        if (bytes[5] !== 41) return;
+        const signed = decodeSigned(bytes);
+        if (signed.kind !== "event") return;
+        const space = spaceDigest(didFromPublicKey(signed.spaceId));
+        if (spaces.includes(space)) {
+          events.set(signed.clientEventId.toHex(), space);
+        }
+      });
+      server.onMessage((payload) => {
+        if (holdLeft) queued.push(() => socket.send(payload));
+        else socket.send(payload);
+        if (typeof payload === "string" || payload[5] !== 5) return;
+        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (frame.kind !== "frame") return;
+        for (const reply of frame.outcomes) {
+          const space = events.get(reply.clientEventId);
+          if (reply.kind !== "committed" || !space) continue;
+          committed.add(reply.clientEventId);
+          if (holdLeft && space === spaces[0]) {
+            held.resolve(() => {
+              holdLeft = false;
+              for (const send of queued.splice(0)) send();
+            });
+          }
+        }
+      });
+    });
+    await open(home.instance);
+    const main = page.locator("main");
+    const heading = main.getByRole("heading", { name: "My Spaces" });
+    await heading.waitFor();
+    await settled(page);
+    await main.evaluate((root, addresses) => {
+      for (const address of addresses) {
+        const slot = document.createElement("div");
+        slot.className = "cf-inline-space";
+        slot.setAttribute("aria-label", address);
+        root.append(slot);
+      }
+    }, [left, right]);
+    const first = main.locator(`.cf-inline-space[aria-label="${left}"]`);
+    const second = main.locator(`.cf-inline-space[aria-label="${right}"]`);
+    const increment = { name: "+ Increment" };
+    await Promise.all([
+      first.getByRole("button", increment).waitFor(),
+      second.getByRole("button", increment).waitFor(),
+    ]);
+    // Both fresh cores issue their first gesture on the same session.
+    await first.getByRole("button", increment).click();
+    await second.getByRole("button", increment).click();
+    await first.getByText("Counter is the 1st number").waitFor();
+    await second.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    expect([...events.values()].sort()).toEqual([...spaces].sort());
+    expect(committed).toEqual(new Set(events.keys()));
+
+    // The journal must settle the last receipt even when the issuing
+    // worker has gone away. Keep every later delivery in wire order.
+    expect(leftSub).toBeDefined();
+    holdLeft = true;
+    await first.getByRole("button", increment).click();
+    const release = await withStuckNet(held.promise, "Inline counter receipt");
+    await first.evaluate((host) => host.remove());
+    await withStuckNet(removed.promise, "Unsubscribe removed inline counter");
+    release();
+    await settled(page);
+    await second.getByRole("button", increment).click();
+    await second.getByText("Counter is the 2nd number").waitFor();
+    await settled(page);
+    expect([...events.values()].sort()).toEqual([...spaces, ...spaces].sort());
+    expect(committed).toEqual(new Set(events.keys()));
+    expect(await heading.isVisible()).toBe(true);
+    expect(sockets).toBe(1);
+    expect(clients).toEqual(["engine"]);
+  }));

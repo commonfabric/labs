@@ -13,7 +13,6 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { seed } from "../../../../base/pattern-language/topics/test/snapshot.ts";
 import { connectDirectory } from "../../../client/demo/session.ts";
 import { bindFixture, chrome } from "../../../client/integration/browser.ts";
 import {
@@ -30,17 +29,17 @@ import {
   compile,
   install,
   tools,
-} from "../../../client/scripts/bench-install.ts";
+} from "../../../client/bench/bench-install.ts";
+import {
+  seed,
+  type SnapshotTopic,
+} from "../../../client/bench/bench-topics-snapshot.ts";
 import { wire } from "../../../client/scripts/bench-wire.ts";
 import { buildRelease } from "../../../client/scripts/bench-workloads.ts";
 import { commitGesture } from "../../../client/scripts/browser-transfers.ts";
 
 const port = 8388;
 const historySize = 10000;
-
-function refused() {
-  throw new Error("Mention refused at the row budget");
-}
 
 /** Seeds one body and one message per occurrence, all in the active room. */
 function conversation() {
@@ -105,27 +104,40 @@ describe("large-relations", () => {
         )
         : undefined,
     );
-    const term = "Destination";
+    const term = "Final";
+    const topics: SnapshotTopic[] = name === "topics"
+      ? Array.from({ length: size }, (_, i) => ({
+        id: "top/" + (i + 1),
+        numericId: i + 1,
+        author: { name: "Taylor" },
+        confidentiality: "public",
+        title: i === size - 1
+          ? term
+          : ["Source", "Destination"][i] ?? "Topic " + (i + 1),
+        body: "Agenda " + (i + 1),
+        comments: [],
+        links: [],
+        mentions: [],
+      }))
+      : [];
+    let topicIds: string[] = [];
     let root!: Demo["root"];
     const prepared = await space.seed(async (url) => {
       const origin = url + "/spaces/" + space.space;
       if (name === "topics") {
-        await seed(
-          origin,
-          app.dir,
-          Array.from({ length: size }, (_, i) => ({
-            id: "top/" + (i + 1),
-            numericId: i + 1,
-            author: { name: "Taylor" },
-            confidentiality: "public",
-            title: i + 1 === size ? term : "Topic " + (i + 1),
-            body: "Agenda",
-            comments: [],
-            links: [],
-            mentions: [],
-          })),
-          space.signers,
+        const reply = (body: string) => ({ author: { name: "Taylor" }, body });
+        // Ties on the server clock resolve in filing order. A single
+        // comment batch keeps the busiest two discussions in the first
+        // activity window even when hundreds of filings share its timestamp.
+        topics[0].comments.push(
+          reply("First"),
+          reply("Second"),
+          reply("Third"),
         );
+        topics[1].comments.push(reply("Fourth"), reply("Fifth"));
+        topics[size - 1].comments.push(reply("Last reply"));
+        topicIds = await seed(origin, app.dir, topics, space.signers);
+        expect(topicIds).toHaveLength(size);
       }
       const { socket, metadata } = await connectDirectory(
         origin,
@@ -143,13 +155,13 @@ describe("large-relations", () => {
       name,
       key: name,
       scenario: { kind: "scale", size: name === "chat" ? historySize : size },
-      topicCount: name === "topics" ? size : 0,
+      topics,
+      topicIds,
+      topicCount: topics.length,
       topicRelation: name === "topics" ? app.relation("topics") : 0,
       topicViews: app.lock.views.active,
-      linked: new Set(),
       term,
       matches: [size],
-      reference: { from: 1, to: size, term },
       options: [],
       optionRelation: 0,
       voteView: 0,
@@ -160,7 +172,7 @@ describe("large-relations", () => {
     it(`opens the last ${count} of 10,000 FabriChat messages and commits sends`, async () => {
       const room = await fixture("chat", count, await roomEntry(temp, count));
       await room.serve("server", true, async (url) => {
-        const samples = await wire(room, url, 1, refused);
+        const samples = await wire(room, url, 1);
         expect(samples["chat.commit"]).toBeDefined();
       });
 
@@ -211,34 +223,76 @@ describe("large-relations", () => {
         demo = await fixture(
           "topics",
           size,
-          resolve(core, "../../base/pattern-language/topics/main.tsx"),
+          resolve(core, "../../patterns/apps/topics/ui.tsx"),
         );
       });
 
-      it("commits the first Chrome Open gesture and displays the selected discussion", async () => {
+      it("commits the first Chrome selection and mentions it from the final discussion", async () => {
         await demo.serve("browser", false, (url) =>
           chrome(async (page) => {
             await bindFixture(page, url, demo.credentials(0));
             const opened = page.waitForEvent("websocket");
             await page.goto(url + "/?viewer=0");
             const socket = await opened;
-            const card = page.locator("article").first();
-            const title = await card.locator("strong").innerText();
+            const sidebar = page.locator("aside");
+            const source = sidebar.getByRole("button", {
+              name: "#1 Source · 3 comments",
+              exact: true,
+            });
+            await commitGesture(socket, () => source.click());
+            const article = page.locator("article");
+            await article.getByRole("heading", {
+              name: "#1 Source",
+              exact: true,
+            })
+              .waitFor();
+            await article.getByText("Agenda 1", { exact: true }).waitFor();
+            const replies = article.locator("ol li p");
+            await replies.nth(2).waitFor();
+            expect(await replies.allTextContents()).toEqual([
+              "First",
+              "Second",
+              "Third",
+            ]);
+
+            // The picker contains the filing prefix. Start the mention at
+            // the far end of the relation and select its target by identity.
+            await page.getByRole("button", { name: "Words", exact: true })
+              .click();
+            await page.locator('cf-input[aria-label="Search"] input').fill(
+              demo.term,
+            );
+            const last = sidebar.getByRole("button", {
+              name: "#" + size + " Final · 1 comments",
+              exact: true,
+            });
+            await last.click();
+            await article.getByText("Last reply", { exact: true }).waitFor();
+            await article.getByText("Mention a topic", { exact: true }).click();
             await commitGesture(socket, () =>
-              card.getByRole("button", { name: "Open" }).click());
-            await page.locator("article h2").filter({ hasText: title })
+              article.getByRole("button", {
+                name: "Mention #1 Source",
+                exact: true,
+              }).click());
+            await article.getByRole("button", {
+              name: "Unmention #1",
+              exact: true,
+            })
               .waitFor();
           }));
       });
 
-      it("commits a wire mention of the final topic and projects the backlink for a peer", async () => {
+      it("commits a wire mention from the busiest discussion and projects the backlink for a peer", async () => {
         await demo.serve("server", true, async (url) => {
-          const samples = await wire(demo, url, 1, refused);
+          const samples = await wire(demo, url, 1);
+          expect(samples["topics.switchCold"]).toBeDefined();
+          expect(samples["topics.switchNext"]).toBeDefined();
+          expect(samples["topics.switchWarm"]).toBeDefined();
           expect(samples["topics.reference"]).toBeDefined();
         });
       });
 
-      it("commits a Chrome mention of the final topic and renders both directions for a peer", async () => {
+      it("commits a Chrome mention from the busiest discussion and renders both directions for a peer", async () => {
         await chrome(async (page) => {
           const browser = page.context().browser()!;
           const network = await calibrate(browser, port, 0);
@@ -249,10 +303,13 @@ describe("large-relations", () => {
               url,
               network,
               1,
-              refused,
             );
+            expect(samples["topics.switchCold"]).toBeDefined();
+            expect(samples["topics.switchNext"]).toBeDefined();
+            expect(samples["topics.switchWarm"]).toBeDefined();
             expect(samples["topics.reference.ack"]).toBeDefined();
             expect(samples["topics.reference.peer"]).toBeDefined();
+            expect(samples["topics.backlink"]).toBeDefined();
           });
         });
       });

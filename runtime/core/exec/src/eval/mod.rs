@@ -139,7 +139,10 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) slice_view: Option<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) mounted: Option<(QueryId, indexed::Access<'a>)>,
+    pub(crate) mounted: Option<indexed::Mount<'a>>,
+    /// A scoped world excludes global reads even if no index qualifies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) instance_scoped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
@@ -204,6 +207,8 @@ impl<'a> Evaluator<'a> {
             slice_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             mounted: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
             delivered: None,

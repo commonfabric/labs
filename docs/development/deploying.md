@@ -32,10 +32,11 @@ a message naming that commit if they are absent.
 ## Fetch a compiled row CLI by commit
 
 `compiled-row-publish.yml` publishes `cf` for Linux x86-64 and
-`cf-macos-arm64` for Apple silicon from `compiled-row/v2` and `main`. The Linux
-binary has a provenance attestation. Only successful runs on
-`compiled-row/v2` notify Watershed. Neither build changes the Estuary deployment
-or replica service.
+`cf-macos-arm64` for Apple silicon from `main`. After a successful
+publication, `notify-watershed.yml` asks infra to roll Watershed. Infra
+verifies the Linux binary's provenance, records the selected build in
+`releases/watershed.json` on its own `main` and installs that release.
+Neither build changes the Estuary deployment or replica service.
 
 Pin the full commit in `SHA` and the selected artifact's `binary_sha256` from
 the run summary in `BINARY_SHA256`. Set `RUN_ID` to the pinned run ID or let

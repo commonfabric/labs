@@ -363,7 +363,7 @@ impl Live {
                         {
                             return Ok(None);
                         }
-                        crate::exec_core::install::initial_state(
+                        let mut state = crate::exec_core::install::initial_state(
                             store,
                             instance,
                             actor,
@@ -371,8 +371,28 @@ impl Live {
                             lock.as_deref().ok_or_else(invalid)?,
                             initial,
                         )
-                        .map(Some)
-                        .map_err(|_| invalid())
+                        .map_err(|_| invalid())?;
+                        if plan
+                            .interface
+                            .collection_defaults
+                            .iter()
+                            .any(|(_, d)| resolved.derived.contains(&d.input))
+                        {
+                            // A root may also have installer-supplied text.
+                            // Never silently discard a collection argument.
+                            if state.rows.iter().any(|(key, _)| {
+                                plan.interface
+                                    .collection_defaults
+                                    .get(&key.relation)
+                                    .is_some_and(|d| resolved.derived.contains(&d.input))
+                            }) {
+                                return Err(invalid());
+                            }
+                            state
+                                .rows
+                                .extend(resolved.prepare(store, instance, &plan, actor)?.rows);
+                        }
+                        Ok(Some(state))
                     },
                 )?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));

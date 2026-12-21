@@ -248,14 +248,31 @@ impl Snapshot<'_> {
         window: Window<'_>,
         now: i64,
     ) -> Result<Vec<([u8; 32], u32)>> {
+        self.scoped_window_ids(relation, window, now, None)
+    }
+
+    /// Restrict the prefix to one instance's live per-space rows before LIMIT.
+    pub fn scoped_window_ids(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        now: i64,
+        owner: Option<&[u8; 32]>,
+    ) -> Result<Vec<([u8; 32], u32)>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window, None)? else {
+        let Some((query, access)) =
+            window_query(relation, schema, &window, owner.map(|id| (id, now)))?
+        else {
             return Ok(vec![]);
         };
         if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
             return Err(Error::Format("External order keys require a full window seek"));
         }
-        let query = query.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)]);
+        let query = if owner.is_some() {
+            query
+        } else {
+            query.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)])
+        };
         let order = schema.order(access, window.reverse, window.prefix.len());
         self.db.query(
             &query.select("id, part", &order),

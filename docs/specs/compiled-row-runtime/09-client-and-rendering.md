@@ -262,8 +262,12 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   confirmed writes in one step, so no row is counted twice and none is
   missing between the two.
 - **CLIENT-17.** The client event identifier is the retry key of
-  [Store and commit](06-store-and-commit.md#events). On the same session, a
-  client resends an unacknowledged message as signed (CLIENT-24). Across a
+  [Store and commit](06-store-and-commit.md#events). Independent cores on
+  one session use distinct subscription identifiers in their event
+  identifiers, so the same gesture ordinal in two mounts cannot produce
+  the same retry key. The host does not reuse a subscription identifier
+  for another mount during that session. On the same session, a client
+  resends an unacknowledged message as signed (CLIENT-24). Across a
   reconnection (CONN-15, CONN-16), once the client has verified no
   unjournaled restore gap could cover the retained `sent_generation` (from
   the space's `first` on this session, or by querying `outcome` under
@@ -676,6 +680,33 @@ server's durable store (DATA-24).
 - **CLIENT-56.** A rule cannot read session-scope rows, and a plan in which
   one does is rejected.
 
+### Proposed lifetime of a model control in one tab
+
+In the [one-tab proposal](../../plans/session-model-requests.md), the
+browser core owns a slot for the mounted occurrence of the control. Its
+identity includes the authenticated session, principal, space, instance,
+plan revision, view mount, call site and repeated row occurrence. Reordering
+the rows preserves the occurrence. Removing and reinserting a row creates a
+new mount. Neither a tab identifier nor a digest of the prompt identifies
+a request.
+
+| Event | Effect on the slot |
+| --- | --- |
+| Open preview | Capture the exact text, model and current authority for confirmation. Start no work. |
+| Confirm | Check the preview again. A mismatch requires a new preview. A successful confirmation consumes that preview once and starts one pending generation. |
+| Edit after confirmation | Change the next preview's inputs. Leave the pending snapshot intact. |
+| Stop | Retire the generation before requesting cancellation. Clear its display and keep the draft. |
+| Receive a result or failure | Accept the first terminal event only for the current pending generation with current authority and display access. Show plain text or a local error. |
+| Ask again | Start a fresh preview. A confirmation replaces the prior generation, even for identical text. |
+| Lose access, disconnect, change plans or unmount | Retire the slot, clear its display and cancel outstanding work. Reconnection and remount start empty. |
+
+A pending control always offers Stop. The client neither infers failure
+from elapsed time nor resubmits on an interval. A provider can report a
+terminal failure, including exhaustion of its work budget. The core uses a
+fresh generation for each confirmation and invalidates the previous one
+before dispatch. A completion racing cancellation cannot restore a retired
+display.
+
 ### The first screen
 
 A first screen is one request and one response, as
@@ -810,13 +841,18 @@ collaboration were compared against the real-time targets:
   `"cf-guest-event-v2\0"` with the frame's cumulative taint label,
   LABEL-107) over `session_anchor` (CONN-26), the 32-byte `space_digest`
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)) and optional
-  branch identifier, the canonical `abi`-encoded `target` (`instance`,
-  `handler`, and `owning_row`), the 32-byte `plan_hash`, `client_event_id`,
+  branch identifier, the canonical `abi`-encoded `target` (instance, operation
+  number and target tag), the 32-byte `plan_hash`, `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, the optional `abi`-encoded
   `after_burst_id` ordering predecessor and `sealed_burst` descriptor
   (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
-  `abi`-encoded `(arguments, dependencies, session_scope_values)`;
-  an installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
+  `abi`-encoded `(arguments, dependencies, session_scope_values)`.
+  Within the signed target a handler has tag 0 without an owning row or
+  tag 1 followed by its owning row. An explicit call to an exported verb
+  has tag 2. The wire event carries that choice as authority tag 4 with
+  no owning row or burst. The server looks up the verb by its export ID
+  even when the caller has mounted a handler with the same number.
+  An installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, `SHA256(abi(bundle,
   compile_options))`, and `abi(expected_plan_hash, condition)`. On arrival

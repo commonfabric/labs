@@ -726,6 +726,14 @@ record! {
     }
 }
 
+record! {
+    /// Ordered initial records for a stored collection (LANG-14).
+    CollectionDefault {
+        input: InputId,
+        rows: Vec<Literal>,
+    }
+}
+
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
@@ -741,6 +749,7 @@ pub struct InterfaceDef {
     pub owner_handlers: PlanKeys<HandlerId>,
     /// Handlers returning Opened<T>. Their runtime result is the reference T.
     pub opened_handlers: PlanKeys<HandlerId>,
+    pub collection_defaults: PlanMap<RelationId, CollectionDefault>,
     /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
@@ -867,6 +876,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf6)?;
             self.opened_handlers.write(writer)?;
         }
+        if !self.collection_defaults.is_empty() {
+            writer.tag(0xf5)?;
+            self.collection_defaults.write(writer)?;
+        }
         Ok(())
     }
 
@@ -978,6 +991,13 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.opened_handlers = Wire::read(reader)?;
             if interface.opened_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf5) {
+            reader.tag()?;
+            interface.collection_defaults = Wire::read(reader)?;
+            if interface.collection_defaults.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

@@ -835,7 +835,8 @@ impl<'a> Checker<'a, '_> {
                         s.start as usize,
                         "CLIENT-56",
                         format!(
-                            "Reactive rules such as `{n}()` cannot read `PerSession` state. Use `PerUser` or `PerSpace` state, or submit the draft from an event handler."
+                            "`{n}()` has no tab-only mode. {}",
+                            Diagnostic::SESSION_REQUEST
                         ),
                     ));
                 }

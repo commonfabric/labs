@@ -2,6 +2,7 @@
 
 import { button, test, wait } from "@commonfabric/pattern-language/test";
 
+import { References } from "./references.tsx";
 import { Authors } from "./topics.tsx";
 import { Topics } from "./ui.tsx";
 
@@ -37,5 +38,41 @@ export const authors =
         board.authors,
         (rows) => rows[0].by !== rows[1].by && rows[0].at < rows[1].at,
       ),
+    ];
+  });
+
+/** Direct sends must enforce the same target restriction as the picker. */
+export const selfMention =
+  test("Topics rejects a self-mention without adding an edge", (t) => {
+    const ada = t.owner("Ada");
+    const board = References({});
+    return [
+      ada.sends(board.file, {
+        rows: [
+          { author: "Ada", title: "Lunch", body: "Where?", continuation: [] },
+          { author: "Ada", title: "Dinner", body: "When?", continuation: [] },
+        ],
+      }),
+      ada.sees(board.revision, 1),
+      ada.sends(board.mention, ({ read }) => ({
+        rows: [{
+          source: read(board.topics)[0],
+          target: read(board.topics)[0],
+        }],
+      })).refused("handler"),
+      ada.sends(
+        board.cite,
+        ({ read }) => ({ number: 1, target: read(board.topics)[0] }),
+      ).refused("handler"),
+      ada.sees(board.revision, 1),
+      ada.sees(board.mentions, []),
+      ada.sends(board.mention, ({ read }) => ({
+        rows: [{
+          source: read(board.topics)[0],
+          target: read(board.topics)[1],
+        }],
+      })),
+      ada.sees(board.revision, 2),
+      ada.sees(board.mentions, (rows) => rows.length === 1),
     ];
   });

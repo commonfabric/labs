@@ -3,10 +3,10 @@
 import { fromFileUrl, join } from "@std/path";
 
 import {
-  createPlanLock,
-  parsePlanLock,
-  serializePlanLock,
-} from "@commonfabric/pattern-compiler/plan";
+  createPlanLockForTestingOnly as createPlanLock,
+  parsePlanLockForTestingOnly as parsePlanLock,
+  serializePlanLockForTestingOnly as serializePlanLock,
+} from "@commonfabric/pattern-language/for-testing-only";
 
 import { root } from "../../integration/browser.ts";
 import { createSpace } from "../../integration/directory.ts";

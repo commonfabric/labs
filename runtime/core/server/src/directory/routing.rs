@@ -244,6 +244,10 @@ impl Peer {
         self.registry.principal(&self.token).is_some()
     }
 
+    pub(super) fn accepts_demand(&self) -> bool {
+        !self.closed.is_cancelled() && !self.output.is_closed() && self.active()
+    }
+
     pub(super) fn access(&self, live: &Live) -> Option<Role> {
         self.registry.principal(&self.token)?;
         if !self.verified.covers(&live.core.space_id()) {
@@ -2755,32 +2759,37 @@ impl Shared {
                     );
                     invocation.is_none()
                 }
-                ClientMessage::Subscribe(m) if peer.engine && m.instance != live.instance => m
-                    .instance
-                    .as_slice()
-                    .try_into()
-                    .ok()
-                    .and_then(|instance| live.instance_plan(peer, instance, None))
-                    .is_none_or(|installed| {
-                        use crate::exec_core::{install, window::DeliveryKind};
-                        let lineage = installed.plan.header.lineage;
-                        install::primary(&live.core, lineage, installed.hash)
-                            && match live.application.delivery_kind(&installed, m) {
-                                DeliveryKind::Session => true,
-                                // A configured root gets its member inputs and
-                                // editor state from the installed descriptor.
-                                DeliveryKind::Directory => {
-                                    install::configured(live.core.store(), lineage).is_ok_and(
-                                        |owner| {
-                                            owner.is_some_and(|row| {
-                                                row.id.as_bytes().as_slice() == m.instance
-                                            })
-                                        },
-                                    )
+                ClientMessage::Subscribe(m)
+                    if peer.engine && !options.rows && m.instance != live.instance =>
+                {
+                    m.instance
+                        .as_slice()
+                        .try_into()
+                        .ok()
+                        .and_then(|instance| live.instance_plan(peer, instance, None))
+                        .is_none_or(|installed| {
+                            use crate::exec_core::{install, window::DeliveryKind};
+                            let lineage = installed.plan.header.lineage;
+                            install::primary(&live.core, lineage, installed.hash)
+                                && match live.application.delivery_kind(&installed, m) {
+                                    DeliveryKind::Session => true,
+                                    // A configured root gets its member inputs and
+                                    // editor state from the installed descriptor.
+                                    DeliveryKind::Directory => {
+                                        install::configured(live.core.store(), lineage).is_ok_and(
+                                            |owner| {
+                                                owner.is_some_and(|row| {
+                                                    row.id.as_bytes().as_slice() == m.instance
+                                                })
+                                            },
+                                        )
+                                    }
+                                    DeliveryKind::Indexed
+                                    | DeliveryKind::Rows
+                                    | DeliveryKind::Demand => false,
                                 }
-                                DeliveryKind::Indexed | DeliveryKind::Rows => false,
-                            }
-                    }),
+                        })
+                }
                 ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
                 _ => false,
@@ -3147,6 +3156,8 @@ impl Shared {
                     if bytes.is_none() {
                         d.window = old;
                         deferred = d.application.as_ref().is_some_and(|read| read.deferred);
+                    } else if let Some(read) = &d.application {
+                        live.queue_missing_requests(peer, m.sub_id, read);
                     }
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
@@ -3419,6 +3430,15 @@ impl Shared {
                 } else if committed && live.core.deleted() {
                     live.detach_browsers(peer, &mut ended);
                 } else if changed && branch.is_none() {
+                    if matches!(
+                        verb,
+                        SpaceVerbId::Branch
+                            | SpaceVerbId::Discard
+                            | SpaceVerbId::Merge
+                            | SpaceVerbId::Recover
+                    ) {
+                        live.detach_idle_history_caller(peer);
+                    }
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
@@ -3708,6 +3728,20 @@ impl Live {
         self.release_frames(replies, BTreeMap::new(), changed, branch, publication)
     }
 
+    // Even an unchanged pending indicator can stand for a new request.
+    // Keep only the subscription identity until the worker rechecks it.
+    fn queue_missing_requests(
+        &mut self,
+        peer: &Peer,
+        sub: u32,
+        read: &super::application::Subscription,
+    ) {
+        if !read.missing_requests.is_empty() {
+            self.application.refresh_demand.insert((peer.id, sub));
+            self.application.pending = true;
+        }
+    }
+
     pub(super) fn release_frames<'a>(
         &mut self,
         replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
@@ -3900,6 +3934,9 @@ impl Live {
                             Some(&mut fanout),
                             background,
                         );
+                        if result.is_some() {
+                            self.queue_missing_requests(&peer, sub, &read);
+                        }
                         demand.application = Some(read);
                         match result {
                             Some(Released::Pending(job)) => {
@@ -4490,6 +4527,22 @@ pub(super) mod tests {
             panic!()
         };
         Ok((id, space_instance))
+    }
+
+    #[test]
+    fn a_closed_delivery_queue_ends_demand_before_the_session_unregisters() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, output) = connect(&host);
+        assert!(peer.accepts_demand());
+        drop(output);
+        assert!(peer.active());
+        assert!(!peer.closed.is_cancelled());
+        assert!(!peer.accepts_demand());
+        peer.send(vec![1]);
+        assert!(peer.closed.is_cancelled());
+        assert!(peer.active());
+        assert!(!peer.accepts_demand());
+        Ok(())
     }
 
     #[tokio::test]
@@ -7128,6 +7181,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         *peer.verified.invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(m.clone()),
             InvocationProof {
+                export: false,
                 signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
                 seal: false,
                 paired: None,

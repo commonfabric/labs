@@ -261,7 +261,12 @@ export function firstTransport(
 }
 export * from "./budget.ts";
 export { browserSupport, type BuildManifest, loadBuild } from "./manifest.ts";
-export { newestBuild, reloadForUpdate } from "./reload.ts";
+export {
+  DeploymentUnavailable,
+  newestBuild,
+  reloadForUpdate,
+  type SignedDescription,
+} from "./reload.ts";
 export {
   PendingEventsStore,
   type UnconfirmedAction,

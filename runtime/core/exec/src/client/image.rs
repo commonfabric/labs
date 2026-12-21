@@ -469,7 +469,8 @@ pub(super) fn bind_write_only(
 }
 
 /// A state parameter occupies an argument slot even when no instruction
-/// uses it. Only verified unused slots may stand in for omitted defaults.
+/// uses it. A verified unused slot can stand in for an omitted default
+/// in either durable scope. The placeholder never addresses a user row.
 pub(super) fn bind_unused(
     world: &mut World,
     policy: &super::BrowserPolicy,
@@ -514,11 +515,15 @@ fn bind_missing(
             .filter(|(_, r)| r.row_type == row_type);
         let (&relation, def) = matches.next().ok_or(Refusal::Missing)?;
         let column = def.fields.get(&field).ok_or(Refusal::Missing)?;
+        let eligible_scope = match mode {
+            Missing::Unused => matches!(def.scope, Scope::PerSpace | Scope::PerUser),
+            Missing::WriteOnly => def.scope == Scope::PerSpace,
+        };
         if matches!(mode, Missing::Unused)
             && (plan.reads_parameter(handler.function, param)
                 || (column.default.is_none() && !column.ty.optional))
             || matches.next().is_some()
-            || def.scope != Scope::PerSpace
+            || !eligible_scope
             || def.source != RelationSource::Stored
             || def.policies != RelationPolicies::default()
             || column.floor.is_some()
@@ -533,6 +538,12 @@ fn bind_missing(
         if scratch.insert(relation) {
             if world.rows.contains_key(&key) {
                 return Err(Refusal::Missing);
+            }
+            // Input resolution checks the partition even for an unused argument.
+            if def.scope == Scope::PerUser {
+                world
+                    .partitions
+                    .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
             }
             world.rows.insert(
                 key.clone(),

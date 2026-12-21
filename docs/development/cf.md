@@ -253,7 +253,10 @@ cf read "$app/count"
   Resolving names requires access to the saved source lock. Use numeric IDs
   when the lock is unavailable. Array inputs take JSON arrays of the declared
   element type. For example, a `Principal[]` role takes an array of principal
-  DID strings. For an empty collection, pass `[]`. For
+  DID strings. To replace a collection's starting rows, supply an array of
+  records keyed by the decimal field IDs in the saved lock. For example,
+  `--bindings '{"books":[{"5":"Dawn"}]}'` supplies a book whose title field
+  has ID 5. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
   `--root` makes the new instance the root.
@@ -341,6 +344,45 @@ which principal reads it.
   to finish their turns, including any migrations.
   The wake itself grants no upgrade
   authority. Each space uses its own follow.
+
+## Share through the pattern index
+
+The pattern index lists patterns people share anonymously, under a
+pseudonym per lineage. These commands talk to it over HTTPS. Each request
+that acts as the selected key carries CF1 first-party request headers; the
+enrollment-status lookup is unsigned. They open
+no space session. `--index URL` or `CF_INDEX_URL` selects another index.
+
+- `index enroll [--no-open]` prints the key's DID and the index's enroll
+  URL for it, and opens the URL unless the key is enrolled already. Signing
+  in there with Google adds the key to the person's membership.
+- `index search QUERY [--limit N]` prints the index's matches.
+- `index take REF DIR` writes a shared version's files into a new or empty
+  directory, without its lock. `REF` is a pseudonym, `PSEUDONYM@NUMBER` or a
+  link. The copy's first `save` starts a new lineage.
+- `index read REF [--into DIR]` prints a shared version's files: text
+  files as text, and other files as base64 under `assets`.
+
+`take` and `read` refuse files whose bundle identity differs from the one
+the index names. The identity covers the lock's hash, so the check needs
+the lock, which the index returns only to its owner, or the `lockHash` the
+index may send in its place.
+- `index share ENTRY --lock FILE --description TEXT [--root DIR]
+  [--name TEXT] [--tag TAG] [--channel beta|stable] [--parent
+  PSEUDONYM@NUMBER] [--brand ID]` shares one bundle: the entry, its
+  imports and guest files, and the lock a `save` wrote, which names the
+  lineage. An index admin shares for a brand with `--brand`.
+- `index parents [DIR]` lists the versions recorded for a bundle directory.
+
+Where a shared pattern came from is recorded by default. `take` and `read`
+record the version they fetch, as `PSEUDONYM@NUMBER`, in a provenance log against the bundle
+directory it feeds into: the directory `take` writes, or `read`'s `--into`,
+by default the current directory. `share` sends every version recorded for
+its bundle root as the shared version's `parents`, with any `--parent`
+added. A recorded version of the shared lineage itself is never sent as its
+parent; a `--parent` is sent as given. The log
+is `~/.cf/index/provenance.json`, or `--provenance FILE` or
+`CF_INDEX_PROVENANCE`.
 
 ## Read and call
 

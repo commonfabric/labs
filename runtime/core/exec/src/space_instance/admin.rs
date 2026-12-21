@@ -452,19 +452,32 @@ impl SpaceInstance {
         let mut held = BTreeMap::new();
         for plan in self.store.retained_plans()? {
             let lineage = plan.header.lineage;
-            if !self.admin.versions.contains_key(&lineage) {
-                let hash = executable_hash(&plan)?;
-                if self.store.source_bundle(hash)?.is_none() {
-                    held.entry(lineage).or_insert(vec![(hash, None)]);
-                } else {
-                    let history = self.store.succession_history(lineage)?;
-                    if !history.is_empty() {
-                        held.insert(
-                            lineage,
-                            history.into_iter().map(|(h, b)| (h, Some(b))).collect(),
-                        );
-                    }
-                }
+            if self.admin.versions.contains_key(&lineage) {
+                continue;
+            }
+            let hash = executable_hash(&plan)?;
+            let active = self.store.active_plan(lineage)?;
+            if active.is_some_and(|head| head != hash) {
+                continue;
+            }
+            let bundle = self.store.source_bundle_hash(hash)?;
+            if active.is_none() && bundle.is_none() {
+                held.entry(lineage).or_insert(vec![(hash, None)]);
+                continue;
+            }
+            let mut versions: Vec<_> = self
+                .store
+                .succession_history(lineage)?
+                .into_iter()
+                .map(|(h, b)| (h, Some(b)))
+                .collect();
+            // Installing an executable alone changes the active plan without
+            // appending to source history. It can also reuse an earlier bundle.
+            if active.is_some() && versions.last().is_none_or(|(h, _)| *h != hash) {
+                versions.push((hash, bundle));
+            }
+            if !versions.is_empty() {
+                held.insert(lineage, versions);
             }
         }
         for (lineage, versions) in held {
@@ -1695,6 +1708,21 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::Invalid.into());
         }
+        let (descriptor, mut rows) = initial
+            .map(|state| (state.descriptor, state.rows))
+            .unwrap_or_default();
+        let defaults = super::collection_defaults(
+            &self.store,
+            instance,
+            &plan,
+            existence.unwrap_or(0),
+            |input, relation| {
+                derived.contains(&input)
+                    || bindings.contains_key(&input)
+                    || rows.iter().any(|(key, _)| key.relation == relation)
+            },
+        )?;
+        rows.extend(defaults);
         let founder = self.founder;
         // A represented device signs as the person. Retain its identity
         // only on the creation record, never in ordinary event provenance.
@@ -1717,16 +1745,14 @@ impl SpaceInstance {
                 if let Some(class) = existence {
                     writer.label_instance(id, class)?;
                 }
-                if let Some(state) = initial {
-                    if let Some(descriptor) = state.descriptor {
-                        writer.insert_installation(lineage, &descriptor)?;
+                if let Some(descriptor) = descriptor {
+                    writer.insert_installation(lineage, &descriptor)?;
+                }
+                for (key, row) in rows {
+                    if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
+                        return Err(INVALID);
                     }
-                    for (key, row) in state.rows {
-                        if key.lineage != lineage || writer.get(key, &row.id)?.is_some() {
-                            return Err(INVALID);
-                        }
-                        writer.upsert(key, &row)?;
-                    }
+                    writer.upsert(key, &row)?;
                 }
                 if is_root {
                     writer.initialize_root(Some(founder))?;

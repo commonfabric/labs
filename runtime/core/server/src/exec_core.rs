@@ -182,6 +182,8 @@ struct Peer {
 
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
+    effects: Arc<crate::connectors::Registry>,
+    pending_requests: BTreeMap<SessionId, BTreeSet<u32>>,
     pages: Arc<cursor::Pages>,
     worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
@@ -430,6 +432,8 @@ fn state_id(
 impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
+            effects: Default::default(),
+            pending_requests: Default::default(),
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
@@ -1594,7 +1598,7 @@ impl BrowserBindings {
     fn first(
         &mut self,
         image: &mut MemoryImage,
-        read: CoreRead,
+        read: &mut CoreRead,
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<FirstMessage> {
@@ -1673,6 +1677,7 @@ impl BrowserBindings {
             }
             required.extend(relations);
         }
+        demand.include_responses(plan, &mut required);
         if demand.project_children {
             required.extend(&demand.captures);
         }
@@ -1690,6 +1695,12 @@ impl BrowserBindings {
             revisions: &self.revisions,
             store: read.sequencer.store(),
         };
+        // First hydration can be the largest read of the subscription.
+        // The caller restores the prior registration if admission fails.
+        read.worlds.set_subscription(
+            (actor.id, request.sub_id),
+            Some((plan.header.lineage, policy.instance, actor.principal.0)),
+        );
         let prepared = world::promote_with(
             &self.publication.dependencies,
             image,
@@ -1796,6 +1807,12 @@ impl BrowserBindings {
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
+        if !demand.missing_requests.is_empty() {
+            self.pending_requests
+                .entry(actor.id)
+                .or_default()
+                .insert(request.sub_id);
+        }
         self.publication
             .dependencies
             .lock()
@@ -1804,10 +1821,6 @@ impl BrowserBindings {
                 engine::Owner::Subscription(actor.id, request.sub_id),
                 demand.targets_read.clone(),
             );
-        read.worlds.active.insert(
-            (actor.id, request.sub_id),
-            (plan.header.lineage, policy.instance, actor.principal.0),
-        );
         peer.demand.insert(request.sub_id, demand);
         peer.presence_dirty = true;
         Ok(reply)
@@ -2337,6 +2350,25 @@ impl BrowserBindings {
         result
     }
 
+    fn register_demand(
+        &self,
+        worlds: &mut Worlds,
+        actor: ActingSession,
+        sub: u32,
+        demand: &Demand,
+    ) {
+        let key = (actor.id, sub);
+        if demand.withdrawn.is_some() {
+            worlds.set_subscription(key, None);
+        } else if !worlds.active.contains_key(&key)
+            && let Some(asset) = self.assets.root(demand.subscription.plan)
+            && let Ok(instance) = demand.subscription.instance.as_slice().try_into()
+        {
+            let lineage = asset.installed.verified().header.lineage;
+            worlds.set_subscription(key, Some((lineage, instance, actor.principal.0)));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_peer(
         &mut self,
@@ -2349,8 +2381,18 @@ impl BrowserBindings {
         result: HostResult<FrameDelivery>,
     ) -> HostResult<FrameDelivery> {
         if result.is_ok() {
+            // Withdrawing a reader can free its entire projection.
+            for (&sub, demand) in &peer.demand {
+                self.register_demand(worlds, peer.actor, sub, demand);
+            }
             let mut handles = self.publication.dependencies.lock().expect("handle table");
             for (&sub, demand) in &peer.demand {
+                if !demand.missing_requests.is_empty() {
+                    self.pending_requests
+                        .entry(peer.actor.id)
+                        .or_default()
+                        .insert(sub);
+                }
                 handles.replace(
                     engine::Owner::Subscription(peer.actor.id, sub),
                     demand.targets_read.clone(),
@@ -2380,6 +2422,14 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn restore_subscriptions(&self, worlds: &mut Worlds) {
+        for peer in self.peers.values() {
+            for (&sub, demand) in &peer.demand {
+                self.register_demand(worlds, peer.actor, sub, demand);
+            }
+        }
+    }
+
     fn resync_withdrawn(
         &mut self,
         actor: ActingSession,
@@ -2976,13 +3026,16 @@ impl Bindings for BrowserBindings {
     fn subscribe_with_image(
         &mut self,
         image: &mut MemoryImage,
-        read: CoreRead,
+        mut read: CoreRead,
         actor: ActingSession,
         request: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
-        Ok(match self.first(image, read, actor, &request) {
+        let sub = (actor.id, request.sub_id);
+        let previous = read.worlds.active.get(&sub).copied();
+        Ok(match self.first(image, &mut read, actor, &request) {
             Ok(reply) => ViewReply::Delivery(reply),
             Err(error) => {
+                read.worlds.set_subscription(sub, previous);
                 if self
                     .peers
                     .get(&actor.id)
@@ -3032,7 +3085,7 @@ impl Bindings for BrowserBindings {
         Ok(ViewReply::Delivery(delivery))
     }
     fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32) {
-        read.worlds.active.remove(&(actor.id, sub));
+        read.worlds.set_subscription((actor.id, sub), None);
         self.publication
             .dependencies
             .lock()
@@ -3329,6 +3382,9 @@ impl BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    /// Rebuilds the active viewer set after the worker discards its cache.
+    fn restore_subscriptions(&self, _worlds: &mut Worlds) {}
+
     fn resync_withdrawn(
         &mut self,
         _actor: ActingSession,
@@ -3484,6 +3540,28 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn bind_effects(&mut self, effects: Arc<crate::connectors::Registry>) {
+        self.bindings.effects = effects;
+    }
+
+    pub(crate) fn take_pending_requests(&mut self) -> BTreeMap<SessionId, BTreeSet<u32>> {
+        std::mem::take(&mut self.bindings.pending_requests)
+    }
+
+    pub(crate) fn missing_requests(
+        &self,
+        id: SessionId,
+        sub: u32,
+    ) -> Option<(&BrowserSubscription, &[RuleId])> {
+        self.bindings
+            .peers
+            .get(&id)?
+            .demand
+            .get(&sub)
+            .filter(|d| d.withdrawn.is_none() && !d.missing_requests.is_empty())
+            .map(|d| (&d.subscription, d.missing_requests.as_slice()))
+    }
+
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
         &mut self.bindings.worker
     }
@@ -3928,9 +4006,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         self.image.as_mut()
     }
 
-    fn refresh_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+    fn refresh_indexes(&mut self, store: &mut Store, worlds: &mut Worlds) -> HostResult<()> {
         if self.source_changed {
             self.refresh_installation(store)?;
+            worlds.reset(self);
             self.bindings.install_indexes(store)?;
         }
         Ok(())
@@ -4204,7 +4283,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
-                *resources.worlds = Worlds::default();
+                resources.worlds.reset(self);
                 return Err(error.into());
             }
         };
