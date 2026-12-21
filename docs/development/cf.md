@@ -61,8 +61,8 @@ to stderr. Three failure statuses exit with status 1. `closing` means that the
 deployment closed the session, for the `reason` the result names, and gives
 `retry_after_ms` for a restart. `unreachable` means that no connection to the
 deployment carried the request to an answer: it was refused, reset or timed
-out. After a call, either leaves the event's outcome unknown, and
-`cf outcome ID` finds it. `error` covers failures without a status of their
+out. When a call ends with either status, whether its event committed is
+unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
 own.
 
 ### Bind a space to a connector

@@ -47,7 +47,7 @@ export function identityWarning(key?: string, ignored?: string) {
   if (!ignored || (key !== undefined && pathOf(key) === pathOf(ignored))) {
     return;
   }
-  return "The Topics task does not read CF_IDENTITY (" + ignored + "). " +
+  return "The Topics task does not sign with CF_IDENTITY (" + ignored + "). " +
     (key ? "It signs with " + key + ". " : "CF_KEY_FILE is not set. ") +
     "Set CF_KEY_FILE to the key to sign with.";
 }
@@ -77,8 +77,7 @@ export async function boardFor(identity?: string): Promise<Board> {
     );
   }
   const key = identity ?? Deno.env.get("CF_KEY_FILE");
-  const warning = identity === undefined &&
-    identityWarning(key, Deno.env.get("CF_IDENTITY"));
+  const warning = identityWarning(key, Deno.env.get("CF_IDENTITY"));
   if (warning) console.error(warning);
   const env: Record<string, string> = {};
   if (key) env.CF_KEY_FILE = pathOf(key);

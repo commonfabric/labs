@@ -31,8 +31,8 @@ retract a comment or link.
 Configure `CF_KEY_FILE` and the expected `CF_DEPLOYMENT`. The client uses
 `CF_SERVER` when supplied. Otherwise it uses the board authority with `wss://`,
 or `ws://` on loopback. A shell session can use a different signer. For the
-task, `--identity FILE` overrides the configured key file. The task does not
-read `CF_IDENTITY`, and warns when it names another file than the key it signs
+task, `--identity FILE` overrides the configured key file. The task never signs
+with `CF_IDENTITY`, and warns when it names another file than the key it signs
 with.
 
 A reply or row that does not have the form this client reads, a board missing an
@@ -56,9 +56,10 @@ When the server closes the connection for a restart or an expired session, or
 refuses a new one as unavailable, follow opens a new `cf session` and compares
 against the same seen file, so changes made in between are reported. Once it has
 recorded a baseline, it also reconnects to a server that cannot be reached. It
-waits at least as long as the server asks, and the wait doubles from 1 to 60
-seconds while connections keep failing before a complete observation. Each wait
-is reported on stderr. Other failures end the command with status 1.
+waits at least as long as the server asks. The first new connection is otherwise
+immediate, and the wait then doubles from 1 to 60 seconds while connections keep
+failing before a complete observation. Each wait is reported on stderr. Other
+failures end the command with status 1.
 
 A seen file records the scope of one board, server, deployment and signer, and a
 command given a seen file with another scope refuses to use it. A seen file

@@ -29,11 +29,12 @@ the Watershed `CF_DEPLOYMENT` unless overridden). The client derives the
 WebSocket origin from the board unless `CF_SERVER` is set. Confirm the target
 and signer with `bin/cf identity` and `bin/cf describe` when in doubt. See
 `skills/cf/SKILL.md` and `docs/development/cf.md` for connection settings. The
-task signs only with `--identity` or `CF_KEY_FILE`. It does not read
-`CF_IDENTITY`, and warns when that names another key. A key file `cf` cannot
-read, such as a PEM key from the earlier tools, is refused with a message naming
-the file. If the key is missing or refused, ask for the configured key path.
-Never print or inspect key material, search for keys or substitute a signer.
+task signs with `--identity`, `CF_KEY_FILE` or, when neither is set, `CF_SEED`.
+It never signs with `CF_IDENTITY`, and warns when that names another key. A key
+file `cf` cannot read, such as a PEM key from the earlier tools, is refused with
+a message naming the file. If the key is missing or refused, ask for the
+configured key path. Never print or inspect key material, search for keys or
+substitute a signer.
 
 ## Reading and following
 

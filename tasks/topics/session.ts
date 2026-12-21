@@ -35,19 +35,27 @@ const failed = z.looseObject({ status: z.string() });
 const envelope = z.object({ id: z.int(), reply: failed });
 type Reply = z.infer<typeof failed>;
 
+/** `value` as text with its terminal controls escaped, for an error message. */
+function printable(value: unknown) {
+  return (typeof value === "string" ? value : String(JSON.stringify(value)))
+    .replace(
+      /[\x00-\x1f\x7f-\x9f]/g,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+    );
+}
+
 /** A reply from cf that reports an error rather than a result. */
 export class CfFailure extends Error {
   #reply: Reply;
   constructor(reply: Reply) {
-    const detail = typeof reply.message === "string"
-      ? reply.message
-      : JSON.stringify(reply);
+    const detail = printable(reply.message ?? reply);
     super(
       reply.status === "closing"
-        ? "The board's server closed the connection (" + reply.reason + ")."
+        ? "The board's server closed the connection (" +
+          printable(reply.reason) + ")."
         : reply.status === "unreachable"
         ? "Cannot reach the board's server (" + detail + ")."
-        : "cf request failed (" + reply.status + "): " + detail,
+        : "cf request failed (" + printable(reply.status) + "): " + detail,
     );
     this.#reply = reply;
   }
@@ -68,7 +76,7 @@ export function failure(reply: Reply) {
   }
   return reply.status === "not-found" &&
       reply.message === "No such visible export"
-    ? mismatch("the board has no export " + reply.address)
+    ? mismatch("the board has no export " + printable(reply.address))
     : new CfFailure(reply);
 }
 

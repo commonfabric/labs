@@ -330,7 +330,7 @@ describe("Topics board", () => {
     expect(identityWarning("/keys/a.key", "/keys/a.key")).toBeUndefined();
     expect(identityWarning("/keys/a.key", undefined)).toBeUndefined();
     expect(identityWarning("/keys/a.key", "/keys/old.key")).toBe(
-      "The Topics task does not read CF_IDENTITY (/keys/old.key). It signs" +
+      "The Topics task does not sign with CF_IDENTITY (/keys/old.key). It signs" +
         " with /keys/a.key. Set CF_KEY_FILE to the key to sign with.",
     );
     expect(identityWarning(undefined, "/keys/old.key")).toContain(
@@ -351,6 +351,13 @@ describe("Topics board", () => {
       .toBeInstanceOf(CfFailure);
     const missing = failure({ status: "not-found", message: "No such Topic" });
     expect(missing).toBeInstanceOf(CfFailure);
+    const hostile = new CfFailure({
+      status: "error",
+      message: "a\x1b]0;x\x07b",
+    });
+    expect(hostile.message).toBe(
+      "cf request failed (error): a\\u001b]0;x\\u0007b",
+    );
     expect(missing.message).toBe(
       "cf request failed (not-found): No such Topic",
     );
