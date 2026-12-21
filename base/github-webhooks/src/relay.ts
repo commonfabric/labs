@@ -61,8 +61,8 @@ export interface RelayTls {
   readonly serverName: string;
 
   /**
-   * The certificates, in PEM, of the authorities the connection trusts, in
-   * place of those Deno trusts by default.
+   * The certificates, in PEM, of authorities the connection trusts as well as
+   * those Deno trusts by default.
    */
   readonly caCerts?: string[];
 }
