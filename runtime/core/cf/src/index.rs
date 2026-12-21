@@ -696,11 +696,10 @@ where
     Ok((status, bytes))
 }
 
-#[expect(deprecated, reason = "The workspace uses the ring TLS provider.")]
 fn connector() -> Result<TlsConnector> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
@@ -716,6 +715,15 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_seed(&[7; 32])
+    }
+
+    #[test]
+    fn the_index_connection_offers_hybrid_post_quantum_key_exchange_first() {
+        let connector = connector().unwrap();
+        assert_eq!(
+            connector.config().crypto_provider().kx_groups[0].name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[test]

@@ -157,11 +157,10 @@ impl Index {
         })
     }
 
-    #[expect(deprecated, reason = "The workspace uses the ring TLS provider.")]
     fn connector() -> Result<TlsConnector, Fault> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut client = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|_| config("Cannot configure index TLS."))?
@@ -347,6 +346,15 @@ struct Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_index_connection_offers_hybrid_post_quantum_key_exchange_first() {
+        let connector = Index::connector().unwrap();
+        assert_eq!(
+            connector.config().crypto_provider().kx_groups[0].name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     #[test]
     fn the_configured_service_cannot_include_credentials_or_send_cleartext_off_host() {

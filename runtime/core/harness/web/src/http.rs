@@ -145,9 +145,8 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     if let Some(config) = CONFIG.get() {
         return Ok(config.clone());
     }
-    #[expect(deprecated, reason = "The workspace uses ring for TLS.")]
     let builder = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| Error::Network)?;
@@ -211,4 +210,12 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
 #[test]
 fn https_requests_share_the_tls_configuration() {
     assert!(Arc::ptr_eq(&tls_config().unwrap(), &tls_config().unwrap()));
+}
+
+#[test]
+fn anonymous_requests_offer_hybrid_post_quantum_key_exchange_first() {
+    assert_eq!(
+        tls_config().unwrap().crypto_provider().kx_groups[0].name(),
+        tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+    );
 }

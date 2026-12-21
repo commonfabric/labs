@@ -137,6 +137,16 @@ that `check.sh` and the `deno-setup` action both still read `mise.toml` rather
 than a hardcoded version, and that the action holds no version literal that
 disagrees with the pin.
 
+The pin must be a release whose TLS clients list the hybrid post-quantum key
+exchange X25519MLKEM768 first and send their first key share for it. Deno 2.9.9
+is the first such release. Earlier releases list X25519 first and send an
+X25519 key share alone, so a server that honors the client's order negotiates
+a classical key exchange. `deno task check-deno-tls` (also a CI step, which
+runs under the pin) checks this. It reads the ClientHello that `fetch`,
+`fetch` with `Deno.createHttpClient`, `Deno.connectTls`, `WebSocket` and
+`node:https` send, and fails if any of them lists another group first or sends
+its first key share for another group.
+
 Every Deno on a machine shares one cache directory, unless `DENO_DIR` names
 another. A Deno of another version that opens one of its SQLite caches empties
 it: the type-check, fast-check, lint, format, module-analysis, and

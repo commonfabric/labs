@@ -68,7 +68,7 @@ impl Default for ClientConfig {
 
 impl ClientConfig {
     /// The TLS configuration for `wss://` sessions: the web PKI roots and
-    /// `ca_roots`, with the ring provider named explicitly, so it holds in
+    /// `ca_roots`, with the aws-lc-rs provider named explicitly, so it holds in
     /// a binary that links another rustls provider too.
     pub fn tls(&self) -> Result<Arc<TlsConfig>> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -83,12 +83,8 @@ impl ClientConfig {
                 return Err(usage("Expected a PEM certificate").into());
             }
         }
-        #[expect(
-            deprecated,
-            reason = "Use the same ring provider as the WebSocket transport"
-        )]
         let config = TlsConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)

@@ -315,6 +315,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     ],
   },
   {
+    name: "check-deno-tls",
+    kind: "gate",
+    run: denoTask("check-deno-tls"),
+    // CI installs the Deno that mise.toml pins, so the gate checks the pin.
+    // deno.jsonc grants the task its permissions.
+    reachedBy: [
+      ".github/actions/deno-setup/action.yml",
+      "deno.jsonc",
+      "mise.toml",
+      "tasks/check-deno-tls.ts",
+    ],
+  },
+  {
     name: "check-action-pins",
     kind: "gate",
     run: denoTask("check-action-pins"),

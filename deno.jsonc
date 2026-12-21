@@ -48,6 +48,7 @@
     "check-docs-history-index": "deno run --allow-read ./tasks/check-docs-history-index.ts",
     "check-unused-deps": "deno run --allow-read --allow-run=git ./tasks/check-unused-deps.ts",
     "check-deno-pins": "deno run --allow-read ./tasks/check-deno-pins.ts",
+    "check-deno-tls": "deno run --allow-net=127.0.0.1 ./tasks/check-deno-tls.ts",
     "check-action-pins": "deno run --allow-read --allow-net=api.github.com --allow-env ./tasks/check-action-pins.ts",
     "check-single-copy-deps": "deno run --allow-read ./tasks/check-single-copy-deps.ts",
     "check-package-cycles": "deno run --allow-read --allow-run=git ./tasks/check-package-cycles.ts",
