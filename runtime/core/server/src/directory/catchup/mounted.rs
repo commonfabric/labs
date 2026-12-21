@@ -184,9 +184,24 @@ impl Mounted {
             let Some(reservation) = Reservation::capture(host, id) else {
                 return Ok(false);
             };
-            let Some(turn) = host.available(id) else {
+            let Ok(turn) = host.available(id) else {
                 return Ok(false);
             };
+            // The worker reads every input's files: pin each for the slice,
+            // as the turn pins the output, so that a space the gate refuses
+            // is read no more once its writes drain. A job that reads one
+            // the gate refuses ends, closing its reads.
+            let mut pins = Vec::new();
+            for &source in self.inputs.get(&id).into_iter().flatten() {
+                match host.admit_local(source) {
+                    Ok(pin) => pins.push(pin),
+                    Err(_) => {
+                        let pending = hub.lock().unwrap().pending.take();
+                        drop(pending);
+                        return Ok(false);
+                    }
+                }
+            }
             let mut hub = hub.lock().unwrap();
             if turn.slot.live.is_some() {
                 hub.pending = None;
@@ -206,8 +221,22 @@ impl Mounted {
             if !matches!(result, Ok(None)) {
                 hub.pending = None;
             }
+            drop((turn, pins));
             Ok(result?.is_some())
         })
+    }
+
+    /// Ends the background jobs whose projection is `space` or reads it:
+    /// each is interrupted at its next checkpoint and joined, closing every
+    /// file it reads. The worker takes no lock of the directory's.
+    pub(in crate::directory) fn end_jobs(&self, space: SpaceId) {
+        let jobs: Vec<Pending> = self
+            .hubs
+            .iter()
+            .filter(|(id, _)| **id == space || self.inputs[*id].contains(&space))
+            .filter_map(|(_, hub)| hub.lock().unwrap().pending.take())
+            .collect();
+        drop(jobs);
     }
 }
 
@@ -268,7 +297,7 @@ impl Shared {
             // The caller owns the leaf turn. Reserve each ancestor before
             // deciding which writer owns its projection.
             let mut ancestor = (space != id)
-                .then(|| self.available(space).ok_or_else(busy))
+                .then(|| self.available(space).map_err(|_| busy()))
                 .transpose()?;
             if !self
                 .cold
@@ -302,7 +331,8 @@ impl Shared {
             return Ok(true);
         }
         let open = |space| -> HostResult<_> {
-            let path = crate::directory::layout::locate(&self.root.join("data"), space)?;
+            let path =
+                crate::directory::layout::locate(&self.space_root(space).join("data"), space)?;
             Ok(ParkedRead::open(path.join("space.sqlite"))?)
         };
         for (source, key) in self.catalog.mounted_exports(id)? {
@@ -450,17 +480,18 @@ impl Directory {
         inputs: Vec<Input>,
         engine: impl ColdEngine + Send + 'static,
     ) -> HostResult<()> {
-        let turn = self.shared.available(id).ok_or_else(busy)?;
+        let turn = self.shared.available(id).map_err(|_| busy())?;
         let sources = inputs.iter().map(|i| i.source.0).collect::<BTreeSet<_>>();
         if sources.is_empty() || sources.contains(&id) {
             return Err("Invalid cold inputs".into());
         }
         let exports = inputs.iter().map(|i| i.source).collect::<Vec<_>>();
         let path = |space| -> HostResult<PathBuf> {
-            Ok(
-                crate::directory::layout::locate(&self.shared.root.join("data"), space)?
-                    .join("space.sqlite"),
-            )
+            Ok(crate::directory::layout::locate(
+                &self.shared.space_root(space).join("data"),
+                space,
+            )?
+            .join("space.sqlite"))
         };
         let mut nodes = Vec::new();
         for &source in &sources {

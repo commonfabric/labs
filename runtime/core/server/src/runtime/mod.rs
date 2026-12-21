@@ -631,7 +631,11 @@ impl<C: Backend> Shared<C> {
                         .is_some_and(|r| self.core.idle(r).is_some())
                     && let Err(error) = self.park(id, state)
                 {
-                    eprintln!("Idle park failed for space {id:?}: {error}");
+                    eprintln!(
+                        "Idle park failed for {}: {}",
+                        crate::auth::redacted_space(&id),
+                        crate::auth::scrub_log_text(&error.to_string())
+                    );
                 }
                 continue;
             }
@@ -760,7 +764,10 @@ impl<C: Backend> Shared<C> {
                     self.fail(id, turn, error.to_string());
                     return;
                 }
-                eprintln!("Durable root refresh failed for space {id:?}");
+                eprintln!(
+                    "Durable root refresh failed for {}",
+                    crate::auth::redacted_space(&id)
+                );
                 None
             }
         };
@@ -794,7 +801,11 @@ impl<C: Backend> Shared<C> {
     fn fail(&self, id: SpaceId, turn: Turn, message: String) {
         let mut state = self.state.lock().unwrap();
         let lane = state.lanes.get_mut(&id).unwrap();
-        eprintln!("Space {id:?} failed: {message}");
+        eprintln!(
+            "{} failed: {}",
+            crate::auth::redacted_space(&id),
+            crate::auth::scrub_log_text(&message)
+        );
         lane.service = false;
         lane.cache_owner = None;
         self.sync.notify_all();
@@ -817,7 +828,10 @@ impl<C: Backend> Shared<C> {
         }
 
         if retry {
-            eprintln!("Scheduled activation failed for space {id:?}");
+            eprintln!(
+                "Scheduled activation failed for {}",
+                crate::auth::redacted_space(&id)
+            );
             state
                 .directory
                 .reschedule(id, Some(SystemTime::now() + Duration::from_secs(1)))
@@ -879,7 +893,10 @@ impl<C: Backend> Drop for SpaceRuntime<C> {
             .collect();
         for id in ids {
             if self.park(id).is_err() {
-                eprintln!("Failed to park space {id:?} on shutdown");
+                eprintln!(
+                    "Failed to park {} on shutdown",
+                    crate::auth::redacted_space(&id)
+                );
             }
         }
     }

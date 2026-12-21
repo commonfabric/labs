@@ -1,4 +1,4 @@
-"""Offline contracts for the compiled-row runner. No model or network calls."""
+"""Compiled-row runner contracts with local tools and no model calls."""
 import contextlib
 import io
 import json
@@ -14,6 +14,7 @@ from unittest.mock import patch
 import gates
 import run_crr as runner
 import staging as st
+import upgrade_check
 
 LABS = st.DEFAULT_LABS
 DEBUG = LABS / "runtime/core/target/debug"
@@ -73,6 +74,13 @@ class Tier3Tests(Temporary):
 
 
 class DiverseTests(Temporary):
+    def test_model_curricula_require_outgoing_request_evidence(self):
+        for directory in (LABS / st.CURRICULUM, st.HERE / "diverse-specs", st.HERE / "diverse-specs-v2"):
+            for item in st.load_curriculum(directory):
+                if "generateText" in item["evaluation"]["primitives"]:
+                    self.assertTrue(runner.requirements(item)["inspectModelRequests"], item["id"])
+                    self.assertTrue(runner.evaluation_input(item, [])["inspectModelRequests"])
+
     def test_wild_suite_passes_checks_and_keeps_evaluation_private(self):
         items = st.load_curriculum(st.HERE / "diverse-specs", tier=3)
         self.assertEqual([item["id"] for item in items], [
@@ -283,6 +291,24 @@ class StagingTests(Temporary):
                 with self.subTest(filename=filename, content=content), self.assertRaises(AssertionError):
                     st.assert_no_evaluation_leak(self.builder, self.item)
             source.unlink()
+
+    def test_runner_requirements_are_private_and_validated(self):
+        changes = [{"from": "Ada", "text": "Add a field.", "expect": "source"}]
+        ev = self.item["evaluation"]
+        ev.update(liveUpgrade="Check an existing counter after saving.", changes=changes)
+        st.stage_workspace(self.builder, self.item, self.labs)
+        copied = self.builder / "copied.ts"
+        copied.write_text("const secret = {inspectModelRequests: true};")
+        with self.assertRaises(AssertionError):
+            st.assert_no_evaluation_leak(self.builder, self.item)
+        copied.write_text(ev["liveUpgrade"])
+        with self.assertRaises(AssertionError):
+            st.assert_no_evaluation_leak(self.builder, self.item)
+        for invalid in (dict(liveUpgrade=""), dict(liveUpgrade=True), dict(changes=[]),
+                        dict(inspectModelRequests="true")):
+            self.path.write_text(json.dumps(dict(self.item, evaluation=dict(ev, **invalid))))
+            with self.assertRaises(ValueError):
+                st.load_curriculum(self.path)
 
     def test_evolution_rechecks_holdouts_after_copy(self):
         args = runner.options(["--labs", str(self.labs)])
@@ -590,6 +616,49 @@ class GateTests(Temporary):
         browser.write_text("export const count = 0;")
         self.assertEqual(gates.inspect_source(self.root)["browser"], ["display.mts"])
 
+    def test_only_a_declared_guest_script_shares_its_sibling_contract(self):
+        (self.root / "main.tsx").write_text('import "./ui/panel.ts";')
+        ui = self.root / "ui"
+        ui.mkdir()
+        panel = ui / "panel.ts"
+        source = ('import {guest as make} from "@commonfabric/pattern-language"; '
+                  'import type {Contract} from "./contract.ts"; '
+                  'export const Pad = make<Contract>({document:"./index.html", script:"./pad.js"});')
+        (ui / "contract.ts").write_text("export interface Contract {}")
+        (ui / "pad.ts").write_text('import type {Contract} from "./contract.ts";')
+        (ui / "pad.js").write_text("// bundle")
+        (ui / "index.html").write_text("<main></main>")
+        panel.write_text(source)
+        inspection = gates.inspect_source(self.root)
+        self.assertEqual(inspection["errors"], [])
+        self.assertEqual(inspection["browser"], ["ui/contract.ts", "ui/pad.js", "ui/pad.ts"])
+
+        (ui / "pad.bundle").write_text("// classic script")
+        panel.write_text(source.replace("./pad.js", "./pad.bundle"))
+        self.assertEqual(gates.inspect_source(self.root)["errors"], [])
+
+        (self.root / "pad.js").write_text("// different directory")
+        (ui / "missing.js.ts").write_text("// module lookup would find this")
+        for declaration in (
+            source.replace("make<", "other<"),
+            source.replace('"./pad.js"', "filename"),
+            source.replace('"./pad.js"', '"./pad.js", script:"../pad.js"'),
+            source.replace('"./pad.js"', '"./pad.js", ...files'),
+            source.replace("./pad.js", "./missing.js"),
+            source.replace("./pad.js", "./pad.ts"),
+            source.replace("./pad.js", "../pad.js"),
+        ):
+            with self.subTest(declaration=declaration):
+                panel.write_text(declaration)
+                error = gates.run_typecheck(self.root)["error"]
+                self.assertIn("imports native module ui/contract.ts", error)
+                self.assertIn("beside the declared guest script", error)
+
+        panel.write_text(source)
+        (self.root / "main.tsx").write_text('import type {Contract} from "./ui/contract.ts"; '
+                                           'const load = () => import("./ui/panel.ts");')
+        self.assertIn("imports native module ui/contract.ts", gates.run_typecheck(self.root)["error"])
+
     def test_reference_directives_do_not_remove_workspace_coverage(self):
         (self.root / "main.tsx").write_text('/// <reference path="./details.ts"/>\n')
         (self.root / "details.ts").write_text('const count: number = "wrong";')
@@ -712,6 +781,38 @@ class GateTests(Temporary):
             self.assertEqual(runner.eval_failures(dict(result, tests=tests), evidence, notes), ["eval_compile_error"])
         self.assertEqual(runner.eval_failures(dict(result, kind="CompileFailed"), evidence, notes),
                          ["eval_compile_error"])
+
+    def test_upgrade_requires_the_expected_plan_and_a_checked_reply(self):
+        reply = dict(status="checked", check=True, plan_hash="candidate", diagnostics=[])
+        for code, response in [(0, None), (0, []),
+                               (4, {**reply, "status": "rejected", "class": "incompatible"}),
+                               (0, dict(reply, plan_hash="other")),
+                               (0, dict(reply, check=False)),
+                               (26, dict(reply, status="refused")),
+                               (4, {**reply, "status": "rejected", "class": "invalid"})]:
+            with self.subTest(code=code, response=response), self.assertRaises(RuntimeError):
+                upgrade_check.verdict(code, response, "candidate")
+
+    def test_upgrade_validates_diagnostics_before_scoring(self):
+        ok = {"check": True, "plan_hash": "b", "status": "checked", "class": None, "diagnostics": []}
+        error = dict(file="main.tsx", line=1, column=1, rule="migration-required",
+                     code="migration-required", severity="Error", message="A migration is required")
+        refused = {**ok, "status": "rejected", "class": "incompatible", "diagnostics": [error]}
+        self.assertTrue(upgrade_check.verdict(0, ok, "b")["passed"])
+        self.assertFalse(upgrade_check.verdict(4, refused, "b")["infra"])
+        for code, reply, diagnostics in [(0, ok, None), (0, ok, [error]),
+                                         (4, refused, [error, None]), (4, refused, [{"rule": "upgrade"}]),
+                                         (4, refused, [dict(error, column=False)]),
+                                         (4, refused, [dict(error, code="other")])]:
+            with self.subTest(diagnostics=diagnostics), self.assertRaises(RuntimeError):
+                upgrade_check.verdict(code, dict(reply, diagnostics=diagnostics), "b")
+
+    def test_upgrade_setup_failure_is_infrastructure(self):
+        with patch.object(upgrade_check, "preview", side_effect=TimeoutError("server stalled")):
+            result = upgrade_check.check(CF, self.root, self.root, "a", "b")
+        self.assertEqual(result["error"], "server stalled")
+        self.assertTrue(result["infra"])
+        self.assertFalse(result["passed"])
 
     def test_step_verdict_is_local(self):
         attempt = runner.Attempt(runner.options([]), {}, self.item, 1, self.root, self.root)
@@ -927,6 +1028,20 @@ class RealToolTests(Temporary):
                 self.assertIn("--cached-only", result["command"])
         self.assertEqual((LABS / "deno.lock").read_bytes(), (workspace / "deno.lock").read_bytes())
 
+    def test_renamed_guest_bundle_keeps_its_contract_in_the_offline_check(self):
+        root = self.root / "pattern"
+        shutil.copytree(LABS / "patterns/examples/guest-counter", root)
+        for ext in ("js", "ts"):
+            (root / f"guest.{ext}").rename(root / f"pad.{ext}")
+        main = root / "main.tsx"
+        main.write_text(main.read_text().replace("./guest.js", "./pad.js"))
+        result = gates.run_typecheck(root)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual([Path(arg).name for arg in result["command"] if arg.startswith(str(root))],
+                         ["contract.ts", "pad.js", "pad.ts"])
+        (root / "pad.ts").write_text('import "./main.tsx";')
+        self.assertIn("imports native module main.tsx", gates.run_typecheck(root)["error"])
+
     def test_nested_builder_tests(self):
         root = self.root / "counter"
         shutil.copytree(COUNTER, root)
@@ -1023,13 +1138,15 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         self.assertFalse(data["evaluator"])
         self.assertTrue((out / "summary.md").is_file())
 
-    def scripted_run(self, fault=None):
+    def scripted_run(self, fault=None, *, live=False):
         ev = self.item["evaluation"]
         item = st.load(LABS / st.CURRICULUM / "tier2/t2-inventory-evolution.json")
         self.assertEqual([s["step"] for s in runner.evolution_steps(item) if s["requires_new_declarations"]], [3, 5])
         inventory = item["evaluation"]
         actions = [c["expect"] for c in inventory["changes"]]
         ev["notes"] = inventory["notes"]
+        if live:
+            ev["liveUpgrade"] = inventory["liveUpgrade"]
         requests = ["Increment the counter.", "Increment it again.", "Add a bonus field.",
                     "A concert is announced.", "Add a second field."]
         ev["changes"] = [dict(expect=action, text=text, requires_new_declarations=action == "source",
@@ -1064,6 +1181,8 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
                     source = st.read(main).replace("type Input = {", "type Input = { " + field +
                                                    ": Default<number, 0>,").replace(
                         "value: s.value,", f"value: s.value, {field}: s.{field},")
+                    if fault == "incompatible" and len(seen) == 5:
+                        source = source.replace("bonus: Default<number, 0>", 'bonus: Default<string, "">')
                     if fault == "trivial":
                         source = st.read(main) + "\n// no functional change\n"
                     elif fault == "compiler":
@@ -1072,6 +1191,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
             else:
                 data = st.load(root / "evaluation.json")
                 self.assertNotIn("changes", data)
+                self.assertNotIn("liveUpgrade", data)
                 step = len(seen)
                 send = "a.sends(c.increment, {}), "
                 cases = {"goal_0_count": send + "a.sees(c.value, 1)"}
@@ -1097,15 +1217,51 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         folder = out / "small/1"
         record = st.load(folder / "report.json")
         self.assertEqual(record["evolution_mode"], "replay_only")
-        self.assertEqual(result, int(bool(fault)), record)
-        self.assertEqual(st.load(out / "summary.json")["passed"], int(not fault))
+        self.assertEqual(result, int(bool(fault or live)), record)
+        self.assertEqual(st.load(out / "summary.json")["passed"], int(not (fault or live)))
         return record, folder
+
+    def test_omitting_changes_does_not_turn_a_clean_initial_suite_into_a_pass(self):
+        self.item["evaluation"]["changes"] = [
+            {"from": "Ada", "text": "Count a visit.", "expect": "state"}]
+        self.path.write_text(json.dumps(self.item))
+
+        def simulate(args, tools, root, prompt):
+            if prompt == "prompt.md":
+                shutil.copyfile(COUNTER / "main.tsx", root / "main.tsx")
+                shutil.copyfile(COUNTER / "counter.test.tsx", root / "main.test.tsx")
+            else:
+                self.assertEqual(prompt, "eval_prompt.md")
+                self.assertNotIn("changes", st.load(root / "evaluation.json"))
+                (root / "eval.test.tsx").write_text(
+                    'import { test } from "@commonfabric/pattern-language/test";\n'
+                    'import C from "./main.tsx";\n'
+                    'export const goal_0_count = test("goal_0_count", (t) => {'
+                    'const a = t.owner("Ada"); const c = C({}); return ['
+                    'a.sends(c.increment, {}), a.sees(c.value, 1)]; });\n')
+                st.write(root / "eval_notes.json", NOTES)
+            return dict(passed=True, seconds=0)
+
+        record, summary, _ = self.run_builder(simulate, "--no-run-evolution")
+        self.assertTrue(record["phases"].get("eval_test", {}).get("passed"), record)
+        self.assertEqual(record["failures"], ["unverified_evolution"])
+        self.assertEqual(summary["evolution_status"], {"disabled": 1})
+        self.assertEqual(summary["passed"], 0)
+
+    def test_successful_previews_and_replay_leave_live_migration_unverified(self):
+        record, _ = self.scripted_run(live=True)
+        self.assertEqual(record["evolution_status"], "replayed")
+        self.assertEqual(record["failures"], ["unverified_live_upgrade"])
+        self.assertTrue(all(record["phases"][f"step{i}_upgrade"]["passed"] for i in (3, 5)))
 
     def test_scripted_agents_real_lock_replay_and_keeps(self):
         record, folder = self.scripted_run()
         phases = record["phases"]
         self.assertEqual([s["status"] for s in record["evolution"]], ["passed"] * 5)
+        self.assertEqual([k for k in phases if k.endswith("_upgrade")],
+                         ["step3_upgrade", "step5_upgrade"])
         for i in (3, 5):
+            self.assertTrue(phases[f"step{i}_upgrade"]["passed"])
             probe = phases[f"step{i}_precheck"]
             self.assertFalse(probe["passed"])
             self.assertEqual([d["rule"] for d in probe["diagnostics"]], ["PLAN-11"])
@@ -1122,6 +1278,16 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         self.assertNotEqual(old, new)
         self.assertTrue(runner.stable_ids(old, new))
 
+    def test_upgrade_rejects_type_change_even_with_stable_ids(self):
+        record, folder = self.scripted_run("incompatible")
+        phases = record["phases"]
+        self.assertTrue(phases["step5_builder_test"]["passed"])
+        self.assertTrue(phases["step5_recheck"]["passed"])
+        self.assertEqual(record["failures"], ["evolution_fail", "unverified_evolution"])
+        self.assertEqual(phases["step5_upgrade"]["diagnostics"][0]["rule"], "upgrade")
+        self.assertNotIn("step5_eval_test", phases)
+        self.assertIn("bonus: Default<number, 0>", st.read(folder / "evolved/main.tsx"))
+
     def test_trivial_edit_stops_mid_sequence(self):
         record, folder = self.scripted_run("trivial")
         self.assertEqual([s["status"] for s in record["evolution"]],
@@ -1133,7 +1299,7 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
 
     def test_malformed_step_json_is_infra(self):
         record, _ = self.scripted_run("json")
-        self.assertEqual(record["failures"], ["infra"])
+        self.assertEqual(record["failures"], ["infra", "unverified_evolution"])
         self.assertEqual([s["status"] for s in record["evolution"]],
                          ["passed", "failed", "skipped", "skipped", "skipped"])
 

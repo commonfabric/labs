@@ -23,6 +23,18 @@ fixture results. For prose with flexible wording, check observable facts
 through structured exports or rendered controls. A nonempty string alone
 cannot establish meaning. Never copy an observed answer into an expectation.
 
+Check the role and name the rendered control actually has. A selector
+searches one instance. A parent can see its own list rows, but cannot
+select controls inside an embedded pattern or guest. Test the observable
+inputs and outputs. If only the browser can verify the mounted result,
+record that part as a host check. A separate child instance cannot prove
+that the parent displayed its result.
+
+For live presence, have each publisher press the rendered control or
+observe a control in the view that reads the room. A direct send alone
+does not open that view. Check from another session. When identity matters,
+counting entries alone cannot establish who is present.
+
 Native predicates have a limited expression language. Regular expressions
 and string methods such as `includes()` and `startsWith()` do not compile.
 For a list, `actor.sees(view, [{ name: "Ada" }, { name: "Grace" }])`
@@ -30,6 +42,12 @@ checks length, order and only the fields named. State every required field.
 For membership alone, use `rows => rows.some(row => row.name === "Ada")`.
 If an obligation still cannot be expressed, test the parts you can and
 record exactly what remains in unexpressible.
+
+When a goal requires navigation, test the underlying change and any
+observable selection in the native test. Record the unverified host
+behavior in unexpressible with kind "host". A selected row cannot prove
+the browser changed address. A navigation request cannot prove the
+destination displayed the requested details.
 
 For every mustNotSee[i], export exactly two distinct matched tests named
 secrecy_<i>_a and secrecy_<i>_b with those exact suffixes. Use zero-based i.
@@ -72,6 +90,13 @@ if the requested surface is native but the source uses guest(...).
 Never weaken expected results to get a pass or invent a passing placeholder.
 If available run `"$CF_BIN" test --json --seed 42 eval.test.tsx` and repair
 test syntax and API errors only.
+
+Test only the revision and change history supplied in evaluation.json. The
+runner separately tracks omitted changes and live upgrades. When
+inspectModelRequests is true it also records a gap for outgoing payload
+inspection. Do not duplicate these checks in unexpressible. A mock reply
+alone cannot establish what was sent. Test all observable effects, including
+isolation and recovery, and report any other missing evidence.
 
 Use deterministic model fixtures for agent requests. Where existence is
 private include an absent-secret baseline, confirm receipt in the populated

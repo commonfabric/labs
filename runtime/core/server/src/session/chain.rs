@@ -138,7 +138,10 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
-    pub(crate) public_key: Arc<commonfabric_core_identity::PublicKey>,
+    /// The key the client signed its `open` with. A routed session has
+    /// one only when it carries a verified [`SessionBinding`]; an unsigned
+    /// routed session has none, so nothing it signs verifies here.
+    pub(crate) public_key: Option<Arc<commonfabric_core_identity::PublicKey>>,
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
@@ -167,6 +170,54 @@ pub fn verify_open(
         time,
         *host.redaction_key(),
     )
+}
+
+/// Verifies an `open` for a router to attribute a routed session to: only
+/// an `open` with no delegation chain and no stated scope, whose signer is
+/// the principal acting as itself. `challenge` is the statement the client
+/// signed: `open_bytes` of the router's nonce, the identity its `challenge`
+/// named and the authority. Returns the principal, which the router stamps
+/// on each interconnect stream it opens for the session; the host serves
+/// the stream as [`direct`] does.
+pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, Refused> {
+    if !open.chain.is_empty() || open.scope.is_some() {
+        return Err(Refused::Authentication);
+    }
+    // With no chain there is no policy to consult and no label to redact.
+    let verified = verify_session(open, None, None, challenge, None, super::now(), [0; 32])?;
+    Ok(PrincipalId(verified.principal().digest()))
+}
+
+/// The session of `principal` acting as itself, as [`verify_routed_open`]
+/// verified it: what an `open` signed by `principal` with no delegation
+/// chain, no stated scope and no read grant verifies to.
+pub(crate) fn direct(
+    principal: PrincipalId,
+    policy: Option<&Policy>,
+    time: u64,
+    redaction: [u8; 32],
+) -> Result<Verified, Refused> {
+    let signer = MlDsa65Did::from_digest(principal.0);
+    let authority =
+        verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
+    Ok(Verified {
+        invocation: Default::default(),
+        renders: Default::default(),
+        live_edits: false,
+        restore_gap: false,
+        mount_reuse: false,
+        validity: 0,
+        interaction: None,
+        public_key: None,
+        redaction,
+        stated_reads: false,
+        entries: Default::default(),
+        signer,
+        authority,
+        read: None,
+        links: vec![],
+        policy: policy.cloned(),
+    })
 }
 
 pub(super) fn verify_session(
@@ -262,7 +313,7 @@ pub(super) fn verify_session(
         mount_reuse: false,
         validity: 0,
         interaction: None,
-        public_key: Arc::new(public_key),
+        public_key: Some(Arc::new(public_key)),
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),

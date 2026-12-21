@@ -136,37 +136,9 @@ impl<'a> Provider<'a> {
         collection: Id,
     ) -> HostResult<()> {
         let array = checked(evaluator.input(input, labels))?;
-        let Value::Array(items) = &*array.value else {
-            return Err("Expected collection input".into());
-        };
-        let rows = items
-            .iter()
-            .enumerate()
-            .map(|(index, record)| {
-                let ordinal = index as u64;
-                let id = mint(
-                    self.identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal,
-                    },
-                );
-                OutputRow {
-                    id,
-                    record: record.clone(),
-                    order: Rc::new(QueryOrder::Ordinal(ordinal)),
-                }
-            })
-            .collect();
-        self.inputs.insert(
-            input,
-            QueryOutput {
-                rows,
-                existence: array.label,
-                cursors: Default::default(),
-            },
-        );
+        let output = QueryOutput::array_input(self.identity, collection, input, array)
+            .ok_or("Expected collection input")?;
+        self.inputs.insert(input, output);
         Ok(())
     }
 

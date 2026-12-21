@@ -485,6 +485,12 @@ export const FabriChat = pattern(
               ))}
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
+              <span
+                role="status"
+                aria-label="Sending message"
+                data-pending-output={current}
+                style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
+              />
               {removing && (
                 <div>
                   Remove from {title}?
@@ -583,6 +589,8 @@ export const FabriChat = pattern(
                     value={s.draft}
                     oncf-input={input(s)}
                     discloses={[title]}
+                    data-pending-group={current}
+                    data-pending-text={s.draft}
                     oncf-submit={() => post({ erase: false, inThread: false })}
                   />
                   <div style="display:flex;gap:6px;align-items:center">
@@ -623,6 +631,8 @@ export const FabriChat = pattern(
                       style="padding:9px 18px;background-color:#315cc8;cursor:pointer;color:white;border-radius:18px;border-width:0"
                       disabled={unavailable || removing}
                       discloses={[title]}
+                      data-pending-group={current}
+                      data-pending-text={s.draft}
                       onClick={() => post({ erase: false, inThread: false })}
                     >
                       Send

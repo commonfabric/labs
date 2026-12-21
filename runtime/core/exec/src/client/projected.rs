@@ -276,7 +276,7 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args);
+                    let base = eval.delivered_slot(query, 0, args)?;
                     let derived;
                     let output = match eval
                         .delivered_window(query, window, args, labels, BUDGET, counters)?
@@ -511,6 +511,8 @@ impl Windows {
                         plan: &host,
                         world: &world,
                         delivered: Some((&owner_images[&m.parent], &[])),
+                        // Query IDs and their room guards belong to one plan.
+                        empty_rooms: None,
                         ..*evaluator
                     };
                     &nested

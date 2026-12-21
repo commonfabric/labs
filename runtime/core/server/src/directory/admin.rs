@@ -372,26 +372,7 @@ impl Live {
                             initial,
                         )
                         .map_err(|_| invalid())?;
-                        if plan
-                            .interface
-                            .collection_defaults
-                            .iter()
-                            .any(|(_, d)| resolved.derived.contains(&d.input))
-                        {
-                            // A root may also have installer-supplied text.
-                            // Never silently discard a collection argument.
-                            if state.rows.iter().any(|(key, _)| {
-                                plan.interface
-                                    .collection_defaults
-                                    .get(&key.relation)
-                                    .is_some_and(|d| resolved.derived.contains(&d.input))
-                            }) {
-                                return Err(invalid());
-                            }
-                            state
-                                .rows
-                                .extend(resolved.prepare(store, instance, &plan, actor)?.rows);
-                        }
+                        resolved.add_root_collections(store, instance, &plan, actor, &mut state)?;
                         Ok(Some(state))
                     },
                 )?;

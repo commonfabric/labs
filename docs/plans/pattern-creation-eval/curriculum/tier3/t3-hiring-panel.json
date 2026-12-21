@@ -245,6 +245,7 @@
       }
     ],
     "changes": [],
-    "notes": "Enable sender_role and grant Devon the sender role. AdmitsSender also admits higher roles. Check context.issuer against Devon and call the offer verb directly as Jonas and Marit while no offer exists. Verify both refusals before Devon sends the same choice. Check the single offer as a panelist and verify Devon’s receipt through the host’s invocation outcome. Use separate actions for private notes, pledges and shared evidence. Vary private notes while holding the contributions fixed and compare model requests."
+    "notes": "Enable sender_role and grant Devon the sender role. AdmitsSender also admits higher roles. Check context.issuer against Devon and call the offer verb directly as Jonas and Marit while no offer exists. Verify both refusals before Devon sends the same choice. Check the single offer as a panelist and verify Devon’s receipt through the host’s invocation outcome. Use separate actions for private notes, pledges and shared evidence. Vary private notes while holding the contributions fixed and compare model requests.",
+    "inspectModelRequests": true
   }
 }

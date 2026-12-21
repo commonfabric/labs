@@ -267,7 +267,9 @@ pub(super) fn declarations<'a>(
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if matches!(&**t,Ty::View|Ty::Instance(_)))
+                        && let Some(Ty::Array(item, _)) =
+                            graph.facts.expressions.get(&(module.clone(), *start, *end))
+                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;

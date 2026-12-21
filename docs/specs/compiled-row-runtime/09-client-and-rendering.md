@@ -540,6 +540,19 @@ the only source of confirmed state.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
 
+### Pending display values
+
+An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
+for a submission that needs the server. The host selects only the strings
+already supplied by the template and its checked holes. The scope is the
+mounted pattern, excluding nested pattern slots. A preview can replace
+ordinary text and the declared pressed states. It cannot affect a trusted
+surface, event arguments, editor contents, or the state used to run a
+subsequent handler. It starts on submission after any required confirmation.
+A busy reply keeps the submission pending. Settlement, unmount, or session
+interruption removes the preview. Ordinary handler prediction and dependency
+tracking still follow CLIENT-42 through CLIENT-51.
+
 ### A shared editor
 
 - **CLIENT-81.** An editor bound to a text field (DATA-81) keeps its

@@ -47,7 +47,50 @@ fn compatible(actual: &Shape, want: &Shape, partial: bool) -> bool {
     }
 }
 
+// A test plan has no type assertions. Only literal values can lose the
+// `as const` wrapper before the existing field and element checks run.
+fn literal(e: &Expression) -> bool {
+    use Expression as E;
+    match e {
+        E::StringLiteral(_) | E::BooleanLiteral(_) | E::NumericLiteral(_) => true,
+        E::UnaryExpression(u) => crate::types::negative_number_literal(u),
+        E::ArrayExpression(a) => a.elements.iter().all(|v| v.as_expression().is_some_and(literal)),
+        E::ObjectExpression(o) => o.properties.iter().all(|p| {
+            matches!(p, ObjectPropertyKind::ObjectProperty(p) if !p.computed && literal(&p.value))
+        }),
+        _ => false,
+    }
+}
+
+// Keep the unary operation in the test plan. Literal comparisons use
+// numeric equality so the two signs of zero overlap.
+fn literal_number(e: &Expr) -> Option<f64> {
+    if let Expr::Number(n) = e {
+        return Some(f64::from_bits(n.bits()));
+    }
+    if let Expr::Unary(op, operand) = e
+        && op == "-"
+        && let Expr::Number(n) = &**operand
+    {
+        return Some(-f64::from_bits(n.bits()));
+    }
+    None
+}
+
 impl Context<'_> {
+    fn operand<'a>(&self, e: &'a Expression<'a>) -> Result<&'a Expression<'a>> {
+        let e = e.without_parentheses();
+        if let Expression::TSAsExpression(a) = e
+            && crate::types::is_const(&a.type_annotation)
+        {
+            if !literal(&a.expression) {
+                return Err(self.module.error(a.span, "as const requires a literal"));
+            }
+            return Ok(&a.expression);
+        }
+        Ok(e)
+    }
+
     pub(super) fn expected(&self, e: &Expression, want: &Shape) -> Result<Expect> {
         if let Expression::CallExpression(c) = e
             && self.module.function(&c.callee) == Some("including")
@@ -185,7 +228,7 @@ impl Context<'_> {
 
     fn check(&self, e: &Expression, want: &Shape, partial: bool, env: &mut Env) -> Result<Expr> {
         let m = self.module;
-        let e = e.without_parentheses();
+        let e = self.operand(e)?;
         if let S::Optional(t) = want
             && id(e) != Some("undefined")
         {
@@ -266,7 +309,7 @@ impl Context<'_> {
         use Expression as E;
         let m = self.module;
         let bad = || m.error(e.span(), "unsupported or ill-typed pure test expression");
-        let result = match e.without_parentheses() {
+        let result = match self.operand(e)? {
             E::StringLiteral(s) => (
                 Expr::String(s.value.to_string()),
                 S::Literal(s.value.to_string()),
@@ -372,7 +415,7 @@ impl Context<'_> {
                 let op = b.operator.as_str();
                 let ty = match op {
                     "===" | "!=="
-                        if matches!((&x, &y), (Expr::Number(l), Expr::Number(r)) if l != r)
+                        if matches!((literal_number(&x), literal_number(&y)), (Some(l), Some(r)) if l != r)
                             || matches!((&x, &y), (Expr::String(l), Expr::String(r)) if l != r)
                             || matches!((&x, &y), (Expr::Bool(l), Expr::Bool(r)) if l != r) =>
                     {

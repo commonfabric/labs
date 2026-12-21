@@ -690,9 +690,11 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. It is the type of no field, input, event, or
-  output, and `[UI]` is a key of an object literal and of no written
-  type.
+  a child of an element. A conditional child may pair an inline JSX
+  view with the literal `null` in either arm. Selecting `null` renders no
+  children and binds no event handlers for that arm. No field, input,
+  event, or output has a view type, and `[UI]` is a key of an object
+  literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its

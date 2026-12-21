@@ -17,13 +17,15 @@ import browser_smoke
 import first_open
 import gates
 import principal_inputs
+import upgrade_check
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
                      assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
 
 BUILDER_GATES = ("typecheck", "compiler", "builder_test")
 BUCKETS = ("infra", *BUILDER_GATES, "goal_fail", "secrecy_fail", "evolution_fail",
            "eval_compile_error", "eval_setup_error", "unverified_host_behavior",
-           "unverified_native_assertion", "browser_failed", "browser_unverified", "browser_infra")
+           "unverified_native_assertion", "unverified_evolution", "unverified_live_upgrade",
+           "unverified_model_requests", "browser_failed", "browser_unverified", "browser_infra")
 
 
 def deno_cache_dir():
@@ -155,6 +157,8 @@ def evaluation_input(item, history):
     ev = item["evaluation"]
     data = {key: ev[key] for key in ("goals", "mustNotSee", "primitives", "surface", "notes", "agent")
             if key in ev}
+    if ev.get("inspectModelRequests"):
+        data["inspectModelRequests"] = True
     if history:
         data["evolution"] = history
         keeps = history[-1]["keeps"]
@@ -220,7 +224,7 @@ def eval_failures(result, evidence, notes):
         if None in kinds:
             failures.add("eval_compile_error")
         else:
-            if "host" in kinds and not failures:
+            if "host" in kinds:
                 failures.add("unverified_host_behavior")
             if "native" in kinds:
                 failures.add("unverified_native_assertion")
@@ -290,6 +294,36 @@ def evolution_steps(item):
             for i, change in enumerate(evaluation.get("changes", []), 1)]
 
 
+def requirements(item):
+    ev = item["evaluation"]
+    return dict(changes=ev.get("changes", []), liveUpgrade=ev.get("liveUpgrade"),
+                inspectModelRequests=ev.get("inspectModelRequests", False))
+
+
+def finish_report(report):
+    """Score missing evidence after replay so a later obligation cannot block an earlier step."""
+    gaps = set()
+    if report["evaluator"]:
+        required = report["requirements"]
+        if required["changes"]:
+            steps = report["evolution"]
+            if not report.get("evolution_mode"):
+                report["evolution_status"] = "disabled"
+            elif len(steps) == len(required["changes"]) and all(s["passed"] for s in steps):
+                report["evolution_status"] = "replayed"
+            else:
+                report["evolution_status"] = "incomplete"
+            if report["evolution_status"] != "replayed":
+                gaps.add("unverified_evolution")
+        # A preview has no stored rows. Mock replies do not expose the outgoing payload.
+        if required["liveUpgrade"]:
+            gaps.add("unverified_live_upgrade")
+        if required["inspectModelRequests"]:
+            gaps.add("unverified_model_requests")
+    report["failures"] = sorted(set(report["failures"]) | gaps)
+    report["passed"] = not report["failures"]
+
+
 def verify_change(change, decision, before, after):
     action = decision.get("action")
     if action not in ("source", "state", "nothing") or action != change["expect"]:
@@ -331,6 +365,8 @@ class Attempt:
                            eval_model=args.eval_model or args.model,
                            eval_reasoning=args.eval_reasoning or args.reasoning,
                            primitives=item["evaluation"].get("primitives", []))
+        if args.evaluate:
+            self.report["requirements"] = requirements(item)
         if args.run_evolution:
             self.report.update(evolution_mode="replay_only", evolution=evolution_steps(item))
         self.history = []
@@ -529,7 +565,13 @@ class Attempt:
         copy_pattern(root, candidate)
         if not self.dry:
             shutil.copyfile(pattern / "root.lock", candidate / "root.lock")
+        previous_plan = self.plan
         if self.gates(candidate, prefix, mode, step):
+            if mode == "lock":
+                result = upgrade_check.check(self.tools["CF_BIN"], pattern, candidate,
+                                             previous_plan, self.plan, dry=self.dry)
+                if not self.record(prefix + "upgrade", result, "evolution_fail"):
+                    return pattern
             self.evaluate(candidate, prefix)
         return candidate
 
@@ -666,6 +708,7 @@ def summarize(reports):
                 first_shot_gates_passed=first_shot, final_gates_passed=final,
                 repaired_runs=repaired, avg_builder_iters=total_iters / len(reports) if reports else 0,
                 diagnostic_recovery=dict(sorted(recovery.items())),
+                evolution_status=dict(Counter(r["evolution_status"] for r in reports if "evolution_status" in r)),
                 tiers=rates("tier"), specs=rates("id"), failures=dict(counts),
                 rules=dict(rules), guests=guests,
                 seconds={k: round(v, 4) for k, v in times.items()})
@@ -741,6 +784,8 @@ def markdown(summary):
              f"Independent evaluation enabled — {summary['evaluator']}. Evolution enabled — {summary['evolution']}."]
     if summary["evolution"]:
         lines.append("Evolution mode is replay_only. Live instance migration remains unverified.")
+    for status, count in summary["evolution_status"].items():
+        lines.append(f"Required change sequences {status} — {count}.")
     if summary.get("browser_pending"):
         lines.append("Browser checks are pending. These results cover native checks only.")
     if "browser_verdicts" in summary:
@@ -905,8 +950,7 @@ def main(argv=None):
             if args.dry_run:
                 return
             report["seconds"] = round(time.monotonic() - start, 4)
-            report["failures"] = sorted(set(report["failures"]))
-            report["passed"] = not report["failures"]
+            finish_report(report)
             write(folder / "report.json", report)
             status = ", ".join(report["failures"]) or "passed"
             with progress_lock:

@@ -83,14 +83,14 @@ impl super::chain::Verified {
         &self,
         event: &EventMessage,
     ) -> Option<commonfabric_core_store::signers::SignedBy> {
-        self.signed(event, |proof| self.proof(proof.signature.clone()))
+        self.signed(event, |proof| self.proof(proof.signature.clone()))?
     }
 
-    fn proof(&self, signature: Vec<u8>) -> commonfabric_core_store::signers::SignedBy {
-        commonfabric_core_store::signers::SignedBy {
-            key: *self.public_key,
+    fn proof(&self, signature: Vec<u8>) -> Option<commonfabric_core_store::signers::SignedBy> {
+        Some(commonfabric_core_store::signers::SignedBy {
+            key: **self.public_key.as_ref()?,
             signature,
-        }
+        })
     }
 
     pub(crate) fn save_signer(
@@ -101,7 +101,7 @@ impl super::chain::Verified {
         let Evidence::Save(key, signature) = guard.as_ref()? else {
             return None;
         };
-        (key == id).then(|| self.proof(signature.clone()))
+        (key == id).then(|| self.proof(signature.clone()))?
     }
 
     fn signed<T>(
@@ -192,7 +192,7 @@ impl Sequences {
         bytes: &[u8],
     ) -> Option<VerifiedEvent> {
         let signed = Signed::decode(bytes).ok()?;
-        let key = lease.verified()?.public_key;
+        let key = lease.verified()?.public_key?;
         let binding = &lease.interaction;
         let verifier = Verifier {
             slot: binding.session_slot,

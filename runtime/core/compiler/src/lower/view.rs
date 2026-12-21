@@ -985,7 +985,9 @@ impl<'a> Lower<'a, '_> {
         };
         let start = p.values.len();
         let region = self.branch_template(f, p, test, ids, |this, inner, arm, i| {
-            this.template_root(inner, arm, branches[i])
+            let child = branches[i]
+                .filter(|e| !matches!(e.without_parentheses(), Expression::NullLiteral(_)));
+            this.template_root(inner, arm, child)
         })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
@@ -1021,6 +1023,31 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("no template IDs available"))
     }
 
+    // A stored scalar can enter the arm in a parent slot. Keep the direct
+    // slot for session edits, which the browser overlays on the delivered row.
+    fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        let ty = match self.plan.types[value.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => value.ty,
+        };
+        matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::String | TypeDef::Bool | TypeDef::Int | TypeDef::Number | TypeDef::Enum { .. }
+        ) && value.trace.iter().any(|read| {
+            (read.policy.is_some() || read.dynamic)
+                && f.slots
+                    .get(&read.read)
+                    .is_some_and(|slot| slot.id == value.id)
+                && self.state.get(&read.read).is_some_and(|slot| {
+                    let relation = &self.plan.relations[&slot.relation];
+                    relation.scope != Scope::PerSession
+                        && slot.field.is_some_and(|field| {
+                            relation.fields[&field].storage == StorageClass::Column
+                        })
+                })
+        })
+    }
+
     fn branch_template(
         &mut self,
         f: &mut Frame,
@@ -1052,11 +1079,11 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
-            // A region shares its parent's row. Evaluate its computed columns
-            // together on the selected edge, leaving unused holes inert.
+            // Both arms share the delivered row. Keep a protected scalar
+            // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
                 .iter_mut()
-                .filter(|(_, v)| v.id.0 as usize >= f.types.len())
+                .filter(|(_, v)| v.id.0 as usize >= f.types.len() || self.guarded_scalar(f, v))
                 .collect::<Vec<_>>();
             if computed.is_empty() {
                 continue;
@@ -1154,12 +1181,12 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(output);
                             continue;
                         }
+                        let site = (f.file.clone(), inner.span().start);
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
-                        ) || self
-                            .lists
-                            .contains_key(&(f.file.clone(), inner.span().start))
+                        ) || self.regions.contains_key(&site)
+                            || self.lists.contains_key(&site)
                         {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;

@@ -2146,7 +2146,7 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     let root = tempfile::tempdir()?;
     let (directory, id) = test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut first = shared.turn(id).await;
+    let mut first = shared.turn(id).await.unwrap();
     first.slot.wake(shared, id)?;
     let live = first.slot.live.as_mut().unwrap();
     let short = live.core.reserve_application(AdmissionConfig {
@@ -2171,7 +2171,7 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     let live = turn.slot.live.as_mut().unwrap();
     live.application.maintain(&mut live.core)?;
     drop(turn);
-    let next = later.await;
+    let next = later.await.unwrap();
     let live = next.slot.live.as_ref().unwrap();
     let block = live.application.admission.as_ref().unwrap();
     assert!(block.ingress_bound() > bound);

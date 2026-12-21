@@ -23,6 +23,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
@@ -187,6 +188,9 @@ impl Ty {
     }
     fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
+    }
+    pub(crate) fn nullable_view(&self) -> bool {
+        matches!(self, Self::Nullable(t) if **t == Self::View)
     }
     pub(crate) fn printable(&self) -> bool {
         match self {

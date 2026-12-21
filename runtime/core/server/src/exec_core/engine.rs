@@ -590,9 +590,9 @@ impl ExecSpaceCore {
                         return Err(error);
                     }
                     Some(reason) => {
-                        eprintln!(
-                            "Home plan {} unavailable: {reason}",
-                            crate::auth::hex(&root.plan.0)
+                        crate::auth::log_error(
+                            &format!("Home plan {} unavailable", crate::auth::hex(&root.plan.0)),
+                            reason,
                         );
                         self.bindings.roots.local = Default::default();
                         return Ok(());

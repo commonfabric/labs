@@ -81,6 +81,16 @@ add the seal as a reader. Unsupported forms give a compile error. An executable
 with a module policy fails PLAN-50 because the kernel cannot install the
 manifest or evaluate the required evidence. Source analysis grants no access.
 
+## Captured lists
+
+A keyed JSX list can read an earlier stage of its own query. For example, a
+callback on filtered rows can look up the first match in the full sorted list.
+For a strict list of scalar records built from stored rows with `map`, `filter`
+and `toSorted`, the compiler can pass the earlier rows to the callback as an
+array. The query builds that stage once and preserves its order and labels. The
+callback still pays for its own lookup on each row. Replaying a list across a
+mutation of its source or captures fails the compiler's replay check.
+
 ## Handler state bindings
 
 An edit to a `PerSession` draft can run locally even when its state type also
