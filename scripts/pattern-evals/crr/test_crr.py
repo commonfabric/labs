@@ -136,6 +136,7 @@ class DiverseTests(Temporary):
             current = attempt.work / f"step{n}_pattern"
             shutil.copytree(pattern, current)
             (current / "root.lock").write_text(attempt.plan)
+            (current / "main.tsx").write_text(f"step {n}")
             return current
 
         with patch.object(attempt, "gates", compiled), patch.object(attempt, "evaluate"), \
@@ -146,6 +147,10 @@ class DiverseTests(Temporary):
         _, _, selected, revisions, adapter = check.call_args.args
         self.assertEqual(selected, item)
         self.assertEqual(adapter, {"revision": 5})
+        self.assertEqual([p.name for p in self.root.glob("revision_*")], ["revision_2"])
+        self.assertEqual((self.root / "revision_2/root.lock").read_text(), "plan3")
+        self.assertEqual((self.root / "revision_2/main.tsx").read_text(), "step 3")
+        self.assertEqual((self.root / "evolved/main.tsx").read_text(), "step 5")
         self.assertEqual([(path.name, plan) for path, plan in revisions],
                          [("pattern", "initial"), ("step3_pattern", "plan3"), ("step5_pattern", "plan5")])
         runner.finish_report(attempt.report)

@@ -718,6 +718,10 @@ class Attempt:
                     notes = final.get("notes")
                     adapter = notes.get("liveUpgrade") if isinstance(notes, dict) else None
                     assets = self.args.row_assets or self.args.labs / "runtime/core/target/row-assets"
+                    # Keep the exact sources and locks needed to reproduce the
+                    # trial. The initial and final plans already have copies.
+                    for revision, (source, _) in enumerate(revisions[1:-1], 2):
+                        shutil.copytree(source, self.output / f"revision_{revision}")
                     checked = live_upgrade.check(self.tools["CF_BIN"], assets.resolve(),
                                                  self.item, revisions, adapter)
                     self.record("live_upgrade", checked)
