@@ -1199,6 +1199,57 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
 }
 
 #[test]
+fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
+    let f = Fixture::new("configured-upgrade");
+    let space = f.create();
+    assert!(space.running(LINEAGE).is_none());
+    let mut store = space.into_store().unwrap();
+    let other = LineageId([6; 32]);
+    let mut original = handler(3);
+    original.header.lineage = other;
+    store.install_plan(&original).unwrap();
+    let mut stable = handler(4);
+    stable.header.lineage = other;
+    store.install_plan(&stable).unwrap();
+
+    // Returning to the first version exercises both hash orders.
+    for version in [handler(1), handler(2), handler(1)] {
+        store.install_plan(&version).unwrap();
+        store.park().unwrap();
+        let space = f.open();
+        for active in [&version, &stable] {
+            let saved = space.running(active.header.lineage).unwrap();
+            assert_eq!(saved.plan_hash, executable_hash(active).unwrap());
+        }
+        store = space.into_store().unwrap();
+    }
+}
+
+#[test]
+fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
+    let f = Fixture::new("configured-source");
+    let mut store = f.create().into_store().unwrap();
+    let first = handler(1);
+    for (plan, text) in [(&first, "first"), (&handler(2), "second")] {
+        let bundle = commonfabric_core_store::binding::SourceBundleRecord {
+            bundle_hash: content_hash(text.as_bytes()),
+            entry: "main.ts".into(),
+            compiler_version: "v1".into(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        store.install_plan_with_source(plan, Some(&bundle)).unwrap();
+    }
+    store.install_plan(&first).unwrap();
+    store.park().unwrap();
+
+    let space = f.open();
+    let (saved, source) = space.source(OWNER, LINEAGE).unwrap();
+    assert_eq!(saved.plan_hash, executable_hash(&first).unwrap());
+    assert_eq!(source.bytes, b"first");
+    assert_eq!(saved.revision, 3);
+}
+
+#[test]
 fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
     let f = Fixture::new("configured");
     let mut store = f.store();

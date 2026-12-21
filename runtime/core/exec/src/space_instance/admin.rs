@@ -452,19 +452,32 @@ impl SpaceInstance {
         let mut held = BTreeMap::new();
         for plan in self.store.retained_plans()? {
             let lineage = plan.header.lineage;
-            if !self.admin.versions.contains_key(&lineage) {
-                let hash = executable_hash(&plan)?;
-                if self.store.source_bundle(hash)?.is_none() {
-                    held.entry(lineage).or_insert(vec![(hash, None)]);
-                } else {
-                    let history = self.store.succession_history(lineage)?;
-                    if !history.is_empty() {
-                        held.insert(
-                            lineage,
-                            history.into_iter().map(|(h, b)| (h, Some(b))).collect(),
-                        );
-                    }
-                }
+            if self.admin.versions.contains_key(&lineage) {
+                continue;
+            }
+            let hash = executable_hash(&plan)?;
+            let active = self.store.active_plan(lineage)?;
+            if active.is_some_and(|head| head != hash) {
+                continue;
+            }
+            let bundle = self.store.source_bundle_hash(hash)?;
+            if active.is_none() && bundle.is_none() {
+                held.entry(lineage).or_insert(vec![(hash, None)]);
+                continue;
+            }
+            let mut versions: Vec<_> = self
+                .store
+                .succession_history(lineage)?
+                .into_iter()
+                .map(|(h, b)| (h, Some(b)))
+                .collect();
+            // Installing an executable alone changes the active plan without
+            // appending to source history. It can also reuse an earlier bundle.
+            if active.is_some() && versions.last().is_none_or(|(h, _)| *h != hash) {
+                versions.push((hash, bundle));
+            }
+            if !versions.is_empty() {
+                held.insert(lineage, versions);
             }
         }
         for (lineage, versions) in held {
