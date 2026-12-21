@@ -1,5 +1,7 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import { changedReview } from "@commonfabric/client";
+import { refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
@@ -323,6 +325,21 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  it("explains a changed review and keeps server guard details private", () => {
+    expect(refusalMessage(changedReview)).toBe(
+      "The action changed. Review it and try again.",
+    );
+    expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
+      "The action could not be completed (guard).",
+    );
+    expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
+      "Choose a room",
+    );
+    expect(refusalMessage({ class: "policy" })).toBe(
+      "This action is not allowed by the space’s policy.",
+    );
+  });
+
   it("selects each presentation independently of data exports and declaration order", () => {
     const page = {
       kind: "found",

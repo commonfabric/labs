@@ -49,6 +49,15 @@ export class ReviewPresses {
   // Each input device type has at most one primary pointer.
   readonly #pointers = new Map<string, { id: number; press: Press }>();
   #keyboard?: Press;
+  #spaceDown?: KeyboardEvent;
+
+  /** A component can forward a trusted activation during keydown itself. */
+  activated() {
+    if (this.#spaceDown && this.#spaceDown.eventPhase !== Event.NONE) {
+      this.#keyboard = undefined;
+      this.#spaceDown = undefined;
+    }
+  }
 
   constructor(root: DomContainer, refuse: () => void) {
     this.#root = root;
@@ -62,7 +71,10 @@ export class ReviewPresses {
     return () => {
       this.#controls.delete(element);
       for (const press of this.#pending()) {
-        if (press.control === capture) this.#invalidate(press);
+        if (press.control === capture) {
+          if (press === this.#keyboard) this.#spaceDown = undefined;
+          this.#invalidate(press);
+        }
       }
     };
   }
@@ -94,6 +106,7 @@ export class ReviewPresses {
       this.#root.removeEventListener(type, this.#handle, true);
     }
     this.#pointers.clear();
+    this.#spaceDown = undefined;
     this.#keyboard = undefined;
   }
 
@@ -150,12 +163,18 @@ export class ReviewPresses {
         if (!event.repeat && !event.isComposing) {
           const keyTarget = event.composedPath()[0];
           const button = keyTarget instanceof HTMLButtonElement ||
+            (keyTarget instanceof Element &&
+              keyTarget.matches(
+                "[role=button], [role=checkbox], [role=radio], [role=switch]",
+              )) ||
             (keyTarget instanceof HTMLInputElement &&
               ["button", "submit", "reset", "image", "checkbox", "radio"]
                 .includes(keyTarget.type));
           this.#keyboard = button ? this.#begin(event) : undefined;
+          this.#spaceDown = this.#keyboard ? event : undefined;
         }
       } else {
+        this.#spaceDown = undefined;
         const press = this.#keyboard;
         this.#keyboard = undefined;
         this.#finish(event, press);

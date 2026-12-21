@@ -329,6 +329,12 @@ export interface RendererOptions {
   ) => (() => void) | undefined;
 }
 
+/** Local refusal before a component consumes the gesture or its draft. */
+export const changedReview = {
+  class: "guard",
+  detail: "The action changed. Review it and try again.",
+} as const;
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
   readonly #presses?: ReviewPresses;
@@ -370,10 +376,7 @@ export class Renderer {
         options.onRefused?.({
           kind: "Refused",
           event: undefined,
-          reason: {
-            class: "guard",
-            detail: "The action changed. Review it and try again.",
-          },
+          reason: changedReview,
         });
       });
     }
@@ -1337,6 +1340,7 @@ export class Renderer {
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
+      if (reviewed) this.#presses?.activated();
       const origin = this.#instance(instance);
       if (origin) {
         activations.set(

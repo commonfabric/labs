@@ -1351,7 +1351,12 @@ describe("D52 session-bound interactions", () => {
       columns: new Map([["0", 2]]),
       disclosed: { "0": "Room" },
     };
-    const packet = (delta: boolean, column: number, label: number) => {
+    const packet = (
+      delta: boolean,
+      column: number,
+      label: number,
+      value = "Room",
+    ) => {
       const w = new FrameWriter("payload");
       w.u32(delta ? 1 : 0);
       if (delta) w.u8(3);
@@ -1372,7 +1377,9 @@ describe("D52 session-bound interactions", () => {
       w.u32(column);
       w.bool(true);
       w.bool(false);
-      w.bool(false);
+      w.bool(true);
+      w.u8(4);
+      w.text(value);
       w.u32(1);
       w.u32(delta ? 0 : 1);
       w.blob(bytes(1, label));
@@ -1384,6 +1391,18 @@ describe("D52 session-bound interactions", () => {
     const digest = snapshotDigest(pinned);
     return { labels, packet, target, pinned, digest };
   }
+
+  it("detects a changed disclosure before a shared paint with unchanged labels", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const current = () => labels.bindings(target, "confirmed");
+    expect(snapshotDigest(current()!)).toEqual(digest);
+    labels.apply(packet(true, 3, 1, "Other"), true);
+    expect(snapshotDigest(current()!)).toEqual(digest);
+    labels.apply(packet(true, 2, 1, "Other"), true);
+    expect(current()).toBeUndefined();
+    labels.apply(packet(true, 2, 1), true);
+    expect(snapshotDigest(current()!)).toEqual(digest);
+  });
 
   it("uses only checked windows when a review also receives prediction rows", () => {
     const { packet, target, digest } = confirmedProjection();

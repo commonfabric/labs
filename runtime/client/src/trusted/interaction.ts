@@ -908,7 +908,7 @@ export function checkedWelcome(
 
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, readonly Bytes[]>;
+  columns: Map<number, { labels: readonly Bytes[]; scalar?: string }>;
 }
 
 interface ReviewWindow {
@@ -940,10 +940,17 @@ export class ReviewLabels {
         if (edit.label) row.label = edit.label.slice();
         for (const [column, field] of edit.fields) {
           if (field) {
-            row.columns.set(
-              column,
-              field.labels.map((label) => label.slice()),
-            );
+            // Match disclosure_text in exec/src/cfc/review.rs. A delivery
+            // can replace a scalar without changing any of its labels.
+            const value = field.value;
+            const scalar = value?.kind === "text" || value?.kind === "int" ||
+                value?.kind === "number" || value?.kind === "bool"
+              ? String(value.value)
+              : undefined;
+            row.columns.set(column, {
+              labels: field.labels.map((label) => label.slice()),
+              scalar,
+            });
           } else row.columns.delete(column);
         }
         window.rows.set(edit.id, row);
@@ -961,6 +968,7 @@ export class ReviewLabels {
       disclosed: Record<string, string>;
       planHash: string;
     },
+    source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
@@ -972,9 +980,12 @@ export class ReviewLabels {
     if (!row?.label) return;
     const result: Binding[] = [];
     for (const [name, column] of target.columns) {
-      const labels = row.columns.get(column);
-      if (!labels) return;
-      const records = [window.label, row.label, ...labels];
+      const field = row.columns.get(column);
+      if (!field) return;
+      if (source === "confirmed" && field.scalar !== target.disclosed[name]) {
+        return;
+      }
+      const records = [window.label, row.label, ...field.labels];
       result.push({
         name: text.encode(name),
         value: text.encode(target.disclosed[name]),

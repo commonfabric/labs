@@ -234,6 +234,18 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.locator("main p", { hasText: "Keep this draft" })
               .waitFor();
             expect(signed).toHaveLength(5);
+            // Make the ARIA host focusable as a custom element would.
+            const custom = page.getByRole("button", { name: "Water lilies" });
+            await custom.evaluate((element) =>
+              element.setAttribute("tabindex", "0")
+            );
+            await custom.focus();
+            await page.keyboard.down("Space");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await page.keyboard.up("Space");
+            expect(await main.getAttribute("data-refusals")).toBe("4");
+            expect(signed).toHaveLength(5);
             await peer.close();
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())

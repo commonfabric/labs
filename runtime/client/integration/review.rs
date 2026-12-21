@@ -37,6 +37,7 @@ export default pattern((s:PatternState<Room>)=>{
     <small>{s.title}</small><span>Pick mint</span>
     <cf-message-input />
   </div>
+  <div role="button" data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]} onClick={()=>submit({text:"Water lilies"})}>Water lilies</div>
   <button type="button" onClick={rename(s)}>Rename room</button>
   {s.notes.map(note=><p>{note.text}</p>)}
   {s.messages.map(note=><p>{note.text}</p>)}

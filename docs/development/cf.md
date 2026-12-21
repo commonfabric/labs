@@ -548,9 +548,9 @@ drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 The protected field names the required action and surface. A verified
 template declares the same pair with `data-ui-action` and `data-ui-pattern`
 and states the ordered `data-ui-event-integrity`. The shell signs a person's
-activation of the matching control directly. If a disclosed value changes
-while a pointer or the Space key is held down, the browser cancels that
-press. Review the control and activate it again. A separate shell decision,
+activation of the matching control directly. The browser cancels a pending
+pointer or Space press if the mounted control, owning row, disclosed values,
+labels or provenance change. A fresh press works directly. A separate shell decision,
 such as granting space access, still requires its own confirmation.
 
 The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)

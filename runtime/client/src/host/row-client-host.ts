@@ -524,7 +524,7 @@ export class RowClientHost {
     const labels = sub.render.labels;
     const fields = { ...target, template: target.windowId };
     const digest = () => {
-      const bindings = labels.bindings(fields);
+      const bindings = labels.bindings(fields, "confirmed");
       return bindings && snapshotDigest(bindings).toHex();
     };
     const initial = digest();

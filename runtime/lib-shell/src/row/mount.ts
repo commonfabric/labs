@@ -4,6 +4,7 @@
  */
 
 import {
+  changedReview,
   componentBindings,
   decodeClientMessage,
   type EndSession,
@@ -38,6 +39,16 @@ import type { DeviceIdentity } from "./device-identity.ts";
 import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
+
+/** Only local review refusals and public handler text carry displayable detail. */
+export function refusalMessage(reason: Reason): string {
+  if (reason === changedReview) return changedReview.detail;
+  if (reason.class === "handler" && reason.detail) return reason.detail;
+  if (reason.class === "policy") {
+    return "This action is not allowed by the space’s policy.";
+  }
+  return "The action could not be completed (" + reason.class + ").";
+}
 
 /** Requests for the embedding application. Only it may navigate or open a tab. */
 type MountCallbacks =
@@ -143,14 +154,7 @@ export async function mountPattern(
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
     const refused = (reason: Reason) => {
-      const changed = reason.class === "guard" &&
-        reason.detail === "The action changed. Review it and try again.";
-      alert.textContent =
-        (reason.class === "handler" || changed) && reason.detail
-          ? reason.detail
-          : reason.class === "policy"
-          ? "This action is not allowed by the space’s policy."
-          : "The action could not be completed (" + reason.class + ").";
+      alert.textContent = refusalMessage(reason);
       root.prepend(alert);
     };
     const guests = guestSession(
