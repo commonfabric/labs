@@ -52,6 +52,19 @@ type ViewKey = typeof web | typeof UI.terminal | typeof UI.swiftUI;
 /** Optional views on an explicitly declared output. */
 type Presentations = { readonly [Key in ViewKey]?: JSXElement };
 
+/** Computed keys share a symbol index in TypeScript. Permit a title or
+ * reference brand in that index only on results that carry the key. */
+type ComputedViews =
+  | { readonly [key: symbol]: JSXElement | undefined }
+  | {
+    readonly [TITLE]: string | undefined;
+    readonly [key: symbol]: JSXElement | string | undefined;
+  }
+  | {
+    readonly [instance]: true;
+    readonly [key: symbol]: JSXElement | string | true | undefined;
+  };
+
 /** Plain text supplied to the host by the mounted pattern. */
 export const TITLE: unique symbol = Symbol("TITLE");
 
@@ -187,10 +200,14 @@ type ContainsNull<T, Seen = never> = unknown extends T ? false
       ? ContainsNull<Parameters<T>[0], Seen | T>
     : false
   : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
-  : T extends object ? {
-      [Key in keyof Explicit<T>]-?: Key extends ViewKey | "__ct_cfc__" ? false
-        : ContainsNull<T[Key], Seen | T>;
-    }[keyof Explicit<T>]
+  : T extends object ?
+      | {
+        [Key in keyof Explicit<T>]-?: Key extends ViewKey | "__ct_cfc__" ? false
+          : ContainsNull<T[Key], Seen | T>;
+      }[keyof Explicit<T>]
+      | (symbol extends keyof T
+        ? ContainsNull<Exclude<T[symbol], JSXElement>, Seen | T>
+        : false)
   : false;
 
 /** Whether a data type can be stored without admitting `null`. */
@@ -413,7 +430,7 @@ type PatternOutput<Output> = Output extends unknown ?
     & Explicit<Output>
     & { readonly [TITLE]?: string | undefined }
     & Presentations
-    & ([keyof Output] extends [never] ? StoredOutput
+    & ([keyof Output] extends [never] ? StoredOutput & ComputedViews
       : StoredOutputFields<Explicit<Output>> & {
         readonly __ct_cfc__?: unknown;
       })
@@ -438,7 +455,10 @@ export declare function pattern<
     & Body
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>
-    & StoredTypeCheck<NoInfer<ReturnType<Body>>>,
+    & StoredTypeCheck<NoInfer<ReturnType<Body>>>
+    & (symbol extends keyof ReturnType<Body>
+      ? ReturnType<Body> extends ComputedViews ? unknown : never
+      : unknown),
 ): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,

@@ -10,8 +10,9 @@ uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
 Use `[UI]` for the default web view. A pattern can also return JSX under
 `[UI.terminal]`, `[UI.swiftUI]`, or another static member of the imported `UI`
-object. Clients discover these as separate views in the instance description. A
-data field named `terminal` remains an ordinary output.
+object. Names start with an ASCII letter and contain up to 64 ASCII letters,
+digits, or underscores. Clients discover these as separate views in the instance
+description. A data field named `terminal` remains an ordinary output.
 
 The [reference tests](test/README.md) cover plain evaluation, agreement with
 strict TypeScript and binary plan compatibility.

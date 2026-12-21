@@ -124,6 +124,9 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     }
     for (name, field) in output.fields().into_iter().flatten() {
         if UiTarget::from_export(name).is_some() {
+            if input.is_some() {
+                continue;
+            }
             return Err(Error::error(
                 "",
                 "PLAN-50",
@@ -201,7 +204,7 @@ impl<'a> Lower<'a, '_> {
                         caller_requirements: None,
                     },
                 );
-            } else if name != "[UI]" {
+            } else if name != "[UI]" && UiTarget::from_export(name).is_none() {
                 let writable = matches!(&field.ty,Ty::Writable(t) if **t==Ty::Text);
                 let optional_text = matches!(&field.ty,Ty::Optional(t) if **t==Ty::Text);
                 let mut ty = if writable || field.ty == Ty::Text || optional_text {

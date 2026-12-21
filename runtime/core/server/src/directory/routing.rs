@@ -7488,7 +7488,7 @@ export const Form = pattern((s: PatternState<State>) => ({
                     &peer,
                     instance,
                     commonfabric_core_ir::plan::PlanHash(hash),
-                    None
+                    commonfabric_core_ir::plan::ViewId(view)
                 )
                 .is_some()
         );

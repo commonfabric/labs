@@ -315,7 +315,7 @@ impl Engine {
         peer: &Peer,
         instance: SpaceId,
         hash: commonfabric_core_ir::plan::PlanHash,
-        requested: Option<commonfabric_core_ir::plan::ViewId>,
+        requested: commonfabric_core_ir::plan::ViewId,
     ) -> Option<super::application::Controls> {
         let session = self.clients.get(&peer.id)?.session.acting.id;
         self.core

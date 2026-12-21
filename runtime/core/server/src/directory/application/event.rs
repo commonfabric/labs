@@ -1679,6 +1679,24 @@ impl Live {
         Some((instance, installed, handler, required))
     }
 
+    /// Actions require a live presentation. Only a review consumes the
+    /// controls, and that lookup selects a particular view.
+    fn has_presentation(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        instance: SpaceId,
+        installed: &InstancePlan,
+    ) -> bool {
+        crate::http::root_view(&installed.plan)
+            .into_iter()
+            .chain(installed.plan.interface.presentations.keys().copied())
+            .any(|view| {
+                self.mounted_controls(peer, branch, instance, installed.hash, view)
+                    .is_some()
+            })
+    }
+
     /// Checks a bound action without interpreting a colliding verb number.
     fn authorize_mount(
         &self,
@@ -1692,10 +1710,10 @@ impl Live {
             || !peer.verified.unrestricted()
             || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
+            || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
             return None;
         }
-        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash, None)?;
         installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
@@ -1904,9 +1922,7 @@ impl ExecSpaceCore {
                 // A stale click on an active mount needs a new view before
                 // the browser can choose a handler in the current plan.
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
-                    && live
-                        .mounted_controls(peer, 0, instance, installed.hash, None)
-                        .is_some()
+                    && live.has_presentation(peer, 0, instance, &installed)
                 {
                     return Ok((live, Some(Outcome::PlanChanged), None));
                 }

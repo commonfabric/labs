@@ -649,34 +649,33 @@ impl Live {
         branch: u64,
         instance: [u8; 32],
         hash: PlanHash,
-        requested: Option<ViewId>,
+        view: ViewId,
     ) -> Option<State> {
         if branch == 0
             && let Some(engine) = &self.engine
-            && let Some(values) = engine.mounted_controls(peer, instance, hash, requested)
+            && let Some(values) = engine.mounted_controls(peer, instance, hash, view)
         {
             return Some(Arc::new(Mutex::new(values)));
         }
-        if let Some(view) = requested
-            && !self
-                .subscribers
-                .get(&peer.id)?
-                .demands
-                .values()
-                .any(|demand| {
-                    demand.branch.unwrap_or(0) == branch
-                        && demand.application.as_ref().is_some_and(|app| {
-                            app.browser.as_ref().is_some_and(|browser| {
-                                app.instance() == instance
-                                    && app.hash == hash
-                                    && app.window.slot == view
-                                    || browser.providers.contains_key(&instance)
-                                        && self.inspect_plan(peer, instance, |h, p| {
-                                            h == hash && crate::http::root_view(p) == Some(view)
-                                        }) == Some(true)
-                            })
+        if !self
+            .subscribers
+            .get(&peer.id)?
+            .demands
+            .values()
+            .any(|demand| {
+                demand.branch.unwrap_or(0) == branch
+                    && demand.application.as_ref().is_some_and(|app| {
+                        app.browser.as_ref().is_some_and(|browser| {
+                            app.instance() == instance
+                                && app.hash == hash
+                                && app.window.slot == view
+                                || browser.providers.contains_key(&instance)
+                                    && self.inspect_plan(peer, instance, |h, p| {
+                                        h == hash && crate::http::root_view(p) == Some(view)
+                                    }) == Some(true)
                         })
-                })
+                    })
+            })
         {
             return None;
         }

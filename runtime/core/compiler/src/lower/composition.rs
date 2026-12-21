@@ -114,6 +114,7 @@ pub(super) fn declarations<'a>(
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let mut patterns = Map::new();
+    let mut presentation_keys = Set::new();
     let mut application_sites = Set::new();
     let calls = graph
         .facts
@@ -176,6 +177,7 @@ pub(super) fn declarations<'a>(
                 .presentations
                 .get(&(body_file.clone(), p.key.span().start));
             let name = if let Some(target) = target {
+                presentation_keys.insert((body_file.clone(), p.key.span().start));
                 target.name().into()
             } else if p.computed && graph.author(&body_file, p.key.span(), "UI") {
                 "[UI]".into()
@@ -798,6 +800,18 @@ pub(super) fn declarations<'a>(
                 call.span,
                 "PLAN-12",
                 "give each pattern a separate declaration",
+            ));
+        }
+    }
+    for (file, offset) in graph.facts.presentations.keys() {
+        if reachable.contains(file.as_str())
+            && !presentation_keys.contains(&(file.clone(), *offset))
+        {
+            return Err(graph.error(
+                file,
+                Span::new(*offset, *offset),
+                "PLAN-61",
+                "write a named presentation only on a pattern result",
             ));
         }
     }

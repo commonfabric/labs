@@ -803,6 +803,7 @@ pattern((s: PatternState<{ count: number }>) => ({
   [UI.terminal]: <span>{s.count}</span>,
   [UI.swiftUI]: <section>{s.count}</section>,
   [UI.kiosk]: <p>{s.count}</p>,
+  [UI.watch]: <b>{s.count}</b>,
 }));
 
 pattern<object, { [UI]: JSX.Element }>(() => ({
@@ -819,3 +820,9 @@ export function optionalView(page: InstanceRef<{ name: string }>) {
 
 // @ts-expect-error Named presentations take views.
 pattern<object>(() => ({ [UI.terminal]: 42 }));
+// @ts-expect-error Additional presentations also take views.
+pattern<object>(() => ({ [UI.kiosk]: true }));
+// @ts-expect-error A computed presentation in an inferred result also takes a view.
+pattern(() => ({ [UI.kiosk]: "invalid" }));
+// @ts-expect-error A symbol index cannot hide nullable data.
+pattern<{ data: { [key: symbol]: string | null } }>(() => ({}));

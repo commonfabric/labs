@@ -471,6 +471,12 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if name.starts_with("[UI.") {
+                return Err(self.error(
+                    p.span,
+                    "write a named presentation only on a pattern result",
+                ));
+            }
             if name == "[TITLE]" {
                 return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
             }

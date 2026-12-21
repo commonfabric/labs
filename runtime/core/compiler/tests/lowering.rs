@@ -9166,6 +9166,33 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
 }
 
 #[test]
+fn named_presentations_belong_to_pattern_results_and_can_mount_children() {
+    let src = r#"
+import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{value:string}>)=>({
+    [UI]:<span>{s.value}</span>, [UI.terminal]:<p>{s.value}</p>
+}));
+export const App=pattern((s:PatternState<{title:string}>)=>({
+    [UI.terminal]:<Leaf value={s.title}/>
+}));
+"#;
+    let (app, plan) = linked(&request(src));
+    assert_eq!(plan.interface.presentations.len(), 1);
+    assert_eq!(child_plan(&app, "Leaf").interface.presentations.len(), 1);
+    refused(
+        &request(&src.replace("{title:string}", "{title:string; [UI.kiosk]:string}")),
+        "Type error",
+    );
+    refused(
+        &request(&src.replace(
+            "[UI.terminal]:<Leaf value={s.title}/>",
+            "nested:{[UI.terminal]:s.title}",
+        )),
+        "PLAN-61",
+    );
+}
+
+#[test]
 fn presentation_lists_keep_their_own_lock_paths() {
     let src = r#"
 import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';

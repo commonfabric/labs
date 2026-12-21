@@ -365,8 +365,7 @@ impl Live {
             .chain(plan.interface.presentations.keys().copied())
             .find_map(|view| {
                 let (_, selected) = review_path(plan, view, id)?;
-                let controls =
-                    self.mounted_controls(peer, 0, instance, installed.hash, Some(view))?;
+                let controls = self.mounted_controls(peer, 0, instance, installed.hash, view)?;
                 Some((view, selected, controls))
             })?;
         let request = BrowserSubscription {
