@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
+use commonfabric_core_abi::space::Genesis;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
@@ -22,6 +23,12 @@ pub trait Revocations: Send + Sync {
     /// Whether this provider needs the directory to establish local authority.
     fn local_only(&self) -> bool {
         false
+    }
+
+    /// Establishes a missing local Home with the issuer's signed genesis.
+    /// Remote revocation providers require an existing authority.
+    fn establish_home(&self, _genesis: &Genesis) -> HostResult<()> {
+        Err("Home unavailable".into())
     }
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
@@ -76,9 +83,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 86_400_000,
+            represents_ms: 30 * 86_400_000,
             acts_for_ms: 3_600_000,
-            reads_for_ms: 86_400_000,
+            reads_for_ms: 30 * 86_400_000,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -154,7 +161,15 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time, *host.redaction_key())
+    verify_session(
+        open,
+        None,
+        None,
+        challenge,
+        policy,
+        time,
+        *host.redaction_key(),
+    )
 }
 
 /// Verifies an `open` for a router to attribute a routed session to: only
@@ -169,7 +184,7 @@ pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, 
         return Err(Refused::Authentication);
     }
     // With no chain there is no policy to consult and no label to redact.
-    let verified = verify_session(open, None, challenge, None, super::now(), [0; 32])?;
+    let verified = verify_session(open, None, None, challenge, None, super::now(), [0; 32])?;
     Ok(PrincipalId(verified.principal().digest()))
 }
 
@@ -208,6 +223,7 @@ pub(crate) fn direct(
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
+    home: Option<&Genesis>,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
@@ -237,8 +253,34 @@ pub(super) fn verify_session(
                 .ok_or(invalid)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(g) = home {
+        let [link] = links.as_slice() else {
+            return Err(invalid);
+        };
+        if link.kind != Kind::Represents
+            || link.expires.is_none()
+            || link.scope != Scope::ALL
+            || stated.is_some()
+            || reads_for.is_some()
+            || g.space_id != link.issuer.digest()
+            || g.first_owner != g.space_id
+        {
+            return Err(invalid);
+        }
+    }
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
-        policy.is_none_or(|p| p.revoked(link))
+        let Some(p) = policy else { return true };
+        // The device proof and its one signed link have both passed. Only
+        // an unavailable index can need genesis. Always recheck it afterward.
+        if let Some(g) = home {
+            if let Some(revoked) = p.revocations.revoked(&link.issuer, link.id, &link.delegate) {
+                return revoked;
+            }
+            if p.revocations.establish_home(g).is_err() {
+                return true;
+            }
+        }
+        p.revoked(link)
     })
     .map_err(|_| invalid)?;
     let read = reads_for

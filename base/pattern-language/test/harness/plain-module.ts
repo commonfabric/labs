@@ -6,7 +6,8 @@ import * as language from "@commonfabric/pattern-language";
 import { createEmbedForTestingOnly } from "@commonfabric/pattern-language/for-testing-only";
 import type { PlainEvalIntegrityGuard } from "@commonfabric/pattern-language/plain-eval";
 
-import { evaluatePlain, evaluatePlainSource } from "../../src/mod.ts";
+import { evaluatePlain } from "../plain-eval/evaluate.ts";
+import { evaluatePlainSource } from "../plain-eval/source.ts";
 import { decodeBoundary, jsonBoundaryType } from "./json-boundary.ts";
 import { callTarget, integrityGuardSymbol } from "./symbols.ts";
 

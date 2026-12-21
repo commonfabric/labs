@@ -1,26 +1,27 @@
+import { expect } from "@std/expect";
+
 import {
-  compareCodePoints,
-  createPlainEvalContext,
-  evaluatePlain,
-  evaluatePlainSource,
   hasError,
+  hasIntegrity,
   isObsolete,
   isPending,
   isRefused,
   isSyncing,
   isUnavailable,
-  type RowLabelTable,
-  unavailable,
-} from "@commonfabric/pattern-compiler";
-import {
-  hasIntegrity,
   myRole,
   type Principal,
   principalOf,
+  unavailable,
 } from "@commonfabric/pattern-language";
 import { describe, it } from "@commonfabric/test-support/test";
+import { utf8Compare as compareCodePoints } from "@commonfabric/text/utf8";
 
-import { expect } from "@std/expect";
+import { evaluatePlain } from "../plain-eval/evaluate.ts";
+import {
+  createPlainEvalContext,
+  type RowLabelTable,
+} from "../plain-eval/rows.ts";
+import { evaluatePlainSource } from "../plain-eval/source.ts";
 
 describe("plain-eval", () => {
   it("checks each bigint addition in a reduction before adding the next term", () => {

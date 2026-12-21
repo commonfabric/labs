@@ -271,10 +271,21 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       for the initial test configuration and measurements. Gate the space
       arena, live Rust allocations and live SQLite bytes when available
       separately at 64 KiB per additional class. Report RSS separately.
-- [x] Share a verified server description and a WebSocket across the
-      shell's startup sessions when the server supports session release.
-      Fetch the selected build's worker and WebAssembly during sign-in.
-      Check the connection count and automatic recovery in Chrome.
+- [x] Fetch the verified deployment description alongside the shell
+      module. Start the worker and WebAssembly downloads during sign-in.
+- [x] Issue 30-day browser device grants and 30-day profile read grants. Send the identity-signed grant,
+      signed personal space creation request and device proof together.
+      Reuse the accepted lease for the shell.
+- [x] Route shell reads and rendered subscriptions through one engine
+      session per active identity. Share request, subscription and signing
+      sequences. Route replies to the issuing view and distinguish exported
+      verbs from mounted handlers when their numbers coincide. Keep other
+      views live when one closes and route outstanding receipts to the
+      journal. Independent embedded hosts own their own recovery journals
+      and connections.
+- [ ] Bound retained directory deliveries once all active readers have
+      advanced past their replies. Exercise a reconnect with simultaneous
+      pending actions in several inline views.
 - [ ] Reduce the work of the first subscription to a cold space. Measure
       full-space hydration separately from projection and check for
       repeated reads of external values. Keep the cache bounded and

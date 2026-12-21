@@ -157,7 +157,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   does not keep a person's root key in storage after the device has its
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
-  time.
+  time. The browser shell issues a 30-day device delegation locally and
+  presents it with the device's first `open` (CONN-8). The root key signs
+  the delegation and the personal genesis. Only the device opens a
+  session, and the browser saves its key after verifying `welcome`.
 - **IDENT-11.** A profile is a principal with a _control statement_: a
   `represents` delegation, issued by the profile's key to a person, with
   every space and verb in scope, the `owner` role, further delegation
@@ -187,7 +190,9 @@ enum Covered<T> { All, Only(Vec<T>) }
   profile.
 - **IDENT-24.** A person may let a profile read as the person. The person's
   key issues a delegation of the kind `reads-for` to the profile's
-  identifier, with a scope whose role is `reader`. A session open as the
+  identifier, with a scope whose role is `reader`. The browser shell issues
+  this grant for 30 days and limits it to the person's Home space, without
+  further delegation or any verbs. A session open as the
   profile presents it in `open`, beside its chain, and the server verifies
   it as a chain of one link whose delegate is the session's principal. On
   that session a read is admitted where the profile may make it, or where

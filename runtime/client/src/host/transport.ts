@@ -1,5 +1,6 @@
 /** The byte transport for an authenticated compiled-row session. */
 
+import type { EngineView } from "../driver/engine.ts";
 import { parseAddressStrict } from "../address/mod.ts";
 import {
   deploymentDescription,
@@ -132,6 +133,10 @@ class SocketSigner {
     for (const publicKey of [key.publicKey, ...keys]) {
       this.spaces.set(didFromPublicKey(publicKey), publicKey.slice());
     }
+  }
+
+  nextSequence() {
+    return ++this.#seq;
   }
 
   /** Consumes only private lookups. Public replies continue to the requester. */
@@ -286,7 +291,7 @@ class SocketSigner {
         space,
         this.binding,
         this.key,
-        ++this.#seq,
+        this.nextSequence(),
         0,
         reviewed,
       )
@@ -295,7 +300,7 @@ class SocketSigner {
         space,
         this.binding,
         this.key,
-        ++this.#seq,
+        this.nextSequence(),
         request.createdAtMs ?? createdAtMs,
       );
   }
@@ -319,6 +324,13 @@ class SocketSigner {
 
 const signers = new WeakMap<WebSocket, SocketSigner>();
 const bindings = new WeakMap<WebSocket, Session>();
+
+/** Reserves the next event number on the session that signs gestures. */
+export function nextSigningSequence(socket: WebSocket) {
+  const signer = signers.get(socket);
+  if (!signer) throw new Error("Missing signing session");
+  return signer.nextSequence();
+}
 
 /** Installs a verified welcome for a principal or a linked device. */
 export function bindSigningSocket(
@@ -351,6 +363,7 @@ export function bindSigningSocket(
     signer.end(new Error("Signing session closed"));
     signers.delete(socket);
     bindings.delete(socket);
+    welcomes.delete(socket);
     socket.removeEventListener("message", receive);
   }, { once: true });
 }
@@ -479,6 +492,12 @@ export function interactionSession(socket: WebSocket) {
 }
 
 const welcomes = new WeakMap<WebSocket, Welcome>();
+
+/** Returns the checked server grant for a linked device socket. */
+export function socketWelcome(socket: WebSocket) {
+  return welcomes.get(socket);
+}
+
 const utf8 = new TextEncoder();
 
 /** Resolves the signed endpoint and system lineages for one deployment. */
@@ -744,6 +763,8 @@ export class WebSocketRowTransport implements RowTransport {
   readonly #lastRequest = new Map<number, number>();
   readonly #writes = new Map<string, Write[]>();
   #offset = 0n;
+  #view?: EngineView;
+  #delivered = 0n;
   #last = 0n;
   #sessionKey?: string;
   #deployment?: string;
@@ -846,39 +867,46 @@ export class WebSocketRowTransport implements RowTransport {
   }
 
   /** Attaches the socket for the next connection. */
-  connect(socket: WebSocket): void {
+  connect(socket: WebSocket, view?: EngineView): void {
     if (this.#closed) throw new Error("Row transport is closed");
     if (this.#socket === socket) return;
     this.#dropSocket();
     this.#socket = socket;
+    this.#view = view;
+    this.#delivered = 0n;
     this.#offset = 0n;
     const signer = signers.get(socket);
-    if (signer) signer.skipped = () => this.#offset++;
+    if (signer && !view) signer.skipped = () => this.#offset++;
     this.#last = 0n;
     this.#requests.clear();
     socket.binaryType = "arraybuffer";
     const open = () => this.#setConnected(true);
     const close = () => this.#dropSocket();
+    const deliver = (bytes: Bytes) => {
+      try {
+        this.#receive(bytes);
+      } catch (error) {
+        this.#listener?.fail(
+          new Error("Invalid row delivery", { cause: error }),
+        );
+        this.#dropSocket();
+      }
+    };
     const receive = (event: MessageEvent) => {
       if (event.data instanceof ArrayBuffer) {
-        try {
-          this.#receive(new Uint8Array(event.data));
-        } catch (error) {
-          this.#listener?.fail(
-            new Error("Invalid row delivery", { cause: error }),
-          );
-          this.#dropSocket();
-        }
+        deliver(new Uint8Array(event.data));
       } else {
         this.#listener?.fail(new TypeError("Expected binary WebSocket data"));
       }
     };
     socket.addEventListener("open", open);
     socket.addEventListener("close", close);
-    socket.addEventListener("message", receive);
+    if (view) view.listen(deliver);
+    else socket.addEventListener("message", receive);
     this.#removeSocketListeners = () => {
       socket.removeEventListener("open", open);
       socket.removeEventListener("close", close);
+      if (view) return;
       bindings.delete(socket);
       signers.delete(socket);
       socket.removeEventListener("message", receive);
@@ -909,6 +937,7 @@ export class WebSocketRowTransport implements RowTransport {
         this.#subscriptions.set(request.subId, request);
         this.#lastRequest.set(request.subId, request.requestId);
         this.#requests.set(request.subId, request.requestId);
+        if (this.#view?.adopt(request)) return true;
         if (this.#reset.has(request.subId)) {
           bytes = encodeMessage({
             ...request,
@@ -954,12 +983,18 @@ export class WebSocketRowTransport implements RowTransport {
     }
     if (bytes[5] === 3 || bytes[5] === 8) {
       const invocation = decodeClientMessage(bytes);
+      if (invocation.kind === "save") {
+        this.#view?.trackSave(invocation.requestId);
+      }
       if (
         invocation.kind === "event" ||
         invocation.kind === "save" && !invocation.check
       ) {
         const signer = signers.get(socket);
         if (!signer) throw new Error("Missing signing session");
+        if (invocation.kind === "event") {
+          this.#view?.track(invocation.clientEventId);
+        }
         const { space } = invocation;
         const queued = this.#writes.get(space);
         if (queued) {
@@ -1042,9 +1077,16 @@ export class WebSocketRowTransport implements RowTransport {
       // Reusing the host's reconnect path fences pending events until each
       // view has a new baseline. The socket and its lease stay live.
       this.#offset = m.seq;
+      this.#delivered = 0n;
       this.#setConnected(false);
       this.#setConnected(true, "positionReset");
       return;
+    }
+    // Baseline modes are keyed by buffer identity. Copy before marking a
+    // replacement so the worker sees the mode on the renumbered delivery.
+    if (this.#view) {
+      this.#offset = m.seq - ++this.#delivered;
+      if (this.#offset) bytes = bytes.slice();
     }
     if (m.kind === "first") {
       if (this.#requests.get(m.subId) !== m.requestId) {
@@ -1065,6 +1107,8 @@ export class WebSocketRowTransport implements RowTransport {
         this.#requests.delete(d.subId);
       }
     }
+    // The wire is contiguous across all views. Each worker sees its own
+    // contiguous subsequence. Keep the original number for signed controls.
     if (this.#offset) {
       new DataView(bytes.buffer, bytes.byteOffset).setBigUint64(
         10,
@@ -1083,7 +1127,9 @@ export class WebSocketRowTransport implements RowTransport {
     this.#opening = undefined;
     this.#removeSocketListeners?.();
     this.#removeSocketListeners = undefined;
-    socket?.close();
+    if (this.#view) this.#view.close();
+    else socket?.close();
+    this.#view = undefined;
     this.#setConnected(false);
   }
 

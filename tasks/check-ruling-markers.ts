@@ -14,7 +14,6 @@ const roots = [
   "runtime/lib-shell/src/row/",
   "runtime/shell/src/row/",
   "base/pattern-language/",
-  "base/pattern-compiler/",
 ];
 
 /** Dispositions for requirements cited by ruling rows. */

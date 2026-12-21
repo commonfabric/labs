@@ -46,7 +46,7 @@ interface Blueprint {
   readonly constants: readonly ConstantTarget[];
   readonly rejectedConstants: boolean;
   readonly regions: readonly RegionTarget[];
-  readonly lists: readonly Path[];
+  readonly lists: readonly { path: Path; windowId: number }[];
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
   readonly forms: readonly Path[];
@@ -87,7 +87,7 @@ export function compileTemplate(
   const holes = new Map<HoleId, Target[]>();
   const properties: ConstantTarget[] = [];
   const regions: RegionTarget[] = [];
-  const lists: Path[] = [];
+  const lists: { path: Path; windowId: number }[] = [];
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
@@ -136,7 +136,7 @@ export function compileTemplate(
         parent.insertBefore(dom.createComment("region"), null);
         break;
       case "List":
-        lists.push(path);
+        lists.push({ path, windowId: node.windowId });
         parent.insertBefore(dom.createComment("list"), null);
         break;
       case "Application":

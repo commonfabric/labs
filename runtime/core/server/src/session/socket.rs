@@ -180,12 +180,20 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    let (lease, mut welcome) =
-        auth.deployment
-            .open(&challenge.nonce, authority, open, route.reads_for)?;
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
-    if fields.optional_fields::<14>().map_err(|_| invalid())?[13].is_some() {
+    let fields = fields.optional_fields::<14>().map_err(|_| invalid())?;
+    let home = fields[11]
+        .map(|bytes| Create::decode(bytes).ok_or_else(invalid))
+        .transpose()?;
+    let (lease, mut welcome) = auth.deployment.open_with_home(
+        &challenge.nonce,
+        authority,
+        open,
+        route.reads_for,
+        home.as_ref().map(|create| &create.genesis),
+    )?;
+    if fields[13].is_some() {
         let binding = commonfabric_core_protocol::interaction::Session::decode(bytes)
             .map_err(|_| invalid())?;
         if binding.session_anchor != lease.interaction.session_anchor {
@@ -594,6 +602,7 @@ impl Routing {
                 *auth.invocation.lock().map_err(|_| Closing::Restart)? = Some(Evidence::Event(
                     Box::new(event.clone()),
                     InvocationProof {
+                        export: verified.export,
                         signature: verified.signature,
                         seal: false,
                         paired,
@@ -1248,6 +1257,7 @@ impl Edits {
         *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
             Box::new(event.clone()),
             crate::lifecycle::interaction::InvocationProof {
+                export: false,
                 signature: seal.signature,
                 seal: true,
                 paired: None,

@@ -2,7 +2,7 @@
 paths:
   - "runtime/core/**/*.rs"
   - "runtime/client/src/**"
-  - "base/pattern-compiler/src/**"
+  - "base/pattern-language/test/**"
   - "docs/specs/cfc-*.md"
 ---
 

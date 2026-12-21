@@ -724,7 +724,12 @@ pub(super) fn invocation(
     sender: bool,
 ) -> Option<Invocation> {
     let export = Invocation::Export(VerbId(event.handler));
-    if sender || !peer.engine || peer.session.acts_for || !peer.verified.unrestricted() {
+    if sender
+        || !peer.engine
+        || peer.session.acts_for
+        || !peer.verified.unrestricted()
+        || peer.verified.calls_export(event)
+    {
         return Some(export);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
@@ -866,6 +871,26 @@ impl Live {
         self.application.pages.replace(engine.pages());
         self.application.space.replace(Some(engine));
         Ok(())
+    }
+
+    /// A history command can follow the last unsubscribe on the same
+    /// connection. Its reply comes from the directory after this engine
+    /// retires. Only detach its caller if the old engine owes it nothing.
+    pub(super) fn detach_idle_history_caller(&mut self, peer: &Peer) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        if let Some(client) = engine.clients.get(&peer.id)
+            && client.output.is_empty()
+            && client.session.output_drained()
+            && engine
+                .core
+                .get_mut()
+                .subscription_requests(client.session.acting.id)
+                .is_empty()
+        {
+            engine.clients.remove(&peer.id);
+        }
     }
 
     /// Replaces installation state after a change of code or authority.

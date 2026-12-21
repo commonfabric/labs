@@ -339,6 +339,7 @@ impl Deployment {
         }
     }
 
+    #[cfg(test)]
     pub fn open(
         &self,
         nonce: &Nonce,
@@ -346,10 +347,23 @@ impl Deployment {
         m: Open,
         reads_for: Option<&[u8]>,
     ) -> Result<(Lease, Control), Box<Control>> {
+        self.open_with_home(nonce, authority, m, reads_for, None)
+    }
+
+    /// A device can supply the issuer's signed personal genesis at enrollment.
+    pub(crate) fn open_with_home(
+        &self,
+        nonce: &Nonce,
+        authority: &str,
+        m: Open,
+        reads_for: Option<&[u8]>,
+        home: Option<&commonfabric_core_abi::space::Genesis>,
+    ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
         let verified = chain::verify_session(
             &m,
             reads_for,
+            home,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),

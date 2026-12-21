@@ -1,8 +1,9 @@
-import { evaluatePlainSource } from "@commonfabric/pattern-compiler";
 import { expect } from "@std/expect";
 
 import { open, TITLE } from "@commonfabric/pattern-language";
 import { describe, it } from "@commonfabric/test-support/test";
+
+import { evaluatePlainSource } from "./plain-eval/source.ts";
 
 describe("T-LANG-31 plain evaluation", () => {
   it("returns the room itself and reads the current title", () => {

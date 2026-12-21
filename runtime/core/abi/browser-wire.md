@@ -278,7 +278,7 @@ u32 field number, u32 type number, and sink tag. Sink tags are 0 text, 1
 attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5 component property
 with property text. A constant is a u32 constant number and a value.
 
-The template node tags follow the Rust IR:
+The browser ABI uses these template node tags.
 
 | Tag | Payload                                                                         |
 | --- | ------------------------------------------------------------------------------- |
@@ -286,11 +286,18 @@ The template node tags follow the Rust IR:
 | 1   | Text                                                                            |
 | 2   | u32 hole                                                                        |
 | 3   | u32 selector hole, list of u32 tag and u32 template pairs, optional u32 default |
-| 4   | u32 view, u32 item template                                                     |
 | 5   | u32 sub-plan use                                                                |
 | 6   | Children                                                                        |
 | 7   | Component name text, properties, events, children                               |
 | 8   | u32 member hole, u32 interface, u32 view                                        |
+| 9   | Guest frame and events                                                          |
+| 10  | List with u32 view, u32 item template and u32 projection window ID              |
+
+The core assigns each list a positive window ID with `views::window_id`. The
+host uses this ID for review bindings. Zero identifies the subscription. Tag 4
+is reserved. A server supplying optional first changes and the browser adopting
+them use the same render encoding. The core checks the supplied bytes against
+its own rendering before it adopts the mounts.
 
 Children are lists of nodes. Attributes and properties are lists of name text
 and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a
