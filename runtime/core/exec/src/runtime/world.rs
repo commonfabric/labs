@@ -9,7 +9,7 @@ use commonfabric_core_oplib::Fuel;
 use super::{Datum, RowKey, RowTable, RunFault};
 
 #[cfg(target_arch = "wasm32")]
-type SnapshotTable<V> = RowTable<V>;
+pub(crate) type SnapshotTable<V> = RowTable<V>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use tracked::{SnapshotTable, Versioned};

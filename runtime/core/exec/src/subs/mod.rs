@@ -294,12 +294,12 @@ impl BrowserMounts {
     }
 
     /// Index one root once for a pass that resolves many child slots.
-    pub(crate) fn nodes(&self, id: u32) -> BTreeMap<&render::InstanceRef, &Mounted> {
-        let mut nodes = BTreeMap::new();
+    pub(crate) fn nodes(&self, id: u32) -> PlanTable<&render::InstanceRef, &Mounted> {
+        let mut nodes = Vec::new();
         if let Some(root) = self.root(id) {
-            root.index(&mut nodes);
+            root.collect_nodes(&mut nodes);
         }
-        nodes
+        crate::table(nodes)
     }
 
     pub(crate) fn contains(&self, id: u32, instance: &render::InstanceRef) -> bool {

@@ -1,18 +1,55 @@
 //! Browser row tables share one ordered index specialization. Row arrivals
-//! can be arbitrarily ordered, so only the payloads live in flat storage.
+//! can be arbitrarily ordered, so only the payloads live in pages of slots.
 
 use commonfabric_core_store::image::{IndexEntries, SlotIndex};
-use std::ops::{Bound, RangeBounds};
+use std::{
+    ops::{Bound, RangeBounds},
+    sync::Arc,
+};
 
 use super::RowKey;
+
+// Overlay writes copy one page of payloads. The ordered index already shares
+// its unchanged paths, so a fork needs no copy of the other rows.
+const PAGE: usize = 32;
+
+#[derive(Clone)]
+struct Pages<V> {
+    data: Arc<Vec<Arc<Vec<Option<V>>>>>,
+    len: usize,
+}
+
+impl<V> Pages<V> {
+    fn at(&self, slot: usize) -> &Option<V> {
+        &self.data[slot / PAGE][slot % PAGE]
+    }
+}
+
+impl<V: Clone> Pages<V> {
+    fn push(&mut self) -> usize {
+        let slot = self.len;
+        let pages = Arc::make_mut(&mut self.data);
+        if slot.is_multiple_of(PAGE) {
+            pages.push(Arc::new(Vec::new()));
+        }
+        Arc::make_mut(&mut pages[slot / PAGE]).push(None);
+        self.len += 1;
+        slot
+    }
+
+    fn at_mut(&mut self, slot: usize) -> &mut Option<V> {
+        let pages = Arc::make_mut(&mut self.data);
+        &mut Arc::make_mut(&mut pages[slot / PAGE])[slot % PAGE]
+    }
+}
 
 /// Row positions are private to one table. A removal returns its slot to
 /// the free list so repeated edits stay within the peak live row count.
 #[derive(Clone)]
 pub struct RowTable<V> {
     index: SlotIndex<RowKey>,
-    values: Vec<Option<V>>,
-    free: Vec<usize>,
+    values: Pages<V>,
+    free: Arc<Vec<usize>>,
 }
 
 // Vacant slots and the order of arrival are not part of a row image.
@@ -34,46 +71,57 @@ impl<V> Default for RowTable<V> {
     fn default() -> Self {
         Self {
             index: SlotIndex::default(),
-            values: Vec::new(),
-            free: Vec::new(),
+            values: Pages {
+                data: Arc::default(),
+                len: 0,
+            },
+            free: Arc::default(),
         }
     }
 }
 
 impl<V> RowTable<V> {
     pub fn len(&self) -> usize {
-        self.values.len() - self.free.len()
+        self.values.len - self.free.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: RowKey, value: V) -> Option<V>
+    where
+        V: Clone,
+    {
         let slot = self.index.get(&key).unwrap_or_else(|| {
-            let slot = self.free.pop().unwrap_or_else(|| {
-                self.values.push(None);
-                self.values.len() - 1
-            });
+            let slot = Arc::make_mut(&mut self.free)
+                .pop()
+                .unwrap_or_else(|| self.values.push());
             self.index.insert(key, slot);
             slot
         });
-        self.values[slot].replace(value)
+        self.values.at_mut(slot).replace(value)
     }
 
-    pub fn remove(&mut self, key: &RowKey) -> Option<V> {
+    pub fn remove(&mut self, key: &RowKey) -> Option<V>
+    where
+        V: Clone,
+    {
         let slot = self.index.get(key)?;
         self.index.remove(key);
-        self.free.push(slot);
-        self.values[slot].take()
+        Arc::make_mut(&mut self.free).push(slot);
+        self.values.at_mut(slot).take()
     }
 
     pub fn get(&self, key: &RowKey) -> Option<&V> {
-        self.values[self.index.get(key)?].as_ref()
+        self.values.at(self.index.get(key)?).as_ref()
     }
 
-    pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
-        self.values[self.index.get(key)?].as_mut()
+    pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V>
+    where
+        V: Clone,
+    {
+        self.values.at_mut(self.index.get(key)?).as_mut()
     }
 
     pub fn contains_key(&self, key: &RowKey) -> bool {
@@ -99,15 +147,18 @@ impl<V> RowTable<V> {
         }
         entries
             .take_while(move |(key, _)| range.contains(*key))
-            .map(|(key, &slot)| (key, self.values[slot].as_ref().expect("live row")))
+            .map(|(key, &slot)| (key, self.values.at(slot).as_ref().expect("live row")))
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(&RowKey, &mut V) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&RowKey, &mut V) -> bool)
+    where
+        V: Clone,
+    {
         for (key, &slot) in self.index.clone().iter() {
-            if !keep(key, self.values[slot].as_mut().expect("live row")) {
+            if !keep(key, self.values.at_mut(slot).as_mut().expect("live row")) {
                 self.index.remove(key);
-                self.values[slot] = None;
-                self.free.push(slot);
+                *self.values.at_mut(slot) = None;
+                Arc::make_mut(&mut self.free).push(slot);
             }
         }
     }
@@ -116,7 +167,7 @@ impl<V> RowTable<V> {
 /// Iterates live rows in key order, independent of storage position.
 pub struct Entries<'a, V> {
     positions: IndexEntries<'a, RowKey, usize>,
-    values: &'a [Option<V>],
+    values: &'a Pages<V>,
 }
 
 impl<'a, V> Iterator for Entries<'a, V> {
@@ -124,7 +175,7 @@ impl<'a, V> Iterator for Entries<'a, V> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (key, &slot) = self.positions.next()?;
-        Some((key, self.values[slot].as_ref().expect("live row")))
+        Some((key, self.values.at(slot).as_ref().expect("live row")))
     }
 }
 
@@ -182,4 +233,24 @@ fn browser_rows_preserve_key_order_and_tombstones_across_slot_reuse() {
         reordered.insert(key.clone(), *value);
     }
     assert_eq!(rows, reordered);
+}
+
+#[test]
+fn a_working_copy_detaches_only_the_written_page() {
+    use commonfabric_core_ir::{identity::Id, plan::RelationId};
+    let key = |id| RowKey {
+        relation: RelationId(0),
+        id: Id::from_bytes([id; 32]),
+    };
+    let mut base = RowTable::default();
+    for id in 0..96 {
+        base.insert(key(id), id);
+    }
+    let mut copy = base.clone();
+    assert!(Arc::ptr_eq(&base.values.data, &copy.values.data));
+    *copy.get_mut(&key(45)).unwrap() = 99;
+    assert_eq!(base.get(&key(45)), Some(&45));
+    for (i, page) in base.values.data.iter().enumerate() {
+        assert_eq!(Arc::ptr_eq(page, &copy.values.data[i]), i != 45 / PAGE);
+    }
 }

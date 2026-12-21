@@ -308,6 +308,7 @@ struct Snapshot {
     latest_request_id: u32,
     request: BrowserSubscription,
     confirmed: image::Confirmed,
+    decoded: image::Decoded,
     support: PlanSet<Id>,
     deadlines: Deadlines,
     space_position: u64,
@@ -316,6 +317,7 @@ struct Snapshot {
 
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
+    decoded: image::Decoded,
     delta: ConfirmedDelta,
     classes: PlanTable<u32, TimedLabel>,
     views: Option<(views::Image, views::Delivered)>,
@@ -589,10 +591,9 @@ impl BrowserCore {
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
             return Err(Refusal::InvalidInput);
         }
-        image::materialize(
+        let decoded = image::Refresh::first(&first.rows)?.decode(
             &first.policy,
             plan.executable(),
-            first.rows.iter().cloned(),
             &mut self.labels,
             &self.classes,
         )?;
@@ -618,7 +619,7 @@ impl BrowserCore {
         views::apply(&mut views, &changes)?;
         let delivered = views::restore(plan.executable(), &views, &mut self.labels)?;
         let (deadlines, classes) =
-            self.snapshot_labels(&first.rows, &first.policy, &views, None)?;
+            self.snapshot_labels(&decoded.index, &first.policy, &views, None)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
             views,
@@ -631,6 +632,7 @@ impl BrowserCore {
             latest_request_id,
             request,
             confirmed,
+            decoded,
             support: support_ids,
             deadlines,
             space_position: first.space_position,
@@ -705,10 +707,9 @@ impl BrowserCore {
             } else {
                 None
             };
-            let rows = snapshot.confirmed.rows(&delta.edits);
-            if rows.len() > MAX_ROWS {
-                return Err(Refusal::Limit);
-            }
+            let refresh = snapshot
+                .decoded
+                .refresh(&snapshot.confirmed, &delta.edits)?;
             if let Some(policy) = &mut delta.policy {
                 policy.instance = snapshot.policy.instance;
                 if !plan.interface.module_policies.is_empty() {
@@ -723,7 +724,7 @@ impl BrowserCore {
                 return Err(Refusal::Refused);
             }
             let (deadlines, classes) = self.snapshot_labels(
-                &rows,
+                &refresh.index,
                 policy,
                 views.as_ref().map_or(&snapshot.views, |(next, _)| next),
                 Some(snapshot),
@@ -742,10 +743,11 @@ impl BrowserCore {
                     }
                 }
             }
-            image::materialize(policy, plan.executable(), rows, &mut self.labels, &classes)?;
+            let decoded = refresh.decode(policy, plan.executable(), &mut self.labels, &classes)?;
             replacement.insert(
                 delta.subscription,
                 Replacement {
+                    decoded,
                     classes,
                     delta,
                     views,
@@ -936,6 +938,7 @@ impl BrowserCore {
         for (
             id,
             Replacement {
+                decoded,
                 classes,
                 delta,
                 views,
@@ -954,6 +957,7 @@ impl BrowserCore {
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
+            snapshot.decoded = decoded;
             if let Some((next, delivered)) = views {
                 snapshot.views = next;
                 snapshot.delivered = delivered;
@@ -1788,10 +1792,9 @@ impl BrowserCore {
     ) -> Result<World, Refusal> {
         let plan = self.plans[&request.plan].verified();
         let snapshot = self.snapshots.get(&request.id).ok_or(Refusal::Missing)?;
-        let mut world = image::materialize(
+        let mut world = snapshot.decoded.world(
             policy,
             plan.executable(),
-            snapshot.confirmed.rows(&[]),
             &mut self.labels,
             &snapshot.classes,
         )?;
@@ -2195,7 +2198,7 @@ impl Replay<'_> {
 #[derive(Default)]
 struct Deadlines {
     painted_at: Option<i64>,
-    rows: Vec<(Id, i64)>,
+    rows: Rc<Vec<(Id, i64)>>,
     // A field can expire while its row remains a valid gesture target.
     labels: PlanKeys<i64>,
 }
@@ -2237,25 +2240,17 @@ impl BrowserCore {
     // reinterpret held rows or drop their expiry information.
     fn snapshot_labels(
         &self,
-        rows: &[ConfirmedRow],
+        index: &image::RowIndex,
         policy: &BrowserPolicy,
         views: &views::Image,
         previous: Option<&Snapshot>,
     ) -> Result<(Deadlines, PlanTable<u32, TimedLabel>), Refusal> {
-        let mut result = Deadlines::default();
-        let mut classes = PlanKeys::new();
-        for row in rows {
-            if let Some(end) = row.row.expiry {
-                result.rows.push((image::parse_id(&row.row.id), end));
-            }
-            classes.insert(row.row.labels.existence);
-            classes.insert(row.row.labels.derived);
-            for class in row.row.field_labels.values() {
-                classes.insert(*class);
-            }
-        }
+        let mut result = Deadlines {
+            rows: index.expiry.clone(),
+            ..Deadlines::default()
+        };
         let mut pinned = PlanTable::new();
-        for id in classes.iter().chain(policy.bindings.values()) {
+        for id in index.classes.keys().chain(policy.bindings.values()) {
             if let Some(label) = previous
                 .and_then(|s| s.classes.get(id))
                 .or_else(|| self.classes.get(id))
@@ -2661,6 +2656,97 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_rows_follow_confirmed_edits_and_isolate_working_copies() {
+        use crate::browser_fixture as fixture;
+        use commonfabric_core_store::schema::Value as Stored;
+
+        let mut core = BrowserCore::default();
+        let mut first = fixture::baseline(&fixture::fixture());
+        let request = first.subscription.clone();
+        first.rows[0].row.occurrence = Some(1u64.to_be_bytes().to_vec());
+        first.rows[0].row.field_labels.insert(0, 1);
+        first.rows.push(fixture::confirmed(2, 1));
+        core.first_with_labels(
+            first,
+            vec![
+                (1, supplied_label("one".into())),
+                (2, supplied_label("two".into())),
+            ],
+        )
+        .unwrap();
+        let key = |n| crate::RowKey {
+            relation: fixture::REL,
+            id: image::parse_id(&[n; 32]),
+        };
+        let read = |core: &mut BrowserCore, time| {
+            let mut policy = core.delivery_policy(1).unwrap();
+            policy.time = time;
+            core.world(&request, &policy).unwrap()
+        };
+        let value = |world: &World, n| {
+            world.rows.get(&key(n)).unwrap().fields[&fixture::KEY]
+                .value
+                .clone()
+        };
+        let mut working = read(&mut core, 0);
+        let held = value(&working, 2);
+        working.rows.remove(&key(2));
+        assert!(Rc::ptr_eq(&held, &value(&read(&mut core, 0), 2)));
+
+        let frame = |sequence, edits| Frame {
+            sequence,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                window: None,
+                policy: None,
+                request_id: None,
+                subscription: 1,
+                space_position: sequence,
+                user_position: None,
+                edits,
+            }],
+        };
+        let mut update = fixture::confirmed(1, 2);
+        update.row.expiry = Some(7);
+        update.row.field_labels.insert(0, 2);
+        update.row.fields.insert(0, Stored::Int(9));
+        let put = RowEdit::PutSupport(Box::new(update));
+        let add = RowEdit::Put(Box::new(fixture::confirmed(3, 1)));
+        core.frame(frame(2, vec![put, add])).unwrap();
+        let changed = read(&mut core, 7);
+        assert!(Rc::ptr_eq(&held, &value(&changed, 2)));
+        assert_eq!(*value(&changed, 1), Value::Int(9));
+        assert!(!changed.row_order.contains_key(&key(1)));
+        assert!(!core.snapshots[&1].classes.contains_key(&1));
+        assert_eq!(
+            changed.rows.get(&key(1)).unwrap().fields[&fixture::KEY].label,
+            core.classes[&2]
+        );
+        assert!(changed.rows.contains_key(&key(3)));
+        assert!(!read(&mut core, 8).rows.contains_key(&key(1)));
+        assert!(read(&mut core, 7).rows.contains_key(&key(1)));
+
+        let mut invalid = fixture::confirmed(2, 2);
+        invalid.row.fields.insert(0, Stored::Bool(false));
+        assert!(
+            core.frame(frame(3, vec![RowEdit::Put(Box::new(invalid))]))
+                .is_err()
+        );
+        assert!(Rc::ptr_eq(&held, &value(&read(&mut core, 0), 2)));
+        core.frame(frame(
+            3,
+            vec![RowEdit::Remove {
+                relation: fixture::REL,
+                id: [1; 32],
+            }],
+        ))
+        .unwrap();
+        assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
+        assert!(core.snapshots[&1].classes.is_empty());
+    }
 
     #[test]
     fn browser_composes_the_root_once_with_its_child() {

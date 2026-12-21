@@ -70,13 +70,10 @@ impl Mounted {
             .chain(self.lists.iter().flatten().map(|(_, child)| child))
     }
 
-    pub(crate) fn index<'a>(
-        &'a self,
-        nodes: &mut std::collections::BTreeMap<&'a InstanceRef, &'a Self>,
-    ) {
-        nodes.insert(&self.instance, self);
+    pub(crate) fn collect_nodes<'a>(&'a self, nodes: &mut Vec<(&'a InstanceRef, &'a Self)>) {
+        nodes.push((&self.instance, self));
         for child in self.children() {
-            child.index(nodes);
+            child.collect_nodes(nodes);
         }
     }
 
