@@ -264,18 +264,28 @@ impl Snapshot<'_> {
         owner: Option<&[u8; 32]>,
     ) -> Result<Vec<([u8; 32], u32)>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) =
-            window_query(relation, schema, &window, owner.map(|id| (id, now)))?
-        else {
+        let Some((query, access)) = window_seek(relation, schema, &window, owner)? else {
             return Ok(vec![]);
         };
         if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
             return Err(Error::Format("External order keys require a full window seek"));
         }
+        // Most scoped indexes omit expiry. An empty range on this same
+        // snapshot lets SQLite answer from the index without fetching each
+        // payload. Any expired row keeps the predicate ahead of LIMIT.
         let query = if owner.is_some() {
-            query
+            let table = schema.table(relation);
+            let probe = format!(
+                "SELECT 1 FROM {table} INDEXED BY {table}_exp
+                 WHERE expiry IS NOT NULL AND expiry < ? LIMIT 1"
+            );
+            if self.db.query(&probe, [now], |_| Ok(()))?.is_empty() {
+                query
+            } else {
+                query.live(now)
+            }
         } else {
-            query.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)])
+            query.live(now)
         };
         let order = schema.order(access, window.reverse, window.prefix.len());
         self.db.query(
@@ -582,14 +592,8 @@ struct Seek {
 }
 
 impl Seek {
-    fn scoped(self, scope: Option<(&[u8; 32], i64)>) -> Self {
-        match scope {
-            None => self,
-            Some((owner, now)) => self.constrain(
-                "owner = ? AND part = 0 AND (expiry IS NULL OR expiry >= ?)",
-                [blob(owner), integer(now)],
-            ),
-        }
+    fn live(self, now: i64) -> Self {
+        self.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)])
     }
 
     fn constrain(mut self, filter: &str, parameters: impl IntoIterator<Item = Sql>) -> Self {
@@ -737,6 +741,24 @@ fn window_query<'a>(
     window: &Window<'_>,
     scope: Option<(&[u8; 32], i64)>,
 ) -> Result<Option<(Seek, &'a Access)>> {
+    let Some((seek, access)) =
+        window_seek(relation, schema, window, scope.map(|(owner, _)| owner))?
+    else {
+        return Ok(None);
+    };
+    let seek = match scope {
+        Some((_, now)) => seek.live(now),
+        None => seek,
+    };
+    Ok(Some((seek, access)))
+}
+
+fn window_seek<'a>(
+    relation: RelationKey,
+    schema: &'a Schema,
+    window: &Window<'_>,
+    owner: Option<&[u8; 32]>,
+) -> Result<Option<(Seek, &'a Access)>> {
     let table = schema.table(relation);
     let name = index_name(window.index);
     let Some(access) = schema.indexes.get(&name) else {
@@ -773,18 +795,18 @@ fn window_query<'a>(
         }
     }
     let mut physical = physical_index(&table, &name, window.reverse);
-    if scope.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
+    if owner.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
         physical.push_str("_scoped");
     }
-    Ok(Some((
-        Seek {
-            source: format!("{table} INDEXED BY {physical}"),
-            filters: filters.join(" AND "),
-            parameters,
-        }
-        .scoped(scope),
-        access,
-    )))
+    let mut seek = Seek {
+        source: format!("{table} INDEXED BY {physical}"),
+        filters: filters.join(" AND "),
+        parameters,
+    };
+    if let Some(owner) = owner {
+        seek = seek.constrain("owner = ? AND part = 0", [blob(owner)]);
+    }
+    Ok(Some((seek, access)))
 }
 
 struct WindowRead<'a> {
@@ -2083,6 +2105,78 @@ mod tests {
         let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
         assert_eq!(rest.len(), 4);
         assert_eq!(rest[0].id, [9; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_ids_filter_expired_rows_before_the_limit_and_keep_the_deadline_second() -> Result<()>
+    {
+        let relation = RelationKey {
+            lineage: LineageId([42; 32]),
+            relation: RelationId(29),
+        };
+        let index = Index::Declared(17);
+        let schema = Schema {
+            layout: 0,
+            generation: 0,
+            fields: BTreeMap::new(),
+            indexes: [(
+                index_name(index),
+                Access {
+                    keys: vec![(Column::Id, false)],
+                },
+            )]
+            .into(),
+        };
+        let db = Database::open(
+            Path::new(":memory:"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        let table = schema.table(relation);
+        db.batch(&schema.create_table(&table))?;
+        for ddl in schema
+            .create_indexes(&table)
+            .into_iter()
+            .chain(projection_indexes(relation, &schema))
+        {
+            db.batch(&ddl)?;
+        }
+        let catalog = Catalog {
+            schemas: [(relation, schema)].into(),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            db: &db,
+            catalog: &catalog,
+            observe: None,
+            combined: None,
+        };
+        let owner = [7; 32];
+        for (id, part, who, expiry) in [
+            (1u8, 0, [5; 32], None),
+            (2, 1, owner, None),
+            (3, 0, owner, Some(12)),
+            (4, 0, owner, Some(13)),
+            (5, 0, owner, None),
+        ] {
+            db.execute(
+                &format!("INSERT INTO {table} VALUES (?,?,?,NULL,0,0,0,0,0,?,0,NULL,X'',0)"),
+                params![[id; 32], part, who, expiry],
+            )?;
+        }
+        for (now, expected) in [(11, 3), (12, 3), (13, 4), (14, 5)] {
+            let window = Window {
+                index,
+                class: 0,
+                prefix: &[],
+                reverse: false,
+                limit: 1,
+            };
+            assert_eq!(
+                snapshot.scoped_window_ids(relation, window, now, Some(&owner))?,
+                vec![([expected; 32], 0)]
+            );
+        }
         Ok(())
     }
 
