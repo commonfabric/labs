@@ -141,7 +141,11 @@ once, and every page that reads it reads it the same way.
   is the shell, Weaver, CFS, and a link domain, checks exactly what
   SHARE-26 says of the parts it reads, no more and no fewer, so that a
   link one of them accepts the others accept. The shell redeems a link
-  only for an address whose authority is its own host and port. Until the
+  only for an address whose authority is its own host and port. A _web
+  client_, such as Web Weaver, is a client on a fixed origin that serves
+  `/join` for addresses on other hosts. It checks the same grammar, and
+  redeems a link only for an authority it supports: for any other it says
+  so and offers no way to continue (SHARE-28). Until the
   person joins, dismisses the invitation, or the copy's window ends, the
   shell keeps the link, with its secret, in the tab's session storage, so
   that a reload or the screens that make an identity do not lose it. The
@@ -150,34 +154,38 @@ once, and every page that reads it reads it the same way.
   page that has no query and no fragment, and any other start of the
   shell in the tab removes it.
 - **SHARE-28.** A _carrier_ is a page or server on another origin, such
-  as a link domain, that brings a person from a join link to the
-  deployment its `address` names, or to Weaver. It sends the link on with
-  `address`, `invite`, and `instance`, when present, written again in that
-  order and every other parameter dropped, so a messaging app that adds
-  its own parameters to a link does not break it. A carrier takes one of
-  two shapes:
+  as a link domain, that brings a person from a join link to where it is
+  redeemed. It sends the link on with `address`, `invite`, and `instance`,
+  when present, written again in that order and every other parameter
+  dropped, so a messaging app that adds its own parameters to a link does
+  not break it. It sends the secret to one destination, fixed in its own
+  configuration and never taken from the link: `/join` on a web client
+  it names (SHARE-27), or `/join` at the origin of the address's
+  authority. It may also hand the link to Weaver as `fbrc://join` with
+  the same query and fragment. A carrier takes one of two shapes:
 
   - A _redirect carrier_ checks the query as SHARE-26 says and answers
-    with an HTTP redirect to `/join` at the origin of the address's
-    authority. It serves no page that runs script, so the fragment never
-    reaches it: the browser does not send a fragment, and keeps it across
-    a redirect whose target has none.
+    with an HTTP redirect to its destination. It serves no page that runs
+    script, so the fragment never reaches it: the browser does not send a
+    fragment, and keeps it across a redirect whose target has none.
   - A _page carrier_ reads the fragment in its page, which a static site
     such as `https://fbrc.social` needs because it cannot redirect on a
     query. The page makes no network connection, which its content
     security policy enforces, and runs only script that policy names by
     its hash. It removes the query and the fragment from the address bar
     before it checks them, as SHARE-27 says. It sends the secret nowhere
-    but to `/join` at the origin of the address's authority, or to Weaver
-    as `fbrc://join` with the same query and fragment. It may ask the
-    person before it continues, and does when continuing in the browser
-    might spend a single-use invitation on an identity the person will
-    not keep, such as one made in a browser beside an installed Weaver.
+    but to its destination or to Weaver. It may ask the person before it
+    continues, and does when continuing in the browser might spend a
+    single-use invitation on an identity the person will not keep, such
+    as one made in a browser beside an installed Weaver.
 
-  A carrier sends a person only to a deployment on a fixed list of
-  authorities it carries for. For an address whose authority is not on
-  the list, it says the link is not one it carries and offers no way to
-  continue. A page that looks like a shell and asks for a recovery phrase
+  Whatever connects to the address's host checks that host against a
+  fixed list, and for a host not on it says the link is not one it
+  carries and offers no way to continue. A carrier whose destination is
+  the address's own origin therefore keeps a fixed list of authorities
+  it carries for. A carrier whose destination is a web client leaves the
+  check to that client, which refuses a host it does not support in the
+  same way. A page that looks like a shell and asks for a recovery phrase
   is the threat this rules out: a lookalike host reached through a
   trusted link domain would collect the phrase. A carrier that refuses a
   link sends the person nowhere.
@@ -188,7 +196,9 @@ once, and every page that reads it reads it the same way.
   of `members`, `history`, and `inspector`. It has no fragment. A page
   that reads it accepts only a URL that writing the same address and
   panel produces again, and a carrier writes it again the same way. It
-  opens the space only for a principal that has a role there.
+  opens the space only for a principal that has a role there. A web
+  client's counterpart is `/space?address=<address>`, whose one parameter
+  is the canonical address, and which it reads by the same rule.
 
 ### Redemption
 
