@@ -13,6 +13,7 @@ import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
 import { EngineSession } from "./engine.ts";
 import { baselineMode } from "../protocol/binary.ts";
+import { encodePresence } from "../protocol/presence.ts";
 import { bindSigningSocket, WebSocketRowTransport } from "../host/transport.ts";
 import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
@@ -293,6 +294,153 @@ describe("EngineSession", () => {
     await home.close();
   });
 
+  it("hands off a retry when its inline view closes before the receipt", async () => {
+    const { home, engine, deliver } = directoryPair(true);
+    const received: string[] = [];
+    const view = engine!.mount(
+      undefined,
+      (outcome) => received.push(outcome.kind),
+    );
+    const clientEventId = "12".repeat(32);
+    const acknowledged = "13".repeat(32);
+    const interrupted = "14".repeat(32);
+    const attempts = [clientEventId, acknowledged, interrupted];
+    for (const id of attempts) view.track(id);
+    const frame = {
+      kind: "frame",
+      plans: empty,
+      labels: empty,
+      identifiers: empty,
+      deltas: [],
+    } as const;
+    deliver(encodeMessage({
+      ...frame,
+      seq: 1n,
+      outcomes: attempts.map((clientEventId) => ({
+        kind: "busy",
+        clientEventId,
+        retryAfterMs: 1,
+      })),
+    }));
+    view.acknowledge(acknowledged, "busy");
+    expect(view.owns(clientEventId)).toBe(true);
+    // A new attempt can start before the worker acknowledges the old one.
+    view.track(clientEventId);
+    view.acknowledge(clientEventId, "busy");
+    view.close();
+    // Only the interrupted attempt needs its busy receipt handed off.
+    expect(received).toEqual(["busy"]);
+    deliver(encodeMessage({
+      ...frame,
+      seq: 2n,
+      outcomes: [{ kind: "undisclosed", generation: 1n, clientEventId }],
+    }));
+    expect(received).toEqual(["busy", "undisclosed"]);
+    expect(home.messages).toHaveLength(0);
+    await home.close();
+  });
+
+  it("routes an unchanged signed save on a busy retry and a new lease", async () => {
+    const first = directoryPair(true);
+    const next = directoryPair(true);
+    const view = first.engine!.mount();
+    const transport = new WebSocketRowTransport();
+    const results: string[] = [];
+    transport.connect(first.socket, view);
+    transport.listen({
+      connected() {},
+      receive(bytes) {
+        const message = decodeServerMessage(bytes);
+        if (message.kind === "saved") results.push(message.result.kind);
+      },
+      fail(error) {
+        throw error;
+      },
+    });
+    const requestId = view.nextRequest();
+    const space = parseDid(first.key.did)!.toHex();
+    const save = encodeMessage({
+      kind: "save",
+      requestId,
+      space,
+      clientEventId: "ab".repeat(32),
+      createdAtMs: 123n,
+      lockMode: "init",
+      bundle: {
+        entry: "main.tsx",
+        modules: new Map([["main.tsx", Uint8Array.of(65)]]),
+      },
+    });
+    const busy = { kind: "busy", retryAfterMs: 1 } as const;
+    for (const seq of [1n, 2n]) {
+      expect(transport.send(save)).toBe(true);
+      first.deliver(
+        encodeMessage({ kind: "saved", requestId, seq, result: busy }),
+      );
+    }
+    next.engine!.continueAfter(first.engine!);
+    next.engine!.learn(space, first.key.publicKey);
+    transport.connect(next.socket, next.engine!.mount(view.subId));
+    expect(transport.send(save)).toBe(true);
+    next.deliver(encodeMessage({
+      kind: "saved",
+      requestId,
+      seq: 1n,
+      result: { kind: "refused" },
+    }));
+    expect(results).toEqual(["busy", "busy", "refused"]);
+    expect(first.home.messages).toHaveLength(0);
+    expect(next.home.messages).toHaveLength(0);
+    transport.close();
+    await first.home.close();
+    await next.home.close();
+  });
+
+  it("isolates presence from opening and failed views", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const opening = engine!.mount();
+    const ready = opening.open({ ...sub, subId: opening.subId });
+    const failed = engine!.mount();
+    const sibling = engine!.mount();
+    let directory = 0;
+    let rendered = 0;
+    home.onPresence(() => directory++);
+    failed.listen(() => {
+      throw new Error("Room unavailable");
+    });
+    sibling.listen(() => rendered++);
+    const presence = encodePresence({
+      kind: "presence",
+      status: "notRelayed",
+      room: {
+        space: sub.space,
+        ownerKind: "instance",
+        owner: sub.instance,
+        field: 1,
+        channel: "field",
+      },
+    });
+    // More than the startup queue holds must not crowd out a baseline.
+    for (let i = 0; i < 257; i++) deliver(presence);
+    expect([directory, rendered]).toEqual([257, 257]);
+    const request = decodeClientMessage(sent[0]);
+    if (request.kind !== "subscribe") throw new Error("Expected subscribe");
+    deliver(encodeMessage({
+      kind: "first",
+      seq: 1n,
+      subId: opening.subId,
+      requestId: request.requestId,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      plans: empty,
+      identifiers: empty,
+      supportRows: empty,
+      labels: empty,
+    }));
+    expect((await ready).subId).toBe(opening.subId);
+    await home.close();
+  });
+
   it("hands off only receipts that the closing worker has not processed", async () => {
     const { home, engine, deliver } = directoryPair(true);
     const settled: string[] = [];
@@ -317,7 +465,7 @@ describe("EngineSession", () => {
         })),
       }),
     );
-    view.acknowledge(ids[0]);
+    view.acknowledge(ids[0], "undisclosed");
     view.close();
     expect(settled).toEqual([ids[1]]);
     await home.close();

@@ -759,6 +759,26 @@ impl Live {
         Ok(())
     }
 
+    /// A history command can follow the last unsubscribe on the same
+    /// connection. Its reply comes from the directory after this engine
+    /// retires. Only detach its caller if the old engine owes it nothing.
+    pub(super) fn detach_idle_history_caller(&mut self, peer: &Peer) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        if let Some(client) = engine.clients.get(&peer.id)
+            && client.output.is_empty()
+            && client.session.output_drained()
+            && engine
+                .core
+                .get_mut()
+                .subscription_requests(client.session.acting.id)
+                .is_empty()
+        {
+            engine.clients.remove(&peer.id);
+        }
+    }
+
     /// Replaces installation state after a change of code or authority.
     pub(super) fn retire_engine(&mut self) -> HostResult<()> {
         let directory = self
@@ -769,17 +789,6 @@ impl Live {
         self.attach_head(&directory)?;
         self.application.clear_page();
         self.application.leases.clear();
-        // Dropping an engine restarts peers that need a new baseline. A
-        // peer that closed its last view may still be waiting for a reply
-        // on the same session, for example when forking a history preview.
-        if let Some(engine) = &mut self.engine {
-            let core = engine.core.get_mut();
-            engine.clients.retain(|_, client| {
-                !core
-                    .subscription_requests(client.session.acting.id)
-                    .is_empty()
-            });
-        }
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
         // Transfer their demands even if they need no new projection.

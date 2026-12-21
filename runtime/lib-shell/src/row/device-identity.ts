@@ -220,7 +220,7 @@ export class DeviceIdentity {
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
   #statement: Bytes;
-  #home?: Bytes;
+  #home?: (homeRoot?: string) => Bytes;
   #scope: Scope;
   #expires: bigint;
   #readsForExpires?: bigint;
@@ -446,6 +446,7 @@ export class DeviceIdentity {
     challenge: Challenge,
     core?: CoreSupport,
     understands: readonly string[] = ["base"],
+    homeRoot?: string,
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
@@ -469,7 +470,7 @@ export class DeviceIdentity {
         challengeBytes("open", challenge.nonce, identity + server.host),
       ),
       chain,
-      ...(this.#home && { home: this.#home.slice() }),
+      ...(this.#home && { home: this.#home(homeRoot) }),
       ...(this.#persona?.readsFor
         ? { readsFor: this.#persona.readsFor.slice() }
         : {}),
@@ -721,7 +722,6 @@ export class DeviceIdentity {
     record: RecordStatement,
     now = () => BigInt(Date.now()),
     enrollment?: {
-      homeRoot?: string;
       open(device: DeviceIdentity): Promise<void>;
     },
   ) {
@@ -748,11 +748,14 @@ export class DeviceIdentity {
         storage,
       );
       if (enrollment) {
-        device.#home = encodeSpaceMessage({
-          kind: "create",
-          requestId: 1,
-          genesis: signGenesis(root, root.did, enrollment.homeRoot),
-        });
+        // Discovery can refresh while the channel opens. Its signed
+        // description determines which lineage the issuer signs.
+        device.#home = (homeRoot) =>
+          encodeSpaceMessage({
+            kind: "create",
+            requestId: 1,
+            genesis: signGenesis(root, root.did, homeRoot),
+          });
         try {
           await enrollment.open(device);
         } finally {

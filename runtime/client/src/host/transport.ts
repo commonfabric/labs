@@ -983,13 +983,16 @@ export class WebSocketRowTransport implements RowTransport {
     }
     if (bytes[5] === 3 || bytes[5] === 8) {
       const invocation = decodeClientMessage(bytes);
+      if (invocation.kind === "save") {
+        this.#view?.trackSave(invocation.requestId);
+      }
       if (
         invocation.kind === "event" ||
         invocation.kind === "save" && !invocation.check
       ) {
         const signer = signers.get(socket);
         if (!signer) throw new Error("Missing signing session");
-        if (invocation.clientEventId) {
+        if (invocation.kind === "event") {
           this.#view?.track(invocation.clientEventId);
         }
         const { space } = invocation;

@@ -15,6 +15,10 @@ import {
 } from "../protocol/mod.ts";
 import type { Delivery } from "./connection.ts";
 
+// A busy receipt waits for the worker just like a terminal one. Once the
+// worker acknowledges it, the journal owns the delay until the next send.
+type Attempt = "sent" | "retry" | EventOutcome;
+
 // Directory panels use low fixed subscriptions and allocate one-shot reads
 // down from u32::MAX. Mounted views never recycle a number on this lease.
 const firstMount = 0x10000;
@@ -67,13 +71,12 @@ export class EngineSession {
       this.#socket,
       id,
       () => this.nextRequest(),
-      (pending, received) => {
+      (attempts) => {
         this.#views.delete(id);
-        if (settleDetached) {
-          for (const event of pending) {
-            if (!received.has(event)) this.#detached.set(event, settleDetached);
-          }
-          for (const outcome of received.values()) settleDetached(outcome);
+        if (!settleDetached) return;
+        for (const [event, attempt] of attempts) {
+          if (attempt === "sent") this.#detached.set(event, settleDetached);
+          else if (attempt !== "retry") settleDetached(attempt);
         }
       },
     );
@@ -127,7 +130,13 @@ export class EngineSession {
 
   /** Forwards unsequenced presence to the hosts matching that room. */
   presence(bytes: Bytes) {
-    for (const view of this.#views.values()) view.deliver(bytes);
+    for (const view of this.#views.values()) {
+      try {
+        view.presence(bytes);
+      } catch {
+        /* A transient room cannot interrupt another view or the directory. */
+      }
+    }
   }
 
   // The worker can disappear before a receipt. Only retain the journal
@@ -164,13 +173,9 @@ export class EngineView {
   readonly #socket: WebSocket;
   readonly #id: number;
   readonly #next: () => number;
-  readonly #release: (
-    pending: ReadonlySet<string>,
-    received: ReadonlyMap<string, EventOutcome>,
-  ) => void;
+  readonly #release: (attempts: ReadonlyMap<string, Attempt>) => void;
   readonly #requests = new Set<number>();
-  readonly #events = new Set<string>();
-  readonly #received = new Map<string, EventOutcome>();
+  readonly #events = new Map<string, Attempt>();
   #opening?: PromiseWithResolvers<FirstMessage>;
   #initial?: number;
   #early?: Bytes[];
@@ -181,10 +186,7 @@ export class EngineView {
     socket: WebSocket,
     id: number,
     next: () => number,
-    release: (
-      pending: ReadonlySet<string>,
-      received: ReadonlyMap<string, EventOutcome>,
-    ) => void,
+    release: (attempts: ReadonlyMap<string, Attempt>) => void,
   ) {
     this.#socket = socket;
     this.#id = id;
@@ -248,19 +250,35 @@ export class EngineView {
     return true;
   }
 
+  /** Presence is transient and never competes with the opening baseline. */
+  presence(bytes: Bytes) {
+    if (!this.#early) this.#listener?.(bytes);
+  }
+
+  /** A save reuses its encoded request on a busy retry or after recovery. */
+  trackSave(requestId: number) {
+    this.#requests.add(requestId);
+  }
+
   /** Tracks the host responsible for a journaled gesture. */
   track(id: string) {
-    this.#events.add(id);
+    this.#events.set(id, "sent");
   }
 
   /** Retain receipts until the asynchronous worker has applied them. */
-  acknowledge(id: string) {
-    this.#received.delete(id);
+  acknowledge(id: string, kind: EventOutcome["kind"]) {
+    const attempt = this.#events.get(id);
+    if (!attempt || typeof attempt === "string" || attempt.kind !== kind) {
+      return;
+    }
+    if (attempt.kind === "busy") this.#events.set(id, "retry");
+    else this.#events.delete(id);
   }
 
   /** Identifies a pending event, including retries. */
   owns(id: string) {
-    return this.#events.has(id);
+    const attempt = this.#events.get(id);
+    return typeof attempt === "string" || attempt?.kind === "busy";
   }
 
   /** Matches a non-subscription reply to its issuing host. */
@@ -281,10 +299,7 @@ export class EngineView {
       if (d.requestId !== undefined) this.#requests.delete(d.requestId);
     }
     for (const r of refusals ?? []) this.#requests.delete(r.requestId);
-    for (const o of outcomes) {
-      this.#received.set(o.clientEventId, o);
-      if (o.kind !== "busy") this.#events.delete(o.clientEventId);
-    }
+    for (const o of outcomes) this.#events.set(o.clientEventId, o);
     if (this.#opening && refusals?.length) {
       this.#opening.reject(new Error("Pattern subscription refused"));
     }
@@ -309,8 +324,7 @@ export class EngineView {
     if ("requestId" in message) this.#requests.delete(message.requestId);
     if (message.kind === "interaction-failure") {
       const outcome = rejection(message);
-      this.#received.set(outcome.clientEventId, outcome);
-      this.#events.delete(outcome.clientEventId);
+      this.#events.set(outcome.clientEventId, outcome);
     }
     if (this.#opening) {
       if (message.kind === "first" && message.requestId === this.#initial) {
@@ -337,8 +351,7 @@ export class EngineView {
   close() {
     if (this.#closed) return;
     this.#closed = true;
-    this.#release(this.#events, this.#received);
-    this.#received.clear();
+    this.#release(this.#events);
     this.#events.clear();
     this.#early = undefined;
     this.#listener = undefined;

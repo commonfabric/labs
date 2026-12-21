@@ -33,7 +33,7 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
-import { type Deployment, deviceSocket } from "./reload.ts";
+import { type Deployment, deviceChannel } from "./reload.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
@@ -46,7 +46,7 @@ export async function connectDevice(
   end: (message: EndSession) => Promise<void>,
 ) {
   const { identity, base } = deployment;
-  const socket = await deviceSocket(deployment);
+  const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
@@ -84,7 +84,7 @@ export async function connectDevice(
         proof = device.open(base, identity, message, browserSupport, [
           "base",
           "presence",
-        ]);
+        ], homeRoot);
         socket.send(encodeControl(proof.message));
         return;
       }
@@ -122,6 +122,8 @@ export async function connectDevice(
     exchangeGenesis(socket, driver, request);
   return {
     socket,
+    homeRoot,
+    profileRoot,
     driver,
     exchange,
     engine,
@@ -188,7 +190,11 @@ export async function registerHome(
       driver.spaceInstance(),
       result.kind === "found" && existing?.kind === "found"
         ? undefined
-        : ensurePersonalRoot({ base, identity, homeRoot, profileRoot }, driver),
+        : ensurePersonalRoot({ base, identity }, {
+          driver,
+          homeRoot,
+          profileRoot,
+        }),
     ]);
   } finally {
     if (driver) await driver.close();
@@ -198,8 +204,11 @@ export async function registerHome(
 
 /** Completes installation for a personal space with the advertised Home lineage. */
 export async function ensurePersonalRoot(
-  { base, identity, homeRoot, profileRoot }: Deployment,
-  driver: RowDriver,
+  { base, identity }: Deployment,
+  { driver, homeRoot, profileRoot }: Pick<
+    DeviceConnection,
+    "driver" | "homeRoot" | "profileRoot"
+  >,
 ) {
   if (!homeRoot) return;
   const address = `cf://${base.host}/${driver.principal}/~root`;

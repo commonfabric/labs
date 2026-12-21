@@ -241,7 +241,7 @@ export async function mountPattern(
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
         if (closed) return;
-        view.acknowledge(outcome.clientEventId);
+        view.acknowledge(outcome.clientEventId, outcome.kind);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -269,6 +269,7 @@ export async function mountPattern(
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
+        view.close();
         session.releaseBaseline(sub.space, sub.subId);
         alert.remove();
         provider.remove();

@@ -3422,6 +3422,15 @@ impl Shared {
                 } else if committed && live.core.deleted() {
                     live.detach_browsers(peer, &mut ended);
                 } else if changed && branch.is_none() {
+                    if matches!(
+                        verb,
+                        SpaceVerbId::Branch
+                            | SpaceVerbId::Discard
+                            | SpaceVerbId::Merge
+                            | SpaceVerbId::Recover
+                    ) {
+                        live.detach_idle_history_caller(peer);
+                    }
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");

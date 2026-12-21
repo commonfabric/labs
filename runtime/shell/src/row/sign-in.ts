@@ -364,7 +364,6 @@ export function deviceLogin(
         record,
         now,
         {
-          homeRoot: server.homeRoot,
           async open(candidate) {
             connection = await connectDevice(
               server,

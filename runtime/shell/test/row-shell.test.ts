@@ -38,6 +38,7 @@ import {
   rowLocation,
   showUnconfirmed,
 } from "../src/row/mod.ts";
+import { registrationStatus } from "../src/row/panels.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -334,6 +335,28 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("registrationStatus()", () => {
+  it("reports a background rejection before the panel is ready and skips Home", async () => {
+    const recording = Promise.withResolvers<boolean>();
+    const status = registrationStatus(recording.promise);
+    recording.reject(new Error("Enrollment refused"));
+    expect(await status).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
+  it("allows Home with a queued retry and reports the pending delegation", async () => {
+    expect(await registrationStatus(Promise.resolve(true))).toEqual({
+      ready: true,
+      notice: "Device linked. Recording the delegation is pending.",
+    });
+    expect(await registrationStatus(Promise.resolve(false))).toEqual({
+      ready: true,
+    });
+  });
+});
 
 describe("identityConnections()", () => {
   it("shares a pending open across spaces and ignores an obsolete socket close", async () => {

@@ -2378,12 +2378,17 @@ it("shares Home's engine with two inline counters and retires only the removed v
     const clients: string[] = [];
     const events = new Map<string, string>();
     const committed = new Set<string>();
+    const held = Promise.withResolvers<() => void>();
     const removed = Promise.withResolvers<void>();
     let sockets = 0;
     let leftSub: number | undefined;
-    page.on("websocket", (socket) => {
+    let holdLeft = false;
+    await page.routeWebSocket("**/*", (socket) => {
       sockets++;
-      socket.on("framesent", ({ payload }) => {
+      const server = socket.connectToServer();
+      const queued: Array<() => void> = [];
+      socket.onMessage((payload) => {
+        server.send(payload);
         if (typeof payload === "string") return;
         const bytes = new Uint8Array(payload);
         if (bytes[5] === 14) {
@@ -2407,13 +2412,21 @@ it("shares Home's engine with two inline counters and retires only the removed v
           events.set(signed.clientEventId.toHex(), space);
         }
       });
-      socket.on("framereceived", ({ payload }) => {
+      server.onMessage((payload) => {
+        if (holdLeft) queued.push(() => socket.send(payload));
+        else socket.send(payload);
         if (typeof payload === "string" || payload[5] !== 5) return;
         const frame = decodeServerMessage(new Uint8Array(payload));
         if (frame.kind !== "frame") return;
         for (const reply of frame.outcomes) {
-          if (reply.kind === "committed" && events.has(reply.clientEventId)) {
-            committed.add(reply.clientEventId);
+          const space = events.get(reply.clientEventId);
+          if (reply.kind !== "committed" || !space) continue;
+          committed.add(reply.clientEventId);
+          if (holdLeft && space === spaces[0]) {
+            held.resolve(() => {
+              holdLeft = false;
+              for (const send of queued.splice(0)) send();
+            });
           }
         }
       });
@@ -2447,13 +2460,20 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect([...events.values()].sort()).toEqual([...spaces].sort());
     expect(committed).toEqual(new Set(events.keys()));
 
+    // The journal must settle the last receipt even when the issuing
+    // worker has gone away. Keep every later delivery in wire order.
     expect(leftSub).toBeDefined();
+    holdLeft = true;
+    await first.getByRole("button", increment).click();
+    const release = await withStuckNet(held.promise, "Inline counter receipt");
     await first.evaluate((host) => host.remove());
     await withStuckNet(removed.promise, "Unsubscribe removed inline counter");
+    release();
+    await settled(page);
     await second.getByRole("button", increment).click();
     await second.getByText("Counter is the 2nd number").waitFor();
     await settled(page);
-    expect([...events.values()].sort()).toEqual([...spaces, spaces[1]].sort());
+    expect([...events.values()].sort()).toEqual([...spaces, ...spaces].sort());
     expect(committed).toEqual(new Set(events.keys()));
     expect(await heading.isVisible()).toBe(true);
     expect(sockets).toBe(1);

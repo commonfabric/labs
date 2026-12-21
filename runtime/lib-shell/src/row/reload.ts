@@ -28,6 +28,7 @@ import {
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
   directoryEndpoint,
+  directorySocket,
   discontinuity,
   sessionSocket,
 } from "../../../client/src/host/transport.ts";
@@ -44,10 +45,6 @@ export interface Deployment {
 
   /** Pinned deployment DID. */
   identity: string;
-
-  /** Personal and profile root lineages from the signed description. */
-  readonly homeRoot?: string;
-  readonly profileRoot?: string;
 
   /** Deployment clock estimate for linking before the first handshake. */
   now?: () => bigint;
@@ -110,12 +107,6 @@ export async function browserDeployment(
   return {
     base,
     identity,
-    get homeRoot() {
-      return endpoint.homeRoot;
-    },
-    get profileRoot() {
-      return endpoint.profileRoot;
-    },
     // HTTP Date has whole-second precision. Device grants must be valid
     // even if the page reloads during the second in which they were issued.
     now: !pin && Number.isFinite(date)
@@ -145,11 +136,10 @@ export async function browserDeployment(
   };
 }
 
-/** Uses the shell's connection when it owns the deployment. */
-export async function deviceSocket(server: Deployment) {
-  return server.channels
-    ? (await server.channels.open()).socket
-    : await sessionSocket(server.base.href, server.identity);
+/** Opens the socket together with the lineages from its signed description. */
+export function deviceChannel(server: Deployment) {
+  return server.channels?.open() ??
+    directorySocket(server.base.href, server.identity);
 }
 
 /** Verifies the complete build for mirrors or only the startup files for a tab. */

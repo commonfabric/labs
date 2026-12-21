@@ -37,7 +37,12 @@ import { joinRowSpace } from "./leave.ts";
 import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
 import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
-import { directoryFor, displayPanels, localSpace } from "./panels.ts";
+import {
+  directoryFor,
+  displayPanels,
+  localSpace,
+  registrationStatus,
+} from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
@@ -382,7 +387,7 @@ async function browserRuntime(
       const [instance] = await Promise.all([
         driver.spaceInstance(),
         verb === "record-delegation"
-          ? ensurePersonalRoot(server, driver)
+          ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
       committed(
@@ -400,13 +405,13 @@ async function browserRuntime(
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  let registration: Promise<boolean> | undefined;
+  let registration: ReturnType<typeof registrationStatus> | undefined;
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
+      await record("record-delegation", statement.slice());
       try {
-        await record("record-delegation", statement.slice());
         await statements.update(
           statementKey,
           (current) =>
@@ -447,8 +452,14 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        registration = register(await statements.read(statementKey));
-        if (!current) await registration;
+        registration = registrationStatus(
+          register(await statements.read(statementKey)),
+        );
+        if (!current) {
+          const status = await registration;
+          if (!status.ready) throw new Error(status.notice);
+          if (status.notice) report(new Error(status.notice));
+        }
         primary = await connect(
           current ? localSpace(current.address) : principal,
         );
@@ -466,7 +477,7 @@ async function browserRuntime(
         if (!current) return;
         release();
         const recording = registration ??
-          register(await statements.read(statementKey));
+          registrationStatus(register(await statements.read(statementKey)));
         registration = undefined;
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
@@ -560,7 +571,7 @@ async function browserRuntime(
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {
-              await recording;
+              if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
                 : await connectRoot(rootDevice.principal);
@@ -669,16 +680,6 @@ async function browserRuntime(
           },
           recording,
         );
-        const origin = primary;
-        recording.then((pending) => {
-          if (!pending || stopped || ending || primary !== origin) return;
-          document.body.append(
-            element(
-              "output",
-              "Device linked. Recording the delegation is pending.",
-            ),
-          );
-        });
       },
       async queryOutcome(event) {
         const connection = await connect(

@@ -600,6 +600,89 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
 }
 
 #[tokio::test]
+async fn a_resumed_row_subscription_keeps_its_binding_beside_a_live_mount() {
+    use commonfabric_core_protocol::{
+        describe::row_binding,
+        payload::{Edit, decode_projection},
+    };
+
+    let server = Server::start(plan(), 2, None).await;
+    let mut browser = server
+        .connect_kind(ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }))
+        .await;
+    let mounted = server
+        .request(1)
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+    let ServerMessage::First(mount) =
+        ServerMessage::decode(&exchange(&mut browser, mounted).await).unwrap()
+    else {
+        panic!("Expected a mounted view")
+    };
+    assert_ne!(mount.dictionaries.plans, [0; 4]);
+
+    // A discontinuity replaces the resumed baseline on the same ID.
+    let mut request = server.request(2);
+    for positions in [Some(mount.positions), None] {
+        request.request_id += 1;
+        request.positions = positions;
+        let bytes = request
+            .encode_read(&ReadOptions {
+                rows: true,
+                generation: positions.map(|_| 0),
+                ..Default::default()
+            })
+            .unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&exchange(&mut browser, bytes).await).unwrap()
+        else {
+            panic!("Expected an exported row baseline")
+        };
+        assert_eq!(first.request_id, request.request_id);
+        assert_eq!(first.dictionaries.plans, [0; 4]);
+        assert_eq!(
+            row_binding(&first.dictionaries.identifiers, [2].into_iter(), 2)
+                .unwrap()
+                .unwrap()
+                .instance,
+            server.instance
+        );
+    }
+
+    // A window carries no read options. Its delivery uses the retained demand.
+    request.window.count = 1;
+    let window = ClientMessage::Window(WindowMessage {
+        sub_id: request.sub_id,
+        request_id: request.request_id + 1,
+        window: request.window,
+    });
+    let bytes = exchange(&mut browser, window.encode().unwrap()).await;
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+        panic!("Expected an exported row window")
+    };
+    let ids = frame.deltas.iter().map(|d| d.sub_id);
+    let binding = row_binding(&frame.dictionaries.identifiers, ids, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.instance, server.instance);
+    assert_eq!(binding.plan_hash, server.hash);
+    let [delta] = frame.deltas.as_slice() else {
+        panic!("Expected only the resized subscription")
+    };
+    assert_eq!(delta.request_id, Some(request.request_id + 1));
+    let changes = decode_projection(&delta.delta, true).unwrap();
+    assert!(
+        changes[&(fixture::VIEW, 0)]
+            .iter()
+            .any(|edit| matches!(edit, Edit::Remove(_)))
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_read_2_missing_and_unauthorized_descriptions_have_equal_bytes() {
     let server = Server::start(plan(), 1, None).await;
     let mut unknown = server.connect().await;

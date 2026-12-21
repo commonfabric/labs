@@ -63,14 +63,21 @@ describe("DeviceIdentity", () => {
     const month = 30n * 24n * hour;
     const homeRoot = "ab".repeat(32);
     const open = (device: DeviceIdentity) =>
-      device.open(new URL("https://example.org"), server.did, {
-        kind: "challenge",
-        nonce: new Uint8Array(16),
-        identity: server.did,
-        time: start,
-        offers: ["base"],
-        requires: [],
-      }).message;
+      device.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+        undefined,
+        undefined,
+        homeRoot,
+      ).message;
     const device = await DeviceIdentity.link(
       port,
       () => Promise.resolve(root),
@@ -78,7 +85,6 @@ describe("DeviceIdentity", () => {
       () => Promise.resolve(),
       () => start,
       {
-        homeRoot,
         async open(candidate) {
           expect(await DeviceIdentity.restore(port)).toBeUndefined();
           const sent = decodeControl(encodeControl(open(candidate)));
