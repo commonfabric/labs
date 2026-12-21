@@ -227,7 +227,6 @@ const parseAtom = (
   value: unknown,
   path: readonly string[],
 ): CfcAtom => {
-  if (typeof value === "string" && systemAtoms.has(value)) return value;
   const properties = objectProperties(value, path);
   if (properties.some(([key]) => key === "anyOf")) {
     return invalid(path, "nested or malformed `anyOf` clause");
@@ -250,7 +249,6 @@ const parseConfidentialityClause = (
   value: unknown,
   path: readonly string[],
 ): CfcConfClause => {
-  if (typeof value === "string") return parseAtom(value, path);
   const properties = objectProperties(value, path);
   const anyOf = properties.find(([key]) => key === "anyOf");
   if (anyOf === undefined) return parseAtom(value, path);
@@ -292,6 +290,7 @@ export const parseIfcLabel = (value: unknown): IFCLabel => {
     } else {
       label.integrity = items.map((item, index) => {
         const path = [key, String(index)];
+        if (typeof item === "string" && systemAtoms.has(item)) return item;
         return parseAtom(item, path);
       });
     }

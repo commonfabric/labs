@@ -144,6 +144,15 @@ describe("Weaver browsing jobs", () => {
     expect(() =>
       new BrowsingJob({ ...open, browsingScope: "other", checkpoint }, host)
     ).toThrow();
+    expect(() =>
+      new BrowsingJob({
+        ...open,
+        checkpoint: {
+          ...checkpoint,
+          history: [{ role: "user", content: "one turn", turnLocal: false }],
+        },
+      }, host)
+    ).toThrow("Invalid turn-local message");
     const second = new BrowsingJob({ ...open, job: "job-2", checkpoint }, host);
     expect(
       (await second.start({

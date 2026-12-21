@@ -2664,14 +2664,17 @@ describe("actions", () => {
         webAccountDataConfidentiality(PERSON, SHOP),
       ]);
       const stillOpen = sessions.session(shop) !== undefined;
+      const sent = caveats("https://source.example");
+      sessions.noteSent(shop, sent);
       const closed = await close(shop, caveats("https://news.example"));
 
       expect(refused).toMatchObject({ step: "code-checks" });
       expect(stillOpen).toBe(true);
       expect(closed).toMatchObject({
         outcome: "performed",
-        confidentiality: expect.arrayContaining(caveats(SHOP)),
+        confidentiality: expect.arrayContaining([...caveats(SHOP), ...sent]),
       });
+      expect(sessions.sessionLabelOf(shop)).toEqual([]);
       expect(host.actionsOn(shop).at(-1)).toBe("session-close");
     });
 
@@ -2703,7 +2706,13 @@ describe("actions", () => {
         message: "gone",
       });
 
-      expect(await close(left, [])).toMatchObject({ outcome: "performed" });
+      const sent = caveats("https://source.example");
+      sessions.noteSent(left, sent);
+      expect(await close(left, [])).toMatchObject({
+        outcome: "performed",
+        confidentiality: expect.arrayContaining(sent),
+      });
+      expect(scopeRecord.labelOf(left)).toEqual([]);
       expect(sessions.session(left)).toBeUndefined();
       expect(scopeRecord.sessions()).toEqual([]);
     });

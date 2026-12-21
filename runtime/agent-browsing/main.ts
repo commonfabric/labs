@@ -57,6 +57,7 @@ export async function serve(
     }
     if (failed || size) throw new Error("Incomplete frame");
   } finally {
+    failed = true;
     channel.close();
     reader.releaseLock();
   }

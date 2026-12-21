@@ -1,6 +1,9 @@
 import { expect } from "@std/expect";
 
-import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import {
+  CFC_ATOM_TYPE,
+  CFC_LOOM_VERIFIED_EXTERNAL_IDENTITY_ATOM,
+} from "@commonfabric/api/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -62,6 +65,36 @@ describe("Browsing on private pipes", () => {
     }, 256)).rejects.toThrow();
     expect(wrote).toBe(false);
     expect(canceled).toBe(true);
+  });
+
+  it("stops writing when EOF withdraws a pending browser callback", async () => {
+    const frames = [
+      { id: "open", method: "openConsole", params: { person } },
+      {
+        id: "pending",
+        method: "browser",
+        params: { ...verified, input: { action: "open", url: page.url } },
+      },
+    ];
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) {
+          controller.enqueue(
+            new TextEncoder().encode(JSON.stringify(frame) + "\n"),
+          );
+        }
+        controller.close();
+      },
+    });
+    const output: string[] = [];
+    await serve(input, (bytes) => {
+      output.push(new TextDecoder().decode(bytes));
+      return bytes.length;
+    });
+    // Let the rejected callback and its reply run through the microtask queue.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(output.join("")).toContain('"method":"browser"');
+    expect(output.join("")).not.toContain('"id":"pending"');
   });
 
   it("decodes a split multibyte frame and handles short writes", async () => {
@@ -184,6 +217,14 @@ describe("Browsing on private pipes", () => {
     });
     expect(await next()).toEqual({ id: "again", result: "Stop" });
     channel.close();
+  });
+
+  it("accepts a system integrity atom only as integrity", () => {
+    const atom = CFC_LOOM_VERIFIED_EXTERNAL_IDENTITY_ATOM;
+    expect(parseIfcLabel({ integrity: [atom] })).toEqual({ integrity: [atom] });
+    for (const clause of [atom, { anyOf: [atom] }]) {
+      expect(() => parseIfcLabel({ confidentiality: [clause] })).toThrow();
+    }
   });
 
   it("requires an expiration to stand alone on the wire", () => {

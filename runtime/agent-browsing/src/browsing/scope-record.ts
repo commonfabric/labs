@@ -2,9 +2,9 @@
  * The record of a browsing scope, which outlives the job that wrote it
  * wherever the scope's locked-down sessions do: which of them the scope's main
  * agents opened and did not close, a label for that, and a label for each
- * session. The labels only grow while a job holds the record. What an embedder
- * keeps of it between jobs may leave out the sessions no later job can reach,
- * and may be nothing.
+ * session. The scope label only grows while a job holds the record. A session
+ * label grows until the session closes, when the record drops it. An embedder
+ * can omit sessions no later job can reach or discard the record between jobs.
  */
 
 import {

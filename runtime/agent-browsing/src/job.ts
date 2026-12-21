@@ -49,6 +49,11 @@ function history(value: unknown): HarnessTranscriptMessage[] {
     if (!isObjectNotArray(m) || typeof m.content !== "string") {
       throw new Error("Invalid message");
     }
+    if (
+      m.turnLocal !== undefined && (m.role !== "user" || m.turnLocal !== true)
+    ) {
+      throw new Error("Invalid turn-local message");
+    }
     const content = m.content;
     switch (m.role) {
       case "user":

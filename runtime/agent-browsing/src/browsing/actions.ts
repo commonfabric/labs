@@ -885,15 +885,20 @@ export const performSessionClose = async (
     return problem;
   }
   sessions.noteScope(pcConfidentiality);
+  // A successful close forgets the session label. A refusal can add to it.
+  const before = sessions.confidentialityOf(session, undefined);
   const result = await sessions.perform(
     name,
     { action: "session-close" },
     deps.signal,
   );
-  const confidentiality = sessions.confidentialityOf(session, undefined);
   return result.status === "ok" || result.status === "session-ended"
-    ? { outcome: "performed", confidentiality }
-    : { outcome: "failed", code: result.status, confidentiality };
+    ? { outcome: "performed", confidentiality: before }
+    : {
+      outcome: "failed",
+      code: result.status,
+      confidentiality: sessions.confidentialityOf(session, undefined),
+    };
 };
 
 /** Helper for the pipelines, which builds a refusal. */

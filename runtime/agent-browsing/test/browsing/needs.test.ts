@@ -1,7 +1,9 @@
+import { encodeHex } from "@std/encoding/hex";
 import { expect } from "@std/expect";
 
 import type { JSONSchema } from "@commonfabric/api";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { RELEASE_DECIDED } from "../../src/browsing/declassifiers.ts";
@@ -881,6 +883,21 @@ describe("releaseNeedToSite()", () => {
 });
 
 describe("digestOfValue()", () => {
+  it("orders integer and non-BMP keys by UTF-8 bytes and binds pattern sources", () => {
+    const value = {
+      "🍞": /a/,
+      "\uE000": 3,
+      "2": 2,
+      "10": 1,
+      omitted: undefined,
+    };
+    const expected = '{"10":1,"2":2,"\uE000":3,"🍞":"a"}';
+    expect(digestOfValue(value)).toBe(
+      encodeHex(sha256(new TextEncoder().encode(expected))),
+    );
+    expect(digestOfValue(/a/)).not.toBe(digestOfValue(/b/));
+  });
+
   it("does not depend on the order of an object's keys", () => {
     expect(digestOfValue({ a: 1, b: { c: 2, d: [3] } })).toBe(
       digestOfValue({ b: { d: [3], c: 2 }, a: 1 }),
