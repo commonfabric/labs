@@ -119,6 +119,22 @@ Set `aria-label` directly on `<input>`, `<textarea>`, `<cf-input>`,
 the runner uses child text, so a wrapping `<label>` or `placeholder` alone
 leaves an input's accessible name empty.
 
+### Choose the view to observe
+
+A selector searches one instance. It can find a control in a list row
+rendered by that instance. It stops at an embedded pattern or guest frame.
+To check a child on its own, pass its instance to the selector. To check
+that the parent supplied the right inputs and displayed the child's result,
+exercise the composed view in a browser.
+
+For a live presence test, have each publisher open the view that reads the
+room. In the [status example](../../patterns/examples/presence-status/main.test.tsx),
+pressing Available both opens Ada's view and sets her status. A direct
+`sends` alone does not open the view. If a test uses the exported verb,
+also have the publisher observe a control in that view. Then have another
+session check the visible entries and what remains when one session clears
+its status.
+
 ## Reproduce a failure
 
 The command prints the seed and a pass or failure for each test. Change

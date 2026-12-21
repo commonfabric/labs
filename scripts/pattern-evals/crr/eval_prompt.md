@@ -23,6 +23,18 @@ fixture results. For prose with flexible wording, check observable facts
 through structured exports or rendered controls. A nonempty string alone
 cannot establish meaning. Never copy an observed answer into an expectation.
 
+Check the role and name the rendered control actually has. A selector
+searches one instance. A parent can see its own list rows, but cannot
+select controls inside an embedded pattern or guest. Test the observable
+inputs and outputs. If only the browser can verify the mounted result,
+record that part as a host check. A separate child instance cannot prove
+that the parent displayed its result.
+
+For live presence, have each publisher press the rendered control or
+observe a control in the view that reads the room. A direct send alone
+does not open that view. Check from another session. When identity matters,
+counting entries alone cannot establish who is present.
+
 Native predicates have a limited expression language. Regular expressions
 and string methods such as `includes()` and `startsWith()` do not compile.
 For a list, `actor.sees(view, [{ name: "Ada" }, { name: "Grace" }])`
