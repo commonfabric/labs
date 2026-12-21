@@ -419,10 +419,13 @@ results. Two declarations can have identical bytes.
 - Inspect `instructions` and `queries` for the direct observations at a site.
   The same payload can reach two different slots. A point read can observe
   absence. A scan observes membership and order. A filter can affect a count
-  even when its predicate contributes no returned field. Query `flow_indices`
-  include possible consumers from verified function read summaries. A read's
-  candidate query roles say whether the match came from a callback, an input ID
-  or a lock name. Name matches can be ambiguous when a trace omits the input ID.
+  even when its predicate contributes no returned field. A search returns only
+  its hits, so its target, ranking function and index observe membership as well
+  as order. A length read in a helper counts the source array passed to that
+  helper. Query `flow_indices` include possible consumers from verified function
+  read summaries. A read's candidate query roles say whether the match came from
+  a callback, an input ID or a lock name. Name matches can be ambiguous when a
+  trace omits the input ID.
 - Follow `contexts` to query callbacks, handlers, effect requests and responses.
   Each view in `outputs` identifies its final query node. Each application keeps
   its own formal bindings, including template columns and arguments supplied by

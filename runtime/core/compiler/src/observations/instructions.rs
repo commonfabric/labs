@@ -439,7 +439,11 @@ impl Recorder<'_> {
                 self.observe(Control, Value(meets))?;
                 self.observe(Payload, Value(value))
             }
-            SearchRanks { keys, target, .. } => self.values(Order, &[keys, target]),
+            // Only hits receive a rank.
+            SearchRanks { keys, target, .. } => {
+                self.values(Order, &[keys, target])?;
+                self.values(Membership, &[keys, target])
+            }
             RecordNew { ref fields } | RecordWith { ref fields, .. } => {
                 if let RecordWith { record, .. } = op {
                     self.observe(Payload, Value(*record))?;

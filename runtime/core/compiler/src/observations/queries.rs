@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) fn visit(plan: &ExecutablePlan, budget: &mut Budget) -> Result<Map<QuerySite, Site>> {
     let mut sites = Map::new();
+    let mut lengths = Lengths::new(&plan.functions);
     for (&id, query) in &plan.queries {
         for (i, node) in query.nodes.iter().enumerate() {
             budget.charge("plan", 96)?;
@@ -11,7 +12,7 @@ pub(super) fn visit(plan: &ExecutablePlan, budget: &mut Budget) -> Result<Map<Qu
                 site: &mut site,
                 budget,
             }
-            .operator(&node.operator, plan)?;
+            .operator(&node.operator, &query.nodes, plan, &mut lengths)?;
             sites.insert((id, NodeId(i as u32)), site);
         }
     }
@@ -20,10 +21,14 @@ pub(super) fn visit(plan: &ExecutablePlan, budget: &mut Budget) -> Result<Map<Qu
 
 impl Recorder<'_> {
     fn argument(&mut self, kind: Aspect, value: &QueryArgument) -> Result<()> {
+        self.argument_aspects(&[kind], value)
+    }
+
+    fn argument_aspects(&mut self, kinds: &[Aspect], value: &QueryArgument) -> Result<()> {
         let source = match *value {
             QueryArgument::Compute { function } => Source::Function(function),
             QueryArgument::ComputeWithParameter { function, id } => {
-                self.observe(kind, Source::Function(function))?;
+                self.aspects(Source::Function(function), kinds)?;
                 Source::Parameter(id)
             }
             QueryArgument::Parameter { id } => Source::Parameter(id),
@@ -34,10 +39,68 @@ impl Recorder<'_> {
             QueryArgument::Column { field } => Source::ArgumentColumn(field),
             QueryArgument::Constant { id } => Source::Constant(id),
         };
-        self.observe(kind, source)
+        self.aspects(source, kinds)
     }
 
-    fn operator(&mut self, op: &Operator, plan: &ExecutablePlan) -> Result<()> {
+    /// A search returns only its hits, in rank order, so the columns and
+    /// callbacks of its index decide membership as well as order. The
+    /// verifier requires `from` to scan the relation that declares the index.
+    fn search_index(
+        &mut self,
+        nodes: &[QueryNode],
+        from: &QueryEdge,
+        index: SearchIndexId,
+        plan: &ExecutablePlan,
+    ) -> Result<()> {
+        use Aspect::{Membership, Order, Slot};
+
+        let def = match nodes.get(from.node.0 as usize).map(|node| &node.operator) {
+            Some(&Operator::Scan { relation }) => plan
+                .relations
+                .get(&relation)
+                .and_then(|def| def.indexes.get(&index))
+                .map(|def| (relation, def)),
+            _ => None,
+        };
+        let Some((relation, def)) = def else {
+            return Err(invalid("missing search index"));
+        };
+        self.observe(Slot, Source::Index(relation, index))?;
+        let filter = match def {
+            IndexDef::Text { fields, filter, .. } => {
+                for field in fields {
+                    self.aspects(Source::Field(relation, field.column), &[Order, Membership])?;
+                }
+                filter
+            }
+            IndexDef::Vector { key, filter, .. } => {
+                self.aspects(Source::Field(relation, *key), &[Order, Membership])?;
+                filter
+            }
+            IndexDef::Search {
+                key, filter, parts, ..
+            } => {
+                self.aspects(Source::Function(*key), &[Order, Membership])?;
+                for part in parts {
+                    self.observe(Membership, Source::Function(*part))?;
+                }
+                filter
+            }
+            _ => return Err(invalid("missing search index")),
+        };
+        if let Some(filter) = filter {
+            self.observe(Membership, Source::Function(*filter))?;
+        }
+        Ok(())
+    }
+
+    fn operator(
+        &mut self,
+        op: &Operator,
+        nodes: &[QueryNode],
+        plan: &ExecutablePlan,
+        lengths: &mut Lengths<'_>,
+    ) -> Result<()> {
         use Aspect::*;
         use Operator::*;
         use Source::{Column, Function, Node, Relation};
@@ -249,23 +312,35 @@ impl Recorder<'_> {
                     self.observe(aspect, Node(edge.node))?;
                 }
                 if !sources.is_empty() {
-                    let body = &plan.functions[function.0 as usize].body;
-                    self.count_inputs(body, sources)?;
+                    self.count_inputs(lengths, *function, sources)?;
                 }
                 self.observe(aspect, Function(*function))
             }
             TextSearch {
-                from, text: target, ..
+                from,
+                index,
+                text: target,
+                ..
             }
-            | Nearest { from, target, .. }
-            | RecomputedSearch { from, target, .. } => {
-                if let RecomputedSearch { function, .. } = op {
-                    self.observe(Order, Function(*function))?;
-                } else {
-                    self.site.access = Some(Access::Seek);
-                }
+            | Nearest {
+                from,
+                index,
+                target,
+            } => {
+                self.site.access = Some(Access::Seek);
                 self.aspects(Node(from.node), &[Order, Membership])?;
-                self.argument(Order, target)
+                self.search_index(nodes, from, *index, plan)?;
+                self.argument_aspects(&[Order, Membership], target)
+            }
+            RecomputedSearch {
+                from,
+                target,
+                function,
+                ..
+            } => {
+                self.aspects(Function(*function), &[Order, Membership])?;
+                self.aspects(Node(from.node), &[Order, Membership])?;
+                self.argument_aspects(&[Order, Membership], target)
             }
             IndexedSearch {
                 sources,
@@ -276,6 +351,7 @@ impl Recorder<'_> {
                 self.site.access = Some(Access::Seek);
                 for source in sources {
                     self.aspects(Node(source.from.node), &[Order, Membership])?;
+                    self.search_index(nodes, &source.from, source.index, plan)?;
                     for part in &source.parts {
                         self.argument(Membership, part)?;
                     }
@@ -283,48 +359,136 @@ impl Recorder<'_> {
                         self.observe(Payload, Function(project))?;
                     }
                 }
-                self.argument(Order, target)?;
-                self.observe(Order, Function(*function))
+                self.argument_aspects(&[Order, Membership], target)?;
+                self.aspects(Function(*function), &[Order, Membership])
             }
         }
     }
 
-    fn count_inputs(&mut self, body: &Block, sources: &[QueryEdge]) -> Result<()> {
-        let mut trace = Counts::default();
-        trace.block(body, &[], 0, self.budget)?;
-        // Each slot is expanded once, including loop-carried arguments.
-        // The verified callback takes its source arrays as the first slots.
-        while let Some(id) = trace.pending.pop() {
-            let slot = &mut trace.slots[id];
-            if !slot.visited {
-                slot.visited = true;
-                if let Some(edge) = sources.get(id) {
-                    self.observe(Aspect::Count, Source::Node(edge.node))?;
-                }
-                trace.pending.append(&mut slot.inputs);
-            }
+    fn count_inputs(
+        &mut self,
+        lengths: &mut Lengths<'_>,
+        function: FunctionId,
+        sources: &[QueryEdge],
+    ) -> Result<()> {
+        // The verified callback takes its source arrays as the first parameters.
+        let summary = lengths.summary(function, self.budget)?;
+        for (edge, _) in sources.iter().zip(&summary.measured).filter(|(_, m)| **m) {
+            self.observe(Aspect::Count, Source::Node(edge.node))?;
         }
         Ok(())
     }
 }
 
-#[derive(Default)]
-struct Slot {
-    inputs: Vec<usize>,
-    visited: bool,
+/// What a function does with each of its parameters.
+#[derive(Eq, PartialEq)]
+struct Summary {
+    /// The function or one of its callees reads the length of the parameter.
+    measured: Vec<bool>,
+    /// The parameter can be the function's result.
+    returned: Vec<bool>,
+}
+
+/// The summaries of one plan's functions. The query operators and callers
+/// that reach a function share one walk of its body.
+pub(super) struct Lengths<'p> {
+    functions: &'p [Function],
+    summaries: Map<FunctionId, Summary>,
+}
+
+impl<'p> Lengths<'p> {
+    pub(super) fn new(functions: &'p [Function]) -> Self {
+        Self {
+            functions,
+            summaries: Map::new(),
+        }
+    }
+
+    fn summary(&mut self, entry: FunctionId, budget: &mut Budget) -> Result<&Summary> {
+        if !self.summaries.contains_key(&entry) {
+            let functions = self.functions;
+            // Callees come first, so one pass settles every function
+            // outside a cycle of calls. The verifier requires `calls` to
+            // list each callee.
+            let mut order = Vec::new();
+            let mut seen = Set::from([entry]);
+            let mut stack = vec![(entry, functions[entry.0 as usize].calls.iter())];
+            while let Some((id, calls)) = stack.last_mut() {
+                budget.charge("plan", 24)?;
+                let (id, callee) = (*id, calls.next().copied());
+                match callee {
+                    Some(callee) => {
+                        if !self.summaries.contains_key(&callee) && seen.insert(callee) {
+                            stack.push((callee, functions[callee.0 as usize].calls.iter()));
+                        }
+                    }
+                    None => {
+                        order.push(id);
+                        stack.pop();
+                    }
+                }
+            }
+            // A function in a cycle starts from a callee without a summary.
+            // Its summary only grows, so repeat until none changes.
+            let mut cyclic = false;
+            loop {
+                let mut changed = false;
+                for &id in &order {
+                    let body = &functions[id.0 as usize].body;
+                    let mut trace = Counts {
+                        summaries: &self.summaries,
+                        slots: vec![Vec::new()],
+                        measured: Vec::new(),
+                        frames: Vec::new(),
+                        open: false,
+                    };
+                    trace.block(body, &[], 0, budget)?;
+                    let parameters = 1..=body.parameters.len();
+                    let measured = std::mem::take(&mut trace.measured);
+                    let summary = Summary {
+                        measured: trace.reach(measured)[parameters.clone()].to_vec(),
+                        returned: trace.reach(vec![0])[parameters].to_vec(),
+                    };
+                    cyclic |= trace.open;
+                    changed |= self.summaries.get(&id) != Some(&summary);
+                    self.summaries.insert(id, summary);
+                }
+                if !(cyclic && changed) {
+                    break;
+                }
+            }
+        }
+        Ok(&self.summaries[&entry])
+    }
 }
 
 /// Value IDs restart at zero in each block. Give each frame its own slots
 /// and connect only operations that forward the array itself. Walking back
 /// from ArrayLen then covers joins without evaluating loop iterations.
-#[derive(Default)]
-struct Counts {
-    slots: Vec<Slot>,
-    pending: Vec<usize>,
+/// Slot zero joins the results of the function. Its parameters follow.
+struct Counts<'a> {
+    summaries: &'a Map<FunctionId, Summary>,
+    /// The slots whose value can be the value of each slot.
+    slots: Vec<Vec<usize>>,
+    /// The slots whose length is read.
+    measured: Vec<usize>,
     frames: Vec<(usize, usize)>,
+    /// A callee had no summary yet.
+    open: bool,
 }
 
-impl Counts {
+impl Counts<'_> {
+    fn reach(&self, mut pending: Vec<usize>) -> Vec<bool> {
+        // Each slot is expanded once, including loop-carried arguments.
+        let mut reached = vec![false; self.slots.len()];
+        while let Some(id) = pending.pop() {
+            if !std::mem::replace(&mut reached[id], true) {
+                pending.extend(&self.slots[id]);
+            }
+        }
+        reached
+    }
+
     fn forward(
         &mut self,
         to: usize,
@@ -332,10 +496,41 @@ impl Counts {
         args: &[ValueId],
         budget: &mut Budget,
     ) -> Result<()> {
-        // Includes the work of visiting these edges from the length operands.
+        // Includes the work of visiting these edges from the length operands
+        // and from the result.
         budget.charge("plan", 24 * args.len())?;
         for (i, arg) in args.iter().enumerate() {
-            self.slots[to + i].inputs.push(from + arg.0 as usize);
+            self.slots[to + i].push(from + arg.0 as usize);
+        }
+        Ok(())
+    }
+
+    /// Applies a callee's summary to the values passed to its parameters
+    /// from `skip` on.
+    fn call(
+        &mut self,
+        id: FunctionId,
+        skip: usize,
+        arguments: &[ValueId],
+        base: usize,
+        result: Option<usize>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.charge("plan", 24 + 24 * arguments.len())?;
+        let Some(summary) = self.summaries.get(&id) else {
+            self.open = true;
+            return Ok(());
+        };
+        for (i, argument) in arguments.iter().enumerate() {
+            let slot = base + argument.0 as usize;
+            if summary.measured.get(skip + i) == Some(&true) {
+                self.measured.push(slot);
+            }
+            if let Some(result) = result
+                && summary.returned.get(skip + i) == Some(&true)
+            {
+                self.slots[result].push(slot);
+            }
         }
         Ok(())
     }
@@ -353,7 +548,7 @@ impl Counts {
         let mut next = base + block.parameters.len();
         let limit = next + block.instructions.len();
         budget.charge("plan", 24 + 32 * (limit - base))?;
-        self.slots.resize_with(limit, Slot::default);
+        self.slots.resize_with(limit, Vec::new);
         if let Some(&(outer, _)) = self.frames.last() {
             self.forward(base, outer, args, budget)?;
         }
@@ -361,7 +556,7 @@ impl Counts {
         for instruction in &block.instructions {
             let mut arm = |a: &Arm| self.block(&a.body, &a.arguments, next, budget);
             match &instruction.operation {
-                Operation::ArrayLen { array } => self.pending.push(base + array.0 as usize),
+                Operation::ArrayLen { array } => self.measured.push(base + array.0 as usize),
                 Operation::Copy { value } => self.forward(next, base, &[*value], budget)?,
                 Operation::Block { arm: nested } => arm(nested)?,
                 Operation::If { yes, no, .. } => {
@@ -374,6 +569,17 @@ impl Counts {
                     }
                 }
                 Operation::Loop { initial, body } => self.block(body, initial, next, budget)?,
+                Operation::Call {
+                    function,
+                    arguments,
+                } => {
+                    let result = instruction.result.map(|_| next);
+                    self.call(*function, 0, arguments, base, result, budget)?
+                }
+                // The comparator takes two elements before its captures.
+                Operation::ArraySort {
+                    compare, captures, ..
+                } => self.call(*compare, 2, captures, base, None, budget)?,
                 _ => {}
             }
             next += usize::from(instruction.result.is_some());
@@ -388,6 +594,7 @@ impl Counts {
         };
         match &block.exit {
             Exit::Yield { value } => self.forward(result, base, value.as_slice(), budget)?,
+            Exit::Return { value } => self.forward(0, base, value.as_slice(), budget)?,
             Exit::Branch { target } => branch(target)?,
             Exit::BranchIf { yes, no, .. } => {
                 branch(yes)?;
@@ -418,13 +625,41 @@ mod tests {
         }
     }
 
-    fn counts(body: &Block, budget: &mut Budget) -> Result<Vec<Source>> {
+    fn function(body: &Block) -> Function {
+        Function {
+            signature: TypeId(0),
+            kind: FunctionKind::Pure,
+            locals: vec![],
+            body: body.clone(),
+            effects: Default::default(),
+            calls: body
+                .instructions
+                .iter()
+                .filter_map(|instruction| match instruction.operation {
+                    Operation::Call { function, .. }
+                    | Operation::ArraySort {
+                        compare: function, ..
+                    } => Some(function),
+                    _ => None,
+                })
+                .collect(),
+            result_label: LabelExpr::Dynamic,
+        }
+    }
+
+    /// The first body is the callback. Its sources are nodes 7, 8 and 9.
+    fn counts(bodies: &[&Block], budget: &mut Budget) -> Result<Vec<Source>> {
+        let functions = bodies.iter().map(|body| function(body)).collect::<Vec<_>>();
         let mut site = Site::default();
         Recorder {
             site: &mut site,
             budget,
         }
-        .count_inputs(body, &[source(7), source(8), source(9)])?;
+        .count_inputs(
+            &mut Lengths::new(&functions),
+            FunctionId(0),
+            &[source(7), source(8), source(9)],
+        )?;
         Ok(site
             .observations
             .into_iter()
@@ -464,10 +699,10 @@ mod tests {
             },
         };
         assert_eq!(
-            counts(&body, &mut Budget(4096)).unwrap(),
+            counts(&[&body], &mut Budget(4096)).unwrap(),
             [Source::Node(NodeId(9))]
         );
-        assert_eq!(counts(&body, &mut Budget(400)).unwrap_err().rule, "D16");
+        assert_eq!(counts(&[&body], &mut Budget(400)).unwrap_err().rule, "D16");
     }
 
     #[test]
@@ -503,10 +738,94 @@ mod tests {
                 value: Some(ValueId(5)),
             },
         };
-        let consumed = counts(&body, &mut Budget(4096)).unwrap();
+        let consumed = counts(&[&body], &mut Budget(4096)).unwrap();
         assert_eq!(consumed.len(), 2);
         assert!(consumed.contains(&Source::Node(NodeId(8))));
         assert!(consumed.contains(&Source::Node(NodeId(9))));
+    }
+
+    fn leaf(parameters: usize, instructions: Vec<Instruction>) -> Block {
+        Block {
+            parameters: vec![TypeId(0); parameters],
+            result: None,
+            instructions,
+            exit: Exit::Return { value: None },
+        }
+    }
+
+    #[test]
+    fn length_in_a_comparator_counts_the_captured_source() {
+        let callback = leaf(
+            3,
+            vec![instruction(Operation::ArraySort {
+                array: ValueId(0),
+                compare: FunctionId(1),
+                captures: vec![ValueId(2)],
+            })],
+        );
+        let compare = leaf(
+            3,
+            vec![instruction(Operation::ArrayLen { array: ValueId(2) })],
+        );
+        assert_eq!(
+            counts(&[&callback, &compare], &mut Budget(4096)).unwrap(),
+            [Source::Node(NodeId(9))]
+        );
+    }
+
+    #[test]
+    fn length_in_a_recursive_helper_follows_arguments_it_swaps_between_calls() {
+        let callback = leaf(
+            3,
+            vec![instruction(Operation::Call {
+                function: FunctionId(1),
+                arguments: vec![ValueId(0), ValueId(1), ValueId(2)],
+            })],
+        );
+        let helper = leaf(
+            3,
+            vec![
+                instruction(Operation::Call {
+                    function: FunctionId(1),
+                    arguments: vec![ValueId(1), ValueId(0), ValueId(2)],
+                }),
+                instruction(Operation::ArrayLen { array: ValueId(0) }),
+            ],
+        );
+        assert_eq!(
+            counts(&[&callback, &helper], &mut Budget(4096)).unwrap(),
+            [7, 8].map(|i| Source::Node(NodeId(i)))
+        );
+    }
+
+    #[test]
+    fn length_of_a_returned_argument_follows_the_call() {
+        let callback = Block {
+            parameters: vec![TypeId(0); 3],
+            result: None,
+            instructions: vec![
+                instruction(Operation::Call {
+                    function: FunctionId(1),
+                    arguments: vec![ValueId(2), ValueId(1)],
+                }),
+                instruction(Operation::ArrayLen { array: ValueId(3) }),
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(4)),
+            },
+        };
+        let second = Block {
+            parameters: vec![TypeId(0); 2],
+            result: None,
+            instructions: vec![],
+            exit: Exit::Return {
+                value: Some(ValueId(1)),
+            },
+        };
+        assert_eq!(
+            counts(&[&callback, &second], &mut Budget(4096)).unwrap(),
+            [Source::Node(NodeId(8))]
+        );
     }
 
     #[test]
@@ -533,12 +852,13 @@ mod tests {
             aggregates,
             site: SiteId([0; 32]),
         };
+        let plan = crate::emit::new_plan(LineageId([0; 32]));
         let mut site = Site::default();
         Recorder {
             site: &mut site,
             budget: &mut Budget(4096),
         }
-        .operator(&group, &crate::emit::new_plan(LineageId([0; 32])))
+        .operator(&group, &[], &plan, &mut Lengths::new(&plan.functions))
         .unwrap();
         let defaults = site
             .observations
@@ -549,5 +869,135 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(defaults, [0, 1, 2, 3].map(|i| (Aspect::Payload, i)));
+    }
+
+    #[test]
+    fn a_search_observes_its_index_columns_callbacks_and_target_for_membership() {
+        use Aspect::*;
+
+        let relation = RelationId(2);
+        let spec = SearchSpec::Text {
+            weights: None,
+            any: false,
+            prefix: false,
+        };
+        let mut plan = crate::emit::new_plan(LineageId([0; 32]));
+        plan.relations.insert(
+            relation,
+            RelationDef {
+                row_type: TypeId(0),
+                kind: RowKind::Record,
+                scope: Scope::PerSpace,
+                fields: Default::default(),
+                owner_column: None,
+                policies: Default::default(),
+                allow_skip: false,
+                indexes: [
+                    (
+                        SearchIndexId(1),
+                        IndexDef::Text {
+                            site: SiteId([1; 32]),
+                            fields: vec![TextSearchField {
+                                column: FieldId(3),
+                                weight: Number::new(1.0),
+                            }],
+                            filter: Some(FunctionId(5)),
+                        },
+                    ),
+                    (
+                        SearchIndexId(2),
+                        IndexDef::Search {
+                            site: SiteId([2; 32]),
+                            key: FunctionId(6),
+                            filter: Some(FunctionId(7)),
+                            parts: vec![FunctionId(8)],
+                            spec,
+                        },
+                    ),
+                ]
+                .into(),
+                source: RelationSource::Stored,
+            },
+        );
+        let nodes = [
+            QueryNode {
+                row_type: TypeId(0),
+                operator: Operator::Scan { relation },
+            },
+            QueryNode {
+                row_type: TypeId(0),
+                operator: Operator::Distinct {
+                    from: source(0),
+                    key: FunctionId(0),
+                    site: SiteId([3; 32]),
+                },
+            },
+        ];
+        let target = QueryArgument::Parameter { id: ParameterId(4) };
+        let observe = |operator: &Operator| {
+            let mut site = Site::default();
+            Recorder {
+                site: &mut site,
+                budget: &mut Budget(4096),
+            }
+            .operator(operator, &nodes, &plan, &mut Lengths::new(&plan.functions))
+            .map(|()| {
+                site.observations
+                    .into_iter()
+                    .map(|o| (o.aspect, o.source))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let text = |from| Operator::TextSearch {
+            from,
+            index: SearchIndexId(1),
+            text: target.clone(),
+            mode: TextMatch::All,
+            prefix: false,
+        };
+        assert_eq!(
+            observe(&text(source(0))).unwrap(),
+            [
+                (Order, Source::Node(NodeId(0))),
+                (Membership, Source::Node(NodeId(0))),
+                (Slot, Source::Index(relation, SearchIndexId(1))),
+                (Order, Source::Field(relation, FieldId(3))),
+                (Membership, Source::Field(relation, FieldId(3))),
+                (Membership, Source::Function(FunctionId(5))),
+                (Order, Source::Parameter(ParameterId(4))),
+                (Membership, Source::Parameter(ParameterId(4))),
+            ]
+        );
+        // Only a scan supplies the relation that declares the index.
+        assert_eq!(observe(&text(source(1))).unwrap_err().rule, "PLAN-7");
+        let indexed = Operator::IndexedSearch {
+            sources: vec![IndexedSearchSource {
+                from: source(0),
+                index: SearchIndexId(2),
+                parts: vec![QueryArgument::Constant { id: ConstantId(9) }],
+                project: None,
+            }],
+            target,
+            rows: TypeId(0),
+            function: FunctionId(10),
+            site: SiteId([4; 32]),
+        };
+        assert_eq!(
+            observe(&indexed).unwrap(),
+            [
+                (Order, Source::Node(NodeId(0))),
+                (Membership, Source::Node(NodeId(0))),
+                (Slot, Source::Index(relation, SearchIndexId(2))),
+                (Order, Source::Function(FunctionId(6))),
+                (Membership, Source::Function(FunctionId(6))),
+                (Membership, Source::Function(FunctionId(8))),
+                (Membership, Source::Function(FunctionId(7))),
+                (Membership, Source::Constant(ConstantId(9))),
+                (Order, Source::Parameter(ParameterId(4))),
+                (Membership, Source::Parameter(ParameterId(4))),
+                (Order, Source::Function(FunctionId(10))),
+                (Membership, Source::Function(FunctionId(10))),
+            ]
+        );
     }
 }

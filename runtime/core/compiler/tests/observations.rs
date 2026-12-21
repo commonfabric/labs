@@ -599,3 +599,126 @@ fn distinguishes_a_point_lookup_from_a_scan_and_keeps_both_join_keys() {
         source: Source::Node(right.node)
     }));
 }
+
+#[test]
+fn counts_only_the_source_whose_length_a_helper_reads() {
+    let compiled = compile(
+        r#"
+import {pattern,type PatternState} from '@commonfabric/pattern-language';
+interface Item {rank:number}
+type State={items:Item[]; others:Item[]};
+const size=(xs:Item[],ys:Item[])=>xs.length;
+const same=(xs:Item[])=>xs;
+export const Board=pattern((s:PatternState<State>)=>({
+    direct:size(s.items,s.others),
+    returned:same(s.others).length,
+}));
+"#,
+    );
+    let report = analyze(&compiled, Limits::default()).unwrap();
+    let p = &report.plans[0];
+    let lock = &compiled.updated_lock;
+    for (output, list) in [("direct", "items"), ("returned", "others")] {
+        let q = QueryId(lock.exports.active[&format!("output:entry#Board.{output}")]);
+        let nodes = &p.executable.queries[&q].nodes;
+        let counted = p
+            .queries
+            .iter()
+            .filter(|((id, _), _)| *id == q)
+            .flat_map(|(_, site)| &site.observations)
+            .filter(|o| o.aspect == Aspect::Count)
+            .map(|o| {
+                let Source::Node(node) = o.source else {
+                    panic!("{o:?}")
+                };
+                let Operator::Scan { relation } = nodes[node.0 as usize].operator else {
+                    panic!("{o:?}")
+                };
+                relation
+            })
+            .collect::<Vec<_>>();
+        let relation = RelationId(lock.relations.active[&format!("entry#Board.{list}")]);
+        assert_eq!(counted, [relation], "{output}");
+    }
+}
+
+#[test]
+fn a_search_target_ranker_and_index_decide_membership_as_well_as_order() {
+    let compiled = compile(
+        r#"
+import {pattern,type PatternState,type Vector,nearest,searchText} from '@commonfabric/pattern-language';
+interface Item {x:Vector<"numbers">; title:string}
+type State={items:Item[]; target:Vector<"numbers">; text:string};
+export const Board=pattern((s:PatternState<State>)=>({
+    near:nearest(s.items,r=>r.x,s.target).slice(0,3).map(hit=>hit.row.title),
+    found:searchText(s.items,s.text,{fields:row=>[row.title]}).slice(0,3).map(hit=>hit.row.title),
+}));
+"#,
+    );
+    let report = analyze(&compiled, Limits::default()).unwrap();
+    let p = &report.plans[0];
+    let lock = &compiled.updated_lock;
+    let relation = RelationId(lock.relations.active["entry#Board.items"]);
+    let both = [Aspect::Order, Aspect::Membership];
+    let aspects = |site: &commonfabric_core_compiler::observations::Site, source: Source| {
+        site.observations
+            .iter()
+            .filter(|o| o.source == source)
+            .map(|o| o.aspect)
+            .collect::<Vec<_>>()
+    };
+    let mut searches = 0;
+    for (key @ (id, node), site) in &p.queries {
+        let target = |argument: &QueryArgument| {
+            let QueryArgument::Parameter { id } = *argument else {
+                panic!("{argument:?}")
+            };
+            aspects(site, Source::Parameter(id))
+        };
+        match &p.executable.queries[id].nodes[node.0 as usize].operator {
+            Operator::Nearest {
+                index, target: t, ..
+            } => {
+                assert_eq!(target(t), both);
+                assert_eq!(
+                    aspects(site, Source::Index(relation, *index)),
+                    [Aspect::Slot]
+                );
+                let x = FieldId(lock.fields[&relation.0].active["x"]);
+                assert_eq!(aspects(site, Source::Field(relation, x)), both);
+            }
+            Operator::RecomputedSearch {
+                function,
+                target: t,
+                ..
+            } => {
+                assert_eq!(target(t), both);
+                assert_eq!(aspects(site, Source::Function(*function)), both);
+                for aspect in both {
+                    assert!(p.contexts[function].contains(&Context::Query(*key, aspect)));
+                }
+                let body = &p.executable.functions[function.0 as usize].body;
+                let (at, keys, target) = body
+                    .instructions
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, instruction)| match instruction.operation {
+                        Operation::SearchRanks { keys, target, .. } => Some((i, keys, target)),
+                        _ => None,
+                    })
+                    .unwrap();
+                let ranks = &p.instructions[&InstructionSite {
+                    function: *function,
+                    block_path: vec![],
+                    instruction: at as u32,
+                }];
+                for value in [keys, target] {
+                    assert_eq!(aspects(ranks, Source::Value(value)), both);
+                }
+            }
+            _ => continue,
+        }
+        searches += 1;
+    }
+    assert_eq!(searches, 2);
+}
