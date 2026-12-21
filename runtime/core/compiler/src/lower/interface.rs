@@ -313,24 +313,20 @@ impl<'a> Lower<'a, '_> {
                 return Err(fail());
             }
         }
-        if !self.lock.views.active.contains_key(&format!("{root}.[UI]"))
-            && output
-                .fields()
-                .and_then(|fs| fs.get("[UI]"))
-                .is_some_and(|f| matches!(f.ty, Ty::Optional(_)))
-        {
+        let Some(&local) = self.lock.views.active.get(&format!("{root}.[UI]")) else {
+            // A named web view can mount without publishing a default alias.
+            let allows_no_default = match output.fields().and_then(|fs| fs.get("[UI]")) {
+                Some(field) => matches!(field.ty, Ty::Optional(_)),
+                None => self.plan.interface.web_presentation().is_some(),
+            };
+            if !allows_no_default {
+                return Err(fail());
+            }
             self.plan.interface.provides.insert(id, def);
             return Ok(());
-        }
+        };
         let alias = ViewId(id.0);
-        let local = ViewId(
-            *self
-                .lock
-                .views
-                .active
-                .get(&format!("{root}.[UI]"))
-                .ok_or_else(fail)?,
-        );
+        let local = ViewId(local);
         let row_type = def.queries[&ExportQueryId(id.0)].row_type;
         self.member_view(local, alias, row_type)?;
         // Several interfaces can share this implementation. Each needs

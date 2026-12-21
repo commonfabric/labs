@@ -70,6 +70,19 @@ pub(crate) fn retained(
     Ok(locks)
 }
 
+/// A collection member's implicit view slot accepts either web root.
+/// Explicit addresses continue to resolve each presentation by its own name.
+pub(crate) fn owns_member(
+    plan: &ExecutablePlan,
+    locks: &[PlanLock],
+    token: &str,
+) -> HostResult<bool> {
+    if token == "[UI]" && plan.interface.web_presentation().is_some() {
+        return Ok(true);
+    }
+    Ok(export(plan, locks, token)?.is_some())
+}
+
 pub(crate) fn export(
     plan: &ExecutablePlan,
     locks: &[PlanLock],

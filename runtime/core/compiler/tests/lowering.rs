@@ -2048,6 +2048,22 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
         }
     }
     assert_eq!(providers, 2);
+    let web_only = source.replace("[UI]:<article>", "[UI.web]:<article>");
+    let (app, _) = linked(&request(&web_only));
+    let note = child_plan(&app, "Note");
+    let web = note.interface.web_presentation().unwrap();
+    assert!(
+        !note
+            .interface
+            .outputs
+            .values()
+            .any(|o| o.name.current.index_key() == b"[UI]")
+    );
+    let provider = verify_plan(&note).unwrap();
+    assert_eq!(
+        reader.member_view(id, ViewId(id.0), &provider).unwrap(),
+        Some(web)
+    );
     assert!(matches!(
         parity(&request(&source.replace("summary:String(s.count),", ""))),
         CompileResponse::Rejected(_)
@@ -9154,6 +9170,7 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
   const terminalView = <span>{s.count}</span>;
   const swiftView = <section>{s.count}</section>;
   return { terminal: s.count, [Display]: <div>{s.count}</div>,
+    [Display.web]: <main>{s.count}</main>,
     [Display.terminal]: terminalView, [Display.swiftUI]: swiftView,
     [Display.kiosk]: <p>{s.count}</p> };
 });
@@ -9165,8 +9182,13 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
         Some(lock.views.active["entry#Page.[UI]"])
     );
     assert_eq!(plan.interface.outputs.len(), 1);
-    assert_eq!(plan.interface.presentations.len(), 3);
-    for key in ["terminal", "swiftUI", "kiosk"] {
+    assert_eq!(
+        lock.web_view_id("entry#Page"),
+        Some(lock.views.active["entry#Page.[UI.web]"])
+    );
+    assert_ne!(lock.web_view_id("entry#Page"), lock.root_view_id());
+    assert_eq!(plan.interface.presentations.len(), 4);
+    for key in ["web", "terminal", "swiftUI", "kiosk"] {
         let target = UiTarget::member(key).unwrap();
         let view = ViewId(lock.views.active[&format!("entry#Page.{}", target.name())]);
         assert_eq!(plan.interface.presentations[&view], target);
@@ -9208,6 +9230,30 @@ export const Page = pattern((s: PatternState<{ count: number }>) => {
 }
 
 #[test]
+fn default_and_web_roots_project_the_title() {
+    use commonfabric_core_ir::plan::{SinkClass, ViewId};
+    let src = r#"
+import {pattern, type PatternState, TITLE, UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    [TITLE]:s.title, [UI]:<p>{s.title}</p>, [UI.web]:<div>{s.title}</div>
+}));
+"#;
+    let (app, plan) = accepted(&request(src));
+    let default = ViewId(app.updated_lock.root_view_id().unwrap());
+    let web = plan.interface.web_presentation().unwrap();
+    assert_ne!(default, web);
+    for id in [default, web] {
+        let root = plan.views[&id].template.unwrap();
+        assert!(
+            plan.templates[&root]
+                .holes
+                .values()
+                .any(|h| h.sink == SinkClass::Title)
+        );
+    }
+}
+
+#[test]
 fn named_presentations_belong_to_pattern_results_and_can_mount_children() {
     let src = r#"
 import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
@@ -9221,6 +9267,9 @@ export const App=pattern((s:PatternState<{title:string}>)=>({
     let (app, plan) = linked(&request(src));
     assert_eq!(plan.interface.presentations.len(), 1);
     assert_eq!(child_plan(&app, "Leaf").interface.presentations.len(), 1);
+    let web_only = src.replace("[UI]:<span>", "[UI.web]:<span>");
+    let (app, _) = linked(&request(&web_only));
+    assert_eq!(child_plan(&app, "Leaf").interface.presentations.len(), 2);
     refused(
         &request(&src.replace("{title:string}", "{title:string; [UI.kiosk]:string}")),
         "Type error",

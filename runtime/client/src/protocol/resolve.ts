@@ -42,23 +42,26 @@ export type Designation =
 export function interfaceExport(
   designation: Designation,
   description: Described,
-  target?: string,
+  target = "web",
 ) {
-  return description.exports.find((e) => {
-    if (designation.kind === "export") {
-      return !e.origin && designation.export === e.id &&
-        designation.what === e.kind &&
-        (e.name === "[UI]" && e.kind !== "verb" ||
-          e.kind === "view" && e.name.startsWith("[UI."));
-    }
-    if (
-      designation.kind !== "instance" &&
-      !(designation.kind === "row" && designation.instance)
-    ) return false;
-    return target === undefined
-      ? e.name === "[UI]" && e.kind !== "verb"
-      : e.name === `[UI.${target}]` && e.kind === "view";
-  });
+  if (designation.kind === "export") {
+    return description.exports.find((e) =>
+      !e.origin && designation.export === e.id && designation.what === e.kind &&
+      (e.name === "[UI]" && e.kind !== "verb" ||
+        e.kind === "view" && e.name.startsWith("[UI."))
+    );
+  }
+  if (
+    designation.kind !== "instance" &&
+    !(designation.kind === "row" && designation.instance)
+  ) return;
+  const named = description.exports.find((e) =>
+    e.name === `[UI.${target}]` && e.kind === "view"
+  );
+  if (named || target !== "web") return named;
+  return description.exports.find((e) =>
+    e.name === "[UI]" && e.kind !== "verb"
+  );
 }
 
 /** One sequenced response, correlated by the client's request number. */

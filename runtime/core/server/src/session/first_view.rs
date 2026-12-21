@@ -5,6 +5,7 @@ use commonfabric_core_abi::{
     describe::{Describe, Described, ExportKind},
     resolve::{Kind, Resolved, ResolvedMessage},
 };
+use commonfabric_core_ir::plan::UiTarget;
 
 use super::{Bytes, Closing, mpsc};
 use crate::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
@@ -77,19 +78,27 @@ impl Inbox {
         let Some(Awaiting::Description(target, kind)) = self.awaiting.take() else {
             return Ok(());
         };
-        if let Some(ui) = reply.exports.iter().find(|e| {
-            let web = e.name == "[UI]" && e.kind != ExportKind::Verb;
-            match kind {
-                Kind::Instance { .. } | Kind::OwnedRow { .. } => web,
-                Kind::Export { export, what } => {
-                    reply.origin(&e.name).is_none()
-                        && export == e.id
-                        && what == e.kind
-                        && (web || e.kind == ExportKind::View && e.name.starts_with("[UI."))
-                }
-                _ => false,
-            }
-        }) {
+        let ui = match kind {
+            Kind::Instance { .. } | Kind::OwnedRow { .. } => reply
+                .exports
+                .iter()
+                .find(|e| e.name == UiTarget::WEB && e.kind == ExportKind::View)
+                .or_else(|| {
+                    reply
+                        .exports
+                        .iter()
+                        .find(|e| e.name == "[UI]" && e.kind != ExportKind::Verb)
+                }),
+            Kind::Export { export, what } => reply.exports.iter().find(|e| {
+                reply.origin(&e.name).is_none()
+                    && export == e.id
+                    && what == e.kind
+                    && (e.name == "[UI]" && e.kind != ExportKind::Verb
+                        || e.kind == ExportKind::View && UiTarget::from_export(&e.name).is_some())
+            }),
+            _ => None,
+        };
+        if let Some(ui) = ui {
             let request = ClientMessage::Subscribe(SubscribeMessage {
                 sub_id: 0x10000,
                 request_id: 3,

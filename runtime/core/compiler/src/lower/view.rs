@@ -2112,7 +2112,7 @@ impl<'a> Lower<'a, '_> {
             let mut collection_type = None;
             let (value, dynamic) = if presentation {
                 if !forwarding
-                    && target.is_none()
+                    && (target.is_none() || name == UiTarget::WEB)
                     && let Some(title) = title
                     && !self.undefined(&f, title)
                 {

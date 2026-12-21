@@ -32,12 +32,15 @@ export type BlobRef = {
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
 
-declare const web: unique symbol;
+declare const defaultUI: unique symbol;
 
-/** The default web view and the keys for alternate presentations. */
-export declare const UI: typeof web & {
+/** The default view and the keys for target-specific presentations. */
+export declare const UI: typeof defaultUI & {
   /** Additional targets are identified by their static property names. */
   readonly [target: string]: symbol;
+
+  /** Web clients use this view when present and fall back to the default. */
+  readonly web: unique symbol;
 
   /** View for a terminal client. */
   readonly terminal: unique symbol;
@@ -47,7 +50,11 @@ export declare const UI: typeof web & {
 };
 
 /** Presentation keys carry JSX independently of the stored data fields. */
-type ViewKey = typeof web | typeof UI.terminal | typeof UI.swiftUI;
+type ViewKey =
+  | typeof defaultUI
+  | typeof UI.web
+  | typeof UI.terminal
+  | typeof UI.swiftUI;
 
 /** Optional views on an explicitly declared output. */
 type Presentations = { readonly [Key in ViewKey]?: JSXElement };

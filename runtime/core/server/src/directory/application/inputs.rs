@@ -779,10 +779,7 @@ impl Live {
                 owner.plan.header.lineage,
             )
             .map_err(failure)?;
-            if crate::resolve::lock::export(&owner.plan, &locks, &token)
-                .map_err(failure)?
-                .is_some()
-            {
+            if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
                 return Ok(Some((id, owner)));
             }
             let Some(next) = path

@@ -838,9 +838,11 @@ impl BrowserBindings {
             let Some(input) = owner.plan.interface.delegate else {
                 return Ok(Some(edge));
             };
-            if crate::resolve::lock::export(&owner.plan, std::slice::from_ref(owner.lock), token)?
-                .is_some()
-            {
+            if crate::resolve::lock::owns_member(
+                &owner.plan,
+                std::slice::from_ref(owner.lock),
+                token,
+            )? {
                 return Ok(Some(edge));
             }
             if !path.visit(edge.instance) {
@@ -926,7 +928,7 @@ impl BrowserBindings {
                 let view = self
                     .field_provider(edge, "[UI]", visible)?
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
-                    .map(|p| crate::http::root_view(&p.declaration().plan).is_some());
+                    .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
                 composition::Frame::project_view(&mut parent.world, id, interface, &mark, view);
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;

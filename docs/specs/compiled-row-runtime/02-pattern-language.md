@@ -679,10 +679,11 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property for the web or a named presentation such as
-  `[UI.terminal]` or `[UI.swiftUI]`. Each static member of the imported `UI`
-  object identifies a separate view. Names start with an ASCII letter
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
   followed by letters, digits or underscores, up to 64 characters in all.
   They are case-sensitive. An import alias preserves the key. A string or
   a member of another object cannot name a presentation. Each view uses
@@ -823,7 +824,7 @@ ends.
 
   A pattern can spread one bound `InstanceRef` input into its result. In
   `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`, the
-  two named presentations belong to the wrapper. The web view and every
+  two named presentations belong to the wrapper. The default view and every
   other export come from the current instance bound to `page`, including
   exports added after the wrapper was compiled. The input type states the
   minimum the body can use. An explicit output type must be satisfied by

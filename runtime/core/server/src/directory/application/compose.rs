@@ -1187,7 +1187,7 @@ impl Live {
                     let available = self.member_owner(peer, *id.as_bytes(), &view).ok()?.map(
                         |(owner, installed)| {
                             current.dependencies.insert(owner);
-                            crate::http::root_view(&installed.plan).is_some()
+                            crate::http::web_view(&installed.plan).is_some()
                         },
                     );
                     Frame::project_view(&mut host.world, id, interface, &mark, available);
@@ -1329,7 +1329,7 @@ impl Live {
                     );
                     continue;
                 }
-                let has_view = crate::http::root_view(&target.plan).is_some();
+                let has_view = crate::http::web_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
                     .member_unavailable

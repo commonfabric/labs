@@ -320,7 +320,7 @@ export type ResolvedTarget = Extract<
 /**
  * Returns the subscription that draws the interface of a resolved target, or
  * nothing when its plan exports no interface there. An instance defaults
- * to the web view. An explicit export address selects its own presentation.
+ * to `[UI.web]` when present, then `[UI]`. An explicit export selects its own view.
  */
 export function interfaceView(
   result: ResolvedTarget,

@@ -739,6 +739,9 @@ record! {
 pub struct UiTarget(String);
 
 impl UiTarget {
+    /// A web client prefers this named presentation over the default `[UI]`.
+    pub const WEB: &'static str = "[UI.web]";
+
     /// Resolves a static member of the authoring module's `UI` binding.
     pub fn member(member: &str) -> Option<Self> {
         (member.len() <= 64
@@ -778,7 +781,7 @@ pub struct InterfaceDef {
     pub delegate: Option<InputId>,
     /// Private member template used only when this plan is itself embedded.
     pub delegate_mount: Option<ViewId>,
-    /// Public template roots selected independently of the web view.
+    /// Named template roots distinct from the default view.
     pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
     /// comparator and bounds. Several expressions may use one index.
@@ -844,6 +847,13 @@ impl InterfaceDef {
         self.outputs.values().any(|f| f.name.accepts(name))
             || self.verbs.values().any(|v| v.name.accepts(name))
             || self.queries.values().any(|q| q.name.accepts(name))
+    }
+
+    /// The explicit web root, before any fallback to the default view.
+    pub fn web_presentation(&self) -> Option<ViewId> {
+        self.presentations
+            .iter()
+            .find_map(|(&id, target)| (target.name() == UiTarget::WEB).then_some(id))
     }
 }
 

@@ -3650,7 +3650,7 @@ impl ExecSpaceCore {
         }
         // A member window can bind its own template. Its parent controls
         // belong to a different field namespace.
-        let view = crate::http::root_view(plan.executable())?;
+        let view = crate::http::web_view(plan.executable())?;
         if requested != view {
             return None;
         }

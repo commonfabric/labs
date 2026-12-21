@@ -185,7 +185,7 @@ impl Frame {
                 handle,
                 interface,
                 &label,
-                Some(crate::http::root_view(&provider.plan).is_some()),
+                Some(crate::http::web_view(&provider.plan).is_some()),
             );
         }
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
