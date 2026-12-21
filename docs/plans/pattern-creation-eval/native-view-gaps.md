@@ -30,12 +30,15 @@ transitions on these properties. Keep events and changing values outside the
 SVG. The [renderer](../../../runtime/client/src/render/template.ts) requires
 constant attributes and [checks geometry and paint](../../../runtime/client/src/render/svg.ts).
 
-For a pulse, nest two decorative spans inside the button. On each successful
-log of that star, swap their opacities between zero and one with equal linear
-transitions. The light is visible only while the fades overlap. Keep the
-button's label visible throughout. Check the start, midpoint and end in a
-browser at both viewport sizes. Also check rapid logs, focus and a motion-off
-setting. A position and opacity test alone does not verify the entire scene.
+For a pulse, nest two spans inside the button. Paint the light only on the
+inner span. Give the outer span no background, border or text. Start with
+the outer opacity at one and the inner at zero. On each successful log of
+that star, swap the two values with equal linear transitions. The effective
+opacity is their product, zero at either end and 0.25 halfway through.
+Keep the button's label outside both spans. Check the start, midpoint and end
+in a browser at both viewport sizes. Also check rapid logs, focus and a
+motion-off setting. A position and opacity test alone does not verify the
+entire scene.
 
 **Recipe assistant.** Show the active request's
 [`pending`, `result` and `error`](../../../base/pattern-language/src/authoring.ts)
