@@ -61,6 +61,31 @@ describe("records of the earlier version", () => {
       }
     });
 
+    it("returns an earlier statement of nearly two hundred thousand bytes", () => {
+      const [first] = stored();
+      if (
+        !("action" in first.statement) ||
+        first.statement.action.kind !== "release"
+      ) throw new Error("Expected a release");
+      // Six thousand subplans, each a distinct digest.
+      const subplans = Array.from({ length: 6000 }, (_, index) => {
+        const digest = new Uint8Array(32);
+        new DataView(digest.buffer).setUint32(0, index);
+        return digest;
+      });
+      const large = {
+        ...first,
+        statement: {
+          ...first.statement,
+          action: { ...first.statement.action, subplans },
+        },
+      };
+      const bytes = encodeStatement(large);
+
+      expect(bytes.length).toBeGreaterThan(190_000);
+      expect(encodeStatement(decodeStoredStatement(bytes))).toEqual(bytes);
+    });
+
     it("returns a statement in the current form without the mark", () => {
       const bytes = Uint8Array.fromHex(current.records.first.bytes);
 

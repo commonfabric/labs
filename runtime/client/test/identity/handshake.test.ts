@@ -1,16 +1,25 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
+import interactions from "../../../core/abi/vectors/interactions.json" with {
+  type: "json",
+};
 import {
   descriptionStatement,
   openStatement,
   proveOpen,
+  proveRenewal,
+  renewStatement,
   SigningKey,
+  verifyCose,
   verifyDescription,
   verifySignature,
+  verifyWelcome,
+  welcomeStatement,
 } from "../../src/identity/mod.ts";
 import {
   coseToBeSigned,
+  decodeControl,
   joseToBeSigned,
   jws,
   readCoseSign1,
@@ -78,6 +87,88 @@ describe("handshake", () => {
       expect(
         verifySignature(other.publicKey, coseToBeSigned(statement), signature),
       ).toBeUndefined();
+    });
+  });
+
+  describe("verifyWelcome()", () => {
+    const server = new SigningKey(new Uint8Array(32).fill(3));
+    const principal = key.did;
+    const made = server.signCose(welcomeStatement(nonce, principal));
+
+    it("returns true for a signature over the `Sig_structure` of the statement", () => {
+      expect(
+        verifyWelcome(server.did, nonce, principal, server.publicKey, made),
+      ).toBe(true);
+    });
+
+    it("returns false for a signature over the statement alone", () => {
+      const bare = server.sign(welcomeStatement(nonce, principal));
+
+      expect(
+        verifyWelcome(server.did, nonce, principal, server.publicKey, bare),
+      ).toBe(false);
+    });
+
+    it("returns false for another nonce or another principal", () => {
+      const other = new Uint8Array(16).fill(9);
+
+      expect(
+        verifyWelcome(server.did, other, principal, server.publicKey, made),
+      ).toBe(false);
+      expect(
+        verifyWelcome(server.did, nonce, server.did, server.publicKey, made),
+      ).toBe(false);
+    });
+
+    it("returns false where the key is not the one the identity is derived from", () => {
+      expect(verifyWelcome(key.did, nonce, principal, server.publicKey, made))
+        .toBe(false);
+    });
+
+    it("returns false with no key", () => {
+      expect(verifyWelcome(server.did, nonce, principal, undefined, made))
+        .toBe(false);
+    });
+
+    it("returns true for the welcome of the shared interaction vectors", () => {
+      const frame = interactions.accepted
+        .map((entry) => Uint8Array.fromHex(entry.hex))
+        .find((bytes) => bytes[5] === 15);
+      const welcome = frame && decodeControl(frame);
+      if (welcome?.kind !== "welcome") throw new Error("Expected a welcome");
+      const clientNonce = Uint8Array.fromHex(interactions.clientNonce);
+
+      expect(
+        coseToBeSigned(welcomeStatement(clientNonce, welcome.principal))
+          .toHex(),
+      ).toBe(interactions.welcomeToBeSigned);
+      expect(
+        verifyWelcome(
+          interactions.serverDid,
+          clientNonce,
+          welcome.principal,
+          welcome.serverKey,
+          welcome.serverSignature,
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe("proveRenewal()", () => {
+    it("returns a signature over the `Sig_structure` of the renewal statement", () => {
+      const signature = proveRenewal(key, nonce);
+
+      expect(verifyCose(key.publicKey, renewStatement(nonce), signature))
+        .toBe(key.did);
+      expect(verifySignature(key.publicKey, renewStatement(nonce), signature))
+        .toBeUndefined();
+    });
+
+    it("returns a signature that does not verify over another nonce", () => {
+      const signature = proveRenewal(key, nonce);
+      const other = renewStatement(new Uint8Array(16).fill(9));
+
+      expect(verifyCose(key.publicKey, other, signature)).toBeUndefined();
     });
   });
 

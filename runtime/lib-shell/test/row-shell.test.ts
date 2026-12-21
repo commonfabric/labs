@@ -38,6 +38,7 @@ import {
   openStatement,
   SigningKey,
   verifyChain,
+  verifyCose,
   verifyRevocation,
   verifySignature,
   welcomeStatement,
@@ -636,7 +637,7 @@ describe("Compiled-row shell", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.sign(
+      serverSignature: server.signCose(
         welcomeStatement(open.clientNonce, root.did),
       ),
     };
@@ -646,7 +647,7 @@ describe("Compiled-row shell", () => {
     handshake.accept(bound);
     expect(() => handshake.accept(bound)).toThrow();
     expect(
-      verifySignature(
+      verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
         restored.renew(nonce).signature,

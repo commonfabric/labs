@@ -224,7 +224,7 @@ async fn release_session_drains_the_route_and_reuses_the_socket() {
     // The first session can still renew. Its reply precedes the last release.
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };
@@ -281,7 +281,7 @@ async fn release_session_requires_negotiation() {
         .unwrap();
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };
@@ -369,7 +369,7 @@ async fn t_conn_14() {
     ));
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };

@@ -157,7 +157,7 @@ fn welcome_message(
         token: [3 + session as u8; 32],
         server_key: Some(server.public_key().to_vec()),
         server_signature: server
-            .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
+            .try_sign_cose(&welcome_bytes(&open.client_nonce, principal.as_str()))?
             .to_vec(),
     })
 }
@@ -168,7 +168,7 @@ async fn renewal(peer: &mut Socket, session: u32, signer: &SigningKey, nonce: u8
     let Some(Control::Renew { signature }) = Control::decode(&bytes) else {
         panic!("Expected renewal")
     };
-    commonfabric_core_identity::verify_signature(
+    commonfabric_core_identity::verify_cose(
         signer.public_key(),
         &renew_bytes(&[nonce; 16]),
         &signature,

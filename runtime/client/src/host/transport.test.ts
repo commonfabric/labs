@@ -5,6 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   openStatement,
   SigningKey,
+  verifyCose,
   verifySignature,
   welcomeStatement,
 } from "../identity/mod.ts";
@@ -134,7 +135,7 @@ async function challenge(
   ).toBe(key.did);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
   const serverSignature =
-    (fault === "signature" ? new SigningKey() : deployment).sign(
+    (fault === "signature" ? new SigningKey() : deployment).signCose(
       welcomeStatement(open.clientNonce, key.did),
     );
   const welcome = encodeControl({
@@ -200,7 +201,7 @@ describe("WebSocketRowTransport", {
       const renew = decodeControl(await renewal);
       if (renew.kind !== "renew") throw new Error("Missing renewal");
       expect(
-        verifySignature(
+        verifyCose(
           key.publicKey,
           Uint8Array.of(...utf8.encode("cf-row/renew-v2\0"), ...renewalNonce),
           renew.signature,

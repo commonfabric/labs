@@ -827,7 +827,7 @@ async fn t_ident_6_and_11_four_links_renewal_revocation_and_restore() {
         &mut s,
         Control::Renew {
             signature: key(5)
-                .try_sign(&renew_bytes(&renewal_nonce))
+                .try_sign_cose(&renew_bytes(&renewal_nonce))
                 .unwrap()
                 .to_vec(),
         },

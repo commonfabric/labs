@@ -10,6 +10,7 @@ import {
   openStatement,
   parseDid,
   SigningKey,
+  verifyCose,
   verifySignature,
   welcomeStatement,
 } from "../identity/mod.ts";
@@ -149,7 +150,7 @@ describe("RowDriver", () => {
               token: new Uint8Array(32),
               limits: { message: 65536, window: 50, eventsPerSecond: 1 },
               serverKey: server.publicKey,
-              serverSignature: server.sign(
+              serverSignature: server.signCose(
                 welcomeStatement(clientNonce, principal),
               ),
             }),
@@ -302,7 +303,7 @@ describe("RowDriver", () => {
         if (renew.kind !== "renew") throw new Error("Expected renewal");
         expect(renew.session).toBe(session);
         expect(
-          verifySignature(
+          verifyCose(
             device.publicKey,
             Uint8Array.of(...utf8("cf-row/renew-v2\0"), ...nonce(9)),
             renew.signature,

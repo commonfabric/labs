@@ -5,15 +5,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
-  coseSign1,
+  decodeControl,
   encodeControl,
 } from "@commonfabric/client/protocol";
 
 import { RowDriver } from "../../../client/src/driver/mod.ts";
-import {
-  rememberServerKey,
-  SessionSockets,
-} from "../../../client/src/host/session-sockets.ts";
+import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
 import {
   decodeDelegation,
   detachDelegation,
@@ -25,7 +22,11 @@ import {
   SigningKey,
   welcomeStatement,
 } from "../../../client/src/identity/mod.ts";
-import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
+import {
+  boundWelcome,
+  boundWelcomeBytes,
+  savedDevice,
+} from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
 import { DeviceIdentity } from "./device-identity.ts";
 
@@ -89,7 +90,7 @@ describe("DeviceIdentity", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.sign(
+      serverSignature: server.signCose(
         welcomeStatement(handshake.message.clientNonce, root.did),
       ),
     };
@@ -115,13 +116,7 @@ describe("DeviceIdentity", () => {
     );
   });
 
-  /**
-   * Opens a login and then a device on one connection, as the shell shares
-   * it, and returns the device's handshake with the `welcome` the server
-   * sent it. With `keep`, the login keeps the deployment's key when its own
-   * `welcome` arrives, as a session does once it has verified it.
-   */
-  async function deviceOnSharedConnection(keep: boolean) {
+  it("verifies a welcome with no key on the connection that the login opened", async () => {
     const root = new SigningKey();
     const server = new SigningKey();
     const start = BigInt(Date.now());
@@ -133,102 +128,100 @@ describe("DeviceIdentity", () => {
       () => Promise.resolve(),
       () => start,
     );
+    // One connection, as the shell shares it between sessions.
+    const sent: Bytes[] = [];
     const wire = Object.assign(new EventTarget(), {
       url: "wss://example.org/ws",
       readyState: Number(WebSocket.OPEN),
       bufferedAmount: 0,
       binaryType: "arraybuffer",
-      send() {},
+      send(bytes: Bytes) {
+        sent.push(bytes);
+      },
       close() {},
     });
-    const deliver = (control: Parameters<typeof encodeControl>[0]) =>
-      wire.dispatchEvent(
-        new MessageEvent("message", { data: encodeControl(control).buffer }),
-      );
+    const deliver = (bytes: Bytes) =>
+      wire.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
     const challenge = {
       kind: "challenge" as const,
       nonce: new Uint8Array(16),
       identity: server.did,
       time: start,
-      offers: ["base", "release-session"],
+      offers: ["base", "d52-compact", "release-session"],
       requires: ["base"],
     };
     const welcome = {
       kind: "welcome" as const,
-      offers: ["base", "release-session"],
+      offers: ["base", "d52-compact", "release-session"],
       maxSessions: 3,
       principal: root.did,
       expires,
       renewalNonce: new Uint8Array(16),
       retryWindowMs: 1n,
-      limits: { message: 1, window: 1, eventsPerSecond: 1 },
+      limits: { message: 65536, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
     };
     const pool = new SessionSockets(() => wire as unknown as WebSocket);
     const url = new URL(wire.url);
+
+    // The login, as the shell makes it when a person signs in. The server
+    // sends its key in this first welcome of the connection and in no
+    // later one.
     const login = pool.open(url, true);
-    deliver(challenge);
-    login.send(encodeControl({
-      kind: "open",
-      clientKind: "row",
-      understands: ["base", "release-session"],
-      requires: ["base"],
-      clientNonce: new Uint8Array(16),
-      signingKey: root.publicKey,
-      signature: coseSign1(new Uint8Array(3309)),
-      chain: [],
-    }));
-    // The server sends its key in the first welcome of a connection alone.
-    const first = {
-      ...welcome,
-      session: 0,
-      serverKey: server.publicKey,
-      serverSignature: new Uint8Array(3309),
-    };
-    deliver(first);
-    if (keep) rememberServerKey(login, first);
-    // The device waits for the login's release, and then takes its
-    // connection.
+    const driver = RowDriver.authenticate(
+      login,
+      "a".repeat(64),
+      root,
+      server.did,
+      { releaseSession: true },
+    );
+    deliver(encodeControl(challenge));
+    const opened = decodeControl(sent.at(-1)!);
+    if (opened.kind !== "open") throw new Error("Expected an open");
+    deliver(boundWelcomeBytes(
+      {
+        ...welcome,
+        session: 0,
+        serverKey: server.publicKey,
+        serverSignature: server.signCose(
+          welcomeStatement(opened.clientNonce, root.did),
+        ),
+      },
+      server.did,
+      challenge.nonce,
+      opened,
+    ));
+    await driver;
     login.close();
-    deliver({ kind: "closing", reason: "restart", session: 0 });
+    deliver(encodeControl({ kind: "closing", reason: "restart", session: 0 }));
+
+    // The device waits for the login's release and takes its connection.
     const channel = pool.open(url);
-    deliver(challenge);
+    deliver(encodeControl(challenge));
     const handshake = device.open(
       new URL("https://example.org"),
       server.did,
       challenge,
     );
     channel.send(encodeControl(handshake.message));
-    const later = {
-      ...welcome,
-      session: 1,
-      serverSignature: server.sign(
-        welcomeStatement(handshake.message.clientNonce, root.did),
-      ),
-    };
-    deliver(later);
-    return { handshake, later, channel, pool };
-  }
-
-  it("verifies a welcome with no key on a connection whose first session kept the key", async () => {
-    const { handshake, later, channel, pool } = await deviceOnSharedConnection(
-      true,
+    const bytes = boundWelcomeBytes(
+      {
+        ...welcome,
+        session: 1,
+        serverSignature: server.signCose(
+          welcomeStatement(handshake.message.clientNonce, root.did),
+        ),
+      },
+      server.did,
+      challenge.nonce,
+      handshake.message,
     );
+    deliver(bytes);
+    const later = decodeControl(bytes);
+    if (later.kind !== "welcome") throw new Error("Expected a welcome");
 
-    // The welcome passes the signature check and reaches the next one,
-    // which wants a feature this welcome does not offer.
-    expect(() => handshake.accept(later, channel)).toThrow("d52-compact");
-    pool.close();
-  });
-
-  it("refuses a welcome with no key on a connection whose first session kept none", async () => {
-    const { handshake, later, channel, pool } = await deviceOnSharedConnection(
-      false,
-    );
-
-    expect(() => handshake.accept(later, channel)).toThrow(
-      "Invalid device session",
-    );
+    expect(later.serverKey).toBeUndefined();
+    expect(() => handshake.accept(later, channel)).not.toThrow();
     pool.close();
   });
 

@@ -17,6 +17,7 @@ import {
   decodeDelegation,
   decodeStoredDelegation,
   type Delegation,
+  earlierRecord,
   encodeDelegation,
   verifyChain,
 } from "./delegation.ts";
@@ -399,11 +400,7 @@ export function encodeStatement(s: SignedStatement) {
       s.key.length === PUBLIC_KEY_LENGTH,
   );
   if (s.earlier) {
-    return Uint8Array.of(
-      ...statementBytes(s.statement, true),
-      ...s.key,
-      ...s.signature,
-    );
+    return earlierRecord(statementBytes(s.statement, true), s.key, s.signature);
   }
   return coseRecord(statementBytes(s.statement), s.signature, s.key);
 }

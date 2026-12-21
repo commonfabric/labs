@@ -6,7 +6,7 @@
 
 import type { Bytes } from "../protocol/binary.ts";
 import { joseToBeSigned, readJws } from "../protocol/jose.ts";
-import { type SigningKey, verifySignature } from "./principal.ts";
+import { type SigningKey, verifyCose, verifySignature } from "./principal.ts";
 
 const utf8 = new TextEncoder();
 
@@ -58,7 +58,7 @@ export function renewStatement(nonce: Bytes): Bytes {
  * @returns The signature alone, which the `renew` carries.
  */
 export function proveRenewal(key: SigningKey, nonce: Bytes): Bytes {
-  return key.sign(renewStatement(nonce));
+  return key.signCose(renewStatement(nonce));
 }
 
 /**
@@ -89,7 +89,7 @@ export function verifyWelcome(
   signature: Bytes,
 ): boolean {
   return serverKey !== undefined &&
-    verifySignature(
+    verifyCose(
         serverKey,
         welcomeStatement(clientNonce, principal),
         signature,

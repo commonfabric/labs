@@ -156,7 +156,7 @@ reads them only after it has sent `welcome`.
 | `open` | Client to server | See CONN-8 |
 | `welcome` | Server to client | See CONN-9 |
 | `refused` | Server to client | A reason (CONN-11), the features it concerns, and a time to wait where one applies |
-| `renew` | Client to server | A signature over the purpose `cf-row/renew-v2` and the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it |
+| `renew` | Client to server | A signature over the purpose `cf-row/renew-v2` and the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it. It covers the `Sig_structure` of a `COSE_Sign1` whose payload is that statement, as the proof of an `open` does (CONN-8), and the message carries the signature alone |
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
@@ -226,7 +226,10 @@ reads them only after it has sent `welcome`.
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the purpose `cf-row/welcome-v2`, the client's
   nonce and the session's principal.
-  The signature is a field of its own, with no key ahead of it. A
+  The signature covers the `Sig_structure` of a `COSE_Sign1` whose payload
+  is that statement, as the proof of an `open` does (CONN-8), so what is
+  signed names the algorithm. The `welcome` carries the signature alone:
+  it is a field of its own, with no key ahead of it. A
   connection's first `welcome` carries the deployment's public key in
   another field, and a later `welcome` on that connection does not. A
   client keeps that key for the connection, and not for one session of

@@ -468,7 +468,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     check(&control.encode().unwrap());
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&commonfabric_core_server::lifecycle::renew_bytes(
+            .try_sign_cose(&commonfabric_core_server::lifecycle::renew_bytes(
                 &renewal_nonce,
             ))
             .unwrap()

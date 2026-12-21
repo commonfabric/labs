@@ -8,8 +8,7 @@ use std::{
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain,
-    verify_signature,
+    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain, verify_cose,
 };
 use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
@@ -969,7 +968,7 @@ impl Connection {
         let signature = lease
             .credentials
             .signer
-            .try_sign(&renew_bytes(&lease.nonce))?
+            .try_sign_cose(&renew_bytes(&lease.nonce))?
             .to_vec();
         let bytes = Control::Renew { signature }
             .encode()
@@ -1067,7 +1066,7 @@ impl Connection {
                     Some(key) => key.try_into().map_err(|_| "Invalid deployment key")?,
                     None => self.server_key.ok_or("Missing deployment key")?,
                 };
-                if verify_signature(
+                if verify_cose(
                     &server_key,
                     &welcome_bytes(&proof.client_nonce, &principal),
                     &server_signature,
@@ -1205,7 +1204,12 @@ mod wake_tests {
                     let (body, proof) = bytes.split_at(length - SIGNATURE_LEN - PUBLIC_KEY_LEN);
                     let (sig, key) = proof.split_at(SIGNATURE_LEN);
                     assert_eq!(
-                        verify_signature(key.try_into().unwrap(), body, sig).unwrap(),
+                        commonfabric_core_identity::verify_signature(
+                            key.try_into().unwrap(),
+                            body,
+                            sig
+                        )
+                        .unwrap(),
                         operator
                     );
                 }
@@ -1236,7 +1240,7 @@ mod wake_tests {
         let (sig, key) = proof.split_at(SIGNATURE_LEN);
         assert_eq!(key, operator.public_key());
         assert_eq!(
-            verify_signature(operator.public_key(), body, sig).unwrap(),
+            commonfabric_core_identity::verify_signature(operator.public_key(), body, sig).unwrap(),
             *operator.did()
         );
         let mut expected = b"cf-row/wake-followers-v2\0".to_vec();

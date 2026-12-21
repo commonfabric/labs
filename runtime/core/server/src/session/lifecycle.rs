@@ -19,7 +19,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{PublicKey, SigningKey, verify_signature};
+use commonfabric_core_identity::{PublicKey, SigningKey, verify_cose};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -394,7 +394,7 @@ impl Deployment {
         }
         let signature = self
             .key
-            .try_sign(&welcome_bytes(&m.client_nonce, &acting))
+            .try_sign_cose(&welcome_bytes(&m.client_nonce, &acting))
             .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
         let public_id = random()?;
         let token = random()?;
@@ -541,7 +541,7 @@ impl Lease {
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
-        verify_signature(
+        verify_cose(
             &self.signing_key,
             &renew_bytes(&self.renewal_nonce),
             signature,

@@ -170,7 +170,7 @@ pub fn verify_welcome(
     let key = server_key
         .try_into()
         .map_err(|_| IdentityError::InvalidLength)?;
-    let signer = commonfabric_core_identity::verify_signature(
+    let signer = commonfabric_core_identity::verify_cose(
         key,
         &welcome_bytes(client_nonce, principal),
         signature,

@@ -340,11 +340,31 @@ export function delegationBytes(link: Unsigned) {
 export function encodeDelegation(link: Delegation) {
   const payload = delegationBytes(link);
   if (!link.earlier) return coseRecord(payload, link.signature, link.issuerKey);
-  return Uint8Array.of(
-    ...payload,
-    ...fixed(link.issuerKey, PUBLIC_KEY_LENGTH),
-    ...fixed(link.signature, SIGNATURE_LENGTH),
+  return earlierRecord(payload, link.issuerKey, link.signature);
+}
+
+/**
+ * Writes a record of the earlier version of a format: the statement, then
+ * the signer's key, then the signature.
+ *
+ * @throws {TypeError} If `key` or `signature` has another length than its
+ *   kind has.
+ */
+export function earlierRecord(
+  statement: Bytes,
+  key: Bytes,
+  signature: Bytes,
+): Bytes {
+  // Copy the parts. A statement can hold hundreds of thousands of bytes,
+  // which is more than a call takes as separate arguments.
+  const out = new Uint8Array(statement.length + earlierSuffixLength);
+  out.set(statement);
+  out.set(fixed(key, PUBLIC_KEY_LENGTH), statement.length);
+  out.set(
+    fixed(signature, SIGNATURE_LENGTH),
+    statement.length + PUBLIC_KEY_LENGTH,
   );
+  return out;
 }
 
 /**

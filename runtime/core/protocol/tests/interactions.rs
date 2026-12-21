@@ -63,6 +63,30 @@ fn c1_interactions() {
                             &server_signature,
                         )
                         .unwrap();
+                        // The signature covers the `Sig_structure` of the
+                        // statement, as the proof of an `open` does, and
+                        // not the statement alone.
+                        use commonfabric_core_protocol::{cose, lifecycle::welcome_bytes};
+                        let statement = welcome_bytes(&[2; 16], &principal);
+                        assert_eq!(
+                            cose::to_be_signed(&statement),
+                            bytes(&v["welcomeToBeSigned"])
+                        );
+                        let deployment = SigningKey::from_seed(&[1; 32]);
+                        assert_eq!(
+                            server_signature,
+                            deployment
+                                .try_sign_deterministic(&cose::to_be_signed(&statement))
+                                .unwrap()
+                        );
+                        assert!(
+                            commonfabric_core_identity::verify_signature(
+                                deployment.public_key(),
+                                &statement,
+                                &server_signature,
+                            )
+                            .is_err()
+                        );
                     }
                     _ => unreachable!(),
                 }
