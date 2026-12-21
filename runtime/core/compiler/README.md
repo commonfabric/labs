@@ -32,9 +32,9 @@ first excess marker. For a module over the total, move helpers or views into an
 imported file. Flattening a single expression can help with nesting, but a flat
 list of expressions still counts toward the module total.
 
-All source modules and guest scripts have a separate chain limit of 256 operator
-markers. For example, `+` contributes one and `&&` contributes two. The
-2,048-marker module total does not apply to guest scripts.
+In source modules and guest scripts, each operator chain can contain up to 256
+operator markers. For example, `+` contributes one marker and `&&` contributes
+two. Guest scripts are exempt from the 2,048-marker module total.
 
 Choose one flag for a durable lock. Its path may be the output directory's
 `root.lock`.
