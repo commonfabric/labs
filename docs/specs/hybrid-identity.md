@@ -248,11 +248,15 @@ signs:
 - A signature is the 3,309 bytes alone. The signer's key travels beside it as a
   field or a byte string of its own, and no byte string holds a key followed by
   its signature.
-- What is signed names the algorithm. A binary statement is signed as the
-  `Sig_structure` of a `COSE_Sign1` (RFC 9052) whose protected header holds the
-  ML-DSA-65 algorithm of RFC 9964. A JSON document is signed as the signing
-  input of a JSON Web Signature (RFC 7515) whose protected header names
-  `ML-DSA-65`.
+- What is signed names the algorithm, wherever a client or a store meets the
+  signature: the handshake messages, the session's signatures, and stored
+  records. A binary statement there is signed as the `Sig_structure` of a
+  `COSE_Sign1` (RFC 9052) whose protected header holds the ML-DSA-65 algorithm
+  of RFC 9964. A JSON document is signed as the signing input of a JSON Web
+  Signature (RFC 7515) whose protected header names `ML-DSA-65`. The handshake
+  between two peers of a deployment is the exception: each peer signs its
+  versioned transcript (`cf-row-peer/handshake/v5`) directly, and the frame
+  magic carries the version of that layout.
 
 A signature made in one form does not verify in the other, because the context
 differs. The runtime signs and verifies no statement that opens with

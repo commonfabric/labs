@@ -242,9 +242,10 @@ impl SigningKey {
     /// Signs `statement` as a `COSE_Sign1` does: the signature covers the
     /// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`, so
     /// what is signed names the algorithm. Returns the signature alone, which
-    /// [`verify_cose`] checks. Every statement of this runtime that is not a
-    /// JSON document is signed this way, whether the `COSE_Sign1` travels
-    /// with it or not. Returns an error for a statement in the reserved
+    /// [`verify_cose`] checks. A statement that a client or a store reads is
+    /// signed this way, whether the `COSE_Sign1` travels with it or not. A
+    /// JSON document is signed as a JSON Web Signature instead, and the
+    /// handshake between two peers signs its transcript directly. Returns an error for a statement in the reserved
     /// namespace, as [`SigningKey::try_sign`] does: the `Sig_structure`
     /// around the statement would otherwise hide its first bytes from that
     /// check.

@@ -24,7 +24,12 @@ import {
   withServer,
 } from "../../client/integration/browser.ts";
 import { decodeControl, type Open } from "@commonfabric/client/protocol";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  decodeDetachedDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 
 /** Chrome page with an empty profile for each sign-in. */
@@ -250,7 +255,15 @@ describe("row-auth-browser", () => {
         const [first] = opens;
         expect(first.clientKind).toBe("engine");
         expect(first.chain).toHaveLength(1);
-        expect(decodeDelegation(first.chain[0]).issuer).toBe(generated);
+        // The delegation travels without its issuer's key, which the `open`
+        // holds in `keys`.
+        expect(
+          decodeDetachedDelegation(
+            first.chain[0],
+            (issuer) =>
+              first.keys?.find((key) => didFromPublicKey(key) === issuer),
+          ).issuer,
+        ).toBe(generated);
         expect(first.home).toBeDefined();
         const paste = async () => {
           await page.evaluate((key) => {
