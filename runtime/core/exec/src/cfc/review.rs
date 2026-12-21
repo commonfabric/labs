@@ -16,6 +16,19 @@ pub struct ReviewTarget {
     pub ingress: u64,
 }
 
+/// The mounted template and the row it shows. Its item can be a projection
+/// of a different row from the singleton the handler will write.
+pub struct TemplateTarget {
+    pub plan: ir::PlanHash,
+    pub handler: ir::HandlerId,
+    pub ingress: u64,
+    pub instance: [u8; 32],
+    pub template: [u8; 32],
+    pub node: u32,
+    pub owner: [u8; 32],
+    pub contract: ir::UiContract,
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -91,6 +104,35 @@ impl ReviewTarget {
         Ok(target)
     }
 
+    /// Bind a singleton write to the installed input row. Configured roots
+    /// can have a different storage key from a session-created instance.
+    pub fn resolve_row(
+        plan: &ir::ExecutablePlan,
+        handler: ir::HandlerId,
+        world: &crate::World,
+    ) -> Result<Option<(RowKey, ir::UiContract)>, Refusal> {
+        let Some((relation, contract)) = Self::resolve(plan, handler, |input| {
+            let (key, field) = world.inputs.get(&input)?;
+            Some(ir::FieldUse {
+                relation: key.relation,
+                field: *field,
+            })
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut keys = world
+            .inputs
+            .values()
+            .map(|(key, _)| key)
+            .filter(|key| key.relation == relation);
+        let row = keys.next().ok_or(Refusal::Target)?;
+        if keys.any(|other| other != row) || !world.rows.contains_key(row) {
+            return Err(Refusal::Target);
+        }
+        Ok(Some((row.clone(), contract)))
+    }
+
     pub fn template_hash(handler: ir::HandlerId, contract: &ir::UiContract) -> String {
         let mut bytes = b"cf-ui-action\0".to_vec();
         bytes.extend(handler.0.to_le_bytes());
@@ -142,8 +184,7 @@ impl Session {
         crypto: &impl SessionCrypto,
         tx: &mut impl Transaction,
         request: Request<'_>,
-        target: (ir::PlanHash, ir::HandlerId, u64),
-        contract: &ir::UiContract,
+        target: TemplateTarget,
         field: Option<ReviewTarget>,
     ) -> Result<(), Refusal> {
         self.template_review = None;
@@ -151,11 +192,15 @@ impl Session {
         let evidence = crypto
             .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
             .ok_or(Refusal::Missing)?;
-        if evidence.plan_hash != hex(&target.0.0)
+        if evidence.plan_hash != hex(&target.plan.0)
+            || evidence.instance != hex(&target.instance)
+            || evidence.template_hash != hex(&target.template)
+            || evidence.action_node != target.node.to_string()
+            || evidence.owning_row != hex(&target.owner)
             || field.as_ref().is_some_and(|f| {
-                (f.plan, f.handler, f.ingress) != target
-                    || evidence.instance != hex(&f.instance)
-                    || &f.contract != contract
+                (f.plan, f.handler, f.ingress) != (target.plan, target.handler, target.ingress)
+                    || f.instance != target.instance
+                    || f.contract != target.contract
             })
             || request.session != hex(&self.trust_context)
             || self.trust_context.is_empty()
@@ -164,7 +209,12 @@ impl Session {
         }
         trusted::commit(crypto, tx, request)?;
         self.review = field.map(Into::into);
-        self.template_review = Some((target.0, target.1, target.2, contract.clone().into()));
+        self.template_review = Some((
+            target.plan,
+            target.handler,
+            target.ingress,
+            target.contract.into(),
+        ));
         Ok(())
     }
 

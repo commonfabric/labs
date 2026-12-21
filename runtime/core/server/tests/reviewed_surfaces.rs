@@ -675,11 +675,21 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
         (7, "action_node", "1".to_owned()),
         (8, "disclosed_digest", hex::encode(content_hash(b"[]"))),
         (9, "plan_hash", hex::encode([7; 32])),
+        (14, "owning_row", hex::encode([9; 32])),
     ] {
         let mut wrong = payload.clone();
         wrong[field] = json!(value);
         refused(&invoke(&mut browser, action.message(n, Some(sign(&wrong, 1)))).await);
     }
+    let mut other_owner = action.message(15, Some(sign(&payload, 1)));
+    other_owner.owning_row = Some(vec![9; 32]);
+    // An undelivered outer row is refused before checking its signed payload.
+    let reply = invoke(&mut browser, other_owner).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused {reason}
+        if reason.class() == ReasonClass::NotFound),
+        "{reply:?}"
+    );
     let mut wrong_input = payload.clone();
     wrong_input["user_inputs"]["detail"] = json!("other");
     refused(

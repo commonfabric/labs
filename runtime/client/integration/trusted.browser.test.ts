@@ -158,10 +158,21 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
               });
               expect(await main.getAttribute("data-request")).toBeNull();
             }
+            await page.getByLabel("Native input").focus();
+            await page.keyboard.down("Enter");
+            await page.keyboard.down("Enter");
+            await page.keyboard.up("Enter");
+            await page.locator("main p", { hasText: "Water herbs" }).waitFor({
+              timeout: 5000,
+            });
+            expect(await main.getAttribute("data-events")).toBe("3");
+            expect(signed).toHaveLength(3);
+            expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([
                 "Plant roses",
                 "Sow peas",
+                "Water herbs",
               ]);
           }),
       );

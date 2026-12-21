@@ -335,9 +335,14 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await space.seed((url) =>
         chrome(async (page) => {
           const errors: string[] = [];
-          await open(page, url + "/?viewer=0", errors, space.credentials(0));
+          const viewer = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
           const draft = page.getByLabel("Draft title", exact);
-          await draft.fill("New title");
+          await viewer.commit(() => draft.fill("New title"));
           await page.locator('cf-button[aria-label="Trusted save title"]')
             .click();
           await page.getByRole("status", { name: "Saved title" })
@@ -456,7 +461,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             exact: true,
           }).last();
           await alice.commit(() => last.click());
-          await alice.click("Confirm removal · Design studio");
+          await alice.click("Confirm removal");
           const removed = bob.page.locator("article").last();
           await removed.getByText("Message deleted", exact).waitFor();
           expect(await removed.locator("strong").innerText()).toBe("");

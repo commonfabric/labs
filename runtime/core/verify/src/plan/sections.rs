@@ -191,6 +191,8 @@ impl Schema<'_> {
     // consumer may see the replacement or the original destination.
     pub(super) fn display_columns(&self) -> Check<PersonInputs> {
         let mut inputs = PersonInputs::new();
+        let mut shortcuts = PlanKeys::new();
+        let mut paired = PlanKeys::new();
         let mut escaped = PlanSet::new();
         let mut indirect = false;
         let mut bindings = Vec::new();
@@ -337,6 +339,16 @@ impl Schema<'_> {
                         reference: Binding::Verb { handler, .. },
                     } = &event.target
                     {
+                        if !self.predecessor
+                            && self.plan.interface.reviewed_writers.contains(handler)
+                            && !matches!(event.target, EventBindingTarget::Reviewed { .. })
+                        {
+                            require(
+                                event.prediction == Prediction::ConfirmedOnly,
+                                EventPrediction,
+                            )?;
+                            shortcuts.insert(*handler);
+                        }
                         let text_edit = match node {
                             TemplateNode::Element { tag, .. }
                             | TemplateNode::Component { component: tag, .. } => matches!(
@@ -384,7 +396,10 @@ impl Schema<'_> {
                             bind(reference);
                         }
                         EventBindingTarget::FieldRef { reference } => bind(reference),
-                        EventBindingTarget::Reviewed { discloses, .. } => {
+                        EventBindingTarget::Reviewed {
+                            handler, discloses, ..
+                        } => {
+                            paired.insert(*handler);
                             for id in discloses {
                                 check(id)?;
                             }
@@ -405,6 +420,9 @@ impl Schema<'_> {
                 }
             }
         }
+        // A second, ordinary binding can demonstrate refusal. A writer
+        // reached directly from the UI must also have a paired control.
+        require(shortcuts.is_subset(&paired), InvalidEventBinding)?;
         while let Some((view, binding)) = bindings.pop() {
             self.charge(1)?;
             match binding {

@@ -439,39 +439,48 @@ export const FabriChat = pattern(
               ))}
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
-              {all.filter((m) => m === pending).map((m) => (
-                <div>
-                  Remove “{m.body?.text ?? "Message deleted"}” from {title}?
-                  {s.strip
-                    ? (
-                      <button
-                        type="button"
-                        data-ui-pattern="FabriChat"
-                        data-ui-event-integrity="FabriChat"
-                        data-ui-action="Obliterate"
-                        discloses={[title]}
-                        onClick={() => remove({ confirm: true })}
-                      >
-                        Confirm removal · {title}
-                      </button>
-                    )
-                    : (
-                      <button
-                        type="button"
-                        data-ui-pattern="FabriChat"
-                        data-ui-event-integrity="FabriChat"
-                        data-ui-action="Delete"
-                        discloses={[title]}
-                        onClick={() => post({ erase: true, inThread: false })}
-                      >
-                        Confirm removal · {title}
-                      </button>
-                    )}
-                  <button type="button" onClick={cancel(s)}>
-                    Keep message
-                  </button>
-                </div>
-              ))}
+              {all.filter((m) => m === pending).map((m) => {
+                const body = m.body?.text ?? "Message deleted";
+                return (
+                  <div>
+                    {s.strip
+                      ? (
+                        <div>
+                          Remove “{body}” from {title} · {m.stamp}?
+                          <button
+                            type="button"
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                            data-ui-action="Obliterate"
+                            discloses={[title, m.stamp, body]}
+                            onClick={() => remove({ confirm: true })}
+                          >
+                            Confirm removal
+                          </button>
+                        </div>
+                      )
+                      : (
+                        <div>
+                          Remove “{body}” from {title} · {m.stamp}?
+                          <button
+                            type="button"
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                            data-ui-action="Delete"
+                            discloses={[title, m.stamp, body]}
+                            onClick={() =>
+                              post({ erase: true, inThread: false })}
+                          >
+                            Confirm removal
+                          </button>
+                        </div>
+                      )}
+                    <button type="button" onClick={cancel(s)}>
+                      Keep message
+                    </button>
+                  </div>
+                );
+              })}
               {quote !== undefined && (
                 <div>
                   Replying to {quote.body?.text ?? "Message deleted"}{" "}

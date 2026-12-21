@@ -39,9 +39,9 @@ export interface HostActivationOptions {
  * browsers refuse focus to an `aria-hidden` element.
  *
  * The controller gives the host its role, `aria-disabled`, and a
- * `tabIndex` of 0 (or -1 while disabled). An activation key calls the
- * host's `click()`, as a native control's does, so a page's click handler
- * sees keyboard activation too. A click while disabled is stopped in the
+ * `tabIndex` of 0 (or -1 while disabled). An activation key forwards a click
+ * with its original keyboard event so a page's click handler sees
+ * keyboard activation too. A click while disabled is stopped in the
  * capture phase, before any handler on the host, a page's included, runs,
  * and counted under the host's tag name in the logger counts. A host out
  * of the document answers no click or key.

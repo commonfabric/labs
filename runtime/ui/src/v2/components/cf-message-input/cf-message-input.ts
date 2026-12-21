@@ -106,13 +106,9 @@ export class CFMessageInput extends BaseElement {
   }
 
   private _handleKeyDown(event: KeyboardEvent) {
-    if (
-      event.key === "Enter" && !event.shiftKey && !event.repeat &&
-      !event.isComposing
-    ) {
-      event.preventDefault();
-      this._handleSend(event);
-    }
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat) this._handleSend(event);
   }
 
   private _handleInput(event: CustomEvent) {

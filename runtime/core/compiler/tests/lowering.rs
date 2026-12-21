@@ -4938,6 +4938,22 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
         ))),
         CompileResponse::Rejected(_)
     ));
+    let shortcut = source.replace("</div>", "<cf-submit-input onSubmit={addNote(s)} /></div>");
+    let (_, mut unconfirmed) = accepted(&request(&shortcut));
+    let template = unconfirmed.templates.values_mut().next().unwrap();
+    let TemplateNode::Element { children, .. } = &mut template.root else {
+        panic!()
+    };
+    let TemplateNode::Component { events, .. } = children.last_mut().unwrap() else {
+        panic!()
+    };
+    let event = events.values_mut().next().unwrap();
+    assert!(matches!(event.target, EventBindingTarget::Handler { .. }));
+    event.prediction = Prediction::Predict {
+        holes: Default::default(),
+    };
+    assert!(verify_plan(&unconfirmed).is_err());
+
     let (_, mut collision) = accepted(&request(source));
     let template = collision.templates.values().next().unwrap().clone();
     collision.templates.insert(TemplateId(u32::MAX), template);
@@ -5011,6 +5027,9 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
         source.replace("{s.title}", ""),
         source.replace(r#"typeof addNote,"AddNote","Room">"#, "typeof addNote>"),
         source.replace(r#"data-ui-action="AddNote""#, ""),
+        source
+            .replace(r#"data-ui-action="AddNote""#, "")
+            .replace("discloses={[s.title]}", ""),
         source.replace(r#"data-ui-pattern="Room""#, ""),
         source.replace(r#"data-ui-event-integrity="Room""#, ""),
         source.replace(r#"data-ui-pattern="Room""#, "data-ui-pattern={s.title}"),

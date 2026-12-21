@@ -276,6 +276,64 @@ pub(crate) fn review_path(
 }
 
 impl Live {
+    pub(in crate::directory) fn named_review_target(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        handler: HandlerId,
+    ) -> Option<Option<(commonfabric_core_exec::RowKey, UiContract)>> {
+        // A named export can be reviewed before its first subscription.
+        // Resolve the storage key without reading the user's other rows.
+        let plan = &installed.plan;
+        let actor = peer.session.principal;
+        let ui = Ui::load(self.core.store(), plan, instance)?;
+        let mut policy = BrowserPolicy {
+            instance,
+            ..Default::default()
+        };
+        if ui.configured() {
+            ui.bind_columns(plan, &mut policy)?;
+        } else {
+            bind_inputs(
+                plan,
+                installed.lock.as_deref(),
+                &mut policy,
+                &Default::default(),
+                &mut Vec::new(),
+                &LabelDictionary::new().public(),
+            )?;
+        }
+        let target = commonfabric_core_exec::cfc::ReviewTarget::resolve(plan, handler, |input| {
+            policy.inputs.get(&input).cloned()
+        })
+        .ok()?;
+        Some(target.map(|(relation, contract)| {
+            let user = plan.relations[&relation].scope != Scope::PerSpace;
+            let row = if ui.configured() {
+                let id = crate::exec_core::state_id(
+                    &self.application.identity,
+                    plan.header.lineage,
+                    instance,
+                    relation,
+                    user.then_some(actor),
+                );
+                commonfabric_core_exec::RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                }
+            } else {
+                let partition = if user {
+                    crate::exec_core::partition(actor)
+                } else {
+                    0
+                };
+                client::session_key(instance, relation, partition)
+            };
+            (row, contract)
+        }))
+    }
+
     pub(in crate::directory) fn template_action(
         &self,
         peer: &Peer,

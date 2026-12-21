@@ -898,7 +898,7 @@ function chat(): Scenario {
     reply("Discard", 1),
     click("Reply in thread", 1),
     click("Delete reply", 1, 1),
-    { ...click("Confirm removal · Design studio", 1), refuse_as: 0 },
+    { ...click("Confirm removal", 1), refuse_as: 0 },
   );
   const main = after(
     click("Close thread", 1),
@@ -920,7 +920,7 @@ function chat(): Scenario {
     click("Keep message", 1),
   );
   const deleted = after(click("Delete", 1), {
-    ...click("Confirm removal · Design studio", 1),
+    ...click("Confirm removal", 1),
     refuse_as: 0,
   });
   const invalid = after(message("Preserved"), {
@@ -1042,10 +1042,10 @@ function chat(): Scenario {
       expect(buttons(f[main], 1)).not.toContain("Obliterate");
       expect(texts(f[deleted], "article")[1]).toContain("Bea");
       expect(buttons(f[moderation])).toContain(
-        "Confirm removal · Design studio",
+        "Confirm removal",
       );
       expect(buttons(f[moderation], 1)).not.toContain(
-        "Confirm removal · Design studio",
+        "Confirm removal",
       );
       expect(texts(f[kept], "article")[1]).toContain("Bea");
     },

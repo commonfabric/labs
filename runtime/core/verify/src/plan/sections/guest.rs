@@ -179,7 +179,8 @@ impl Schema<'_> {
                     if let EventBindingTarget::Handler { handler } = event.target {
                         require(
                             !self.plan.interface.trusted_actions.contains_key(&handler)
-                                && !self.plan.interface.reviewed_writers.contains(&handler),
+                                && !self.plan.interface.reviewed_writers.contains(&handler)
+                                && self.plan.field_actions(handler).next().is_none(),
                             InvalidEventBinding,
                         )?;
                     }

@@ -4,8 +4,8 @@
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, client, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, Scope, VerbId, atom_kind};
+use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, atom_kind};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -324,39 +324,15 @@ impl Live {
                 .policies
                 .values()
                 .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+            && let Some((row, contract)) =
+                self.named_review_target(peer, instance, &installed, handler)?
         {
-            let mut policy = client::BrowserPolicy {
-                instance,
-                ..Default::default()
-            };
-            super::application::bind_inputs(
-                &installed.plan,
-                installed.lock.as_deref(),
-                &mut policy,
-                &Default::default(),
-                &mut Vec::new(),
-                &commonfabric_core_kernel::LabelDictionary::new().public(),
-            )?;
-            if let Some((relation, contract)) =
-                ReviewTarget::resolve(&installed.plan, handler, |input| {
-                    policy.inputs.get(&input).cloned()
-                })
-                .ok()?
+            if surface.action != contract.action
+                || surface.template != ReviewTarget::template_hash(handler, &contract)
             {
-                if surface.action != contract.action
-                    || surface.template != ReviewTarget::template_hash(handler, &contract)
-                {
-                    return None;
-                }
-                let partition = if installed.plan.relations[&relation].scope == Scope::PerSpace {
-                    0
-                } else {
-                    u32::from_le_bytes(peer.session.principal.0[..4].try_into().ok()?).max(1)
-                };
-                owning_row = *client::session_key(instance, relation, partition)
-                    .id
-                    .as_bytes();
+                return None;
             }
+            owning_row = *row.id.as_bytes();
         }
         let issued_at = now();
         let expires_at = issued_at.checked_add(60_000)?;
@@ -554,32 +530,6 @@ fn confirmation(
     Some((proof, record, slice))
 }
 
-/// A named review can address an export of a handler that also has a
-/// mounted control. Route by the session's challenge before interpreting
-/// the number as a handler ID. Commit still verifies the signature.
-pub(super) fn export_review(peer: &Peer, message: &EventMessage, plan: PlanHash) -> bool {
-    let Some(payload) = message
-        .evidence
-        .as_deref()
-        .and_then(SignedGesture::evidence_payload)
-    else {
-        return false;
-    };
-    let Ok(lookup) = serde_json::from_slice::<Lookup<'_>>(&payload) else {
-        return false;
-    };
-    peer.reviews.lock().ok().is_some_and(|records| {
-        records
-            .get(lookup.nonce.as_ref())
-            .and_then(|r| r.claim(SurfaceKind::Verb, message.handler))
-            .is_some_and(|r| {
-                r.instance == hex(&message.instance)
-                    && r.plan_hash == hex(&plan.0)
-                    && r.expires_at >= now()
-            })
-    })
-}
-
 /// Resolves signed delivery handles or a legacy challenge.
 pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
     if let Some((r, render)) = rendered(peer, message) {
@@ -596,7 +546,10 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     let r = records
         .get(lookup.nonce.as_ref())?
         .claim(SurfaceKind::Template, message.handler)?;
-    if r.instance != hex(&message.instance) || r.expires_at < now() {
+    if r.instance != hex(&message.instance)
+        || r.owning_row != hex(message.owning_row.as_deref().unwrap_or(&message.instance))
+        || r.expires_at < now()
+    {
         return None;
     }
     Some(TemplateReview {
@@ -650,6 +603,7 @@ pub(super) fn verify_gesture(
     target: Option<ReviewTarget>,
     template: Option<(
         &super::application::TemplateAction,
+        &TemplateReview,
         PlanHash,
         HandlerId,
         u64,
@@ -716,7 +670,7 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
-    if let Some((state, plan, handler, ingress)) = template {
+    if let Some((state, binding, plan, handler, ingress)) = template {
         let crypto = GestureCrypto {
             verified: tx.direct.as_ref().map(|_| &signed),
             principal: peer.session.session_signing_key,
@@ -725,8 +679,20 @@ pub(super) fn verify_gesture(
             &crypto,
             &mut tx,
             request,
-            (plan, handler, ingress),
-            &state.contract,
+            commonfabric_core_exec::cfc::TemplateTarget {
+                plan,
+                handler,
+                ingress,
+                instance: m
+                    .instance
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::Target)?,
+                template: binding.template_hash,
+                node: binding.action_node,
+                owner: binding.owning_row,
+                contract: state.contract.clone(),
+            },
             target,
         )?;
     } else if let Some(target) = target {

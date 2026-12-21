@@ -130,6 +130,7 @@ impl Live {
         overlay: &EventOverlay,
         requests: &[OutboxRequest],
         effects: &Effects,
+        setter: Option<FieldId>,
     ) -> bool {
         !(!requests.is_empty()
             || !effects.same_changes(&Effects::default())
@@ -166,10 +167,7 @@ impl Live {
                     ]
                     .into_iter()
                     .any(|id| id != self.application.public)
-                    || row
-                        .field_labels
-                        .values()
-                        .any(|&id| id != self.application.public)
+                    || !self.public_setter(*key, row, setter)
                     || row.id
                         != *if configured {
                             crate::exec_core::install::space_state(
@@ -183,6 +181,37 @@ impl Live {
                         }
                         .as_bytes()
             }))
+    }
+
+    /// A reviewed sibling can already carry a certificate. A verified
+    /// setter exposes only its public column and must carry every labeled
+    /// sibling through with its stored value and class unchanged.
+    fn public_setter(&self, key: RelationKey, row: &Row, setter: Option<FieldId>) -> bool {
+        let public = self.application.public;
+        let all_public = || row.field_labels.values().all(|&id| id == public);
+        let Some(field) = setter else {
+            return all_public();
+        };
+        if row
+            .field_labels
+            .get(&field.0)
+            .is_some_and(|&id| id != public)
+        {
+            return false;
+        }
+        let prior = match self.reader.borrow_mut().read(|s| s.get(key, &row.id)) {
+            Ok(Some(prior)) => prior,
+            Ok(None) => return all_public(),
+            Err(_) => return false,
+        };
+        row.field_labels
+            .iter()
+            .chain(&prior.field_labels)
+            .all(|(id, &class)| {
+                class == public
+                    || (row.field_labels.get(id) == prior.field_labels.get(id)
+                        && row.fields.get(id) == prior.fields.get(id))
+            })
     }
 
     /// An unsealed setter must be independent of every preceding step.
@@ -245,7 +274,14 @@ impl Live {
             || !plan.sub_plans.is_empty()
             // Reviewed siblings can disclose a public setter's value. The
             // setter itself must pass verification and the public-row check.
-            || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
+            // Singleton contracts keep their writer clause in the lock
+            // both before and after adding the mandatory UI condition.
+            || plan.policies.values().any(|p| {
+                p.condition(atom_kind::REVIEWED_HANDLER).is_none()
+                    && !p.condition(atom_kind::HANDLER)
+                        .and_then(PolicyAtom::writer)
+                        .is_some_and(|(id, _)| plan.interface.reviewed_writers.contains(&id))
+            })
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
             || settings.requires_review(&installed, handler)
@@ -311,13 +347,20 @@ impl Live {
             })
             .ok()?
             .ok()?;
+        let field = setter_field(plan, handler)?;
         if overlay.upserts.len() != 1
             || plan.relations[&overlay.upserts[0].0.relation].scope != Scope::PerSpace
-            || !self.local_setter_rows(instance, configured, &overlay, &requests, &effects)
+            || !self.local_setter_rows(
+                instance,
+                configured,
+                &overlay,
+                &requests,
+                &effects,
+                (!plan.interface.reviewed_writers.is_empty()).then_some(field),
+            )
         {
             return None;
         }
-        let field = setter_field(plan, handler)?;
         Some((queued, overlay, field))
     }
 
@@ -544,7 +587,7 @@ impl Live {
                 self.application.reserved()?.release(&entry);
                 break;
             };
-            if !self.local_setter_rows(instance, false, &overlay, &requests, &effects) {
+            if !self.local_setter_rows(instance, false, &overlay, &requests, &effects, None) {
                 self.application.reserved()?.release(&entry);
                 break;
             }
@@ -770,62 +813,17 @@ impl Live {
         if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
-        // Intern public and actor-private certification shapes. The executor alone
-        // attaches witnesses after checking the actual writer and review.
-        let mut certificates = installed
-            .plan
-            .policies
-            .values()
-            .filter_map(|policy| {
-                let mut names = policy
-                    .condition(atom_kind::UI_ACTION)
-                    .and_then(|atom| atom.ui_contract())
-                    .map(|c| c.required_event_integrity)
-                    .unwrap_or_default();
-                if let Some(add) = policy.condition(atom_kind::ADD_INTEGRITY) {
-                    names.extend(add.parameters.first()?.certifications()?);
-                }
-                names.sort();
-                names.dedup();
-                (!names.is_empty()).then(|| commonfabric_core_kernel::Label {
-                    integrity: names
-                        .into_iter()
-                        .map(
-                            |policy_id| commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
-                                policy_id,
-                                enforcer: None,
-                            },
-                        )
-                        .collect(),
-                    ..Default::default()
-                })
-            })
-            .collect::<Vec<_>>();
-        // Directory instances have no bootstrap catalog. The authenticated
-        // actor can supply both authorship and principal evidence.
+        let mut certificates = Vec::new();
+        // Directory instances can receive an event before any subscription.
         if branch.is_none() {
             let labels = LabelStore::open(self.core.store())?;
-            let principal = crate::exec_core::principal_labels(actor);
-            let private = principal[0].confidentiality.clone();
-            let mut missing = Vec::new();
-            for label in certificates
-                .into_iter()
-                .flat_map(|label| {
-                    [
-                        commonfabric_core_kernel::Label {
-                            confidentiality: private.clone(),
-                            integrity: label.integrity.clone(),
-                        },
-                        label,
-                    ]
-                })
-                .chain(principal)
+            for label in crate::exec_core::certification_labels(&installed.plan, actor)
+                .chain(crate::exec_core::principal_labels(actor))
             {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
-                    missing.push(label);
+                    certificates.push(label);
                 }
             }
-            certificates = missing;
         }
         let home = installed.plan.inputs.values().any(|i| {
             i.wish
@@ -1663,7 +1661,6 @@ impl Live {
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
-            && !crate::directory::gesture::export_review(peer, m, installed.hash)
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
                 || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
@@ -2068,9 +2065,11 @@ impl Execution<'_> {
         };
         // An exact view and its writer see the same rows in this turn. Run
         // the display admission checks even when the writer can share them.
-        let reviewed = matches!(input, Input::Verb(peer, message, ..)
-            if plan.interface.reviewed_writers.contains(&handler)
-                && !crate::directory::gesture::export_review(peer, message, installed.hash));
+        // Only the admitted mount has a UI. A nonce cannot select the
+        // namespace of a colliding exported verb.
+        let reviewed = matches!(input, Input::Verb(..))
+            && installed.ui.is_some()
+            && plan.interface.reviewed_writers.contains(&handler);
         let share = reviewed
             && self.request.is_none()
             && installed.branch.is_none()
@@ -2114,6 +2113,24 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Invalid);
             }
+            // The setter is public. Carry forward any certificates on the
+            // unchanged fields before recomputing the displayed disclosures.
+            let mut mapped = BTreeMap::new();
+            for &id in rows.values().flat_map(|row| row.field_labels.values()) {
+                if id != self.application.public
+                    && let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id)
+                {
+                    let label = super::cursor::resolved_class(&projection.classes, id)
+                        .and_then(super::bindings::portable)
+                        .ok_or(ReasonClass::Policy)?;
+                    slot.insert(
+                        projection
+                            .labels
+                            .intern(label)
+                            .map_err(|_| ReasonClass::Policy)?,
+                    );
+                }
+            }
             client::update_rows(
                 &mut projection.world,
                 &projection.policy,
@@ -2124,17 +2141,13 @@ impl Execution<'_> {
                         row: row.clone().into(),
                     })
                     .collect(),
-                &Default::default(),
+                &mapped,
                 &projection.labels.public(),
                 &Default::default(),
             )?;
         }
         let mut template = None;
         if reviewed && let Input::Verb(peer, message, ..) = input {
-            // An exported verb invocation does not carry a mounted binding.
-            if installed.ui.is_none() {
-                return Err(ReasonClass::Evidence);
-            }
             let action = crate::directory::gesture::challenge(peer, message)
                 .ok_or_else(|| review_failure(peer, message))?;
             let live = self.live.ok_or(ReasonClass::Evidence)?;
@@ -2220,22 +2233,15 @@ impl Execution<'_> {
                 .values()
                 .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
             {
-                ReviewTarget::resolve(plan, handler, |i| policy.inputs.get(&i).cloned())
+                ReviewTarget::resolve_row(plan, handler, &world)
                     .map_err(|_| ReasonClass::Evidence)?
-                    .map(|(relation, contract)| {
-                        let partition = if plan.relations[&relation].scope == Scope::PerSpace {
-                            0
-                        } else {
-                            policy.partition
-                        };
-                        ReviewTarget {
-                            plan: installed.hash,
-                            handler,
-                            instance,
-                            row: client::session_key(instance, relation, partition),
-                            contract,
-                            ingress: event.ingress,
-                        }
+                    .map(|(row, contract)| ReviewTarget {
+                        plan: installed.hash,
+                        handler,
+                        instance,
+                        row,
+                        contract,
+                        ingress: event.ingress,
                     })
             } else {
                 None
@@ -2262,7 +2268,7 @@ impl Execution<'_> {
                     target,
                     template
                         .as_ref()
-                        .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
+                        .map(|(action, t)| (t, action, installed.hash, handler, event.ingress)),
                 );
                 let approval = approval
                     .map_err(|_| review_failure(peer, message))?

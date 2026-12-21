@@ -731,7 +731,7 @@ pub fn resolve(
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{ReviewTarget, hex as review_hex};
+pub use review::{ReviewTarget, TemplateTarget, hex as review_hex};
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};

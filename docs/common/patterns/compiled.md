@@ -188,10 +188,11 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.order]}` when the order shown is
 part of the decision. Show each disclosed value in the same template.
 
-Choose the names in the pattern. A trusted activation signs the matching
-control directly. A shortcut without the action and a direct handler call
-lack that proof. The deployment sets the
-[endorsement policy](../../development/cf.md#reviewed-pattern-actions).
+Patterns choose their own names. By default, a trusted click or keyboard
+activation signs the matching control directly. A control without
+`data-ui-action` supplies no gesture proof, even when it forwards a key
+press. A deployment can require independent
+[endorsement](../../development/cf.md#reviewed-pattern-actions).
 
 ## Show a destination
 

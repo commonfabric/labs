@@ -162,6 +162,36 @@ interface Editor {
 
 const activations = new WeakMap<RenderEvent, () => boolean>();
 const boundClicks = new WeakSet<Event>();
+const reviewedClicks = new WeakSet<DomElement>();
+
+function repeatedEnter(event: Event) {
+  return typeof KeyboardEvent !== "undefined" &&
+    event instanceof KeyboardEvent &&
+    event.key === "Enter" && event.repeat;
+}
+
+/** Holding Enter must not generate another click on a reviewed control. */
+function preventRepeatedEnter(event: Event) {
+  if (repeatedEnter(event)) event.preventDefault();
+}
+
+/** Enter in an input can click its form's first submitter, a sibling. */
+function preventRepeatedSubmit(event: Event) {
+  if (
+    !repeatedEnter(event) || !(event.target instanceof HTMLInputElement) ||
+    !event.target.form
+  ) return;
+  for (const control of event.target.form.elements) {
+    if (
+      (control instanceof HTMLButtonElement ||
+        control instanceof HTMLInputElement) &&
+      control.type === "submit"
+    ) {
+      if (reviewedClicks.has(control)) event.preventDefault();
+      return;
+    }
+  }
+}
 
 /** A control owns clicks on its text and icons. A nested control owns its own click. */
 function ownsClick(element: DomElement, event: Event) {
@@ -780,18 +810,12 @@ export class Renderer {
         });
       };
       if (review) {
-        // A held Enter key makes the browser synthesize repeated clicks
-        // both on a button and on a form's default submitter.
-        const once: EventListener = (event) => {
-          if (
-            event instanceof KeyboardEvent && event.key === "Enter" &&
-            event.repeat
-          ) {
-            event.preventDefault();
-          }
-        };
-        element.addEventListener("keydown", once, true);
-        cleanups.push(() => element.removeEventListener("keydown", once, true));
+        if (eventType === "click") reviewedClicks.add(element);
+        element.addEventListener("keydown", preventRepeatedEnter, true);
+        cleanups.push(() => {
+          reviewedClicks.delete(element);
+          element.removeEventListener("keydown", preventRepeatedEnter, true);
+        });
         element.addEventListener("focusin", focus);
         cleanups.push(() => element.removeEventListener("focusin", focus));
       }
@@ -822,7 +846,11 @@ export class Renderer {
       const form = atPath(fragment, path) as DomElement;
       const preventSubmit: EventListener = (event) => event.preventDefault();
       form.addEventListener("submit", preventSubmit);
-      cleanups.push(() => form.removeEventListener("submit", preventSubmit));
+      form.addEventListener("keydown", preventRepeatedSubmit, true);
+      cleanups.push(() => {
+        form.removeEventListener("submit", preventSubmit);
+        form.removeEventListener("keydown", preventRepeatedSubmit, true);
+      });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
       const { write, dispose } = proposed(atPath(fragment, path), name) ??

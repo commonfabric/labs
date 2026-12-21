@@ -22,7 +22,7 @@ const consumed = new WeakSet<Event>();
 
 /** Forwards one activation from a control's own click or keyboard listener. */
 export function forwardActivation(
-  host: HTMLElement,
+  host: EventTarget,
   source: Event,
   event: Event,
 ) {
@@ -31,8 +31,11 @@ export function forwardActivation(
     original.isTrusted && original.eventPhase !== Event.NONE &&
     source.composedPath().includes(host) &&
     (original.type === "click" ||
-      (original instanceof KeyboardEvent && original.type === "keydown" &&
-        !original.repeat && !original.isComposing))
+      (original.type === "keydown" && original.cancelable &&
+        "key" in original &&
+        ["Enter", " ", "Spacebar"].includes(String(original.key)) &&
+        "repeat" in original && !original.repeat &&
+        "isComposing" in original && !original.isComposing))
   ) forwarded.set(event, original);
   try {
     host.dispatchEvent(event);
@@ -45,7 +48,15 @@ export function forwardActivation(
 export function takeActivation(event: Event) {
   const origin = forwarded.get(event) ??
     (event.type === "click" && event.isTrusted ? event : undefined);
-  if (!origin || consumed.has(origin)) return false;
+  if (!origin || origin.eventPhase === Event.NONE || consumed.has(origin)) {
+    return false;
+  }
+  // A native submitter can generate another trusted click for this key.
+  // Cancel that default action before accepting the forwarded gesture.
+  if (origin.type === "keydown") {
+    origin.preventDefault();
+    if (!origin.defaultPrevented) return false;
+  }
   consumed.add(origin);
   return true;
 }

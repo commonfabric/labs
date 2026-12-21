@@ -341,22 +341,6 @@ pub(crate) fn describe_plan(
         }
     }
 
-    let reviewed = plan
-        .policies
-        .values()
-        .any(|p| p.condition(atom_kind::UI_ACTION).is_some());
-    let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
-    if reviewed {
-        policy.instance = request.instance;
-        crate::directory::application::bind_inputs(
-            plan,
-            lock,
-            &mut policy,
-            &Default::default(),
-            &mut Vec::new(),
-            &commonfabric_core_kernel::LabelDictionary::new().public(),
-        )?;
-    }
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
@@ -410,13 +394,7 @@ pub(crate) fn describe_plan(
                 || interface.trusted_actions.contains_key(&v.handler)
                 || v.caller_requirements
                     .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
-                || reviewed
-                    && !matches!(
-                        commonfabric_core_exec::cfc::ReviewTarget::resolve(plan, v.handler, |i| {
-                            policy.inputs.get(&i).cloned()
-                        }),
-                        Ok(None)
-                    ),
+                || plan.field_actions(v.handler).next().is_some(),
             callable: Some(callable),
             effects: effects(&v.effects),
             requirements,
