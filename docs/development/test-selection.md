@@ -75,18 +75,26 @@ lints, the WebAssembly builds and the Python scripts.
 `tasks/test-topology/native.ts` holds the Deno tests that start the runtime's
 binaries or its browser build, and the pattern tests `cf test` runs, one unit
 per file. Each of these builds what it needs from the checkout, in Cargo's
-debug profile, unless `CF_TEST_BIN_DIR` names prebuilt binaries. A lane
-therefore needs the `cargo` capability for them, `binaryen` where they build
-the browser module, so that it is optimized as the shipped one is, and
-`browser` or `webkit` for the tests that drive one. In a lane, the `cargo`
-capability fetches the runtime's dependencies, which some of its tests build
-without the network, and points the Cargo builds of every suite that needs it
-at one target directory with one profile, so that their builds share what
-they can. A change reaches a Rust unit through the files
-under its target's directory, and a check through the paths it names; every
-other runtime test is chosen by its history, like any other test. A package's own unit suite leaves out the files
-`native.ts` claims, so a member whose tests all run there has no Deno units
-to measure, independently of the coverage exclusion list.
+debug profile; the Deno tests use prebuilt binaries instead where
+`CF_TEST_BIN_DIR` names them, and the pattern tests always run the `cf` that
+`bin/cf` builds. A lane therefore needs the `cargo` capability for them,
+`binaryen` where they build the browser module, so that it is optimized as the
+shipped one is, and `browser` or `webkit` for the tests that drive one. In a
+lane, the `cargo` capability fetches the runtime's dependencies, which some of
+its tests build without the network, and points the Cargo builds of every
+suite that needs it at one target directory with one profile, so that their
+builds share what they can.
+
+A change reaches each of these as it reaches the Deno counterpart. A Rust
+target is reached by the files under its directory, and a Deno test or a
+pattern test by its own file. `cargo fmt` and clippy, like `deno fmt` and
+`deno lint`, are reached by no path. A check that builds crates, like the type
+check, is reached through the crates it builds and those they depend on by
+path, and the size budget and the ABI's two builds by the lockfile and the
+toolchain too. Beyond what a change reaches, each is chosen by its history,
+like any other test. A package's own unit suite leaves out the files
+`native.ts` claims, so a member whose tests all run there has no Deno units to
+measure, independently of the coverage exclusion list.
 
 ## The modes
 

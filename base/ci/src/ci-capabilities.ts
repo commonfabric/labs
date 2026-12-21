@@ -252,24 +252,32 @@ export function exported(env: Record<string, string>): OpenCapability {
 
 /**
  * The search path that several capabilities' exported `PATH`s make
- * together: each one's own directories, those not on this process's
- * path, in the order the capabilities resolve, then this process's path.
- * Each capability adds to the path rather than replacing it, so a suite
- * needing two of them finds both one's tools and the other's.
+ * together: each one's own directories, in the order it gives them and the
+ * capabilities resolve, then this process's path. A capability's own
+ * directories are what it puts before this process's path, so one that is
+ * on this process's path too still comes first. Each capability adds to the
+ * path rather than replacing it, so a suite needing two of them finds both
+ * one's tools and the other's.
  */
 function mergedPath(
   paths: readonly string[],
   inherited = Deno.env.get("PATH") ?? "",
 ): string {
   const delimiter = Deno.build.os === "windows" ? ";" : ":";
-  const process = inherited.split(delimiter).filter((one) => one !== "");
-  const own = new Set<string>();
+  const merged = new Set<string>();
   for (const exportedPath of paths) {
-    for (const one of exportedPath.split(delimiter)) {
-      if (one !== "" && !process.includes(one)) own.add(one);
+    const own =
+      inherited !== "" && exportedPath.endsWith(`${delimiter}${inherited}`)
+        ? exportedPath.slice(0, -(inherited.length + 1))
+        : exportedPath;
+    for (const one of own.split(delimiter)) {
+      if (one !== "") merged.add(one);
     }
   }
-  return [...own, ...process].join(delimiter);
+  for (const one of inherited.split(delimiter)) {
+    if (one !== "") merged.add(one);
+  }
+  return [...merged].join(delimiter);
 }
 
 /** Runs a command on this machine, as an `Exec` does. */

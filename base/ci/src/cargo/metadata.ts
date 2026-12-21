@@ -17,10 +17,10 @@ import { type Exec, run } from "../ci-capabilities.ts";
 import {
   type DeclaredPackage,
   type DeclaredTarget,
+  isStringList,
   isTargetKind,
   readWorkspace,
 } from "./manifest.ts";
-import { isStringList } from "./plan.ts";
 
 /** The `cargo metadata` kinds of a library, which `cargo test` takes as one. */
 const LIBRARY_KINDS: ReadonlySet<string> = new Set([
@@ -68,11 +68,20 @@ export async function metadataFacts(
     if (
       !isObjectNotArray(described) || typeof described.name !== "string" ||
       !isObjectNotArray(described.features) ||
-      !Array.isArray(described.targets)
+      !Array.isArray(described.targets) ||
+      !Array.isArray(described.dependencies)
     ) {
       throw new Error("`cargo metadata` printed a package it did not describe");
     }
     const lines = new Set<string>();
+    for (const dependency of described.dependencies) {
+      if (!isObjectNotArray(dependency)) {
+        throw new Error("`cargo metadata` printed an unreadable dependency");
+      }
+      if (typeof dependency.path === "string") {
+        lines.add(dependencyLine(workspace, dependency.path));
+      }
+    }
     for (const [feature, implied] of Object.entries(described.features)) {
       if (!isStringList(implied)) {
         throw new Error(`\`cargo metadata\` printed an unreadable feature`);
@@ -124,8 +133,14 @@ export function manifestFacts(
         featureLine(feature, implied)
       ),
       ...declared.targets.map((target) => targetLine(workspace, target)),
+      ...declared.dependsOn.map((at) => dependencyLine(workspace, at)),
     ]),
   ]));
+}
+
+/** One path dependency, as both readings write it. */
+function dependencyLine(workspace: string, at: string): string {
+  return `depends on ${path.relative(workspace, at)}`;
 }
 
 /** One feature, as both readings write it. */

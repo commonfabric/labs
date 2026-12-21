@@ -136,7 +136,7 @@ export async function cargoTargets(
       });
     }
   }
-  return targets.sort((a, b) => a.unit.localeCompare(b.unit));
+  return targets.sort((a, b) => a.unit < b.unit ? -1 : a.unit > b.unit ? 1 : 0);
 }
 
 /**

@@ -92,11 +92,13 @@ export function isTrackedSourcePath(relativePath: string): boolean {
 
   // Only the runtime's workspace builds Rust that coverage measures, so a
   // Rust file anywhere else, such as a fixture a test compiles, is not
-  // counted.
+  // counted. Nor is a module of tests, `tests.rs` or `*_tests.rs`, which is
+  // to a crate what a `.test.ts` file is to a package.
   if (
     path.extname(relativePath) === ".rs" &&
     (!relativePath.startsWith(`${RUST_WORKSPACE}/`) ||
-      parts.some((part) => RUST_EXCLUDED.has(part)))
+      parts.some((part) => RUST_EXCLUDED.has(part)) ||
+      /(^|_)tests\.rs$/.test(parts.at(-1)!))
   ) {
     return false;
   }

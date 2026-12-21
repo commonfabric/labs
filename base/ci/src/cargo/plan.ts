@@ -6,7 +6,7 @@
  */
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { isTargetKind } from "./manifest.ts";
+import { isStringList, isTargetKind } from "./manifest.ts";
 import type { CargoTarget } from "./targets.ts";
 
 /** Which tests marked `#[ignore]` a batch runs. */
@@ -185,10 +185,4 @@ function coverageOf(coverage: unknown): PlannedCoverage {
 /** Whether `value` says which ignored tests run. */
 function isIgnored(value: unknown): value is IgnoredTests {
   return value === "skip" || value === "only";
-}
-
-/** Whether `value` is a list of strings. */
-export function isStringList(value: unknown): value is string[] {
-  return Array.isArray(value) &&
-    value.every((item) => typeof item === "string");
 }

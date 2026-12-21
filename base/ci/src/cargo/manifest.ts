@@ -17,13 +17,18 @@ import {
 import { exists } from "@std/fs/exists";
 import * as path from "@std/path";
 import { parse } from "@std/toml";
-import { isStringList } from "./plan.ts";
 
 /** The kinds `cargo test` selects targets by, the library's first. */
 export const TARGET_KINDS = ["lib", "bin", "test", "example", "bench"] as const;
 
 /** How `cargo test` is asked for a target: by kind, and by name for most. */
 export type CargoTargetKind = (typeof TARGET_KINDS)[number];
+
+/** Whether `value` is a list of strings. */
+export function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) &&
+    value.every((item) => typeof item === "string");
+}
 
 /** Whether `value` is a target kind. */
 export function isTargetKind(value: unknown): value is CargoTargetKind {

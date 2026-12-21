@@ -80,6 +80,15 @@ test("source inventory helpers group tracked files by package", () => {
     false,
   );
   assertEquals(isTrackedSourcePath("runtime/client/fixture/mod.rs"), false);
+  assertEquals(isTrackedSourcePath("runtime/core/oplib/src/tests.rs"), false);
+  assertEquals(
+    isTrackedSourcePath("runtime/core/store/src/binding/event_crash_tests.rs"),
+    false,
+  );
+  assertEquals(
+    isTrackedSourcePath("runtime/core/ir/src/pattern_test.rs"),
+    true,
+  );
   assertEquals(
     coverageGroup("runtime/client/src/mod.ts"),
     "runtime/client",

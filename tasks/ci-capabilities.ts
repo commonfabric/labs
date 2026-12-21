@@ -12,6 +12,7 @@ import {
   succeeds,
 } from "@commonfabric/ci/capabilities";
 import { cargoCapability } from "@commonfabric/ci/cargo";
+import { playwrightInstalled } from "../runtime/client/integration/playwright.ts";
 import {
   darwinLibfusePaths,
   LINUX_LIBFUSE_PATHS,
@@ -129,18 +130,12 @@ const webkit: LabsCapability = {
   id: "webkit",
   description: "Playwright's WebKit, at the version the client pins",
   preparesRunner: true,
-  async missing(context, os = Deno.build.os) {
-    // Playwright keeps its browsers here unless told otherwise.
-    const home = os === "darwin"
-      ? "$HOME/Library/Caches/ms-playwright"
-      : "$HOME/.cache/ms-playwright";
-    return await succeeds(execOf(context), [
-        "sh",
-        "-c",
-        `ls -d "\${PLAYWRIGHT_BROWSERS_PATH:-${home}}"/webkit-*`,
-      ])
-      ? undefined
-      : "Playwright's WebKit is not installed";
+  missing() {
+    return Promise.resolve(
+      playwrightInstalled("webkit")
+        ? undefined
+        : "Playwright's WebKit is not installed",
+    );
   },
   async open(context) {
     if (!context.dryRun) {

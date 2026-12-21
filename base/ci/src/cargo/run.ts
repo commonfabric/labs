@@ -535,6 +535,9 @@ class Batch {
       ...this.#plan.cargoArgs,
     ];
     const started: Build["started"] = [];
+    // The binaries a build step makes are started by the tests, so the
+    // native libraries their build scripts named are searched for too.
+    const linked: string[] = [];
     for (const step of this.#plan.builds) {
       const { messages, exited } = await this.#cargo(
         ["build", ...step.args, ...this.#plan.cargoArgs],
@@ -543,6 +546,7 @@ class Batch {
       if (exited !== undefined) {
         return failAll([exited, ...allErrors(messages)].join("\n"));
       }
+      for (const directory of messages.linked) linked.push(directory);
       const serves = new Set(step.units);
       for (const { executable } of messages.artifacts) {
         started.push({ executable, serves });
@@ -564,7 +568,10 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
-      ...this.#searchPath(messages, toolchain),
+      ...this.#searchPath(
+        { ...messages, linked: [...linked, ...messages.linked] },
+        toolchain,
+      ),
     });
     for (const step of started) build.started.push(step);
     return build;

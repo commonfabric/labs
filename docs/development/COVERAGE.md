@@ -227,10 +227,13 @@ the coverage baselines and the repository-wide trend.
 
 The frozen Cell members listed in `tasks/test-topology/unit.ts` contribute no
 tests or measured sets. The runtime's Rust tests are measured per crate: each
-crate of `runtime/core` is a coverage member whose measured set is the targets
-of that crate, which the `cargo` suite's driver builds with
+crate of `runtime/core` is a coverage member over its Rust files, whose
+measured set is the targets of that crate that build without features the
+suite leaves off, which the `cargo` suite's driver builds with
 `-C instrument-coverage` and reports as LCOV (`base/ci/README.md`, "Rust
-suites"). Only Rust files inside `runtime/core` are counted. The `cargo`
-suite is the only one that measures them: the ignored and fault tests, the
+suites"). Only Rust files inside `runtime/core` are counted, less modules of
+tests (`tests.rs` and `*_tests.rs`), build scripts, examples and benchmarks.
+The `cargo` suite is the only one that measures them, so a target needing a
+feature, such as the harness's fault tests, counts towards no crate: the ignored and fault tests, the
 runtime's checks, the suites of `tasks/test-topology/native.ts`, the
 repository gates and the binary build collect no coverage.

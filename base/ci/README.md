@@ -142,27 +142,27 @@ another package's binary some tests start), and which tests marked `#[ignore]`
 it runs. Its units are the targets `cargoTargets()` reads from the workspace's
 manifests, each named by its root source file, such as `core/server/src/lib.rs`
 or `core/server/tests/wire.rs`. `cargoCrates()` reads, from the same manifests,
-each crate with the crates of the workspace it depends on, which is what a
-repository reaches a check that builds a crate by. The manifests are read
-without Cargo, so anything that lists a repository's tests, a workstation's
-local run among them, needs no Rust toolchain. The reading follows the part of
-Cargo's rules the workspaces it serves use: members named by path, packages of
-the 2018 edition or later, the targets Cargo finds in their usual places and
-those a manifest declares, path dependencies between members, and features. A
-manifest that reaches past that part, with a member glob, an `auto*` key, an
-inherited dependency or the like, throws, naming the field, which is a reason to
-extend `src/cargo/manifest.ts`. The check `src/cargo/metadata.ts <workspace>`,
-run where there is one, fails where the reading differs from what
-`cargo metadata` says, and a repository with a Rust workspace runs it over that
-workspace as a check of its own; the tests in `test/cargo/` run it over their
-fixture. Every Rust file under the directory holding a target's root, other than
-another target's root, reaches it, since a library's tests live beside its code
-and an integration test's shared modules sit beside it. A target's names are
-qualified by its file. A target whose manifest says `harness = false` runs
-whole, as one test named for the target. `cargoSuite()` throws for a target
-needing a feature the suite does not turn on. A library's doctests are not among
-its tests: a repository whose libraries hold doctests runs `cargo test --doc` as
-a check.
+each crate with the crates of the workspace it depends on, so that a repository
+can make a check that builds a crate reachable by a change to that crate or to
+any crate it depends on. The manifests are read without Cargo, so anything that
+lists a repository's tests, a workstation's local run among them, needs no Rust
+toolchain. The reading follows the part of Cargo's rules the workspaces it
+serves use: members named by path, packages of the 2018 edition or later, the
+targets Cargo finds in their usual places and those a manifest declares, path
+dependencies between members, and features. A manifest that reaches past that
+part, with a member glob, an `auto*` key, an inherited dependency or the like,
+throws, naming the field, which is a reason to extend `src/cargo/manifest.ts`.
+The check `src/cargo/metadata.ts <workspace>`, run where there is one, fails
+where the reading differs from what `cargo metadata` says, and a repository with
+a Rust workspace runs it over that workspace as a check of its own; the tests in
+`test/cargo/` run it over their fixture. Every Rust file under the directory
+holding a target's root, other than another target's root, reaches it, since a
+library's tests live beside its code and an integration test's shared modules
+sit beside it. A target's names are qualified by its file. A target whose
+manifest says `harness = false` runs whole, as one test named for the target.
+`cargoSuite()` throws for a target needing a feature the suite does not turn on.
+A library's doctests are not among its tests: a repository whose libraries hold
+doctests runs `cargo test --doc` as a check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
 the batch's targets with one `cargo test --no-run --no-fail-fast` that selects

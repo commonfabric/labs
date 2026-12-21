@@ -23,6 +23,7 @@ function described(root: string, extra: Record<string, unknown> = {}) {
     packages: [{
       name: "kit",
       features: { fast: [] },
+      dependencies: [],
       targets: [
         {
           name: "kit",
@@ -127,13 +128,16 @@ describe("metadata", () => {
   });
 
   describe("metadataFacts()", () => {
-    it("returns each package's features and test targets as lines", async () => {
-      const { exec } = cargoPrinting(described("/w"));
+    it("returns each package's features, test targets and path dependencies as lines", async () => {
+      const { exec } = cargoPrinting(described("/w", {
+        dependencies: [{ name: "util", path: "/w/util" }, { name: "serde" }],
+      }));
       expect(await metadataFacts("/w", exec)).toEqual(
         new Map([[
           "kit",
           new Set([
             "feature fast = ",
+            "depends on util",
             "lib kit at kit/src/lib.rs",
             "test figures at kit/tests/figures.rs, needing fast",
           ]),
@@ -146,11 +150,25 @@ describe("metadata", () => {
         [{}, "no list of packages"],
         [{ packages: [{ name: "kit" }] }, "a package it did not describe"],
         [
-          { packages: [{ name: "kit", features: { fast: [1] }, targets: [] }] },
+          {
+            packages: [{
+              name: "kit",
+              features: { fast: [1] },
+              targets: [],
+              dependencies: [],
+            }],
+          },
           "an unreadable feature",
         ],
         [
-          { packages: [{ name: "kit", features: {}, targets: [{}] }] },
+          {
+            packages: [{
+              name: "kit",
+              features: {},
+              targets: [{}],
+              dependencies: [],
+            }],
+          },
           "a target it did not describe",
         ],
         [
@@ -158,6 +176,18 @@ describe("metadata", () => {
             packages: [{
               name: "kit",
               features: {},
+              targets: [],
+              dependencies: [3],
+            }],
+          },
+          "an unreadable dependency",
+        ],
+        [
+          {
+            packages: [{
+              name: "kit",
+              features: {},
+              dependencies: [],
               targets: [{
                 name: "kit",
                 kind: ["lib"],

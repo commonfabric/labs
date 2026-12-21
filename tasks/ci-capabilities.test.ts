@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { openCapabilities } from "@commonfabric/ci/capabilities";
 import { describe, it } from "@commonfabric/test-support/test";
+import { playwrightInstalled } from "../runtime/client/integration/playwright.ts";
 import { CAPABILITIES } from "./ci-capabilities.ts";
 
 describe("ci capabilities", () => {
@@ -150,12 +151,11 @@ describe("ci capabilities", () => {
     const webkit = CAPABILITIES.get("webkit")!;
 
     it("returns what is missing where Playwright holds no WebKit", async () => {
-      expect(await webkit.missing?.(machine(true).context, "linux")).toBe(
-        "Playwright's WebKit is not installed",
+      expect(await webkit.missing?.(machine(false).context)).toBe(
+        playwrightInstalled("webkit")
+          ? undefined
+          : "Playwright's WebKit is not installed",
       );
-      const { context, ran } = machine(false);
-      expect(await webkit.missing?.(context, "darwin")).toBeUndefined();
-      expect(ran[0]?.at(-1)).toContain("$HOME/Library/Caches/ms-playwright");
     });
 
     it("installs the WebKit of the Playwright the client pins", async () => {

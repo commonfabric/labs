@@ -279,6 +279,29 @@ describe("ci capabilities", () => {
     }
   });
 
+  it("puts a capability's own directory first though the lane's path holds it", async () => {
+    const inherited = Deno.env.get("PATH") ?? "";
+    // The last directory of the lane's path, which only a capability that
+    // put it first would move ahead of the rest.
+    const onPath = inherited.split(":").at(-1)!;
+    const registry = new Map([
+      ["tools", stub("tools", { PATH: `/tools/bin:${inherited}` })],
+      ["again", stub("again", { PATH: `${onPath}:${inherited}` })],
+    ]);
+    const opened = await openCapabilities(
+      ["tools", "again"],
+      { root: Deno.cwd(), dryRun: true, workDir: "/nonexistent" },
+      registry,
+    );
+    try {
+      const paths = opened.envFor(["tools", "again"]).PATH!.split(":");
+      expect(paths.slice(0, 2).sort()).toEqual(["/tools/bin", onPath].sort());
+      expect(paths.filter((one) => one === onPath)).toEqual([onPath]);
+    } finally {
+      await opened.close();
+    }
+  });
+
   it("gives a suite what the capabilities under its own export too", async () => {
     // A suite names one capability, and the batch runs with what
     // everything under that one exports as well.

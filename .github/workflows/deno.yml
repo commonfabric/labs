@@ -563,9 +563,12 @@ jobs:
           if-no-files-found: error
 
   # The lanes restore the runtime's dependency builds from the cache this
-  # job saves, built as a lane builds them. Saved from one job that builds
-  # every target of the workspace, rather than from whichever lane holding
-  # Rust finishes first, the cache holds the same builds on every run.
+  # job saves: every package's tests, with the profile the lanes build with,
+  # for the host and for WebAssembly, which is what most lane builds select.
+  # A build selecting a feature or a package alone, such as the fault tests
+  # or `cf`, still builds what its selection changes. Saved from one job
+  # rather than from whichever lane holding Rust finishes first, the cache
+  # holds the same builds on every run.
   rust-cache:
     name: "Cache the Runtime's Rust Builds"
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -589,10 +592,12 @@ jobs:
           shared-key: lanes
           cache-bin: "false"
 
-      - name: 🏗️ Build every target of the workspace as a lane does
+      - name: 🏗️ Build every package's tests as the lanes do
         timeout-minutes: *work-timeout
         working-directory: runtime/core
-        run: cargo test --locked --workspace --no-run
+        run: |
+          cargo test --locked --workspace --no-run
+          cargo test --locked --workspace --target wasm32-unknown-unknown --lib --no-run
 
   attest-binaries:
     name: "Attest and Upload Binaries"

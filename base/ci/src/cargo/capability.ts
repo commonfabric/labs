@@ -17,8 +17,8 @@ import { coverageTools } from "./coverage.ts";
  * Opening it installs in each directory the toolchain the directory resolves
  * to, where the machine lacks it, which `rustup toolchain install` does from
  * rustup 1.28 on, and then adds the component to it. Restoring a dependency
- * cache is a step of the lane's job, which reads from the dry run's
- * `capabilities` output that the lane opens this.
+ * cache is a step of the lane's job, which the job takes where the dry run's
+ * `capabilities` output names this capability.
  */
 export function cargoCapability(directories: readonly string[]): Capability {
   return {
