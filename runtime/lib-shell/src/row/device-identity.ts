@@ -110,11 +110,11 @@ function challengeBytes(
   suffix = "",
 ) {
   if (nonce.length !== 16) throw new Error("Invalid session nonce");
-  return Uint8Array.of(
+  return new Uint8Array([
     ...utf8.encode("cf-row/" + kind + "\0"),
     ...nonce,
     ...utf8.encode(suffix),
-  );
+  ]);
 }
 
 /** Returns a host's proof payload bound to one shell, origin and space. */

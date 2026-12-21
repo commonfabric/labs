@@ -9,7 +9,7 @@ export function didFromDigest(digest: Uint8Array) {
   if (digest.length !== 32) {
     throw new RangeError("Invalid principal digest length");
   }
-  return peer3 + base58btc.encode(Uint8Array.of(0x12, 0x20, ...digest));
+  return peer3 + base58btc.encode(new Uint8Array([0x12, 0x20, ...digest]));
 }
 
 /** Returns the digest only for a canonical ML-DSA-65 principal or space. */

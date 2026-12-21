@@ -1075,11 +1075,11 @@ describe("D52 session-bound interactions", () => {
         token: bytes(),
         limits: { message: 65536, window: 50, eventsPerSecond: 1 },
         serverSignature: key.sign(
-          Uint8Array.of(
+          new Uint8Array([
             ...utf8("cf-row/welcome\0"),
             ...open.clientNonce,
             ...utf8(key.did),
-          ),
+          ]),
         ),
       }),
       {

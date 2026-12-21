@@ -36,9 +36,28 @@ describe("lint-spread-arguments", () => {
     ]);
   });
 
+  it("reports each spread into Array.of and typed-array factories", () => {
+    expect(reported(`
+      Array.of(1, ...items);
+      Uint8Array.of(...payload, ...signature);
+      Uint8ClampedArray.of(...pixels);
+      Float16Array.of(...samples);
+      BigInt64Array.of(...values);
+    `)).toEqual([
+      "...items",
+      "...payload",
+      "...signature",
+      "...pixels",
+      "...samples",
+      "...values",
+    ]);
+  });
+
   it("returns nothing for the same calls without a spread", () => {
     expect(reported(`
       records.push(record);
+      Uint8Array.of(1, 2);
+      Uint8Array.from(bytes);
       Math.max(most, seconds);
       String.fromCharCode(byte);
       for (const record of more) records.push(record);
@@ -51,6 +70,7 @@ describe("lint-spread-arguments", () => {
       console.log(...parts);
       max(...times);
       Other.max(...times);
+      Other.of(...items);
       records[push](...more);
       const all = [...records, ...more];
     `)).toEqual([]);

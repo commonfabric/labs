@@ -163,11 +163,13 @@ describe("DeviceIdentity", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(Uint8Array.of(
-        ...encode.encode("cf-row/welcome\0"),
-        ...handshake.message.clientNonce,
-        ...encode.encode(root.did),
-      )),
+      serverSignature: server.sign(
+        new Uint8Array([
+          ...encode.encode("cf-row/welcome\0"),
+          ...handshake.message.clientNonce,
+          ...encode.encode(root.did),
+        ]),
+      ),
     };
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();

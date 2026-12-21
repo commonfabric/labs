@@ -214,11 +214,13 @@ async function handshake(d: Deployment) {
       );
       const text = new TextEncoder();
       const host = wrongOrigin ? "other.invalid" : new URL(socket.url).host;
-      const signature = d.key.sign(Uint8Array.of(
-        ...text.encode("cf-row/open\0"),
-        ...challenge.nonce,
-        ...text.encode(d.identity + host),
-      ));
+      const signature = d.key.sign(
+        new Uint8Array([
+          ...text.encode("cf-row/open\0"),
+          ...challenge.nonce,
+          ...text.encode(d.identity + host),
+        ]),
+      );
       if (!wrongOrigin) signature[signature.length - 1] ^= 1;
       socket.send(encodeControl({
         kind: "open",
