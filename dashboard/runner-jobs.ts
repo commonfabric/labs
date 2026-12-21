@@ -165,8 +165,10 @@ export class JobTracker {
   }
 
   /**
-   * When the job last held running on `runner` ended, if it was the runner's
-   * last job and it is among the `remembered` latest to end.
+   * When `runner` was last freed, unless a job has been held running on it
+   * since, while it is among the `remembered` runners freed latest: when the
+   * job held running on it ended, or, for a job not held, when the first news
+   * of the job's end that names the runner arrived.
    */
   freed(runner: string): number | undefined {
     return this.#freed.get(runner);
