@@ -191,46 +191,42 @@ impl Trees {
             sub,
             evaluator,
             library,
+            root,
+            remaining,
             labels,
             counters,
         } = source;
         let tree = self.trees.entry(id).or_default();
-        let batch = tree
-            .composition
-            .refresh(evaluator, sub, &library, labels, counters, BUDGET)?;
-        tree.active = library.into_contexts();
-        // Composition paints the subscription first. The subscription manager
-        // owns its root mounts, predictions, streams and provisional rekeys.
-        if batch.commands.len() < roots.changes.len() {
-            return Err(Refusal::InvalidInput);
-        }
-        let mut commands = batch.commands.into_iter();
-        for (expected, command) in roots.changes.iter().zip(commands.by_ref()) {
-            let Command::Render(actual) = command else {
-                return Err(Refusal::InvalidInput);
-            };
-            if std::mem::discriminant(&actual) != std::mem::discriminant(expected) {
-                return Err(Refusal::InvalidInput);
-            }
-            if let (
-                Change::Mount { instance, .. },
-                Change::Mount {
-                    instance: global, ..
-                },
-            ) = (actual, expected)
-            {
-                if *global >= CHILD {
+        // Subscription mounts keep their browser IDs. Local child mounts use
+        // the upper half so a nested slot cannot alias a subscription slot.
+        for change in &roots.changes {
+            if let Change::Mount { instance, .. } = change {
+                if *instance >= CHILD {
                     return Err(Refusal::Limit);
                 }
-                tree.ids.insert(instance, *global);
+                tree.ids.insert(*instance, *instance);
             }
         }
+        let batch = tree.composition.refresh_from(
+            evaluator,
+            sub,
+            &library,
+            labels,
+            counters,
+            remaining,
+            Some(render::MountedRoot {
+                node: root,
+                changes: &roots.changes,
+                first_child: CHILD,
+            }),
+        )?;
+        tree.active = library.into_contexts();
         for template in batch.templates {
             if template.plan != sub.plan {
                 roots.templates.push(template);
             }
         }
-        self.translate(id, commands, out)
+        self.translate(id, batch.commands.into_iter(), out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,6 +328,8 @@ pub(super) struct Paint<'a> {
     pub sub: &'a Subscription,
     pub evaluator: &'a Evaluator<'a>,
     pub library: Library<'a>,
+    pub root: Option<&'a render::Mounted>,
+    pub remaining: u64,
     pub labels: &'a mut LabelDictionary,
     pub counters: &'a mut EvalCounters,
 }

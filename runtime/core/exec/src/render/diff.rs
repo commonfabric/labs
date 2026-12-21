@@ -99,6 +99,11 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
+    /// Keep local child IDs disjoint from externally mounted ancestors.
+    pub(super) fn reserve_below(&mut self, first: u32) {
+        self.next_id = self.next_id.max(first.saturating_sub(1));
+    }
+
     pub fn diff(
         &mut self,
         current: &mut Option<Mounted>,

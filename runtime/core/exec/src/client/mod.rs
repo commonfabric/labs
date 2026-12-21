@@ -984,8 +984,8 @@ impl BrowserCore {
         }
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
-                // Composition owns its own keyed diff. Apply provisional rekeys
-                // only to subscriptions using the standalone renderer.
+                // Child keys depend on their owning rows. Only standalone
+                // subscriptions can rekey the root without remounting children.
                 if self.trees.contains(subscription) {
                     continue;
                 }
@@ -2028,6 +2028,7 @@ impl BrowserCore {
                 &self.session_local,
                 session.partition(),
             );
+            let start = self.counters.fuel_used;
             let mut scene = compose(
                 preview.as_ref().unwrap_or(&world),
                 &mut self.labels,
@@ -2071,6 +2072,10 @@ impl BrowserCore {
                                     sub: &sub,
                                     evaluator: &evaluator,
                                     library,
+                                    root: subscriptions.root(request.id),
+                                    remaining: BUDGET
+                                        .checked_sub(counters.fuel_used - start)
+                                        .ok_or(Refusal::Limit)?,
                                     labels: &mut labels,
                                     counters: &mut counters,
                                 },
@@ -2643,6 +2648,51 @@ pub fn event_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_composes_the_root_once_with_its_child() {
+        use crate::browser_fixture as fixture;
+
+        let child = fixture::fixture();
+        let hash = executable_hash(&child).unwrap();
+        let mut parent = fixture::fixture();
+        parent.header.lineage = LineageId([7; 32]);
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+                site: SiteId([4; 32]),
+            },
+        );
+        let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+        root.holes.clear();
+        root.root = TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        };
+        parent.handlers.get_mut(&fixture::HANDLER).unwrap().bound = false;
+        let mut first = fixture::baseline(&parent);
+        first.plans.push(PlanBytes {
+            hash,
+            bytes: encode_executable(&child).unwrap(),
+        });
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let batch = core.tick_composed(0.).unwrap();
+        assert!(
+            batch
+                .children
+                .iter()
+                .any(|cmd| matches!(cmd, render::Command::MountSlot { .. }))
+        );
+        assert_eq!(core.counters.query_evaluations, 2);
+        let steady = core.tick_composed(1.).unwrap();
+        assert!(steady.changes.is_empty() && steady.children.is_empty());
+        assert_eq!(core.counters.query_evaluations, 4);
+    }
 
     #[test]
     fn confirmed_submission_reuses_only_a_current_paint() {

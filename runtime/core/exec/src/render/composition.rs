@@ -108,6 +108,13 @@ pub struct Composition {
     children: PlanTable<SlotRef, Child>,
 }
 
+/// The subscription renderer owns the root and has already compared it.
+pub(crate) struct MountedRoot<'a> {
+    pub node: Option<&'a Mounted>,
+    pub changes: &'a [Change],
+    pub first_child: u32,
+}
+
 impl Composition {
     pub fn refresh(
         &mut self,
@@ -117,6 +124,20 @@ impl Composition {
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
         fuel: u64,
+    ) -> Result<ComposedBatch, Refusal> {
+        self.refresh_from(evaluator, request, snapshot, labels, counters, fuel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_from(
+        &mut self,
+        evaluator: &Evaluator,
+        request: &Subscription,
+        snapshot: &dyn Snapshot,
+        labels: &mut LabelDictionary,
+        counters: &mut EvalCounters,
+        fuel: u64,
+        mounted: Option<MountedRoot<'_>>,
     ) -> Result<ComposedBatch, Refusal> {
         let mut frame = Frame {
             snapshot,
@@ -131,16 +152,23 @@ impl Composition {
             children: Default::default(),
             output: ComposedBatch::default(),
         };
-        let root = frame.paint(
-            Source {
-                evaluator,
-                request,
-                inputs: &PlanTable::new(),
-            },
-            self.root.as_deref(),
-            None,
-            0,
-        )?;
+        let source = Source {
+            evaluator,
+            request,
+            inputs: &PlanTable::new(),
+        };
+        let root = if let Some(mounted) = mounted {
+            frame.renderer.reserve_below(mounted.first_child);
+            for change in mounted.changes {
+                frame.remember_region(change);
+            }
+            if let Some(node) = mounted.node {
+                frame.visit(source, node, 0)?;
+            }
+            None
+        } else {
+            frame.paint(source, self.root.as_deref(), None, 0)?
+        };
         self.renderer = frame.renderer;
         self.root = root;
         let output = frame.output;
@@ -223,13 +251,7 @@ impl Frame<'_> {
         let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
         for change in batch.changes {
-            if let Change::SetRegion {
-                instance, region, ..
-            } = &change
-            {
-                self.replaced
-                    .insert(InstanceRef::Region(Box::new(instance.clone()), *region));
-            }
+            self.remember_region(&change);
             let command = match (parent, change) {
                 (
                     Some((slot, key)),
@@ -251,15 +273,29 @@ impl Frame<'_> {
             self.output.commands.push(command);
         }
         if let Some(root) = &root {
-            root.visit_slots(&mut |owner, slot, node| {
-                let address = SlotRef {
-                    instance: owner.instance.clone(),
-                    slot,
-                };
-                self.slot(source, address, node, owner.row.as_ref(), depth + 1)
-            })?;
+            self.visit(source, root, depth)?;
         }
         Ok(root.map(Rc::new))
+    }
+
+    fn remember_region(&mut self, change: &Change) {
+        if let Change::SetRegion {
+            instance, region, ..
+        } = change
+        {
+            self.replaced
+                .insert(InstanceRef::Region(Box::new(instance.clone()), *region));
+        }
+    }
+
+    fn visit(&mut self, source: Source<'_>, root: &Mounted, depth: usize) -> Result<(), Refusal> {
+        root.visit_slots(&mut |owner, slot, node| {
+            let address = SlotRef {
+                instance: owner.instance.clone(),
+                slot,
+            };
+            self.slot(source, address, node, owner.row.as_ref(), depth + 1)
+        })
     }
 
     fn slot(
