@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -301,7 +302,7 @@ class StagingTests(Temporary):
         self.assertEqual(step["failures"], ["infra"])
 
     def test_dry_run_never_spawns(self):
-        with patch("subprocess.run", side_effect=AssertionError), \
+        with patch.object(gates.runner_process, "run", side_effect=AssertionError), \
                 patch.object(runner, "ThreadPoolExecutor", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
             result = runner.main(["--dry-run", "--jobs", "4", "--labs", str(self.labs), "--curriculum", str(self.path),
@@ -445,10 +446,19 @@ class GateTests(Temporary):
         self.assertEqual(got["diagnostics"], [diag])
         self.assertEqual(runner.eval_failures(got, {}, None), ["eval_compile_error"])
 
+    def test_stuck_command_is_an_infrastructure_error(self):
+        command = [sys.executable, "-c", "import signal; signal.pause()"]
+        with patch.object(gates.runner_process, "RUNNER_SECONDS", 0):
+            result = gates.execute(command, self.root)
+        self.assertTrue(result["infra"])
+        self.assertFalse(result["passed"])
+        self.assertIsNone(result["exit_code"])
+        self.assertIn("Evaluation runner stopped", result["error"])
+
     def test_infra_missing_crash_and_malformed(self):
         for code in (-9, 0, 1, 2, 101):
             self.assertTrue(gates.parse_cf_report("crash", code)["infra"])
-        with patch("subprocess.run", side_effect=FileNotFoundError("cf")):
+        with patch.object(gates.runner_process, "run", side_effect=FileNotFoundError("cf")):
             got = gates.run_cf_test(self.root, "cf", target="main.test.tsx")
             self.assertTrue(got["infra"])
             self.assertEqual(runner.eval_failures(got, {}, None), ["infra"])

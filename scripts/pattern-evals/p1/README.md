@@ -38,10 +38,12 @@ python3 run_p1.py --ids garden-birds,care-handover --prompt prompt.md \
 
 Codex is the default. A configured CLI with CRR permission profiles is required.
 Allow three model calls per attempt and two per compared pair. Live calls may
-incur charges. Add `--web-search` for generator-only search. Use
-`--situations DIR` to override the local pool. At least four distinct situations
-are needed even with a single selected ID. The seed controls lineup sampling and
-order.
+incur charges. The [shared runner](../crr/runner_process.py) reports a command
+that exceeds 30 minutes as an infrastructure failure. A failed attempt cancels
+queued work and prevents sealing. Add `--web-search` for generator-only search.
+Use `--situations DIR` to override the local pool. At least four distinct
+situations are needed even with a single selected ID. The seed controls lineup
+sampling and order.
 
 Only id, title and brief enter the generator workspace. The runner checks every
 lineup candidate and the shared prompt before dispatch, then checks each staged

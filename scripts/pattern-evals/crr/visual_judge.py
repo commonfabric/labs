@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
+import runner_process
 from staging import public_spec
 
 PROMPT = """You are a strict, honest visual and UX design judge for Common Fabric compiled-row patterns.
@@ -135,8 +135,7 @@ def isolated_grade(item_dir, root, payload, model, reasoning):
         "--output-schema", "schema.json", "-o", "answer.json",
         "-i", "desktop.png", "-i", "mobile.png", "--", "-",
     ]
-    proc = subprocess.run(cmd, cwd=root, env=env, input=payload, text=True,
-                          errors="replace", capture_output=True)
+    proc = runner_process.run(cmd, cwd=root, env=env, input=payload)
     if proc.returncode:
         result = dict(passed=False, infra=True, error=f"Visual judge exited with code {proc.returncode}")
     else:
