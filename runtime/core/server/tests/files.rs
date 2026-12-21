@@ -82,9 +82,32 @@ impl Site {
         Self::install(path, upload_lifetime_ms, &gesture::compile(SOURCE)).await
     }
 
+    async fn with_policy(path: &std::path::Path, policy: CreationPolicy) -> Self {
+        Self::install_with_policy(path, policy, &gesture::compile(SOURCE)).await
+    }
+
     async fn install(
         path: &std::path::Path,
         upload_lifetime_ms: u64,
+        compiled: &CompiledPlan,
+    ) -> Self {
+        Self::install_with_policy(
+            path,
+            CreationPolicy {
+                max_file_bytes: 16,
+                max_pending_file_bytes: 18,
+                upload_lifetime_ms,
+                file_retention_ms: 0,
+                ..Default::default()
+            },
+            compiled,
+        )
+        .await
+    }
+
+    async fn install_with_policy(
+        path: &std::path::Path,
+        policy: CreationPolicy,
         compiled: &CompiledPlan,
     ) -> Self {
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
@@ -152,13 +175,7 @@ impl Site {
             public,
             Auth::new(key(99), Default::default()).unwrap(),
             path.join("spaces"),
-            CreationPolicy {
-                max_file_bytes: 16,
-                max_pending_file_bytes: 18,
-                upload_lifetime_ms,
-                file_retention_ms: 0,
-                ..Default::default()
-            },
+            policy,
             Default::default(),
             async {
                 let _ = done.await;
@@ -907,4 +924,31 @@ async fn t_label_40_copied_evidence_and_tighter_field_release() {
     assert_eq!(observe_upload(&mut hidden).await, expected);
     hidden.stop.send(()).unwrap();
     hidden.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn upload_early_reject_with_large_body_returns_clean_status_without_reset() {
+    let payload = vec![b'x'; 1024 * 1024];
+
+    // Disabled uploads (`max_file_bytes: 0`, matching an unconfigured server) must
+    // deliver 403 cleanly instead of resetting the TCP connection mid-upload.
+    let disabled_dir = tempfile::tempdir().unwrap();
+    let disabled = Site::with_policy(disabled_dir.path(), CreationPolicy::default()).await;
+    let (writer, token, _) = disabled.connect(1).await;
+    let (status, _, _) = disabled.post(token, "upload", &payload, "").await;
+    assert_eq!(status, 403);
+    drop(writer);
+    disabled.stop.send(()).unwrap();
+    disabled.task.await.unwrap().unwrap();
+
+    // Oversized uploads (`payload.len() > max_file_bytes`) must deliver 413 cleanly
+    // instead of resetting the TCP connection while the client streams the body.
+    let limited_dir = tempfile::tempdir().unwrap();
+    let limited = Site::start(limited_dir.path()).await;
+    let (writer, token, _) = limited.connect(1).await;
+    let (status, _, _) = limited.post(token, "upload", &payload, "").await;
+    assert_eq!(status, 413);
+    drop(writer);
+    limited.stop.send(()).unwrap();
+    limited.task.await.unwrap().unwrap();
 }

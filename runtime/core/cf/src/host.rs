@@ -19,6 +19,31 @@ use crate::{
 };
 
 const DAY: u64 = 86_400_000;
+const DEV_MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+const DEV_MAX_PENDING_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const DEV_UPLOAD_LIFETIME_MS: u64 = 300_000;
+const DEV_FILE_RETENTION_MS: u64 = DAY;
+
+/// Populates development upload limits only when no upload policy keys are set,
+/// so explicit overrides (including `max_file_bytes: 0`) remain untouched.
+fn apply_dev_upload_defaults(creation: &mut serde_json::Map<String, Value>) -> bool {
+    if creation.contains_key("max_file_bytes")
+        || creation.contains_key("max_pending_file_bytes")
+        || creation.contains_key("upload_lifetime_ms")
+    {
+        return false;
+    }
+    creation.insert("max_file_bytes".into(), json!(DEV_MAX_FILE_BYTES));
+    creation.insert(
+        "max_pending_file_bytes".into(),
+        json!(DEV_MAX_PENDING_FILE_BYTES),
+    );
+    creation.insert("upload_lifetime_ms".into(), json!(DEV_UPLOAD_LIFETIME_MS));
+    creation
+        .entry("file_retention_ms")
+        .or_insert_with(|| json!(DEV_FILE_RETENTION_MS));
+    true
+}
 
 /// Creates a deployment once without replacing an existing signer.
 pub fn init(args: &Init, development: bool) -> Result<Value> {
@@ -45,6 +70,9 @@ pub fn init(args: &Init, development: bool) -> Result<Value> {
     let mut creation = json!({"creators":creators,"invitation_lifetime_ms":DAY});
     if let Some(limit) = args.any_creator_limit {
         creation["default"] = json!(limit);
+    }
+    if development {
+        apply_dev_upload_defaults(creation.as_object_mut().expect("creation object"));
     }
     fs::create_dir_all(&data)?;
     if seed.try_exists()? || policy.try_exists()? || data.join("spaces").try_exists()? {
@@ -214,10 +242,18 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
         if policy.is_file()
             && let Ok(mut creation) = serde_json::from_slice::<Value>(&fs::read(&policy)?)
             && let Some(map) = creation.as_object_mut()
-            && !map.contains_key("default")
         {
-            map.insert("default".into(), json!(8));
-            keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
+            let mut changed = false;
+            if !map.contains_key("default") {
+                map.insert("default".into(), json!(8));
+                changed = true;
+            }
+            if apply_dev_upload_defaults(map) {
+                changed = true;
+            }
+            if changed {
+                keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
+            }
         }
     }
     let entry = args
@@ -316,4 +352,59 @@ async fn setup(
     println!("Sign in with {}", key.display());
     println!("Home {home}/~root");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_server::directory::CreationPolicy;
+
+    fn sample_init(dir: PathBuf) -> Init {
+        Init {
+            dir,
+            creator_key: vec![],
+            creator_limit: 8,
+            any_creator_limit: Some(8),
+            listen: ([127, 0, 0, 1], 8090).into(),
+        }
+    }
+
+    #[test]
+    fn init_sets_upload_defaults_for_dev_only() {
+        let dev_dir = tempfile::tempdir().unwrap();
+        init(&sample_init(dev_dir.path().to_owned()), true).unwrap();
+        let dev_policy: CreationPolicy =
+            serde_json::from_slice(&fs::read(dev_dir.path().join("data/creation.json")).unwrap())
+                .unwrap();
+        assert_eq!(dev_policy.max_file_bytes, DEV_MAX_FILE_BYTES);
+        assert_eq!(
+            dev_policy.max_pending_file_bytes,
+            DEV_MAX_PENDING_FILE_BYTES
+        );
+        assert_eq!(dev_policy.upload_lifetime_ms, DEV_UPLOAD_LIFETIME_MS);
+        assert_eq!(dev_policy.file_retention_ms, DEV_FILE_RETENTION_MS);
+
+        let prod_dir = tempfile::tempdir().unwrap();
+        init(&sample_init(prod_dir.path().to_owned()), false).unwrap();
+        let prod_policy: CreationPolicy =
+            serde_json::from_slice(&fs::read(prod_dir.path().join("data/creation.json")).unwrap())
+                .unwrap();
+        assert_eq!(prod_policy.max_file_bytes, 0);
+        assert_eq!(prod_policy.max_pending_file_bytes, 0);
+        assert_eq!(prod_policy.upload_lifetime_ms, 0);
+        assert_eq!(prod_policy.file_retention_ms, 0);
+    }
+
+    #[test]
+    fn dev_upload_defaults_preserve_explicit_zero_override() {
+        let mut custom = json!({"default": 8, "max_file_bytes": 0});
+        assert!(!apply_dev_upload_defaults(custom.as_object_mut().unwrap()));
+        assert_eq!(custom["max_file_bytes"], json!(0));
+        assert!(custom.get("upload_lifetime_ms").is_none());
+
+        let mut legacy = json!({"default": 8, "creators": {}});
+        assert!(apply_dev_upload_defaults(legacy.as_object_mut().unwrap()));
+        assert_eq!(legacy["max_file_bytes"], json!(DEV_MAX_FILE_BYTES));
+        assert_eq!(legacy["upload_lifetime_ms"], json!(DEV_UPLOAD_LIFETIME_MS));
+    }
 }
