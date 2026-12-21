@@ -5,6 +5,8 @@ use super::*;
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
+    pub join_responses: bool,
+    pub missing_requests: Vec<RuleId>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
@@ -75,6 +77,24 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// Hydrate response rows for the server-side join, keeping them out of
+    /// the relations released to the browser.
+    pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+        if self.join_responses {
+            for (&id, rule) in &plan.rules {
+                if matches!(rule.trigger, RuleTrigger::Demand { .. })
+                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
+                {
+                    relations.insert(RelationId(id.0));
+                    relations.extend(collections(
+                        plan,
+                        plan.queries[&rule.query].inputs.iter().cloned(),
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn control_values(&self) -> crate::directory::application::Controls {
         self.controls
             .iter()
@@ -441,12 +461,14 @@ impl Demand {
         } else {
             projected_editors.clear();
         }
-        if mounted
-            .iter()
-            .any(|v| plan.interface.text_editors.contains_key(v))
+        let join_responses = mounted.iter().any(|&id| window::needs_responses(plan, id));
+        if join_responses
+            || mounted
+                .iter()
+                .any(|v| plan.interface.text_editors.contains_key(v))
         {
-            // All readers of the editor's column evaluate against the full
-            // server image. The browser receives that column as version steps.
+            // The server joins responses for the viewer and delivers editor
+            // columns as version steps. Every mounted reader uses that image.
             remote.extend(&mounted);
         }
         let wishes = dependencies(
@@ -469,6 +491,8 @@ impl Demand {
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
+            join_responses,
+            missing_requests: vec![],
             wishes,
             children: children_plans,
             project_children,

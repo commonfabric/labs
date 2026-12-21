@@ -1801,8 +1801,8 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 }
 
 #[cfg(test)]
-async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
-    let source = r#"
+fn private_note(scope: &str) -> String {
+    r#"
 import {pattern,generateText,type PatternState,type Default,type PerSpace,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={name:SCOPE<Private<Default<string,"Note">>>};
@@ -1810,8 +1810,17 @@ export const Note=pattern((s:PatternState<State>)=>{
     const answer=generateText({prompt:s.name});
     return {title:answer.result??answer.error??"accepted"};
 });
-"#.replace("SCOPE",scope);
-    foreign_windows(&source, Check::Private { viewer, admitted }).await
+"#.replace("SCOPE",scope)
+}
+
+#[cfg(test)]
+async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
+    foreign_windows(&private_note(scope), Check::Private { viewer, admitted }).await
+}
+
+#[tokio::test]
+async fn changing_a_window_activates_a_newly_eligible_request() -> HostResult<()> {
+    foreign_windows(&private_note("PerUser"), Check::WindowDemand).await
 }
 
 #[tokio::test]
@@ -1853,15 +1862,25 @@ fn configure_demand(
     instance: Space,
     ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> HostResult<()> {
+    let assets = live.application.assets(live.core.store(), hash)?;
+    let plan = assets.entries[&hash].installed.verified();
+    live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn model_registry(
+    plan: &VerifiedPlan,
+    instance: Space,
+    ceiling: commonfabric_core_kernel::Confidentiality,
+) -> HostResult<crate::connectors::Registry> {
     use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
     use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
     use commonfabric_core_store::events::PrincipalId;
     use std::time::Duration;
 
-    let assets = live.application.assets(live.core.store(), hash)?;
-    let plan = assets.entries[&hash].installed.verified();
     let rule = *plan.executable().rules.keys().next().unwrap();
-    let site = Site::from_plan(&plan, instance, rule, "model")?;
+    let site = Site::from_plan(plan, instance, rule, "model")?;
     let mut registry = Registry::default();
     let sink_id = [7; 32];
     struct Model(usize);
@@ -1896,7 +1915,7 @@ fn configure_demand(
         },
         Model(0),
         vec![SinkBinding {
-            plan: hash,
+            plan: plan.hash(),
             effect: EffectId(rule.0),
             name: "model".into(),
             site: site.call_site,
@@ -1905,8 +1924,7 @@ fn configure_demand(
             demand_installer: Some(PrincipalId(socket::key(1).did().digest())),
         }],
     )?;
-    live.application.effects = Arc::new(registry);
-    Ok(())
+    Ok(registry)
 }
 
 #[cfg(test)]
@@ -1961,6 +1979,7 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 #[cfg(test)]
 enum Check {
     Intersecting,
+    WindowDemand,
     Private { viewer: u8, admitted: bool },
     Sender,
     Wave,
@@ -2099,7 +2118,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
     let private = match check {
         Check::Private { viewer, admitted } => Some((viewer, admitted)),
-        Check::Intersecting => Some((1, true)),
+        Check::Intersecting | Check::WindowDemand => Some((1, true)),
         _ => None,
     };
     if let Some((viewer, admitted)) = private {
@@ -2125,7 +2144,9 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         })?;
         let mut turn = shared.turn(space).await;
         turn.slot.update(|mut live| {
-            configure_demand(&mut live, desc.plan_hash, *id, ceiling)?;
+            if !matches!(check, Check::WindowDemand) {
+                configure_demand(&mut live, desc.plan_hash, *id, ceiling.clone())?;
+            }
             let mut store = live.core.into_store()?;
             if viewer != 1 || intersecting {
                 store.set_member(
@@ -2183,12 +2204,37 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         .encode_read(&ReadOptions::default())
         .unwrap();
         let issued = viewer == 1 && admitted;
-        assert_eq!(
-            titles(exchange(&mut socket, request.clone()).await),
-            [if issued { "accepted" } else { "Denied" }]
-        );
+        let initial = titles(exchange(&mut socket, request.clone()).await);
+        if matches!(check, Check::WindowDemand) {
+            // Introduce a missing response between reads without waiting for
+            // the wall clock to cross a freshness boundary.
+            assert_eq!(initial, ["MissingPayer"]);
+            let mut turn = shared.turn(space).await;
+            configure_demand(
+                turn.slot.live.as_mut().unwrap(),
+                desc.plan_hash,
+                *id,
+                ceiling,
+            )?;
+            drop(turn);
+            let window = ClientMessage::Window(WindowMessage {
+                sub_id: 1,
+                request_id: 42,
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+            })
+            .encode()?;
+            let ServerMessage::Frame(frame) = exchange(&mut socket, window).await else {
+                panic!("Expected a window update")
+            };
+            assert_eq!(frame.deltas[0].request_id, Some(42));
+        } else {
+            assert_eq!(initial, [if issued { "accepted" } else { "Denied" }]);
+        }
         let mut turn = shared.turn(space).await;
-        if issued {
+        if issued && !matches!(check, Check::WindowDemand) {
             turn.slot.update(|live| {
                 live.drive_connectors(
                     &shared.policy,
