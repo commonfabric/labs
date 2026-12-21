@@ -368,7 +368,7 @@ impl Engine {
             .collect()
     }
 
-    fn mounted(
+    pub(super) fn mounted(
         &self,
         peer: &Peer,
         instance: SpaceId,
@@ -1861,10 +1861,19 @@ impl Engine {
                         {
                             peer.send_for(self.id, bytes);
                         } else {
-                            let delta = match &message {
-                                Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
+                            let wait = |frame: &crate::protocol::FrameMessage| {
+                                peer.wait_for_tick(self.id, frame, |instance, hash| {
+                                    self.core.borrow().mounted(
+                                        client.session.acting.id,
+                                        instance,
+                                        hash,
+                                    )
+                                })
+                            };
+                            let wait = match &message {
+                                Ok(ServerMessage::Frame(frame)) => wait(frame),
                                 Err(_) => crate::protocol::FrameMessage::decode_batch(&bytes)
-                                    .is_ok_and(|(frame, _)| !frame.deltas.is_empty()),
+                                    .is_ok_and(|(frame, _)| wait(&frame)),
                                 _ => false,
                             };
                             let bytes = if matches!(message, Ok(ServerMessage::First(_))) {
@@ -1880,7 +1889,7 @@ impl Engine {
                             } else {
                                 with_generation(bytes, generation)?
                             };
-                            peer.enqueue_for(Some(self.id), bytes, delta);
+                            peer.enqueue_for(Some(self.id), bytes, wait);
                         }
                     }
                 }
@@ -2566,6 +2575,11 @@ mod recovery {
     use std::sync::Mutex;
 
     #[test]
+    fn only_the_submitting_engine_session_gets_its_update_without_a_tick() -> HostResult<()> {
+        exercise(Case::UiReply)
+    }
+
+    #[test]
     fn interrupted_batch_retries_each_event_and_records_the_repeat_panic() -> HostResult<()> {
         exercise(Case::Batch)
     }
@@ -2763,6 +2777,7 @@ mod recovery {
     }
 
     enum Case {
+        UiReply,
         ExternalLinks,
         ColumnBudget,
         Columns,
@@ -3304,6 +3319,26 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if matches!(case, Case::UiReply) {
+            let message = event(1);
+            let ClientMessage::Event(action) = &message else {
+                unreachable!()
+            };
+            super::super::routing::tests::attach_signature(&writer, action);
+            dispatch(&writer, message)?;
+            let (wait, own) = first.scheduled_frame()?;
+            assert!(!own.deltas.is_empty());
+            assert!(matches!(
+                own.outcomes[0].kind,
+                crate::protocol::Outcome::Committed { .. }
+            ));
+            assert!(!wait);
+            let (wait, other) = second.scheduled_frame()?;
+            assert!(!other.deltas.is_empty());
+            assert!(other.outcomes.is_empty());
+            assert!(wait);
+            return Ok(());
         }
         if matches!(case, Case::ExternalLinks) {
             use crate::exec_core::DirectoryLinks;

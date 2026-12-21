@@ -482,8 +482,9 @@ A view is in one of three states.
   it with the rows last returned. Both give the same delta. The second costs
   the window's count and is used until a count of work requires the first.
 - **VIEW-49.** Confirmed deltas are queued at step 4 of the sequencer and
-  released after the commit is durable, on the tick LABEL-54 describes. A
-  delta is checked for delivery to its viewer class when it is released.
+  released after the commit is durable. LABEL-54 sets the frame tick and
+  the exception for the submitting UI. A delta is checked for delivery to
+  its viewer class when it is released.
 - **VIEW-50.** A commit that changes nothing a subscriber holds sends that
   subscriber nothing. The outcome of an event is reported by its own
   acknowledgment, and no client learns an outcome by waiting for a delta.

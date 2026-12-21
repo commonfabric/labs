@@ -21,6 +21,8 @@ pub(crate) enum Evidence {
 }
 
 pub(crate) struct InvocationProof {
+    // Set only after routing selects a mainline UI action or refresh.
+    pub ui_dispatch: bool,
     pub export: bool,
     pub signature: Vec<u8>,
     pub seal: bool,
@@ -51,6 +53,37 @@ impl super::chain::Verified {
     /// The caller signed the export namespace for this exact invocation.
     pub(crate) fn calls_export(&self, event: &EventMessage) -> bool {
         self.signed(event, |proof| proof.export).unwrap_or(false)
+    }
+
+    pub(crate) fn mark_ui_dispatch(&self, event: &EventMessage) {
+        self.signed(event, |proof| proof.ui_dispatch = true);
+    }
+
+    /// Identifies the target of the socket's current signed UI submission.
+    /// A reviewed action also needs the render matched at admission.
+    pub(crate) fn ui_target(
+        &self,
+        space: [u8; 32],
+        id: &[u8],
+    ) -> Option<([u8; 32], commonfabric_core_ir::plan::PlanHash)> {
+        let guard = self.invocation.lock().ok()?;
+        let Evidence::Event(event, proof) = guard.as_ref()? else {
+            return None;
+        };
+        if !proof.ui_dispatch
+            || proof.export
+            || proof.seal
+            || proof.paired.is_some()
+            || event.space != space
+            || event.client_event_id != id
+            || event.evidence.is_some() && proof.render_deadline.is_none()
+        {
+            return None;
+        }
+        Some((
+            event.instance.as_slice().try_into().ok()?,
+            commonfabric_core_ir::plan::PlanHash(event.plan?),
+        ))
     }
 
     pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
@@ -107,10 +140,10 @@ impl super::chain::Verified {
     fn signed<T>(
         &self,
         event: &EventMessage,
-        select: impl FnOnce(&InvocationProof) -> T,
+        select: impl FnOnce(&mut InvocationProof) -> T,
     ) -> Option<T> {
-        let guard = self.invocation.lock().expect("socket invocation");
-        let Evidence::Event(original, bytes) = guard.as_ref()? else {
+        let mut guard = self.invocation.lock().expect("socket invocation");
+        let Evidence::Event(original, bytes) = guard.as_mut()? else {
             return None;
         };
         (original.space == event.space

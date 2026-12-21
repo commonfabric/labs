@@ -68,6 +68,12 @@ impl DeliveryQueue {
         self.pending.take().map(|(_, packet)| packet)
     }
 
+    #[cfg(test)]
+    pub(super) fn scheduled_frame(&mut self) -> HostResult<(bool, FrameMessage)> {
+        let (deadline, (bytes, _permit)) = self.receiver.try_recv()?;
+        Ok((deadline.is_some(), FrameMessage::decode_batch(&bytes)?.0))
+    }
+
     // Shutdown drains policy refusals and discards all queued views.
     pub(crate) fn try_recv(&mut self) -> Result<Packet, mpsc::error::TryRecvError> {
         self.pending
@@ -328,6 +334,36 @@ impl Peer {
             && !(self.session.acts_for && needs_person(verb))
     }
 
+    /// LABEL-54. A UI can receive its own committed update as soon as
+    /// it is ready. Other subscribers still wait for the frame tick.
+    pub(super) fn wait_for_tick(
+        &self,
+        space: SpaceId,
+        frame: &FrameMessage,
+        mounted: impl FnOnce(SpaceId, commonfabric_core_ir::plan::PlanHash) -> bool,
+    ) -> bool {
+        if frame.deltas.is_empty() {
+            return false;
+        }
+        // Both delivery paths supply normalized outcome summaries. Keep
+        // unrelated and multi-event frames on the periodic schedule.
+        let [outcome] = frame.outcomes.as_slice() else {
+            return true;
+        };
+        if !self.engine
+            || self.session.acts_for
+            || !self.verified.unrestricted()
+            || !matches!(outcome.kind, crate::protocol::Outcome::Committed { .. })
+        {
+            return true;
+        }
+        let Some((instance, plan)) = self.verified.ui_target(space, &outcome.client_event_id)
+        else {
+            return true;
+        };
+        !mounted(instance, plan)
+    }
+
     pub(super) fn send(&self, bytes: Vec<u8>) {
         self.enqueue(bytes, false)
     }
@@ -336,11 +372,11 @@ impl Peer {
         self.enqueue_for(Some(space), bytes, false)
     }
 
-    pub(super) fn enqueue(&self, bytes: Vec<u8>, delta: bool) {
-        self.enqueue_for(None, bytes, delta)
+    pub(super) fn enqueue(&self, bytes: Vec<u8>, wait_for_tick: bool) {
+        self.enqueue_for(None, bytes, wait_for_tick)
     }
 
-    pub(super) fn enqueue_for(&self, space: Option<SpaceId>, bytes: Vec<u8>, delta: bool) {
+    pub(super) fn enqueue_for(&self, space: Option<SpaceId>, bytes: Vec<u8>, wait_for_tick: bool) {
         if let Some(space) = space {
             let mut stages = self.staged.lock().unwrap();
             if let Some(active) = stages
@@ -348,15 +384,15 @@ impl Peer {
                 .get_mut(&space)
                 .and_then(|stack| stack.last_mut())
             {
-                active.frames.push((bytes, delta));
+                active.frames.push((bytes, wait_for_tick));
                 return;
             }
         }
-        self.enqueue_now(bytes, delta);
+        self.enqueue_now(bytes, wait_for_tick);
     }
 
-    fn enqueue_now(&self, bytes: Vec<u8>, delta: bool) {
-        let at = delta.then(|| next_frame(tokio::time::Instant::now()));
+    fn enqueue_now(&self, bytes: Vec<u8>, wait_for_tick: bool) {
+        let at = wait_for_tick.then(|| next_frame(tokio::time::Instant::now()));
         let Ok(permit) = self
             .capacity
             .clone()
@@ -1169,8 +1205,8 @@ impl StageGuard {
 
     pub(super) fn flush(mut self) {
         for (peer, id) in self.peers.drain(..) {
-            for (bytes, delta) in Self::take_stage(&peer, self.space, id) {
-                peer.enqueue_now(bytes, delta);
+            for (bytes, wait_for_tick) in Self::take_stage(&peer, self.space, id) {
+                peer.enqueue_now(bytes, wait_for_tick);
             }
         }
     }
@@ -3357,6 +3393,11 @@ impl Shared {
                         &self.policy,
                         access == Role::Sender,
                     );
+                    // A handler number may resolve to an exported verb even
+                    // when the signed request did not explicitly name one.
+                    if !matches!(invocation, Some(super::engine::Invocation::Export(_))) {
+                        peer.verified.mark_ui_dispatch(event);
+                    }
                     invocation.is_none()
                 }
                 ClientMessage::Subscribe(m)
@@ -4862,11 +4903,18 @@ impl Live {
                 ids.end(self.core.space_id(), sub);
             }
         }
-        peer.enqueue_for(
-            Some(self.core.space_id()),
-            bytes,
-            matches!(&message, ServerMessage::Frame(f) if !f.deltas.is_empty()),
-        );
+        let space = self.core.space_id();
+        let wait = match &message {
+            ServerMessage::Frame(f) => peer.wait_for_tick(space, f, |instance, hash| {
+                self.application.directory_mount(peer, instance, hash)
+                    || self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.mounted(peer, instance, hash))
+            }),
+            _ => false,
+        };
+        peer.enqueue_for(Some(space), bytes, wait);
         if let Some(engine) = &self.engine
             && let ServerMessage::Frame(batch) = &message
             && !batch.deltas.is_empty()
@@ -11449,11 +11497,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         }
     }
 
-    fn attach_signature(peer: &Peer, m: &crate::protocol::EventMessage) {
+    pub(in crate::directory) fn attach_signature(peer: &Peer, m: &crate::protocol::EventMessage) {
         use crate::lifecycle::interaction::{Evidence, InvocationProof};
         *peer.verified.invocation.lock().unwrap() = Some(Evidence::Event(
             Box::new(m.clone()),
             InvocationProof {
+                ui_dispatch: false,
                 export: false,
                 signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
                 seal: false,
@@ -11461,6 +11510,90 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                 render_deadline: None,
             },
         ));
+    }
+
+    #[test]
+    fn only_the_mounted_authors_committed_ui_frame_skips_the_tick() -> HostResult<()> {
+        use crate::lifecycle::interaction::Evidence;
+        use crate::protocol::Outcome;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, _output) = connect(&host);
+        let mut event = setter_message(1, "hello");
+        event.plan = Some([5; 32]);
+        let mut batch = frame();
+        batch.deltas.push(SubscriptionDelta {
+            sub_id: 1,
+            request_id: None,
+            positions: crate::protocol::Positions {
+                space: 1,
+                user: None,
+            },
+            delta: vec![],
+        });
+        let mut reply = EventOutcome {
+            client_event_id: event.client_event_id.clone(),
+            kind: Outcome::Committed {
+                allocations: vec![],
+            },
+        };
+        batch.outcomes.push(reply.clone());
+        let waits = |p: &Peer, f: &FrameMessage| {
+            p.wait_for_tick([3; 32], f, |instance, hash| {
+                instance == [4; 32] && hash.0 == [5; 32]
+            })
+        };
+        attach_signature(&peer, &event);
+        assert!(waits(&peer, &batch));
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        assert!(waits(&peer, &batch));
+        peer.verified.mark_ui_dispatch(&event);
+        assert!(!waits(&peer, &batch));
+        assert!(peer.wait_for_tick([3; 32], &batch, |_, _| false));
+        assert!(peer.wait_for_tick([8; 32], &batch, |_, _| true));
+
+        let mut other = batch.clone();
+        other.outcomes.clear();
+        assert!(waits(&peer, &other));
+        reply.client_event_id[0] += 1;
+        other.outcomes.push(reply.clone());
+        assert!(waits(&peer, &other));
+        other.outcomes.push(batch.outcomes[0].clone());
+        assert!(waits(&peer, &other));
+        other.outcomes.remove(0);
+        other.outcomes[0].kind = Outcome::Fault;
+        assert!(waits(&peer, &other));
+        other.deltas.clear();
+        assert!(!waits(&peer, &other));
+
+        let change = |export, seal, render_deadline| {
+            let mut guard = peer.verified.invocation.lock().unwrap();
+            let Some(Evidence::Event(_, proof)) = guard.as_mut() else {
+                unreachable!()
+            };
+            proof.export = export;
+            proof.seal = seal;
+            proof.render_deadline = render_deadline;
+        };
+        change(true, false, None);
+        assert!(waits(&peer, &batch));
+        change(false, true, None);
+        assert!(waits(&peer, &batch));
+        let mut refresh = event.clone();
+        refresh.handler = commonfabric_core_exec::client::views::REFRESH.0;
+        refresh.arguments.clear();
+        attach_signature(&peer, &refresh);
+        peer.verified.mark_ui_dispatch(&refresh);
+        assert!(crate::exec_core::is_refresh(&refresh));
+        assert!(!waits(&peer, &batch));
+        event.evidence = Some(vec![1]);
+        attach_signature(&peer, &event);
+        peer.verified.mark_ui_dispatch(&event);
+        assert!(waits(&peer, &batch));
+        change(false, false, Some(1234));
+        assert!(!waits(&peer, &batch));
+        peer.verified.invocation.lock().unwrap().take();
+        assert!(waits(&peer, &batch));
+        Ok(())
     }
 
     #[test]
@@ -11753,6 +11886,18 @@ export const Form = pattern((s: PatternState<State>) => ({
             .instance_id
             .as_bytes();
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+        let (_other, mut observer, mut updates) = connect(&host);
+        Arc::get_mut(&mut observer).unwrap().engine = true;
+        assert_eq!(peer.session.principal, observer.session.principal);
+        subscribe_preview(
+            shared,
+            &mut turn,
+            &observer,
+            &mut updates,
+            instance,
+            view,
+            1,
+        )?;
         let live = turn.slot.live.as_mut().unwrap();
         let engine = live.engine.as_mut().expect("Engine mount");
         assert!(
@@ -11771,14 +11916,18 @@ export const Form = pattern((s: PatternState<State>) => ({
             } else {
                 vec![0; 4]
             };
-            let message = ClientMessage::Event(crate::protocol::EventMessage {
+            let message = crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: instance.to_vec(),
                 handler,
                 plan: Some(hash),
                 arguments,
                 ..setter_message(id_byte, "")
-            });
+            };
+            if handler == add || handler == record {
+                attach_signature(&peer, &message);
+            }
+            let message = ClientMessage::Event(message);
             shared.serve(
                 &mut turn.slot,
                 &peer,
@@ -11788,7 +11937,7 @@ export const Form = pattern((s: PatternState<State>) => ({
                 Default::default(),
                 &mut false,
             )?;
-            let bytes = output.try_recv()?.0;
+            let (deadline, (bytes, _permit)) = output.receiver.try_recv()?;
             let (frame, _) = FrameMessage::decode_batch(&bytes)?;
             assert!(
                 turn.slot
@@ -11802,12 +11951,22 @@ export const Form = pattern((s: PatternState<State>) => ({
             );
             assert_eq!(committed.try_recv()?, 1);
             if handler == add {
+                assert!(!frame.deltas.is_empty());
+                assert!(deadline.is_none());
+                let (other_deadline, (other, _permit)) = updates.receiver.try_recv()?;
+                assert!(other_deadline.is_some());
+                let (other, _) = FrameMessage::decode_batch(&other)?;
+                assert!(!other.deltas.is_empty());
+                assert!(other.outcomes.is_empty());
+                peer.verified.invocation.lock().unwrap().take();
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Ref(_)),..})),
                     "{frame:?}"
                 );
                 assert!(bytes.windows(9).any(|s| s == b"localhost"));
             } else if handler == record {
+                assert!(deadline.is_some());
+                peer.verified.invocation.lock().unwrap().take();
                 // The shell awaits the result verb's receipt before leaving.
                 assert!(
                     matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})),
