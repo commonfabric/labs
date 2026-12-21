@@ -66,10 +66,10 @@ manifest or evaluate the required evidence. Source analysis grants no access.
 
 An edit to a `PerSession` draft can run locally even when its state type also
 lists a private `PerUser` field. The compiler omits unused implicit references
-to defaulted or optional value columns from handlers and their helpers.
-Forwarding a reference through a branch or carrying it unchanged around a loop
-does not count as a use. Reading the field counts even when the handler discards
-the result.
+to defaulted or optional value columns from handlers and their helpers. Passing
+a reference unchanged into a conditional arm or back to the start of a loop does
+not count as a use. Reading the field counts even when the handler discards the
+result.
 
 Required inputs, explicit references, parent bindings, wishes, policy inputs and
 integrity requirements keep their bindings. The compiler derives the handler's
