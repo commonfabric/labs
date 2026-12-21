@@ -96,6 +96,29 @@ commonfabric_core_oplib::select_build! {
 
 type Positions = Index<commonfabric_core_ir::identity::Id, usize>;
 
+/// Look up a unique row in the previous window. Stable positions need no
+/// index. On a move, sort the index in bulk for the browser's flat table.
+fn previous_position<T>(
+    rows: &[T],
+    positions: &mut Option<PlanTable<commonfabric_core_ir::identity::Id, usize>>,
+    at: usize,
+    key: commonfabric_core_ir::identity::Id,
+    id: fn(&T) -> commonfabric_core_ir::identity::Id,
+) -> Option<usize> {
+    if rows.get(at).is_some_and(|row| id(row) == key) {
+        return Some(at);
+    }
+    let index = positions.get_or_insert_with(|| {
+        table(
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| (id(row), i))
+                .collect(),
+        )
+    });
+    index.get(&key).copied()
+}
+
 /// Converts bounded inputs in order, stopping at the first failure.
 /// A direct loop avoids specializing the fallible iterator adapters for
 /// every pair of value representations in the browser module.

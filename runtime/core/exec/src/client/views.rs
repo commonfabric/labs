@@ -921,9 +921,50 @@ pub fn restore(
     image: &Image,
     labels: &mut LabelDictionary,
 ) -> Result<Delivered, Refusal> {
+    restore_delta(plan, image, labels, None)
+}
+
+/// Carry the decoded records of untouched keys across window moves. Several
+/// views can publish to one query slot, so only reuse unambiguous outputs.
+pub(super) fn restore_delta(
+    plan: &ExecutablePlan,
+    image: &Image,
+    labels: &mut LabelDictionary,
+    previous: Option<(&Image, &Delivered, &Changes)>,
+) -> Result<Delivered, Refusal> {
     let mut outputs = PlanTable::new();
+    let mut sources = PlanTable::new();
+    if let Some((before, _, _)) = previous {
+        for &(id, window) in before.keys() {
+            let key = (plan.views[&id].query, window);
+            if sources.insert(key, Some(id)).is_some() {
+                sources.insert(key, None);
+            }
+        }
+    }
     for (&(id, window), rows) in image {
         let types = columns(plan, id)?;
+        let key = (plan.views[&id].query, window);
+        let prior = previous.and_then(|(_, delivered, edits)| {
+            if sources.get(&key) != Some(&Some(id)) {
+                return None;
+            }
+            let prior = delivered.get(&key)?;
+            let mut changed = Vec::new();
+            if let Some(changes) = edits.get(&(id, window)) {
+                for change in changes {
+                    if let Edit::Update {
+                        support: None, id, ..
+                    }
+                    | Edit::Remove(id) = change
+                    {
+                        changed.push((*id, ()));
+                    }
+                }
+            }
+            Some((prior, crate::table(changed)))
+        });
+        let mut positions = None;
         let mut output = QueryOutput {
             rows: Vec::new(),
             existence: labels
@@ -932,6 +973,18 @@ pub fn restore(
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
+            if let Some((old, changed)) = &prior
+                && !changed.contains_key(&row.id)
+                && let Some(index) =
+                    crate::previous_position(&old.rows, &mut positions, i, row.id, |r| r.id)
+            {
+                let mut retained = old.rows[index].clone();
+                if index != i {
+                    retained.order = Rc::new(QueryOrder::Ordinal(i as u64));
+                }
+                output.rows.push(retained);
+                continue;
+            }
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
                 let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
@@ -997,7 +1050,6 @@ pub fn restore(
                 order: Rc::new(QueryOrder::Ordinal(i as u64)),
             });
         }
-        let key = (plan.views[&id].query, window);
         if !output.rows.is_empty() || !outputs.contains_key(&key) {
             outputs.insert(key, output);
         }
@@ -1151,6 +1203,7 @@ pub fn walk(
         request.plan,
         request.view,
         &root,
+        None,
         &mut read,
         &mut |template, hole, _, v| {
             // Walking selects regions and lists only. A wrapped member is
@@ -1978,6 +2031,87 @@ mod tests {
                 ..Default::default()
             },
         )])
+    }
+
+    #[test]
+    fn window_edits_decode_only_changed_records_and_refresh_ordinals() {
+        use crate::browser_fixture as fixture;
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let slot = (fixture::VIEW, 0);
+        let query = (plan.views[&fixture::VIEW].query, 0);
+        let mut before = Image::new();
+        let mut output = window(50).remove(&(ViewId(1), 0)).unwrap();
+        for row in &mut output.rows {
+            row.fields.insert(
+                fixture::KEY.0,
+                Field {
+                    value: Some(Stored::Int(1)),
+                    ..withheld()
+                },
+            );
+        }
+        before.insert(slot, output);
+        let mut labels = LabelDictionary::default();
+        let old = restore(&plan, &before, &mut labels).unwrap();
+        let mut after = before.clone();
+        let rows = &mut after.get_mut(&slot).unwrap().rows;
+        rows.rotate_right(1);
+        rows[3].fields.get_mut(&fixture::KEY.0).unwrap().value = Some(Stored::Int(2));
+        rows[8]
+            .label
+            .confidentiality
+            .push(vec![Atom::User("reader".into())]);
+        let edits = diff(&before, &after);
+        let mut staged = before.clone();
+        apply(&mut staged, &edits).unwrap();
+        let next =
+            restore_delta(&plan, &staged, &mut labels, Some((&before, &old, &edits))).unwrap();
+        let fresh = restore(&plan, &after, &mut labels).unwrap();
+        for (i, row) in next[&query].rows.iter().enumerate() {
+            let expected = &fresh[&query].rows[i];
+            assert_eq!(row.id, expected.id);
+            assert_eq!(row.record, expected.record);
+            assert!(matches!(*row.order, QueryOrder::Ordinal(n) if n == i as u64));
+            let prior = &old[&query].rows[(i + 49) % 50];
+            assert_eq!(
+                Rc::ptr_eq(&row.record.value, &prior.record.value),
+                !matches!(i, 3 | 8)
+            );
+        }
+    }
+
+    #[test]
+    fn emptying_an_alias_restores_records_from_the_remaining_view() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let view = ViewId(1);
+        let query = (plan.views[&fixture::VIEW].query, 0);
+        plan.views.insert(view, plan.views[&fixture::VIEW].clone());
+        let mut before = window(1);
+        let row = &mut before.get_mut(&(view, 0)).unwrap().rows[0];
+        row.fields.insert(
+            fixture::KEY.0,
+            Field {
+                value: Some(Stored::Int(2)),
+                ..withheld()
+            },
+        );
+        let mut other = before[&(view, 0)].clone();
+        other.rows[0].fields.get_mut(&fixture::KEY.0).unwrap().value = Some(Stored::Int(1));
+        before.insert((fixture::VIEW, 0), other);
+        let mut labels = LabelDictionary::default();
+        let old = restore(&plan, &before, &mut labels).unwrap();
+        let mut after = before.clone();
+        after.get_mut(&(view, 0)).unwrap().rows.clear();
+        let edits = diff(&before, &after);
+        let next =
+            restore_delta(&plan, &after, &mut labels, Some((&before, &old, &edits))).unwrap();
+        let fresh = restore(&plan, &after, &mut labels).unwrap();
+        assert_ne!(next[&query].rows[0].record, old[&query].rows[0].record);
+        assert_eq!(next[&query].rows[0].record, fresh[&query].rows[0].record);
     }
 
     #[test]

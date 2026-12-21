@@ -695,7 +695,12 @@ impl BrowserCore {
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
                 let mut next = snapshot.views.clone();
                 views::apply(&mut next, &edits)?;
-                let delivered = views::restore(plan.executable(), &next, &mut self.labels)?;
+                let delivered = views::restore_delta(
+                    plan.executable(),
+                    &next,
+                    &mut self.labels,
+                    Some((&snapshot.views, &snapshot.delivered, &edits)),
+                )?;
                 Some((next, delivered))
             } else {
                 None
@@ -2015,7 +2020,15 @@ impl BrowserCore {
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 evaluator.delivered = Some((&delivered, &sub.parameters));
                 evaluator.empty_rooms = Some(&empty_rooms);
-                crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
+                crate::subs::compose_from(
+                    &evaluator,
+                    &sub,
+                    labels,
+                    counters,
+                    BUDGET,
+                    subscriptions.root(request.id),
+                )
+                .ok()
             };
             // A presence write can add or remove a list item. The ordinary
             // prediction mask can update only scalar holes. Paint these
