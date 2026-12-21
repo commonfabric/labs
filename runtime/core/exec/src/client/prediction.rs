@@ -166,14 +166,18 @@ pub(super) fn arguments(
         };
         // The verifier admits an optional expression for a sparse field.
         // CLIENT-67 gives reviewed captures to the server to reconstruct.
-        if matches!(binding.target, EventBindingTarget::Handler { .. })
-            && matches!(
-                argument,
-                EventArgument::Column { .. }
-                    | EventArgument::Compute { .. }
-                    | EventArgument::Constant { .. }
-            )
-        {
+        if matches!(
+            binding.target,
+            EventBindingTarget::Handler { .. }
+                | EventBindingTarget::VerbRef {
+                    reference: Binding::Verb { .. }
+                }
+        ) && matches!(
+            argument,
+            EventArgument::Column { .. }
+                | EventArgument::Compute { .. }
+                | EventArgument::Constant { .. }
+        ) {
             field_payload(plan, input, &mut value, labels)?;
         }
         fields.insert(field.0, value);

@@ -132,6 +132,55 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
 }
 
 #[test]
+fn a_bound_verb_receives_a_present_optional_argument() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { name: Default<string, ""> };
+    const choose = handler<{ title?: string }, List>((e) => e.title ?? "Absent");
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = choose(s);
+        return { change, [UI]: <button onClick={() => change({ title: "Milk" })}>Choose</button> };
+    });
+    "#;
+    let (mut core, instance) = mount_draft(source, |plan| {
+        // Route the compiled click through a verb with the same signature.
+        let binding = plan
+            .templates
+            .values_mut()
+            .find_map(|template| {
+                let TemplateNode::Element { events, .. } = &mut template.root else {
+                    return None;
+                };
+                events.get_mut(&"click".into())
+            })
+            .unwrap();
+        let EventBindingTarget::Handler { handler } = binding.target else {
+            panic!("expected a button bound to the handler")
+        };
+        binding.target = EventBindingTarget::VerbRef {
+            reference: Binding::Verb {
+                handler,
+                state: Default::default(),
+            },
+        };
+        binding.prediction = Prediction::ConfirmedOnly;
+        let signature = plan.functions[plan.handlers[&handler].function.0 as usize].signature;
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb { signature },
+        });
+        verify_plan(plan).unwrap();
+    });
+    let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(matches!(event.target, Some(Target::Handler(_, _))));
+    assert_eq!(
+        *event.arguments.values().next().unwrap().value,
+        Value::Text("Milk".into())
+    );
+}
+
+#[test]
 fn optional_item_does_not_block_local_typing() {
     assert_local_typing(submit_draft(SESSION_LIST).unwrap());
 }
