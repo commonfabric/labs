@@ -4,8 +4,8 @@ Two bakers share a menu. In one tab a baker asks for a glaze to suit a
 guest's diet. In another tab the same baker tries a different diet. Each
 request uses the menu and preference at submission. Only the tab that
 submitted it should show the preference, progress, answer or failure.
-Neither the second tab nor the other baker should see them. After a timeout
-the baker can try again without reentering anything.
+Neither the second tab nor the other baker should see them. A baker can stop
+pending work or submit again after a failure without reentering anything.
 
 This plan proposes a separate kind of request. The compiler rejects a
 `generateText` or `generateObject` request that depends on `PerSession` state.
@@ -35,7 +35,7 @@ previews the exact outgoing content, configured destination and retention
 terms. A viewer gesture confirms that snapshot.
 If the content, destination or authority changes before confirmation, refresh
 the preview and ask again. Mounting, editing and rendering alone never issue
-a request. A retry requires another gesture.
+a request. A new request needs a fresh confirmation.
 
 The browser core owns pending, text and failure displays in that view. It
 renders model text as untrusted plain text. The pattern cannot branch on
@@ -62,62 +62,69 @@ cannot recall bytes already sent.
 
 ### Destination and failures
 
-Check access to all inputs before preview. Check the gesture and the flow of
+Check access to all inputs and permission to display the preview before
+showing any text. Check the gesture and the flow of
 the whole request to the configured sink before sending. Include the facts
 that the control appeared at this position, a particular destination was
-selected and a submission took place. Preserve labels and recheck authority
-and display access for every outcome, including failure. No gesture
+selected and a submission took place. Join confidentiality and recompute
+integrity for derived values. Recheck authority and display access for every
+outcome, including failure. No gesture
 substitutes for a kernel check.
 
 A missing or unauthorized sink, exhausted budget or unsupported check prevents
-dispatch. A timeout or provider error ends the submission. Show only a local
+dispatch. A provider failure ends the submission. Show only a local
 failure the viewer may see, without provider details. Leave the inputs intact.
-Never fall back to shared generation, replay a submission or retry on reconnect.
+A reconnect never repeats the work. There is no fallback to shared generation.
 
-### Choosing a provider
+### Which operations the proposal uses
 
-Tab isolation limits what other tabs and people can observe through the
-application. It does not by itself require on-device inference or rule out
-retention by an authorized provider. For the first implementation, use no
-retention. Keep content and submission metadata out of durable queues, logs,
-history and shared caches. Any broader retention needs its own disclosure
-and authorization review.
+The proposed [control](../specs/compiled-row-runtime/02-pattern-language.md#proposed-model-control-for-one-tab),
+[slot lifetime](../specs/compiled-row-runtime/09-client-and-rendering.md#proposed-lifetime-of-a-model-control-in-one-tab)
+and [local computation](../specs/compiled-row-runtime/10-effects-and-agents.md#proposed-local-computation-for-one-tab)
+describe an experiment within the browser's trusted boundary. They add no
+CFC decision, release or exception. Reject a binding that needs a decision
+the kernel cannot supply. The [conformance statement](../specs/compiled-row-runtime/conformance-statement.md)
+lists gaps in trusted rendering. Until the control has the required evidence
+and isolation, it stays unavailable to patterns.
 
-Start with an in-memory test provider, then qualify a real provider before
-exposing syntax. An on-device provider without networking, tools, training
-or retained context limits the parties to trust. It still needs clearance
-and resource limits. A hosted provider could qualify with an authenticated
-route bound to this session and generation, an authorized payer and a
-provider agreement covering retention, caches and logging. Check authority
-again at the trusted dispatch boundary. Keep credentials off the client.
+| Check | Existing CFC contract at the runtime pin |
+| --- | --- |
+| Collect the observations used to select and enumerate the menu | §8.5.6.2 in `08-05-collection-transitions.md` and §8.17.6 in `08-17-row-set-reads.md` |
+| Combine those inputs with the draft without transferring claims about the exact input bytes to new text | §§8.6.1 and 8.6.2 in `08-06-combination-rules.md` |
+| Bind a single confirmation to the exact preview and current authority | §3.8.1 in `03-core-concepts.md` and §18.4.4 in `18-runtime-implementation-profiles.md` |
+| Check the request boundary separately from every display, retaining confidentiality and treating output as untrusted | §§8.10.3, 8.10.5 and 8.10.6 in `08-10-validation-at-boundaries.md` |
 
 A shared budget can reveal activity when one tab's request causes another
-tab's denial. Preallocate independent quotas or require explicit authorization
-for that aggregate disclosure. Reject a provider that cannot meet those terms,
-including in billing records. This plan addresses observable application and
-accounting behavior. It offers no guarantee of constant timing on shared
+tab's denial. Give each tab a separate allowance before submission. Keep
+prompts, outputs and submission metadata out of logs, persistent state and
+shared caches. The control offers no guarantee of constant timing on shared
 hardware.
+
+Hosted inference is outside this design. In §8.10.7 of
+`08-10-validation-at-boundaries.md`, “Out-of-fabric egress is irrevocable.”
+A send involves a durable outbox and a permanent disclosure record. A
+no-retention agreement with a provider does not give the client permission
+to omit either. A proposal for a different release decision goes through
+the [CFC correspondence procedure](../development/cfc-spec-correspondence.md).
 
 ## Work before shipping
 
-1. Specify the explicit choice and display restriction alongside
-   [LANG-65 and LANG-66](../specs/compiled-row-runtime/02-pattern-language.md),
-   the client lifetime alongside CLIENT-55, and the separate effects contract
-   alongside EFFECT-19 through EFFECT-30 and EFFECT-52 through EFFECT-53.
-   Map each authorization and label check to the
-   [CFC specification](../development/cfc-spec-correspondence.md). Seek a
-   ruling first for any decision the specification does not cover.
-2. Exercise a stub through the browser core. Open two tabs as the baker and
-   a third as another person. Submit distinct prompts, then identical ones.
-   Reverse replies and check pending, success and failure displays. Edit
-   during a request, retry after timeout, revoke access, disconnect and
-   remount. Check that each submission takes one snapshot, no stale result
-   appears and no other tab sees a change.
+1. Exercise the control with a provider whose completions the test delivers
+   explicitly. Open two tabs as the baker and a third as another person.
+   Submit distinct prompts, then identical ones. Deliver responses in reverse
+   order and observe pending, success and failure in the originating tab.
+   At each completion check both other tabs and the unchanged durable store.
+2. Pause the provider after it accepts a request. Edit the menu, stop the
+   request and confirm a second one. Confirm the first text again. Deliver
+   the oldest response last. Check the captured inputs, one dispatch per
+   confirmation and the newest display. Repeat with a duplicate completion,
+   provider failure, revoked access, disconnect and remount. Drive these
+   cases with events and check the draft after each failure.
 3. Reject a plan that feeds output or its presence into a write, a rule, a
    guest or another sink. Deny a request whose condition alone exceeds the
    sink's clearance. Check that denial and exhaustion of one tab's budget
    make zero calls and leave the other tab's quota intact. Inspect the wire,
    logs and restored store for unintended disclosures.
-4. Verify a configured provider's isolation, cancellation and accounting.
-   Ship a supported provider, compiler and verifying client together. Keep
-   the current diagnostic for ordinary generation from session state.
+4. Verify the model's isolation, resource accounting, cancellation and
+   trusted display before exposing syntax. Keep the diagnostic for ordinary
+   generation from session state.

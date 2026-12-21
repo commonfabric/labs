@@ -676,6 +676,33 @@ server's durable store (DATA-24).
 - **CLIENT-56.** A rule cannot read session-scope rows, and a plan in which
   one does is rejected.
 
+### Proposed lifetime of a model control in one tab
+
+In the [one-tab proposal](../../plans/session-model-requests.md), the
+browser core owns a slot for the mounted occurrence of the control. Its
+identity includes the authenticated session, principal, space, instance,
+plan revision, view mount, call site and repeated row occurrence. Reordering
+the rows preserves the occurrence. Removing and reinserting a row creates a
+new mount. Neither a tab identifier nor a digest of the prompt identifies
+a request.
+
+| Event | Effect on the slot |
+| --- | --- |
+| Open preview | Capture the exact text, model and current authority for confirmation. Start no work. |
+| Confirm | Check the preview again. A mismatch requires a new preview. A successful confirmation consumes that preview once and starts one pending generation. |
+| Edit after confirmation | Change the next preview's inputs. Leave the pending snapshot intact. |
+| Stop | Retire the generation before requesting cancellation. Clear its display and keep the draft. |
+| Receive a result or failure | Accept the first terminal event only for the current pending generation with current authority and display access. Show plain text or a local error. |
+| Ask again | Start a fresh preview. A confirmation replaces the prior generation, even for identical text. |
+| Lose access, disconnect, change plans or unmount | Retire the slot, clear its display and cancel outstanding work. Reconnection and remount start empty. |
+
+A pending control always offers Stop. The client neither infers failure
+from elapsed time nor resubmits on an interval. A provider can report a
+terminal failure, including exhaustion of its work budget. The core uses a
+fresh generation for each confirmation and invalidates the previous one
+before dispatch. A completion racing cancellation cannot restore a retired
+display.
+
 ### The first screen
 
 A first screen is one request and one response, as

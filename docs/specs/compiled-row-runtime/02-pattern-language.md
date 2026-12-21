@@ -1288,6 +1288,22 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   });
   ```
 
+### Proposed model control for one tab
+
+The [one-tab proposal](../../plans/session-model-requests.md) is a display
+control with a text prompt, a fixed local model and a submit label. For
+example, a baker could combine a shared menu with a preference typed in this
+tab. The final view stage supplies the preview. Only a confirmed gesture
+starts computation. The control exposes no result value, event, status
+property or child slot to the pattern.
+
+The compiler and the independent plan verifier would reject any path from
+the control's state to a pattern expression, handler, template input, guest
+or export. They would also reject use as a derived request. An unsupported
+client rejects the plan before mount. There is no authoring syntax yet.
+LANG-65 and LANG-66 still describe persistent requests, and CLIENT-56 still
+excludes session rows from rules.
+
 ### Search
 
 - **LANG-82.** `searchText` orders the rows of a collection that match a
