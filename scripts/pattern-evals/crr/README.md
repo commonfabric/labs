@@ -245,6 +245,24 @@ python3 browser_smoke.py "$root/astra" --assets "$root/assets" \
   --visual-judge --judge-model gpt-6.3-astra --judge-reasoning medium
 ```
 
+### Distinct actors at creation
+
+A curriculum item can assign actors in `evaluation.principalInputs`. A single
+name identifies a required `Principal` input and an ordered list identifies a
+required `Principal[]` input. Use distinct names, including `owner` exactly
+once. The hiring panel assigns `["owner", "Jonas", "Adaeze", "Pim"]` to `panel`
+and `"Devon"` to `devon`. The browser opens as the panel lead. Each other name
+gets a fresh temporary identity. These bindings grant no space membership and
+the driver discards the temporary keys.
+
+The driver checks the installed entry and supplies the group together. The
+browser report records `principal_inputs_status` as `applied` or, when no input
+name matches, `not_applicable`. Once an input matches, an extra unassigned
+principal input is a setup error, as are partial or ambiguous matches and
+incompatible types. A compiled attempt missing its requested setup result cannot
+pass. The comparison matches the named assignments across builders. The
+generated identifiers can differ.
+
 ### Starting content
 
 A curriculum item can include `evaluation.firstOpen`. Its `visible` list names
@@ -316,10 +334,10 @@ python3 compare.py --json "$root/astra" "$root/sol" "$root/terra"
 ```
 
 The comparison checks the recorded builder and evaluator settings, prompt path,
-spec IDs, tiers, repeats and first-open configurations, including fixture
-records. Pin other file contents and binaries separately. Counts use all
-attempts as the denominator. First and final count all three builder gates.
-Suite counts successful independent assertions even when other behavior remains
-unverified. Native and combined exclude those gaps. The JSON also records
-builder time, reported token usage, compiler rules and individual outcomes per
-attempt.
+spec IDs, tiers, repeats, principal inputs and first-open configurations,
+including fixture records. Pin other file contents and binaries separately.
+Counts use all attempts as the denominator. First and final count all three
+builder gates. Suite counts successful independent assertions even when other
+behavior remains unverified. Native and combined exclude those gaps. The JSON
+also records builder time, reported token usage, compiler rules and individual
+outcomes per attempt.

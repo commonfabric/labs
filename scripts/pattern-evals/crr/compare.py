@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 import first_open
+import principal_inputs
 from run_crr import include_browser
 from staging import load
 
@@ -53,6 +54,8 @@ def results(directory):
             row[check] = item.get(check + "_status", "infra") if row["compiled"] else "skipped"
         row["first_open"] = first_open.recorded(item) if row["compiled"] else None
         row["first_open_config"] = item.get("first_open_config")
+        row["principal_inputs"] = item.get("principal_inputs")
+        row["principal_inputs_status"] = principal_inputs.recorded(item) if row["compiled"] else None
         rows.append(row)
     models = {r["model"] for r in reports}
     settings = {tuple(r[k] for k in SETTINGS) for r in reports}
@@ -66,9 +69,11 @@ def compare(directories):
     baseline = None
     for directory in directories:
         model, settings, rows = results(directory)
-        cohort = [(r["id"], r["repeat"], r["tier"], r["first_open_config"]) for r in rows]
+        cohort = [(r["id"], r["repeat"], r["tier"], r["first_open_config"], r["principal_inputs"])
+                  for r in rows]
         if model in by_model or (baseline and baseline != (settings, cohort)):
-            raise ValueError("Use different builders with identical settings, IDs, tiers, repeats and first-open checks")
+            raise ValueError("Use different builders with identical settings, IDs, tiers, repeats, "
+                             "first-open checks and principal inputs")
         baseline = settings, cohort
         by_model[model] = rows
     return dict(settings=dict(zip(SETTINGS, baseline[0])), models=by_model)
@@ -92,6 +97,8 @@ def markdown(comparison):
         cells = []
         for row in group:
             issues = [f for f in row["failures"] if not f.startswith("browser_")]
+            if row["principal_inputs_status"] == "infra":
+                issues.append("principal inputs infra")
             if row["first_open"] not in (None, "verified"):
                 issues.append(f"first open {row['first_open']}")
             for k in ("render", "interaction", "visual"):

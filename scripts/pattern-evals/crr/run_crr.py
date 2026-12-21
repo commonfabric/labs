@@ -13,9 +13,10 @@ import tempfile
 import threading
 import time
 
+import browser_smoke
 import first_open
 import gates
-import browser_smoke
+import principal_inputs
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
                      assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
 
@@ -686,6 +687,8 @@ def include_browser(reports, smoke, *, visual):
     for r in reports:
         item = indexed.get((r["id"], str(r["repeat"])), {})
         states = [item.get(k) for k in checks]
+        if principal_inputs.recorded(item) == "infra":
+            states.append("infra")
         if opening := first_open.recorded(item):
             states.append(opening)
         # A rejected build cannot reach the browser. Preserve its own failure.
