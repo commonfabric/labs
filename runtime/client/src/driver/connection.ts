@@ -280,7 +280,8 @@ export class Connection {
     if (!this.#identity) return deviceInvitation(this.#socket, space, instance);
   }
 
-  /** Socket authority bound to every challenge signature. */
+  /** Deployment authority bound to every challenge signature and resolution
+   * (may differ from the WebSocket host for signed cross-origin endpoints). */
   get authority() {
     return this.#authority ?? socketAuthority(this.#socket) ??
       new URL(this.#socket.url).host;

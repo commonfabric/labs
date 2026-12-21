@@ -1414,4 +1414,125 @@ describe("T-SHARE-14 room creation", () => {
       expect(attempts).toBeGreaterThanOrEqual(2);
     }
   });
+
+  it("retries busy Created results, rejects refused Created results, and bounds silent servers", async () => {
+    const owner = new SigningKey();
+    // 1. Created { result: { kind: "busy" } } retries until Created { result: { kind: "created" } }.
+    {
+      const sent: number[] = [];
+      const messages: unknown[] = [];
+      const waiters: Array<() => void> = [];
+      const push = (msg: unknown) => {
+        messages.push(msg);
+        for (const wake of waiters.splice(0)) wake();
+      };
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send(bytes: Bytes) {
+          const decoded = decodeSpaceMessage(bytes);
+          if (decoded.kind !== "create") throw new Error("Expected create");
+          sent.push(decoded.requestId);
+          push({
+            kind: "created",
+            seq: BigInt(sent.length),
+            requestId: decoded.requestId,
+            result: sent.length === 1 ? { kind: "busy", retryAfterMs: 5 } : {
+              kind: "created",
+              space: decoded.genesis.space,
+              generation: 1n,
+              spaceInstance: "22".repeat(32),
+            },
+          });
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages,
+        async receive(index: number) {
+          while (messages.length <= index) {
+            await new Promise<void>((resolve) => waiters.push(resolve));
+          }
+          return messages[index];
+        },
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+
+      let nextId = 0xffff_ffff;
+      const reply = await exchangeGenesis(
+        fakeSocket,
+        fakeDriver,
+        {
+          kind: "create",
+          requestId: nextId--,
+          genesis: signGenesis(owner, owner.did),
+        },
+        () => nextId--,
+        { maxWaitMs: 5_000 },
+      );
+      expect(reply.kind).toBe("created");
+      expect(reply.result.kind).toBe("created");
+      expect(sent).toEqual([0xffff_ffff, 0xffff_fffe]);
+    }
+
+    // 2. Created { result: { kind: "refused" } } throws immediately without retrying.
+    {
+      let attempts = 0;
+      const messages: unknown[] = [];
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send(bytes: Bytes) {
+          attempts++;
+          const decoded = decodeSpaceMessage(bytes);
+          if (decoded.kind !== "create") throw new Error("Expected create");
+          messages.push({
+            kind: "created",
+            seq: 1n,
+            requestId: decoded.requestId,
+            result: { kind: "refused" },
+          });
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages,
+        receive: (index: number) => Promise.resolve(messages[index]),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      await expect(
+        exchangeGenesis(fakeSocket, fakeDriver, {
+          kind: "create",
+          requestId: 0xffff_ffff,
+          genesis: signGenesis(owner, owner.did),
+        }),
+      ).rejects.toThrow("Space operation refused");
+      expect(attempts).toBe(1);
+    }
+
+    // 3. Silent server respects maxWaitMs deadline instead of hanging forever.
+    {
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send() {},
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages: [],
+        receive: () => new Promise<never>(() => {}),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      await expect(
+        exchangeGenesis(
+          fakeSocket,
+          fakeDriver,
+          {
+            kind: "create",
+            requestId: 0xffff_ffff,
+            genesis: signGenesis(owner, owner.did),
+          },
+          undefined,
+          { maxWaitMs: 25 },
+        ),
+      ).rejects.toThrow("Space operation refused");
+    }
+  });
 });

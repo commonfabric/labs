@@ -408,7 +408,8 @@ export function deviceLogin(
                 const resolved = await opened.driver.resolve(
                   `cf://${server.base.host}/${candidate.principal}/~space`,
                 );
-                personalSpaceMissing = resolved.kind === "notFound";
+                personalSpaceMissing = resolved.kind === "notFound" ||
+                  resolved.kind === "unavailable";
               } catch (error) {
                 if (
                   error instanceof RowUnavailable ||

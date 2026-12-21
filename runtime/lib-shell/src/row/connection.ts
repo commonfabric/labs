@@ -172,9 +172,29 @@ function waitForRetry(socket: WebSocket, ms: number): Promise<void> {
   });
 }
 
+function receiveWithTimeout<T>(
+  promise: Promise<T>,
+  remainingMs: number,
+): Promise<T> {
+  if (remainingMs <= 0) {
+    return Promise.reject(new Error("Space operation refused"));
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("Space operation refused")),
+        remainingMs,
+      );
+    }),
+  ]);
+}
+
 /** Matches the creation result on a socket that can also carry view updates.
- * Retries `"busy"` refusals (such as on-demand placement in a distributed
- * router) within a bounded deadline using a fresh request ID per attempt. */
+ * Retries `"busy"` refusals or busy creation replies (such as on-demand
+ * placement in a distributed router) within a bounded deadline using a fresh
+ * request ID per attempt. */
 export async function exchangeGenesis(
   socket: WebSocket,
   driver: RowDriver,
@@ -191,11 +211,21 @@ export async function exchangeGenesis(
     socket.send(encodeSpaceMessage(current));
     let retryAfterMs: number | undefined;
     while (true) {
-      const reply = await driver.receive(index++);
+      const reply = await receiveWithTimeout(
+        driver.receive(index++),
+        deadline - performance.now(),
+      );
       if (!("requestId" in reply) || reply.requestId !== current.requestId) {
         continue;
       }
-      if (reply.kind === "created") return reply;
+      if (reply.kind === "created") {
+        if (reply.result.kind === "created") return reply;
+        if (reply.result.kind === "busy") {
+          retryAfterMs = reply.result.retryAfterMs;
+          break;
+        }
+        throw new Error("Space operation refused");
+      }
       if (reply.kind === "refusal") {
         if (reply.reason === "busy") {
           retryAfterMs = reply.retryAfterMs;
@@ -221,6 +251,9 @@ export async function exchangeGenesis(
       ),
     );
     await waitForRetry(socket, delay);
+    if (performance.now() >= deadline) {
+      throw new Error("Space operation refused");
+    }
     const nextId = nextRequest ? nextRequest() : --fallbackId;
     current = { ...current, requestId: nextId };
   }

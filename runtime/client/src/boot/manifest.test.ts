@@ -298,6 +298,32 @@ describe("manifest", () => {
       "wss://ws.server.invalid/api/storage/memory",
     );
 
+    // Unpinned https:// origin allows a subdomain socket, but rejects an
+    // unrelated third-party host; pinning the deployment identity allows it.
+    const unpinnedSubdomain = await directoryEndpoint(
+      origin,
+      undefined,
+      wssSigned,
+    );
+    expect(unpinnedSubdomain.socket.href).toBe(
+      "wss://ws.server.invalid/api/storage/memory",
+    );
+    const unrelatedSigned = makeSigned(
+      origin,
+      "wss://other.invalid/api/storage/memory",
+    );
+    await expect(
+      directoryEndpoint(origin, undefined, unrelatedSigned),
+    ).rejects.toThrow("Unexpected deployment socket");
+    const pinnedUnrelated = await directoryEndpoint(
+      origin,
+      key.did,
+      unrelatedSigned,
+    );
+    expect(pinnedUnrelated.socket.href).toBe(
+      "wss://other.invalid/api/storage/memory",
+    );
+
     const httpsSigned = makeSigned(
       origin,
       "https://ws.server.invalid/api/storage/memory",

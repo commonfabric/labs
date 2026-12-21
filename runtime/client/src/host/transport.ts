@@ -546,8 +546,12 @@ export async function directoryEndpoint(
   const allowedProtocols = origin.protocol === "https:"
     ? ["https:", "wss:"]
     : ["http:", "https:", "ws:", "wss:"];
+  const sameOrSubdomain = socket.hostname === origin.hostname ||
+    (origin.hostname.length > 0 && !origin.hostname.startsWith("[") &&
+      socket.hostname.endsWith("." + origin.hostname));
   if (
     !allowedProtocols.includes(socket.protocol) ||
+    (!identity && !sameOrSubdomain) ||
     socket.username || socket.password ||
     socket.search || socket.hash
   ) {
