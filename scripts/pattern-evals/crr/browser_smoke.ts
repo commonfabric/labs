@@ -54,6 +54,7 @@ interface ViewportMetrics {
 }
 
 interface Probe {
+  guestAfterClick?: "visible" | "transient";
   goal: string;
   steps: Array<
     & { name: string; guest?: boolean }
@@ -68,6 +69,7 @@ interface Interaction {
   completed: number;
   reason: string;
   after?: string;
+  guestMount?: { attached: number; loaded: number; detached: number };
 }
 
 const mainSelector = ".row-shell > main";
@@ -168,35 +170,77 @@ async function act(
   }
 }
 
+// Read the host in the document while it is connected. A transient guest
+// can finish and detach before a round trip through the browser driver.
+function observeGuest(page: Page) {
+  return page.locator(mainSelector).evaluateHandle((main) => {
+    const frames = new Set<HTMLIFrameElement>();
+    const loaded = new Set<HTMLIFrameElement>();
+    const observer = new MutationObserver(() => {
+      for (const host of main.querySelectorAll("cf-iframe")) {
+        const root = host.shadowRoot ?? host;
+        if (host.shadowRoot) {
+          observer.observe(root, { childList: true, subtree: true });
+        }
+        for (const frame of root.querySelectorAll("iframe")) {
+          if (!frame.contentWindow || frames.has(frame)) continue;
+          frames.add(frame);
+          frame.addEventListener("load", () => loaded.add(frame), {
+            once: true,
+          });
+        }
+      }
+    });
+    observer.observe(main, { childList: true, subtree: true });
+    return {
+      read: () => ({
+        attached: frames.size,
+        loaded: loaded.size,
+        detached: [...frames].filter((f) => !f.isConnected).length,
+      }),
+      stop: () => observer.disconnect(),
+    };
+  });
+}
+
 async function probeInteraction(
   page: Page,
   item: SmokeItem,
 ): Promise<Interaction> {
   const probe = item.probe;
   let completed = 0;
+  let guestMount: Interaction["guestMount"];
   const result = (status: Interaction["status"], reason: string) => ({
     status,
     reason,
     completed,
     probe,
+    guestMount,
   });
   if (!probe) return result("unverified", item.probeError ?? "missing_probe");
+  const trigger = probe.guestAfterClick;
   const hasGuest = probe.expect.guest || probe.steps.some((s) => s.guest);
   if (
-    hasGuest &&
+    !trigger && hasGuest &&
     await page.locator(mainSelector + " cf-iframe iframe").count() !== 1
   ) {
     return result("unverified", "guest_frame_not_unique");
   }
   const outcome = expected(page, probe.expect);
   const refusal = page.locator(refusalSelector).filter({ visible: true });
+  let observation: Awaited<ReturnType<typeof observeGuest>> | undefined;
   let acting = false;
   let fromGuest = false;
   try {
     for (const step of probe.steps) {
-      if (completed === probe.steps.length - 1 && await outcome.count()) {
+      const final = completed === probe.steps.length - 1;
+      if (trigger && await page.locator(mainSelector + " cf-iframe").count()) {
+        return result("unverified", "guest_before_trigger");
+      }
+      if (final && !(trigger && probe.expect.guest) && await outcome.count()) {
         return result("unverified", "outcome_already_visible");
       }
+      if (final && trigger) observation = await observeGuest(page);
       acting = true;
       await act(page, step, fromGuest);
       acting = false;
@@ -210,12 +254,26 @@ async function probeInteraction(
         return result("failed", await refusal.first().innerText());
       }
     }
-    // The shell barrier includes native receipts and rendering. Guest
-    // messages can follow the receipt, so require a positive locator match.
-    if (hasGuest) {
+    if (observation) {
+      guestMount = await observation.evaluate((o) => o.read());
+      if (!guestMount.attached) {
+        return result("unverified", "guest_mount_not_observed");
+      }
+    }
+    // A transient guest closes when the host commits the result. The receipt
+    // for the initiating click can precede that update.
+    const hosts = page.locator(mainSelector + " cf-iframe");
+    if (trigger === "transient") {
+      await Promise.race([
+        hosts.first().waitFor({ state: "detached" }),
+        outcome.first().waitFor({ state: "visible" }),
+      ]);
+      await settle(page);
+    } else if (hasGuest) {
       await outcome.first().waitFor({ state: "visible" });
       await settle(page);
     }
+    if (observation) guestMount = await observation.evaluate((o) => o.read());
     if (await refusal.count()) {
       return result("failed", await refusal.first().innerText());
     }
@@ -225,6 +283,32 @@ async function probeInteraction(
     const matches = await outcome.count();
     if (!matches) return result("failed", "expected_outcome_missing");
     if (matches > 1) return result("unverified", "ambiguous_outcome");
+    if (guestMount) {
+      const { attached, loaded, detached } = guestMount;
+      if (attached !== 1) return result("unverified", "guest_mount_not_unique");
+      if (!loaded) return result("unverified", "guest_load_not_observed");
+      const remaining = await hosts.count();
+      if (trigger === "transient") {
+        if (!detached || remaining) {
+          return result("unverified", "guest_did_not_close");
+        }
+      } else {
+        if (detached || remaining !== 1) {
+          return result("unverified", "guest_did_not_stay_open");
+        }
+        const size = page.viewportSize()!;
+        const metrics = await measureViewport(page, size.width, size.height);
+        const failures: string[] = [];
+        checkViewport(
+          metrics,
+          { ...item, expectGuest: true },
+          "trigger",
+          failures,
+          [],
+        );
+        if (failures.length) return result("failed", failures[0]);
+      }
+    }
     return result("verified", "new_visible_outcome");
   } catch (err) {
     const message = err instanceof Error
@@ -240,6 +324,11 @@ async function probeInteraction(
       return result("infra", message);
     }
     return result("unverified", message);
+  } finally {
+    if (observation) {
+      await observation.evaluate((o) => o.stop()).catch(() => {});
+      await observation.dispose();
+    }
   }
 }
 async function measureViewport(
@@ -525,8 +614,17 @@ async function main() {
           .first().waitFor({ state: "attached" });
         const desktop = await capture(page, item, "desktop");
         const mobile = await capture(page, item, "mobile");
-        checkViewport(desktop, item, "desktop", errors, warnings);
-        checkViewport(mobile, item, "mobile", errors, warnings);
+        const opening = item.probe?.guestAfterClick
+          ? { ...item, expectGuest: false }
+          : item;
+        checkViewport(desktop, opening, "desktop", errors, warnings);
+        checkViewport(mobile, opening, "mobile", errors, warnings);
+        if (
+          item.probe?.guestAfterClick &&
+          (desktop.cfIframeRects.length || mobile.cfIframeRects.length)
+        ) {
+          errors.push("guest_before_trigger");
+        }
         if (pageErrors.length) errors.push("page_error:" + pageErrors.length);
         if (consoleErrors.length) {
           errors.push("console_error:" + consoleErrors.length);

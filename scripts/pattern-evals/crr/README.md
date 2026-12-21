@@ -324,6 +324,24 @@ responses can arrive separately, so a guest probe also waits for its visible
 outcome. A stuck browser operation reports an infrastructure error. Elapsed time
 alone cannot establish that an action failed.
 
+### Check a guest that opens on demand
+
+A declared guest normally has to render on first open at both widths. If the
+only guest mounts on a native click, the independent probe can set
+`guestAfterClick`. Both initial views must then render without a frame. The
+desktop interaction checks the mount separately. All steps must be native,
+ending with the click that opens the guest.
+
+- `visible` requires a new, visible result inside a single loaded frame. The
+  frame must stay open and pass the size and content checks.
+- `transient` requires a single frame to load and close as the host displays the
+  new native result. Choose a completed result that is unique to this action.
+
+The interaction records frame counts in `guestMount`. Missing evidence keeps the
+interaction unverified even when both initial views render. A successful mount
+alone says nothing about the accuracy of a suggestion or the contents of a model
+request.
+
 ### Check a row destination
 
 The standard probe excludes navigation. For a goal that requires `open(row)`,

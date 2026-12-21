@@ -296,7 +296,7 @@ class BrowserChecks(unittest.TestCase):
                 browser.deploy("cf", "server", "owner", "journal", "did", item)
             self.assertEqual(call.call_count, 3)
 
-    def run_chrome_cases(self, markup, plans, *, visible=None):
+    def run_chrome_cases(self, markup, plans, *, visible=None, expect_guest=False):
         if not shutil.which("deno") or not (
                 Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")):
             self.skipTest("Needs local Chrome and Deno")
@@ -329,7 +329,7 @@ class BrowserChecks(unittest.TestCase):
                 output = self.root / case
                 output.mkdir()
                 items.append(dict(id=case, label=case, url=f"{origin}/{case}",
-                                  outDir=str(output), probe=plan, visible=visible))
+                                  outDir=str(output), probe=plan, visible=visible, expectGuest=expect_guest))
             try:
                 browser.run_chrome(self.root, origin, key, items, results)
             finally:
@@ -456,6 +456,69 @@ class BrowserChecks(unittest.TestCase):
         results = self.run_chrome_cases(markup, dict(exact=plan, duplicate=plan))
         self.assertEqual(results["exact"]["interaction"]["status"], "verified")
         self.assertEqual(results["duplicate"]["interaction"]["completed"], 0)
+
+    def test_guest_trigger_needs_a_native_click_and_a_matching_outcome(self):
+        visible = probe(guestAfterClick="visible", expect=dict(text="One ready", guest=True))
+        transient = probe(guestAfterClick="transient")
+        for valid in (visible, transient):
+            self.assertEqual(browser.validated_probe(report(valid)), {"probe": valid})
+        for invalid in (probe(guestAfterClick=True), probe(guestAfterClick="visible"),
+                        dict(visible, guestAfterClick="transient"),
+                        dict(transient, steps=[dict(action="fill", name="Focus", value="New")]),
+                        dict(transient, steps=[dict(action="click", name="Run", guest=True)])):
+            self.assertEqual(browser.validated_probe(report(invalid)), {"probeError": "invalid_probe"})
+
+    def test_chrome_requires_the_declared_guest_lifecycle_and_a_new_outcome(self):
+        markup = b"""
+            <div class="row-shell"><main><cf-theme>
+              <button>Count</button><p></p>
+            </cf-theme></main></div>
+            <script>
+              const main = document.querySelector("main");
+              const mode = location.pathname;
+              const ready = () => document.querySelector("p").textContent = "One ready";
+              let done;
+              window.commonfabric = {viewSettled: async () => { await done; }};
+              function mount() {
+                if (mode === "/missing") return ready();
+                const host = document.createElement("cf-iframe");
+                host.style = "display:block;width:260px;height:" + (mode === "/small" ? 1 : 150) + "px";
+                const frame = document.createElement("iframe");
+                done = new Promise(resolve => {
+                  frame.onload = () => {
+                    if (mode === "/transient" || mode === "/wrong") host.remove();
+                    if (mode !== "/wrong") ready();
+                    resolve();
+                  };
+                });
+                frame.srcdoc = "<p>One ready</p>";
+                host.append(frame);
+                main.append(host);
+              }
+              if (mode === "/early") mount();
+              document.querySelector("button").onclick = mount;
+            </script>
+        """
+        visible = probe(guestAfterClick="visible", expect=dict(text="One ready", guest=True))
+        transient = probe(guestAfterClick="transient")
+        cases = dict(visible=visible, transient=transient, early=visible, missing=transient,
+                     small=visible, stays=transient, ordinary=probe(), wrong=transient)
+        rows = self.run_chrome_cases(markup, cases, expect_guest=True)
+        for mode in ("visible", "transient"):
+            row = rows[mode]
+            self.assertEqual(row["status"], "verified", row)
+            self.assertEqual(row["interaction"]["status"], "verified", row["interaction"])
+            self.assertEqual(row["interaction"]["guestMount"],
+                             dict(attached=1, loaded=1, detached=int(mode == "transient")))
+            self.assertEqual(row["desktop"]["guestFrames"], [])
+            self.assertEqual(row["mobile"]["guestFrames"], [])
+        self.assertEqual(rows["wrong"]["interaction"]["reason"], "expected_outcome_missing")
+        self.assertEqual(rows["wrong"]["interaction"]["guestMount"]["detached"], 1)
+        self.assertIn("desktop_missing_guest_frame", rows["ordinary"]["errors"])
+        self.assertIn("guest_before_trigger", rows["early"]["errors"])
+        self.assertEqual(rows["missing"]["interaction"]["reason"], "guest_mount_not_observed")
+        self.assertEqual(rows["stays"]["interaction"]["reason"], "guest_did_not_close")
+        self.assertIn("collapsed_guest_frame", rows["small"]["interaction"]["reason"])
 
     def test_chrome_verifies_a_guest_reply_after_the_host_settles(self):
         markup = b"""
