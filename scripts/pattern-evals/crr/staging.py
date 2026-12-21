@@ -13,7 +13,7 @@ sys.path.pop(0)
 
 DEFAULT_LABS = HERE.parents[2]
 CURRICULUM = Path("docs/plans/pattern-creation-eval/curriculum")
-CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen"}
+CURRICULUM_ONLY = {"evaluation", "mustNotSee", "succeedsWhen", "liveUpgrade", "inspectModelRequests"}
 PRIVATE = CURRICULUM_ONLY | {"changes", "primitives", "goals", "expect", "keeps", "notes",
                              "tries", "what", "surface"}
 
@@ -75,6 +75,12 @@ def load_curriculum(path, tier=None, item_id=None, skip_spec_check=False, *, pat
             if (not isinstance(change, dict) or change.get("expect") not in ("state", "nothing", "source")
                     or not all(isinstance(change.get(k), str) for k in ("from", "text"))):
                 raise ValueError(f"{file}: invalid change")
+        if not isinstance(ev.get("inspectModelRequests", False), bool):
+            raise ValueError(f"{file}: inspectModelRequests must be a boolean")
+        if "liveUpgrade" in ev and (not isinstance(ev["liveUpgrade"], str)
+                                    or not ev["liveUpgrade"].strip()
+                                    or not any(c["expect"] == "source" for c in ev["changes"])):
+            raise ValueError(f"{file}: liveUpgrade needs a description and a source change")
         if not skip_spec_check:
             spec = item["spec"].copy()
             idea = spec.get("idea")
@@ -144,7 +150,7 @@ def assert_no_evaluation_leak(workspace_dir, curriculum_item):
             if isinstance(rule, dict) and isinstance(rule.get("data"), str))
     private = [s.strip() for k, s in strings(ev)
                if s.strip() and s not in names
-               and re.search(r"(?:^|\.)(tries|succeedsWhen|text|keeps|notes|what|agent|surface)(?:$|\[)", k)]
+               and re.search(r"(?:^|\.)(tries|succeedsWhen|text|keeps|notes|liveUpgrade|what|agent|surface)(?:$|\[)", k)]
     for rel in files(root):
         if rel.parts and rel.parts[0].startswith(".check."):
             continue

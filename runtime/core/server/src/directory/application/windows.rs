@@ -216,6 +216,15 @@ fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Optio
     review_path(plan, root, target).map(|p| p.0)
 }
 
+/// A signed delivery selects its subscription root, including for a child
+/// template under a list. Only a separate challenge can search other roots.
+fn review_roots(plan: &ExecutablePlan, delivered: Option<ViewId>) -> impl Iterator<Item = ViewId> {
+    root_view(plan)
+        .into_iter()
+        .chain(plan.interface.presentations.keys().copied())
+        .filter(move |view| delivered.is_none_or(|id| id == *view))
+}
+
 /// Returns the unique window and all views that can select its template.
 pub(crate) fn review_path(
     plan: &ExecutablePlan,
@@ -347,7 +356,14 @@ impl Live {
         action: &commonfabric_core_abi::space::TemplateReview,
         dictionary: &mut LabelDictionary,
     ) -> Option<Action> {
-        self.review_action(peer, instance, handler, action, Review::Fresh(dictionary))
+        self.review_action(
+            peer,
+            instance,
+            handler,
+            action,
+            None,
+            Review::Fresh(dictionary),
+        )
     }
 
     /// Reconstructs a refused disclosure for audit only. It cannot authorize an event.
@@ -357,6 +373,7 @@ impl Live {
         instance: [u8; 32],
         handler: HandlerId,
         action: &commonfabric_core_abi::space::TemplateReview,
+        delivered: Option<ViewId>,
         installed: &InstancePlan,
     ) -> Option<Action> {
         let mut execution = self.execution();
@@ -368,6 +385,7 @@ impl Live {
             instance,
             handler,
             action,
+            delivered,
             Review::Shared(installed.hash, &mut original),
         )
     }
@@ -378,6 +396,7 @@ impl Live {
         instance: [u8; 32],
         handler: HandlerId,
         action: &commonfabric_core_abi::space::TemplateReview,
+        delivered: Option<ViewId>,
         source: Review<'_>,
     ) -> Option<Action> {
         let mut installed = self.instance_plan(peer, instance, None)?;
@@ -428,17 +447,21 @@ impl Live {
             .assets(self.core.store(), installed.hash)
             .ok()?;
         let verified = assets.root(installed.hash)?.installed.verified();
+        let (view, selected, controls) = review_roots(plan, delivered).find_map(|view| {
+            let (_, selected) = review_path(plan, view, id)?;
+            let controls = self.mounted_controls(peer, 0, instance, installed.hash, view)?;
+            Some((view, selected, controls))
+        })?;
         let request = BrowserSubscription {
             id: 1,
             space: self.core.space_id().to_vec(),
             instance: instance.to_vec(),
             plan: installed.hash,
-            view: root_view(plan)?,
+            view,
             params: vec![],
             window: Default::default(),
         };
         let labels = &mut projection.labels;
-        let controls = self.mounted_controls(peer, 0, instance, installed.hash)?;
         let saved = bindings::apply_controls(
             &controls,
             plan,
@@ -460,7 +483,6 @@ impl Live {
             &bindings,
             &authority,
         );
-        let (_, selected) = review_path(plan, request.view, id)?;
         let members = bindings::collection(
             &projection.classes,
             &selected,
@@ -665,4 +687,29 @@ fn reviewed_templates_sharing_a_view_select_their_own_list_windows() {
         review_slot(&plan, VIEW, TemplateId(2)),
         Some((ViewId(1), 1))
     );
+}
+
+#[test]
+fn a_signed_review_resolves_only_under_the_delivered_root() {
+    use crate::exec_core::fixture::{VIEW, fixture};
+    let mut plan = fixture();
+    let named = ViewId(7);
+    let other = TemplateId(7);
+    let mut view = plan.views[&VIEW].clone();
+    view.template = Some(other);
+    plan.views.insert(named, view);
+    let mut template = plan.templates[&TemplateId(0)].clone();
+    template.view = named;
+    plan.templates.insert(other, template);
+    plan.interface
+        .presentations
+        .insert(named, UiTarget::member("terminal").unwrap());
+    let resolves = |delivered, target| {
+        review_roots(&plan, delivered).any(|root| review_path(&plan, root, target).is_some())
+    };
+    assert!(resolves(Some(named), other));
+    assert!(resolves(Some(VIEW), TemplateId(0)));
+    assert!(!resolves(Some(VIEW), other));
+    assert!(!resolves(Some(named), TemplateId(0)));
+    assert!(resolves(None, other));
 }

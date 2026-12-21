@@ -3680,20 +3680,25 @@ impl ExecSpaceCore {
         id: SessionId,
         instance: [u8; 32],
         hash: PlanHash,
+        requested: ViewId,
     ) -> Option<crate::directory::application::Controls> {
         let plan = self.assets.installed_plan(hash)?.installed.verified();
-        let view = crate::http::root_view(plan.executable())?;
         let peer = self.bindings.peers.get(&id)?;
         if let Some(demand) = peer.demand.values().find(|d| {
             d.subscription.instance == instance
                 && d.subscription.plan == hash
-                && d.subscription.view == view
+                && requested == d.subscription.view
+                && crate::http::presentation(plan.executable(), d.subscription.view)
                 && d.withdrawn.is_none()
         }) {
             return Some(demand.control_values());
         }
         // A member window can bind its own template. Its parent controls
         // belong to a different field namespace.
+        let view = crate::http::web_view(plan.executable())?;
+        if requested != view {
+            return None;
+        }
         let member = Id::from_bytes(instance);
         peer.demand
             .iter()

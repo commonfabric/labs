@@ -16,6 +16,8 @@ struct Pipeline {
     inputs: Set<ViewInput>,
     parameters: Vec<Parameter>,
     scans: Map<(RelationId, TypeId), QueryEdge>,
+    // Only a strict JSX list can reuse an earlier stage as a captured array.
+    aliases: Option<Map<Key, QueryEdge>>,
     trace: Trace,
     ready: Set<InputId>,
     wishes: Set<String>,
@@ -622,11 +624,13 @@ impl<'a> Lower<'a, '_> {
         params: &[Parameter],
         live: &Map<ValueId, ValueId>,
         guards: &Set<ValueId>,
+        mut sources: Vec<QueryEdge>,
     ) -> Result<(Vec<QueryEdge>, Vec<QueryArgument>)> {
-        let mut sources = vec![];
+        let prefix = sources.len() as u32;
+        prune(&mut sources, live);
         let mut arguments = vec![];
         for param in params {
-            if !live.contains_key(&ValueId(param.id.0)) {
+            if !live.contains_key(&ValueId(prefix + param.id.0)) {
                 continue;
             }
             if guards.contains(&ValueId(param.id.0)) {
@@ -741,7 +745,7 @@ impl<'a> Lower<'a, '_> {
         };
         let live = compact_block(&self.plan.functions, &mut f.block, None)?;
         let (sources, arguments) =
-            self.pipeline_arguments(pipe, &f, &params, &live, &Set::new())?;
+            self.pipeline_arguments(pipe, &f, &params, &live, &Set::new(), vec![])?;
         let site = self
             .lock
             .site_id(&format!("{path}/apply"))
@@ -1775,10 +1779,45 @@ impl<'a> Lower<'a, '_> {
         site: Span,
         depth: usize,
     ) -> Result<QueryEdge> {
-        self.graph
-            .budget
-            .charge(&self.projection.as_ref().unwrap().base.file, 64)?;
+        let base = &self.projection.as_ref().unwrap().base;
+        self.graph.budget.charge(&base.file, 64)?;
+        let alias = pipe
+            .aliases
+            .as_ref()
+            .and_then(|_| self.list_alias(&base.file, e));
         let e = self.replay_initializer(pipe, e)?;
+        let edge = self.list_stage(pipe, e, site, depth)?;
+        if let Some((key, _)) = alias
+            && let Some(aliases) = &mut pipe.aliases
+            && let TypeDef::Record { fields } = &self.plan.types[edge.row_type.0 as usize]
+        {
+            // A row reference or a mutable collection carries more than its fields.
+            self.graph.budget.charge(&key.0, fields.len())?;
+            if fields.values().all(|field| {
+                !field.optional
+                    && field.requires_integrity.is_none()
+                    && matches!(
+                        self.plan.types[field.ty.0 as usize],
+                        TypeDef::String
+                            | TypeDef::Bool
+                            | TypeDef::Number
+                            | TypeDef::Int
+                            | TypeDef::Enum { .. }
+                    )
+            }) {
+                aliases.insert(key, edge.clone());
+            }
+        }
+        Ok(edge)
+    }
+
+    fn list_stage(
+        &mut self,
+        pipe: &mut Pipeline,
+        e: &'a Expression<'a>,
+        site: Span,
+        depth: usize,
+    ) -> Result<QueryEdge> {
         if let Some(edge) = self.vector_window(pipe, e)? {
             return Ok(edge);
         }
@@ -1834,6 +1873,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(pipe.scan(slot.relation, element));
         }
         if let Expression::ArrayExpression(a) = e.get_inner_expression() {
+            pipe.aliases = None;
             let mut sources = Vec::new();
             for item in &a.elements {
                 let ArrayExpressionElement::SpreadElement(spread) = item else {
@@ -1860,7 +1900,14 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| self.plan_error(&file, site, "expected arguments"))
             })
             .collect::<Result<Vec<_>>>()?;
-        match self.graph.operation(&file, c)?.clone() {
+        let operation = self.graph.operation(&file, c)?.clone();
+        // A later window can let an earlier stage exceed the array limit.
+        // Check the consuming stages before descending into their sources.
+        if !matches!(&operation, Ty::Method(_, name) if matches!(name.as_str(), "filter" | "map" | "toSorted"))
+        {
+            pipe.aliases = None;
+        }
+        match operation {
             Ty::Method(_, name) => {
                 if name == "from" {
                     let from = self.list_source(pipe, args[0], site, depth + 1)?;
@@ -2068,6 +2115,90 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    // An immutable local used as both the list source and a lookup in its
+    // callback already has its ordered rows in this query. Supply those rows
+    // to Project instead of rebuilding the local once per item.
+    fn captured_lists(
+        &mut self,
+        pipe: &Pipeline,
+        f: &mut Frame,
+        callback: Span,
+        start: usize,
+    ) -> Result<Vec<QueryEdge>> {
+        let Some(aliases) = &pipe.aliases else {
+            return Ok(vec![]);
+        };
+        if aliases.is_empty()
+            || f.has_writes()
+            || pipe.unsafe_replay.is_some()
+            || !pipe.guards.is_empty()
+            || !pipe.wishes.is_empty()
+        {
+            return Ok(vec![]);
+        }
+        // Resolve only direct references to a constant in this callback. Its
+        // frame value still carries the trace used for flow analysis.
+        let mut captured = Map::new();
+        for (_, &symbol) in self.graph.sources[f.file.as_str()]
+            .refs
+            .range(callback.start..callback.end)
+        {
+            self.graph.budget.charge(&f.file, f.file.len() + 1)?;
+            let key = (f.file.clone(), symbol);
+            if let Some(edge) = aliases.get(&key)
+                && let Some(Binding::Local(v)) = f.env.get(&key)
+                && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Array {element} if element == edge.row_type)
+            {
+                captured.insert(v.id, (v.ty, edge.clone()));
+            }
+        }
+        if captured.is_empty() {
+            return Ok(vec![]);
+        }
+        self.graph.budget.charge(
+            &f.file,
+            64 * (captured.len() + f.block.instructions.len() + pipe.nodes.len()),
+        )?;
+        if pipe.nodes.iter().any(|n| {
+            !matches!(
+                n.operator,
+                Operator::Scan { .. }
+                    | Operator::Map { .. }
+                    | Operator::Project { .. }
+                    | Operator::Sort { .. }
+            )
+        }) {
+            return Ok(vec![]);
+        }
+        // Project receives source arrays before its scalar arguments and item.
+        // Redirect only callback reads. The original initializer can still be
+        // needed by an earlier instruction in the same frame.
+        let prefix = captured.len() as u32;
+        let slots = captured
+            .keys()
+            .enumerate()
+            .map(|(i, id)| (*id, ValueId(i as u32)))
+            .collect::<Map<_, _>>();
+        f.block
+            .parameters
+            .splice(..0, captured.values().map(|(ty, _)| *ty));
+        let rewrite =
+            |id: &mut ValueId| *id = slots.get(id).copied().unwrap_or(ValueId(id.0 + prefix));
+        for (i, ins) in f.block.instructions.iter_mut().enumerate() {
+            operands(&mut ins.operation, |id| {
+                if i < start {
+                    id.0 += prefix;
+                } else {
+                    rewrite(id)
+                }
+            })?;
+        }
+        if let Exit::Return { value: Some(id) } = &mut f.block.exit {
+            rewrite(id)
+        }
+        Ok(captured.into_values().map(|(_, edge)| edge).collect())
+    }
+
     fn project(
         &mut self,
         pipe: &mut Pipeline,
@@ -2117,6 +2248,7 @@ impl<'a> Lower<'a, '_> {
                 guards.insert(wrapper);
             }
         }
+        let callback = f.block.instructions.len();
         let start = f.callback_start();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
@@ -2160,8 +2292,11 @@ impl<'a> Lower<'a, '_> {
         f.block.exit = Exit::Return {
             value: Some(value.id),
         };
-        let live = compact_block(&self.plan.functions, &mut f.block, Some(row.id))?;
-        let (sources, arguments) = self.pipeline_arguments(pipe, &f, &params, &live, &guards)?;
+        let captures = self.captured_lists(pipe, &mut f, arg.span(), callback)?;
+        let item_slot = ValueId(row.id.0 + captures.len() as u32);
+        let live = compact_block(&self.plan.functions, &mut f.block, Some(item_slot))?;
+        let (sources, arguments) =
+            self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
@@ -2306,6 +2441,7 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(&f.file, c.span, COLLECTION_MUTATION));
         }
         let mut pipe = Pipeline {
+            aliases: Some(Map::new()),
             ready: f.ready.clone(),
             ..Default::default()
         };

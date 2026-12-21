@@ -231,8 +231,10 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
     let root_view = crate::http::root_view(plan);
     if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
         let id = ViewId(*n);
-        (plan.interface.outputs.contains_key(&id) || root_view == Some(id))
-            .then(|| root_prefix(path))?
+        (plan.interface.outputs.contains_key(&id)
+            || plan.interface.presentations.contains_key(&id)
+            || root_view == Some(id))
+        .then(|| root_prefix(path))?
     }) {
         return Some(root);
     }
@@ -1205,7 +1207,7 @@ impl Live {
                     );
                     continue;
                 }
-                let has_view = crate::http::root_view(&target.plan).is_some();
+                let has_view = crate::http::web_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
                     .member_unavailable

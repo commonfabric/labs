@@ -469,7 +469,10 @@ instance of the sub-pattern's template per item.
   in the same response as the rows, whether that is a `first` or a `frame`
   that adds a member of a plan the client does not hold. An item whose
   plan does not export the view the reader asks for is drawn from the
-  reader's minimum interface of DATA-45.
+  reader's minimum interface of DATA-45. A linked web member selects
+  `[UI.web]` when present. Its private adapter supplies the row declared
+  by the member contract and mounts the presentation with its own fields.
+  The adapter is not a public `[UI]` export.
 
 ### Pending events
 

@@ -189,7 +189,7 @@ def validated_probe(report):
                 and isinstance(value.get("guest", False), bool))
 
     malformed = {"probeError": "invalid_probe"}
-    if not isinstance(probe, dict) or set(probe) != {"goal", "steps", "expect"}:
+    if not isinstance(probe, dict) or set(probe) - {"guestAfterClick"} != {"goal", "steps", "expect"}:
         return malformed
     steps = probe["steps"]
     expect = probe["expect"]
@@ -208,6 +208,12 @@ def validated_probe(report):
             return malformed
     if not any(fields(expect, {key}) and label(expect[key]) for key in ("button", "text")):
         return malformed
+    if "guestAfterClick" in probe:
+        mode = probe["guestAfterClick"]
+        if (mode not in ("visible", "transient") or steps[-1]["action"] != "click"
+                or any(step.get("guest") for step in steps)
+                or bool(expect.get("guest")) != (mode == "visible")):
+            return malformed
     return {"probe": probe}
 
 

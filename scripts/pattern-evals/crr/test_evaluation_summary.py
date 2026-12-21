@@ -17,6 +17,27 @@ class EvaluationSummaryTests(unittest.TestCase):
         self.good = dict(id="tally", repeat="1", render_status="verified",
                          interaction_status="verified", visual_status="verified")
 
+    def test_unrun_changes_are_gaps_regardless_of_notes_or_browser_success(self):
+        required = dict(changes=[dict(expect="source")], liveUpgrade="Check stored rows",
+                        inspectModelRequests=False)
+        for failures in ([], ["unverified_native_assertion"], ["goal_fail"]):
+            r = dict(self.report, evaluator=True, requirements=required, failures=failures, evolution=[])
+            runner.finish_report(r)
+            summary = runner.evaluation_summary([r], runner.options(["--no-run-evolution"]),
+                                                dict(items=[self.good]))
+            self.assertEqual(summary["evolution_status"], {"disabled": 1})
+            self.assertEqual(summary["passed"], 0)
+            self.assertEqual(summary["native_passed"], 0)
+            self.assertEqual(set(r["failures"]), set(failures) |
+                             {"unverified_evolution", "unverified_live_upgrade"})
+            self.assertIn("Required change sequences disabled", runner.markdown(summary))
+        r.update(evolution_mode="replay_only", evolution=[dict(passed=False)])
+        runner.finish_report(r)
+        self.assertEqual(r["evolution_status"], "incomplete")
+        builder = dict(self.report, evaluator=False)
+        runner.finish_report(builder)
+        self.assertTrue(builder["passed"])
+
     def test_every_selected_check_has_to_pass(self):
         for field in ("render_status", "first_open_status", "interaction_status", "visual_status"):
             for verdict in ("failed", "unverified", "infra"):

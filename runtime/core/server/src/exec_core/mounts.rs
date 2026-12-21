@@ -2,7 +2,7 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::root_view};
+use crate::{directory::application::Program, http::web_view};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -216,7 +216,7 @@ pub(crate) fn collect<'a>(
                     if query.name.current.index_key() != b"[UI]" {
                         return None;
                     }
-                    let view = root_view(&provider)?;
+                    let view = web_view(&provider)?;
                     (hash, id, view, member.world, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
@@ -317,7 +317,7 @@ pub(crate) fn collect<'a>(
                         };
                         view
                     } else {
-                        let Some(view) = root_view(&child) else {
+                        let Some(view) = web_view(&child) else {
                             continue;
                         };
                         view

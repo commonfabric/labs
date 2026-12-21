@@ -319,14 +319,16 @@ export type ResolvedTarget = Extract<
 
 /**
  * Returns the subscription that draws the interface of a resolved target, or
- * nothing when its plan exports no interface there.
+ * nothing when its plan exports no interface there. An instance defaults
+ * to `[UI.web]` when present, then `[UI]`. An explicit export selects its own view.
  */
 export function interfaceView(
   result: ResolvedTarget,
   description: Described,
+  target?: string,
 ): ViewSubscription | undefined {
   const designation = result.target;
-  const ui = interfaceExport(designation, description);
+  const ui = interfaceExport(designation, description, target);
   if (!ui) return;
   return {
     space: result.space,

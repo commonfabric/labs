@@ -1197,9 +1197,9 @@ impl Live {
                         {
                             return None;
                         }
-                        let action = crate::directory::gesture::challenge(peer, message)?;
-                        let original =
-                            self.original_action(peer, instance, handler, &action, &installed)?;
+                        let (action, view) = crate::directory::gesture::challenge(peer, message)?;
+                        let original = self
+                            .original_action(peer, instance, handler, &action, view, &installed)?;
                         crate::directory::gesture::original_slice(peer, message, &original)
                     });
                     if let Some(outcome) = admit_review(
@@ -1685,6 +1685,24 @@ impl Live {
         Some((instance, installed, handler, required))
     }
 
+    /// Actions require a live presentation. Only a review consumes the
+    /// controls, and that lookup selects a particular view.
+    fn has_presentation(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        instance: SpaceId,
+        installed: &InstancePlan,
+    ) -> bool {
+        crate::http::root_view(&installed.plan)
+            .into_iter()
+            .chain(installed.plan.interface.presentations.keys().copied())
+            .any(|view| {
+                self.mounted_controls(peer, branch, instance, installed.hash, view)
+                    .is_some()
+            })
+    }
+
     /// Checks a bound action without interpreting a colliding verb number.
     fn authorize_mount(
         &self,
@@ -1698,10 +1716,10 @@ impl Live {
             || !peer.verified.unrestricted()
             || peer.session.acts_for
             || message.plan != Some(installed.hash.0)
+            || !self.has_presentation(peer, branch.unwrap_or(0), instance, &installed)
         {
             return None;
         }
-        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash)?;
         installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
@@ -1910,9 +1928,7 @@ impl ExecSpaceCore {
                 // A stale click on an active mount needs a new view before
                 // the browser can choose a handler in the current plan.
                 if message.plan.is_some_and(|hash| hash != installed.hash.0)
-                    && live
-                        .mounted_controls(peer, 0, instance, installed.hash)
-                        .is_some()
+                    && live.has_presentation(peer, 0, instance, &installed)
                 {
                     return Ok((live, Some(Outcome::PlanChanged), None));
                 }
@@ -2156,7 +2172,7 @@ impl Execution<'_> {
         }
         let mut template = None;
         if reviewed && let Input::Verb(peer, message, ..) = input {
-            let action = crate::directory::gesture::challenge(peer, message)
+            let (action, view) = crate::directory::gesture::challenge(peer, message)
                 .ok_or_else(|| review_failure(peer, message))?;
             let live = self.live.ok_or(ReasonClass::Evidence)?;
             let source = if share {
@@ -2166,7 +2182,7 @@ impl Execution<'_> {
             };
             template = Some((
                 action,
-                live.review_action(peer, instance, handler, &action, source)
+                live.review_action(peer, instance, handler, &action, view, source)
                     .ok_or(ReasonClass::Evidence)?,
             ));
         }
@@ -4715,10 +4731,16 @@ impl Live {
                     .controllers(sub, instance, installed)
             })
             .flatten();
+        let web = plan
+            .interface
+            .presentations
+            .is_empty()
+            .then(|| crate::http::root_view(plan))
+            .flatten();
         let fields = client::views::session_fields(
             plan,
             &projection.policy,
-            std::iter::once(crate::http::root_view(plan)?).chain(controllers),
+            web.into_iter().chain(controllers),
         );
         let values = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,

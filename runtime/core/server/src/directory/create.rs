@@ -2443,7 +2443,7 @@ impl Shared {
             .read(|s| s.root_instance())
             .ok()??;
         let installed = live.instance_plan(peer, *root.id.as_bytes(), None)?;
-        let view = crate::http::root_view(&installed.plan)
+        let view = crate::http::web_view(&installed.plan)
             .or_else(|| installed.plan.interface.outputs.keys().next().copied())?;
         peer.ids.lock().unwrap().sent(turn.id, *root.id.as_bytes());
         let mut body = serde_json::json!({"spaceId":hex(&turn.id),"instances":[{

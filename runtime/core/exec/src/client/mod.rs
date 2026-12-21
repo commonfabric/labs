@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod image;
+#[cfg(test)]
+mod local_model;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +347,8 @@ struct Pending {
 /// The same browser execution path is available to native hosts and WebAssembly.
 #[derive(Default)]
 pub struct BrowserCore {
+    #[cfg(test)]
+    local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
@@ -472,6 +476,10 @@ impl BrowserCore {
 
     /// Marks the start of a new socket session before its first delivery.
     pub fn reconnect(&mut self) {
+        #[cfg(test)]
+        {
+            self.local_models = Default::default();
+        }
         self.session_id_pending = self.session.is_some() || !self.snapshots.is_empty();
         for snapshot in self.snapshots.values_mut() {
             snapshot.awaiting_resume = true;
@@ -1655,6 +1663,8 @@ impl BrowserCore {
         self.painted = Some((self.last_sequence, time));
         self.trees = trees;
         self.subscriptions = subscriptions;
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.staged.clear();
         Ok(result)
     }
@@ -1702,6 +1712,8 @@ impl BrowserCore {
         self.painted = None;
         self.trees.remove(id);
         self.snapshots.remove(&id);
+        #[cfg(test)]
+        self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
@@ -1880,6 +1892,8 @@ impl BrowserCore {
 
     // A second frame can settle a gesture before the host requests a paint.
     fn rebase(&mut self) {
+        #[cfg(test)]
+        self.reconcile_local_models();
         let Some(browser) = self.session.clone() else {
             return;
         };

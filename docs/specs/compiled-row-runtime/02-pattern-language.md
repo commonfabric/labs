@@ -692,9 +692,15 @@ ends.
 
 ### Views
 
-- **LANG-52.** A view is JSX in the record a pattern returns, as the
-  record's `[UI]` property. It uses the existing `cf-*` components and
-  their two-way bindings, such as `$value`. A JSX expression is a _view
+- **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
+  property names the default view. Each static member of the imported
+  `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
+  a separate presentation. Web clients prefer `[UI.web]` and use `[UI]`
+  when the web presentation is absent. Names start with an ASCII letter
+  followed by letters, digits or underscores, up to 64 characters in all.
+  They are case-sensitive. An import alias preserves the key. A string or
+  a member of another object cannot name a presentation. Each view uses
+  the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
@@ -810,13 +816,12 @@ ends.
   also the type of a handler's state. A pattern whose outputs are declared
   apart from its body is written `pattern<Input, Output>(fn)`, and the
   function's result is then assignable to `Output`, which does not list
-  the view. In both forms the function's result is one record type:
-  every `return` gives a record with the same fields, a verb is a
-  property of that record and of no record nested in it, and the view is
-  its `[UI]` property. A call of `pattern` with one type argument is
+  the views. In both forms every `return` gives a record with the same
+  fields. Verbs and views (LANG-52) are properties of that record and
+  of no record nested in it. A call of `pattern` with one type argument is
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
-  JSX element. Its result is its outputs, its verbs, and its view.
+  JSX element. Its result is its outputs, its verbs, and its views.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read

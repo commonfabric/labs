@@ -2779,7 +2779,11 @@ impl<'a> Lower<'a, '_> {
                         .as_ref()
                         .ok_or_else(|| f.fail("initialize the binding"))?
                         .get_inner_expression();
-                    if matches!(e, Expression::ArrowFunctionExpression(_)) {
+                    if matches!(e, Expression::ArrowFunctionExpression(_))
+                        || f.pure
+                            && v.kind == VariableDeclarationKind::Const
+                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
+                    {
                         continue;
                     }
                     if f.pure
@@ -2788,7 +2792,9 @@ impl<'a> Lower<'a, '_> {
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && (self.sites.contains_key(&(f.file.clone(), c.span.start))
                             || output.fields().is_some_and(|fields| {
-                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                                fields.contains_key("[UI]")
+                                    || fields.contains_key(UiTarget::WEB)
+                                    || fields.contains_key("[TITLE]")
                             }) && self
                                 .applications
                                 .contains_key(&(f.file.clone(), c.span.start)))

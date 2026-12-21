@@ -189,6 +189,19 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
 `PerSpace` writes for `writer` or `owner`.
 
+For a reader's button to work in the browser, keep the selection handler
+local to the tab. For example, pass the recipe name from a dinner button
+and store it in a `PerSession` field. Look up the selected recipe in the
+view among the recipes the reader can see. Show no details if the recipe
+is no longer available.
+
+Reading a shared collection inside the handler can send the bound action
+to the server, even if the handler writes only a selection. The server
+requires at least `writer` for that action. If an exported verb must reject
+unknown recipes, keep its validation and use a separate handler for the
+button. Test the button in a browser as a reader and check that a second
+tab keeps its own selection.
+
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 `@commonfabric/pattern-language` and read the viewer's role in the current space

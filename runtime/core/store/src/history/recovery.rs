@@ -89,9 +89,11 @@ fn prepare(
 }
 
 /// Stages the writes that return every installed relation to its rows at
-/// `target`, leaving out rows expired at `now_ms`. An owner's recovery
-/// checks each write and restores it as the owner's fresh write (LIFE-19);
-/// without an owner the rows return exactly as `target` recorded them.
+/// `target`, leaving out rows expired at `now_ms`. Every restore supplies
+/// the original defaults for columns added after `target`. An owner's
+/// recovery checks each write against current policy and attributes the
+/// restored values to the owner (LIFE-19). The defaults carry no writer
+/// evidence (LIFE-6).
 pub(super) fn restore(
     store: &Store,
     target: u64,
@@ -122,6 +124,7 @@ pub(super) fn restore(
                     overlay.deletes.push((relation, live.id));
                 }
             }
+            let later = snapshot.later_columns(relation, target)?;
             for (id, mut row) in rows {
                 if expired(&row) {
                     report.expired.push(Location {
@@ -131,6 +134,7 @@ pub(super) fn restore(
                     });
                     continue;
                 }
+                later.supply(&mut row);
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(
@@ -138,7 +142,7 @@ pub(super) fn restore(
                         &mut row,
                         live.as_ref(),
                         None,
-                        Action::Restore(*input),
+                        Action::Restore(*input, &later),
                     )?;
                 }
                 overlay.upserts.push((relation, row));

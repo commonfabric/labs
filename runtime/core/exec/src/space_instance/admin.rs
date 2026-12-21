@@ -35,8 +35,8 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{
     InstalledPlan, PlanSchema,
     upgrade::{
-        ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork, SchemaChange, UpgradeCheckInput,
-        UpgradeRejection, verify_upgrade,
+        Change as SchemaEdit, ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork,
+        SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
     },
     verify_plan,
 };
@@ -1053,7 +1053,7 @@ impl SpaceInstance {
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
-                use commonfabric_core_verify::upgrade::{Change as SchemaEdit, Target};
+                use commonfabric_core_verify::upgrade::Target;
                 let mut changes = vec![];
                 if let UpgradeRejection::MissingDefault(target @ Target::Field(relation, field)) =
                     reason
@@ -1075,6 +1075,12 @@ impl SpaceInstance {
         if changes
             .iter()
             .any(|c| c.row_work() != RowWork::NoRowRewrite)
+            || (refusal.is_none()
+                && branch.is_none()
+                && changes
+                    .iter()
+                    .any(|c| matches!(c.change, SchemaEdit::AddedField { .. }))
+                && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
             refusal = Some(SaveRefusal::MigrationRequired);
         }

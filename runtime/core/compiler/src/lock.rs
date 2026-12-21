@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId};
+use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId, UiTarget};
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -246,6 +246,13 @@ impl PlanLock {
                 .get(key.strip_prefix("root-view:")?)
                 .copied()
         })
+    }
+
+    /// Selects the web presentation of a declaration without changing its default reservation.
+    pub fn web_view_id(&self, root: &str) -> Option<u32> {
+        [UiTarget::WEB, "[UI]"]
+            .into_iter()
+            .find_map(|key| self.views.active.get(&format!("{root}.{key}")).copied())
     }
 
     /// Writes two-space JSON and one terminal newline.

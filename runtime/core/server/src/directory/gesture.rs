@@ -5,7 +5,7 @@ use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, atom_kind};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId, atom_kind};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -531,14 +531,20 @@ fn confirmation(
 }
 
 /// Resolves signed delivery handles or a legacy challenge.
-pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
+pub(super) fn challenge(
+    peer: &Peer,
+    message: &EventMessage,
+) -> Option<(TemplateReview, Option<ViewId>)> {
     if let Some((r, render)) = rendered(peer, message) {
-        return Some(TemplateReview {
-            owning_row: r.row_handle.as_slice().try_into().ok()?,
-            template_hash: r.template_hash,
-            action_node: r.action_node,
-            positions: render.positions,
-        });
+        return Some((
+            TemplateReview {
+                owning_row: r.row_handle.as_slice().try_into().ok()?,
+                template_hash: r.template_hash,
+                action_node: r.action_node,
+                positions: render.positions,
+            },
+            Some(ViewId(render.view)),
+        ));
     }
     let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
     let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
@@ -552,15 +558,18 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     {
         return None;
     }
-    Some(TemplateReview {
-        owning_row: crate::auth::decode_hex(&r.owning_row)?,
-        template_hash: crate::auth::decode_hex(&r.template_hash)?,
-        action_node: r.action_node.parse().ok()?,
-        positions: crate::protocol::Positions {
-            space: *r.positions.get("space")?,
-            user: r.positions.get("user").copied(),
+    Some((
+        TemplateReview {
+            owning_row: crate::auth::decode_hex(&r.owning_row)?,
+            template_hash: crate::auth::decode_hex(&r.template_hash)?,
+            action_node: r.action_node.parse().ok()?,
+            positions: crate::protocol::Positions {
+                space: *r.positions.get("space")?,
+                user: r.positions.get("user").copied(),
+            },
         },
-    })
+        None,
+    ))
 }
 
 /// Authenticates only the gesture carried inside the verified invocation.
