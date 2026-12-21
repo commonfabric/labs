@@ -37,6 +37,7 @@ import {
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import {
+  detachDelegation,
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
@@ -211,12 +212,20 @@ function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
   })).toHex();
 }
 
+/**
+ * The hex of what an `open` carries for `delegation`: the delegation without
+ * its issuer's key, which the `open` holds apart.
+ */
+function detached(delegation: string) {
+  return detachDelegation(Uint8Array.fromHex(delegation)).statement.toHex();
+}
+
 /** One session socket of the page, as its route saw it. */
 interface Session {
   /** The client kind in the opening message. */
   kind: string;
 
-  /** The hex of the delegation the session opened with. */
+  /** The hex of the delegation the session opened with, as `detached()` gives it. */
   chain: string;
 
   /** Whether neither side has closed the socket. */
@@ -387,7 +396,9 @@ async function drive(page: Page) {
         const mount = (id: string) =>
           page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
         const engines = (chain: string) =>
-          sessions.filter((s) => s.kind === "engine" && s.chain === chain);
+          sessions.filter((s) =>
+            s.kind === "engine" && s.chain === detached(chain)
+          );
 
         expect((await page.goto(listed.origin + "/"))?.status()).toBe(200);
         await ready();
@@ -453,7 +464,11 @@ async function drive(page: Page) {
           await page.evaluate((s) => host.renew(s), newer);
           await closedAt(closedBefore + 2);
           await page.evaluate(() => host.settled());
-          expect(sessions.filter((s) => s.chain === newer).map((s) => s.kind))
+          expect(
+            sessions.filter((s) => s.chain === detached(newer)).map((s) =>
+              s.kind
+            ),
+          )
             .toEqual(["engine", "engine"]);
           expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
           expect(
