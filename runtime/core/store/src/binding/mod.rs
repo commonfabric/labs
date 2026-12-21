@@ -1918,6 +1918,20 @@ impl Writer<'_> {
         self.write_op(|db| Catalog::retain(db, plan))
     }
 
+    /// Resolves the predecessor of an immediate apply inside the cutover batch.
+    pub fn retained_plan(&self, hash: PlanHash) -> Result<Option<ExecutablePlan>> {
+        self.write_op(|db| {
+            let bytes = db
+                .query(
+                    "SELECT executable FROM plans WHERE hash=?",
+                    [hash.0],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?
+                .pop();
+            bytes.map(|b| decode_retained_plan(hash, &b)).transpose()
+        })
+    }
+
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {

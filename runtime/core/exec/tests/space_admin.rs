@@ -1561,6 +1561,44 @@ fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
 }
 
 #[test]
+fn shortened_save_history_preserves_the_approved_revision_and_retry() {
+    use commonfabric_core_store::kept::Definition;
+    let f = Fixture::new("shortened-save-history");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    install(&mut space, 2, &handler(1), "comment");
+    let last = install(&mut space, 3, &handler(2), "second");
+    let mut store = space.into_store().unwrap();
+    let saves = Definition {
+        key: RelationKey {
+            lineage: SPACE_LINEAGE,
+            relation: RelationId(1),
+        },
+        indexes: Default::default(),
+    };
+    // Restore the first and third receipts, omitting a source-only edit.
+    let rows = store
+        .read(|s| {
+            [first, last]
+                .map(|save| {
+                    let id = commonfabric_core_ir::identity::Id::from_bytes(content_hash(
+                        &save.position.to_le_bytes(),
+                    ));
+                    Ok(s.kept_get(&saves, id)?.unwrap())
+                })
+                .into_iter()
+                .collect::<commonfabric_core_store::binding::Result<Vec<_>>>()
+        })
+        .unwrap();
+    store.rebuild_kept(&saves, &rows).unwrap();
+    store.park().unwrap();
+    let mut reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(last));
+    assert_eq!(reopened.saved_receipt(OWNER, &[3; 16]).unwrap(), Some(last));
+    assert_eq!(install(&mut reopened, 4, &handler(3), "third").revision, 4);
+}
+
+#[test]
 fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
     let f = Fixture::new("save-expiry");
     let mut space = f.create();

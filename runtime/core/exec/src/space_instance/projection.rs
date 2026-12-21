@@ -17,7 +17,7 @@ pub(super) const BINDINGS: u32 = 4;
 pub(super) const REDEMPTIONS: u32 = 5;
 pub(super) const INSTALLERS: u32 = 6;
 
-fn definition(number: u32) -> Definition {
+pub(super) fn definition(number: u32) -> Definition {
     Definition {
         key: RelationKey {
             lineage: super::SPACE_LINEAGE,

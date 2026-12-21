@@ -40,6 +40,23 @@ impl<'a> OwnerApply<'a> {
     }
 }
 
+fn release_admission(
+    record: Hash,
+    revision: u64,
+    follow: Follow,
+    owner: Option<OwnerApply<'_>>,
+    changes: &[commonfabric_core_verify::upgrade::SchemaChange],
+) -> commonfabric_core_store::space::follow::ReleaseAdmission {
+    commonfabric_core_store::space::follow::ReleaseAdmission {
+        record,
+        revision,
+        actor: owner.map_or(follow.origin.owner, |o| o.peer.session.principal),
+        owner_applied: owner.is_some(),
+        provenance: owner.and_then(|o| o.peer.provenance()),
+        changes: commonfabric_core_exec::upgrade::record_writer_changes(changes),
+    }
+}
+
 struct Release {
     number: u64,
     time: u64,
@@ -513,22 +530,28 @@ impl Prepared<'_> {
             now_ms: at.now_ms as i64,
             input: replay::encode(&self.source.records, &self.material)?,
             restored_position: None,
+            restored_admission: None,
         };
         replay::retain(dir, f, proof.digest(), &cutover.input)?;
         let receipt = core.cutover_release(
             cutover,
             owner.map(|o| (o.current(), o.peer.session.principal)),
-            |tx| {
+            |tx, revision| {
                 let position = tx.positions.space_position;
                 let signed =
                     commonfabric_core_exec::follow_upgrade_statement!(&proof, key.did(), position)
                         .sign(key)
                         .map_err(|_| api::Failure::Refused(ReasonClass::Guard))?;
-                tx.writer
-                    .advance_follow_installed(key.did(), &signed, proof.observation())?;
-                signed
+                let digest = signed
                     .digest()
-                    .map_err(|_| api::Failure::Refused(ReasonClass::Guard))
+                    .map_err(|_| api::Failure::Refused(ReasonClass::Guard))?;
+                tx.writer.advance_with_admission(
+                    key.did(),
+                    &signed,
+                    proof.observation(),
+                    Some(release_admission(digest, revision, f, owner, &changes)),
+                )?;
+                Ok(digest)
             },
         )?;
         Ok(Some(receipt))

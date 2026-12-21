@@ -31,13 +31,24 @@ installation batch, owner, predecessor and installed plan. A release links to
 its signed record. An explicit apply names the acting owner. A merge names the
 owner who authorized the merge. The signed event retains the rehearsal's origin.
 An automatic update names the issuer of the active lineage follow in the `owner`
-field, including when a standing follow created that follow. An installation
-whose release link lacks the admission mode reports `unknown` and leaves the
-owner unset. This includes an installation recovered from the signed follow
-record alone. If the store opens but a retained executable is missing or a
-release generation contains invalid plan bytes, the inspector reports the error
-on that update. Damage to the plan catalog itself can prevent the store from
-opening.
+field, including when a standing follow created that follow.
+
+With `recorded: true`, the entry reports the writer sets committed with the
+installation. These remain readable without the predecessor executable. A
+trusted backup's follow history carries the approval mode and actor with the
+signed upgrade. `admissionRevision` is the revision at approval. The local
+`revision` can differ after a restore that omitted source-only edits. A release
+link without the local admission mode reports `unknown` and leaves the owner
+unset. With `recorded: false`, the inspector reconstructs a legacy change from
+both retained executables using the current verifier, or reports an error if
+either is missing or invalid. A malformed record fails inspection. Damage to the
+catalog can prevent the store from opening.
+
+Standalone source workers report retained approvals in `writerUpdates`. For
+source workers and standalone generations, `succession[].writerChanges` is the
+recorded list, empty for unchanged writers and null when no record exists. A
+source-only edit of the same executable updates the revision on its link and
+keeps the writer changes from the installation.
 
 Pass `--server-did <deployment DID>` to pin the expected upgrade signer and
 `--publication-source <source.sqlite>` to check remote release digests against a

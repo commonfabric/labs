@@ -72,6 +72,8 @@ pub struct Upgrade {
 pub struct Applied<'a> {
     pub plan: &'a commonfabric_core_verify::VerifiedPlan<'a>,
     pub bundle: Option<Hash>,
+    /// The host supplies both reservation sets when replacing a live plan.
+    pub locks: Option<commonfabric_core_verify::upgrade::LockUpgradeInput<'a>>,
 }
 
 /// A host refusal aborts all writes before its receipt is settled.
@@ -371,11 +373,30 @@ impl SpaceInstance {
             {
                 return Err(Failure::Refused(ReasonClass::Guard));
             }
+            // Replacement can select a different destination lineage.
+            // Compare against its installed predecessor under this writer.
+            let changes = if let Some(saved) = admin.current(next)
+                && saved.plan_hash != hash
+            {
+                let prior = cutover::installed_declaration(tx.writer, saved.plan_hash)?;
+                let locks = applied.locks.ok_or(Failure::Refused(ReasonClass::Guard))?;
+                crate::upgrade::immediate_writer_changes(
+                    &prior,
+                    saved.plan_hash,
+                    applied.plan,
+                    locks,
+                    |id| cutover::installed_declaration(tx.writer, id),
+                )?
+                .ok_or(Failure::Refused(ReasonClass::Guard))?
+            } else {
+                crate::upgrade::record_writer_changes(&[])
+            };
             admin.retain_configured(tx.writer, next)?;
             tx.record_admin(AdminChange::Install {
                 lineage: next.0,
                 plan: hash.0,
                 bundle: applied.bundle,
+                writer_changes: Some(changes),
             })?;
             installed = Some((next, hash, applied.bundle, tx.positions.batch));
             Ok(Value::Unit)

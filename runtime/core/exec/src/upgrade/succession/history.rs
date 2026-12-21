@@ -5,6 +5,7 @@
 use std::{fs, io::Write, path::PathBuf};
 
 use super::*;
+use commonfabric_core_store::space::writer_audit::WriterChanges;
 
 /// Owner identities are absent on unsequenced and legacy installations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +73,7 @@ pub struct Installation {
     pub compiler_version: Option<String>,
     pub batch_position: u64,
     pub admitted_by: AdmittedBy,
+    pub writer_changes: Option<WriterChanges>,
 }
 
 fn metadata(home: &Store, ingress: u64) -> PathBuf {
@@ -88,7 +90,9 @@ pub(super) fn prepare(
     ingress: u64,
     source: Option<&SourceBundleRecord>,
     admitted_by: AdmittedBy,
+    changes: &[SchemaChange],
 ) -> Result<()> {
+    let writers = crate::upgrade::record_writer_changes(changes).encode()?;
     let head = space.home().reader()?.read(|s| s.image_positions())?;
     let batch = head.batch.checked_add(1).ok_or(Error::InvalidGeneration)?;
     let write = || -> std::io::Result<()> {
@@ -98,6 +102,10 @@ pub(super) fn prepare(
         // the batch slot introduces the versioned provenance fields.
         file.write_all(&0u64.to_be_bytes())?;
         file.write_all(&batch.to_be_bytes())?;
+        // Tags 0 and 1 begin an admission without a writer record.
+        file.write_all(&[2])?;
+        file.write_all(&(writers.len() as u64).to_be_bytes())?;
+        file.write_all(&writers)?;
         admitted_by.write(&mut file)?;
         if let Some(record) = source {
             file.write_all(&record.bundle_hash)?;
@@ -130,6 +138,7 @@ impl UpgradeSpace<'_> {
         let mut chain = Vec::with_capacity(history.len());
         for link in history.iter().rev() {
             let mut admitted_by = AdmittedBy::Owner(None);
+            let mut writer_changes = None;
             let (batch_position, bundle_hash, compiler_version) = if cursor == 0 {
                 let source = home.source_bundle(link.successor)?;
                 (
@@ -146,6 +155,16 @@ impl UpgradeSpace<'_> {
                     batch = u64::from_be_bytes(take(&mut source)?);
                     if batch == 0 {
                         return Err(Error::InvalidGeneration);
+                    }
+                    if let Some(rest) = source.strip_prefix(&[2]) {
+                        source = rest;
+                        let len = usize::try_from(u64::from_be_bytes(take(&mut source)?))
+                            .map_err(|_| Error::InvalidGeneration)?;
+                        let (record, rest) = source
+                            .split_at_checked(len)
+                            .ok_or(Error::InvalidGeneration)?;
+                        writer_changes = Some(WriterChanges::decode(record)?);
+                        source = rest;
                     }
                     admitted_by = AdmittedBy::read(&mut source)?;
                 }
@@ -170,6 +189,7 @@ impl UpgradeSpace<'_> {
                 compiler_version,
                 batch_position,
                 admitted_by,
+                writer_changes,
             });
         }
         if cursor != 0 {

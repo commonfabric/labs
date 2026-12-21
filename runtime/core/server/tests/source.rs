@@ -458,6 +458,14 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
 
     let store = Store::open(path).unwrap();
     assert_install_receipt(&store, &upgraded.outcome);
+    let approvals =
+        commonfabric_core_exec::space_instance::SpaceInstance::worker_approvals(&store).unwrap();
+    assert_eq!(approvals.len(), 2);
+    let (saved, approval) = &approvals[1];
+    assert_eq!(approval.prior, Some(hash.0));
+    assert_eq!(saved.actor, principal(1));
+    assert_eq!(saved.plan_hash, upgraded.source.plan_hash);
+    assert_eq!(approval.revision, 2);
     assert_eq!(store.source_bundle(hash).unwrap(), Some(stored.clone()));
     let successor = store
         .source_bundle(upgraded.source.plan_hash)
@@ -720,6 +728,339 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
         .unwrap()
         .unwrap();
     assert_eq!(stored.bundle_hash, update.bundle_hash().unwrap());
+}
+
+const WRITER_SOURCE: &str = r#"import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        import {Heading} from "./heading";
+        type Item = {title:string};
+        type State = {title:Default<string,"Room">;items:TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">};
+        const append = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});});
+        export const List = pattern((s:PatternState<State>)=>({
+            [UI]:<section><Heading title={s.title}/><cf-submit-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Append" onSubmit={append(s)}/></section>
+        }));"#;
+
+fn writer_request(text: String, lock: Option<PlanLock>) -> CompileRequest {
+    let heading = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+        export const Heading = pattern((s:PatternState<{title:string}>) => ({
+            [UI]:<h1>{s.title}</h1>
+        }));"#;
+    CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [
+            ("main.tsx".into(), text),
+            ("heading.tsx".into(), heading.into()),
+        ]
+        .into(),
+        lock_mode: if lock.is_some() {
+            LockMode::Update
+        } else {
+            LockMode::Init
+        },
+        lock,
+        edits: Default::default(),
+        limits: Default::default(),
+    }
+}
+
+fn handler_only() -> String {
+    WRITER_SOURCE
+        .replace("type TrustedActionWrite", "type WriteAuthorizedBy")
+        .replace(
+            r#"TrustedActionWrite<Default<Item[],[]>,typeof append,"Append","Room">"#,
+            "WriteAuthorizedBy<Default<Item[],[]>,typeof append>",
+        )
+        .replace(
+            r#" data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Append""#,
+            "",
+        )
+}
+
+#[test]
+fn immediate_apply_records_the_destination_pair_and_refuses_a_lost_gesture() {
+    use commonfabric_core_exec::space_instance::{Genesis, Session, SpaceInstance, following};
+    use commonfabric_core_store::{schema::outcome::Disposition, space::AdminChange};
+    use commonfabric_core_verify::{
+        InstalledPlan, upgrade::LockUpgradeInput, verify_plan, with_plan_imports,
+    };
+
+    let compile = |code, lock| {
+        let CompileResponse::Analyzed {
+            executable: Some(output),
+            ..
+        } = commonfabric_core_compiler::compile_in_process(&writer_request(code, lock))
+        else {
+            panic!("Expected compiled list")
+        };
+        (
+            decode_executable(&output.plan_bytes).unwrap(),
+            output.updated_lock,
+            output.links.into_iter().next().unwrap(),
+        )
+    };
+    let (prior, lock, child) = compile(WRITER_SOURCE.into(), None);
+    let (bad, bad_lock, _) = compile(handler_only(), Some(lock.clone()));
+    let (next, next_lock, _) = compile(WRITER_SOURCE.replace("Append", "Post"), Some(lock.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let owner = principal(1);
+    let mut store = SpaceInstance::create(
+        Store::open(dir.path().join("apply.sqlite")).unwrap(),
+        Genesis {
+            space_id: [7; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 1,
+        },
+        false,
+    )
+    .unwrap()
+    .into_store()
+    .unwrap();
+    let hash = PlanHash(child.plan_hash);
+    let installed = InstalledPlan::install(&child.plan_bytes, hash).unwrap();
+    let mut imports = [(hash, installed)].into();
+    with_plan_imports(&mut imports, || {
+        for plan in [&bad, &next, &prior] {
+            store.install_plan(plan).unwrap();
+        }
+    });
+    // The child lives solely in the generation projection. Applying a
+    // release has no ambient compiler import resolver.
+    following::retain_imports(&mut store, vec![(hash, child.plan_bytes)]).unwrap();
+    assert!(store.read(|s| s.plan_bytes(hash)).unwrap().is_none());
+    let mut space = SpaceInstance::open(store, false).unwrap();
+    let lineage = prior.header.lineage;
+    let current = lock.upgrade_snapshot().unwrap();
+    for (key, plan, lock) in [(1, &bad, &bad_lock), (2, &next, &next_lock)] {
+        let candidate = lock.upgrade_snapshot().unwrap();
+        let verified = with_plan_imports(&mut imports, || verify_plan(plan)).unwrap();
+        let event = following::Event {
+            session: Session {
+                principal: owner,
+                session_signing_key: owner.0,
+                acts_for: false,
+            },
+            key: &[key; 16],
+            now_ms: 100,
+            permitted: true,
+        };
+        let outcome = space
+            .apply(event, lineage, following::Apply::Release(1), |_, _| {
+                Ok(following::Applied {
+                    plan: &verified,
+                    bundle: None,
+                    locks: Some(LockUpgradeInput {
+                        current: &current,
+                        candidate: &candidate,
+                    }),
+                })
+            })
+            .unwrap();
+        if key == 1 {
+            assert!(matches!(outcome.disposition, Disposition::Refused { .. }));
+            assert_eq!(
+                space.running(lineage).unwrap().plan_hash,
+                executable_hash(&prior).unwrap()
+            );
+        } else {
+            assert!(matches!(outcome.disposition, Disposition::Committed { .. }));
+        }
+    }
+    let records = space
+        .store()
+        .admin_changes(0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, _, change)| match change {
+            AdminChange::Install { writer_changes, .. } => writer_changes,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let expected = commonfabric_core_exec::upgrade::record_writer_changes(
+        &commonfabric_core_verify::upgrade::writer_changes(&prior, &next),
+    );
+    assert_ne!(
+        expected,
+        commonfabric_core_exec::upgrade::record_writer_changes(&[])
+    );
+    assert_eq!(records, [expected]);
+}
+
+#[tokio::test]
+async fn worker_returns_a_receipt_error_and_keeps_serving() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::kept::{Element, SaveReceipt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let broken = SaveReceipt::new(&Element {
+        id: Id::from_bytes([8; 32]),
+        position: 1,
+        existence: 0,
+        fields: [(7, Stored::Bytes(vec![0xff]))].into(),
+        field_labels: Default::default(),
+        text: Default::default(),
+    })
+    .unwrap();
+    store.write(|w| broken.append(w)).unwrap();
+    store.park().unwrap();
+    let space = start(dir.path());
+    let pool = pool(CompileMode::Isolated);
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(1))).unwrap();
+    let frame = request().encode().unwrap();
+    assert!(matches!(
+        service.save(principal(1), &frame).await,
+        Err(SaveError::Store(_))
+    ));
+    assert!(matches!(
+        service.save(principal(2), &frame).await,
+        Err(SaveError::Refused)
+    ));
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_keeps_a_configured_predecessor_on_reopen() {
+    use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let owner = principal(1);
+    let prior = fixture::fixture();
+    let hash = executable_hash(&prior).unwrap();
+    let mut store = SpaceInstance::create(
+        Store::open(&path).unwrap(),
+        Genesis {
+            space_id: [7; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 1,
+        },
+        false,
+    )
+    .unwrap()
+    .into_store()
+    .unwrap();
+    store.install_plan(&prior).unwrap();
+    store.park().unwrap();
+    let asset = dir.path().join("prior.plan");
+    fs::write(&asset, encode_executable(&prior).unwrap()).unwrap();
+    let space = start_with_assets(dir.path(), 7, PlanAssets::load(&[asset]).unwrap());
+    let pool = pool(CompileMode::Isolated);
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(2))).unwrap();
+    let update = service
+        .save(owner, &request().encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let opened = SpaceInstance::open(Store::open(&path).unwrap(), false).unwrap();
+    let current = opened.running(prior.header.lineage).unwrap();
+    assert_eq!(current.revision, 2);
+    assert_eq!(current.plan_hash, update.source.plan_hash);
+    assert_eq!(opened.installations(owner).unwrap(), [(hash, current)]);
+    assert_eq!(
+        opened
+            .save_approval(owner, current)
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+
+    // An earlier directory can have a managed save with no recorded
+    // writer changes. Its history must not become a second prefix.
+    use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
+    use commonfabric_core_ir::{bundle::content_hash, identity::Id};
+    use commonfabric_core_store::kept::Definition;
+    let mut store = opened.into_store().unwrap();
+    let saves = Definition {
+        key: RelationKey {
+            lineage: SPACE_LINEAGE,
+            relation: RelationId(1),
+        },
+        indexes: Default::default(),
+    };
+    let id = Id::from_bytes(content_hash(&current.position.to_le_bytes()));
+    let mut row = store.read(|s| s.kept_get(&saves, id)).unwrap().unwrap();
+    row.fields.remove(&7).unwrap();
+    store.rebuild_kept(&saves, &[row]).unwrap();
+    let updated = dir.path().join("current.plan");
+    let bytes = store
+        .read(|s| s.plan_bytes(current.plan_hash))
+        .unwrap()
+        .unwrap();
+    fs::write(&updated, bytes).unwrap();
+    store.park().unwrap();
+    let space = start_with_assets(dir.path(), 7, PlanAssets::load(&[updated]).unwrap());
+    let service = PatternService::new(&space, &pool, Arc::new(FixtureEmitter(3))).unwrap();
+    let last = service
+        .save(owner, &request().encode().unwrap())
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let opened = SpaceInstance::open(Store::open(&path).unwrap(), false).unwrap();
+    let final_save = opened.running(prior.header.lineage).unwrap();
+    assert_eq!(final_save.plan_hash, last.source.plan_hash);
+    assert_eq!(final_save.revision, 3);
+    assert_eq!(
+        opened.installations(owner).unwrap(),
+        [(hash, current), (current.plan_hash, final_save)]
+    );
+}
+
+#[tokio::test]
+async fn worker_counts_source_edits_and_records_only_admitted_pairs() {
+    use commonfabric_core_exec::space_instance::SpaceInstance;
+    use commonfabric_core_store::space::writer_audit::{WriterChanges, WriterGrant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::Isolated);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    let code = WRITER_SOURCE;
+    let frame = |text, lock| writer_request(text, lock).encode().unwrap();
+    let first = service
+        .save(owner, &frame(code.into(), None))
+        .await
+        .unwrap();
+    let comment = service
+        .save(
+            owner,
+            &frame(format!("{code}\n// Edit"), Some(first.lock.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.source.plan_hash, comment.source.plan_hash);
+    assert_ne!(first.source.bundle_hash, comment.source.bundle_hash);
+    let unprotected = handler_only();
+    let refused = service
+        .save(owner, &frame(unprotected, Some(comment.lock.clone())))
+        .await;
+    assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    let changed = service
+        .save(
+            owner,
+            &frame(code.replace("Append", "Post"), Some(comment.lock)),
+        )
+        .await
+        .unwrap();
+    space.shutdown().await.unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let approvals = SpaceInstance::worker_approvals(&store).unwrap();
+    assert_eq!(
+        approvals
+            .iter()
+            .map(|(_, a)| a.revision)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let (saved, approval) = &approvals[2];
+    assert_eq!(saved.plan_hash, changed.source.plan_hash);
+    assert_eq!(approval.prior, Some(first.source.plan_hash.0));
+    let WriterChanges::V1(edits) = &approval.changes;
+    assert!(edits.iter().any(|edit| {
+        matches!(&edit.before[..], [WriterGrant::Paired { action, .. }] if action == "Append")
+            && matches!(&edit.after[..], [WriterGrant::Paired { action, .. }] if action == "Post")
+    }));
 }
 
 #[tokio::test]

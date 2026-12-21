@@ -61,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let owner = PrincipalId([1; 32]);
+    if std::env::args().nth(2).as_deref() == Some("--worker") {
+        return worker(&file, owner);
+    }
     let space = [9; 32];
     let mut store = SpaceInstance::create(
         Store::open(&file)?,
@@ -286,8 +289,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     drop(seq);
-    if std::env::args().nth(2).as_deref() == Some("--damaged-release") {
-        damaged_release(&mut store, owner, lineage.0, hash.0)?;
+    if let Some(mode @ ("--damaged-release" | "--recorded-apply")) =
+        std::env::args().nth(2).as_deref()
+    {
+        damaged_release(
+            &mut store,
+            owner,
+            lineage.0,
+            hash.0,
+            mode == "--recorded-apply",
+        )?;
     }
     drop(store);
     let db = rusqlite::Connection::open(file)?;
@@ -357,6 +368,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn writer_change() -> commonfabric_core_store::space::writer_audit::WriterChanges {
+    use commonfabric_core_store::space::writer_audit::{WriterChange, WriterChanges, WriterGrant};
+    WriterChanges::V1(vec![WriterChange {
+        relation: 7,
+        field: None,
+        before: vec![WriterGrant::Reviewed(3)],
+        after: vec![WriterGrant::Paired {
+            handler: 3,
+            action: "Post".into(),
+            surface: "Room".into(),
+            integrity: vec!["Room".into()],
+        }],
+    }])
+}
+
+fn worker(file: &str, owner: PrincipalId) -> Result<(), Box<dyn std::error::Error>> {
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    use commonfabric_core_store::{
+        binding::SourceInstall,
+        events::{Admission, EventAdmission, EventTarget},
+        members::{Role, Subject},
+        space::writer_audit::WriterChanges,
+    };
+    let mut store = Store::open(file)?;
+    store.set_member(Subject::Principal(owner), Some(Role::Owner))?;
+    let mut plan = fixture::fixture();
+    store.install_plan(&plan)?;
+    plan.constants[0] = Constant::Value {
+        ty: fixture::INT,
+        value: Literal::Int { value: 2 },
+    };
+    for (n, changes) in [(1, writer_change()), (2, WriterChanges::V1(vec![]))] {
+        let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(()))?;
+        let target = EventTarget {
+            instance: [42; 32],
+            handler: 0,
+            owning_row: None,
+        };
+        let Admission::New(entry) = queue.admit(owner, target, None, n, n).unwrap() else {
+            panic!("Expected a new save")
+        };
+        store = queue.into_store();
+        let files = SourceFiles {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), format!("// Edit {n}").into_bytes())].into(),
+            lock: b"{}".to_vec(),
+        };
+        let plans = [SourcePlan {
+            plan: &plan,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        }];
+        let record = files.record("test")?;
+        let receipt =
+            SpaceInstance::worker_save_receipt(&store, &entry, &plans, &files, &record, changes)?;
+        let install =
+            SourceInstall::with_receipt(entry, n, &plans, &record, &files, Some(receipt))?;
+        Sequencer::open(&mut store, Default::default())?.save_source(install, None)?;
+    }
+    store.park()?;
+    Ok(())
+}
+
 /// Model a directory whose first release survives only in a damaged
 /// generation. The current plan and the link to its predecessor are intact.
 fn damaged_release(
@@ -364,9 +439,11 @@ fn damaged_release(
     owner: PrincipalId,
     lineage: [u8; 32],
     current: [u8; 32],
+    recorded: bool,
 ) -> commonfabric_core_store::binding::Result<()> {
     use commonfabric_core_exec::space_instance::SPACE_LINEAGE;
     use commonfabric_core_ir::{identity::Id, plan::RelationId};
+
     use commonfabric_core_store::{
         kept::{Definition, Element},
         space::AdminChange,
@@ -378,6 +455,7 @@ fn damaged_release(
                 batch,
                 owner,
                 AdminChange::Install {
+                    writer_changes: (recorded && batch == 2).then(writer_change),
                     lineage,
                     plan,
                     bundle: None,
@@ -406,6 +484,9 @@ fn damaged_release(
             )
         };
         publish(7, prior, 1, [(1, Value::Bytes(vec![0]))].into())?;
+        if recorded {
+            return Ok(());
+        }
         publish(
             8,
             [42; 32],

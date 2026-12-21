@@ -142,7 +142,8 @@ fn main() -> Result<()> {
         .transpose()?;
     let mut changes = Vec::new();
     let mut versions = Vec::new();
-    let mut writer_updates = Vec::new();
+    let writer_updates;
+    let mut worker_links = BTreeMap::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -181,6 +182,7 @@ fn main() -> Result<()> {
         active = space.branches(actor).ok();
         space.into_store()?
     } else {
+        writer_updates = following::worker_updates(&store, &mut worker_links)?;
         store
     };
     let mut store = store;
@@ -210,8 +212,27 @@ fn main() -> Result<()> {
         });
         let lineage = hex(&p.header.lineage.0);
         if !history.contains_key(&lineage) {
-            let versions=store.source_history(hash)?.into_iter().enumerate().map(|(position,(plan,bundle))|
-                json!({"lineage":lineage,"position":position,"plan":hex(&plan.0),"bundle":hex(&bundle)})).collect::<Vec<_>>();
+            // Match the latest occurrences first. A legacy prefix can
+            // include the same executable as a later accepted install.
+            let mut versions = store
+                .source_history(hash)?
+                .into_iter()
+                .enumerate()
+                .rev()
+                .map(|(position, (plan, bundle))| {
+                    let record = worker_links
+                        .get_mut(&(p.header.lineage.0, plan.0))
+                        .and_then(Vec::pop);
+                    let mut entry = json!({"lineage":lineage, "position":position,
+                        "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
+                    if let Some(record) = record {
+                        entry["writerChanges"] = record["writerChanges"].clone();
+                        entry["revision"] = record["revision"].clone();
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>();
+            versions.reverse();
             history.insert(lineage.clone(), versions);
         }
         let key = hex(&hash.0);
@@ -324,9 +345,11 @@ fn main() -> Result<()> {
     for (lineage, versions) in history {
         if !revisions.iter().any(|v| v["lineage"] == lineage) {
             for entry in versions {
-                revisions.push(
-                    json!({"lineage":lineage,"revision":entry["position"].as_u64().unwrap()+1,"hash":entry["plan"]}),
-                );
+                let revision = entry
+                    .get("revision")
+                    .cloned()
+                    .unwrap_or_else(|| json!(entry["position"].as_u64().unwrap() + 1));
+                revisions.push(json!({"lineage":lineage,"revision":revision,"hash":entry["plan"]}));
             }
         }
     }
