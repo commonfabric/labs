@@ -47,7 +47,14 @@ Leave the test constant, test callback, principals, applied patterns and
 callback parameters unannotated. The compiler infers their types from the
 step and the pattern's exports. A pure callback can declare a result of
 `string`, `number` or `boolean`. Both the returned expression and the use
-of that result must match. Omit other result annotations and assertions.
+of that result must match. Omit other result annotations.
+
+In an event or expectation, you can write `as const` on a string, number
+or boolean literal, or on an array or record made of those literals.
+A minus sign may precede a number, as in `-1 as const`.
+For example, `{ flavor: "fig" as const }` still has to match the verb's
+event type. Leave reads and computed values unasserted. Other type
+assertions are unsupported.
 
 Save this example as `vote.test.ts` beside the tasting fixture's `main.tsx`.
 
