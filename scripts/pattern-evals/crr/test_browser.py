@@ -478,7 +478,14 @@ class BrowserChecks(unittest.TestCase):
               const mode = location.pathname;
               const ready = () => document.querySelector("p").textContent = "One ready";
               let done;
-              window.commonfabric = {viewSettled: async () => { await done; }};
+              let requested = false;
+              window.commonfabric = {viewSettled: async () => {
+                if (requested) {
+                  requested = false;
+                  requestAnimationFrame(() => requestAnimationFrame(mount));
+                }
+                await done;
+              }};
               function mount() {
                 if (mode === "/missing") return ready();
                 const host = document.createElement("cf-iframe");
@@ -486,7 +493,7 @@ class BrowserChecks(unittest.TestCase):
                 const frame = document.createElement("iframe");
                 done = new Promise(resolve => {
                   frame.onload = () => {
-                    if (mode === "/transient" || mode === "/wrong") host.remove();
+                    if (["/transient", "/delayed", "/wrong"].includes(mode)) host.remove();
                     if (mode !== "/wrong") ready();
                     resolve();
                   };
@@ -496,20 +503,23 @@ class BrowserChecks(unittest.TestCase):
                 main.append(host);
               }
               if (mode === "/early") mount();
-              document.querySelector("button").onclick = mount;
+              document.querySelector("button").onclick = () => {
+                if (mode === "/delayed") requested = true;
+                else mount();
+              };
             </script>
         """
         visible = probe(guestAfterClick="visible", expect=dict(text="One ready", guest=True))
         transient = probe(guestAfterClick="transient")
         cases = dict(visible=visible, transient=transient, early=visible, missing=transient,
-                     small=visible, stays=transient, ordinary=probe(), wrong=transient)
+                     small=visible, stays=transient, ordinary=probe(), wrong=transient, delayed=transient)
         rows = self.run_chrome_cases(markup, cases, expect_guest=True)
-        for mode in ("visible", "transient"):
+        for mode in ("visible", "transient", "delayed"):
             row = rows[mode]
             self.assertEqual(row["status"], "verified", row)
             self.assertEqual(row["interaction"]["status"], "verified", row["interaction"])
             self.assertEqual(row["interaction"]["guestMount"],
-                             dict(attached=1, loaded=1, detached=int(mode == "transient")))
+                             dict(attached=1, loaded=1, detached=int(mode != "visible")))
             self.assertEqual(row["desktop"]["guestFrames"], [])
             self.assertEqual(row["mobile"]["guestFrames"], [])
         self.assertEqual(rows["wrong"]["interaction"]["reason"], "expected_outcome_missing")

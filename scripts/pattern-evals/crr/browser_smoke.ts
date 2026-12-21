@@ -176,7 +176,9 @@ function observeGuest(page: Page) {
   return page.locator(mainSelector).evaluateHandle((main) => {
     const frames = new Set<HTMLIFrameElement>();
     const loaded = new Set<HTMLIFrameElement>();
+    const closed = Promise.withResolvers<void>();
     const observer = new MutationObserver(() => {
+      if ([...frames].some((frame) => !frame.isConnected)) closed.resolve();
       for (const host of main.querySelectorAll("cf-iframe")) {
         const root = host.shadowRoot ?? host;
         if (host.shadowRoot) {
@@ -193,12 +195,16 @@ function observeGuest(page: Page) {
     });
     observer.observe(main, { childList: true, subtree: true });
     return {
+      closed: closed.promise,
       read: () => ({
         attached: frames.size,
         loaded: loaded.size,
         detached: [...frames].filter((f) => !f.isConnected).length,
       }),
-      stop: () => observer.disconnect(),
+      stop: () => {
+        observer.disconnect();
+        closed.resolve();
+      },
     };
   });
 }
@@ -254,18 +260,12 @@ async function probeInteraction(
         return result("failed", await refusal.first().innerText());
       }
     }
-    if (observation) {
-      guestMount = await observation.evaluate((o) => o.read());
-      if (!guestMount.attached) {
-        return result("unverified", "guest_mount_not_observed");
-      }
-    }
-    // A transient guest closes when the host commits the result. The receipt
-    // for the initiating click can precede that update.
+    // An absent frame before the guest boots cannot prove it closed. Wait
+    // for the observer to see a mounted frame detach or the host to finish.
     const hosts = page.locator(mainSelector + " cf-iframe");
-    if (trigger === "transient") {
+    if (trigger === "transient" && observation) {
       await Promise.race([
-        hosts.first().waitFor({ state: "detached" }),
+        observation.evaluate((o) => o.closed),
         outcome.first().waitFor({ state: "visible" }),
       ]);
       await settle(page);
@@ -279,6 +279,9 @@ async function probeInteraction(
     }
     if (page.url() !== item.url) {
       return result("unverified", "unexpected_navigation");
+    }
+    if (guestMount && !guestMount.attached) {
+      return result("unverified", "guest_mount_not_observed");
     }
     const matches = await outcome.count();
     if (!matches) return result("failed", "expected_outcome_missing");
@@ -315,6 +318,11 @@ async function probeInteraction(
       ? err.message.split("\n")[0]
       : String(err);
     if (page.isClosed()) return result("infra", message);
+    if (observation) {
+      guestMount = await observation.evaluate((o) => o.read()).catch(() =>
+        undefined
+      );
+    }
     if (await refusal.count()) {
       return result("failed", await refusal.first().innerText());
     }
