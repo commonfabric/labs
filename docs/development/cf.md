@@ -550,8 +550,10 @@ template declares the same pair with `data-ui-action` and `data-ui-pattern`
 and states the ordered `data-ui-event-integrity`. The shell signs a person's
 activation of the matching control directly. The browser cancels a pending
 pointer or Space press if the mounted control, owning row, disclosed values,
-labels or provenance change. A fresh press works directly. A separate shell decision,
-such as granting space access, still requires its own confirmation.
+labels or provenance change. After reconnecting, the browser waits for
+the server to confirm the view before accepting a new activation. A fresh
+press then works directly. A separate shell decision, such as granting
+space access, still requires its own confirmation.
 
 The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
 allows any pattern to declare these controls in its own verified templates,

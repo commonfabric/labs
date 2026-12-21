@@ -56,6 +56,7 @@ import {
   readCoreReply,
 } from "../protocol/binary.ts";
 import {
+  changedReview,
   type DomContainer,
   type DomElement,
   type DomHost,
@@ -506,20 +507,23 @@ export class RowClientHost {
     });
   }
 
+  // The socket can reconnect while the worker is resetting the session,
+  // before a subscription request exists for the new connection.
+  #reviewReady(sub: Subscription | undefined) {
+    return this.#connected && !this.#restoringConnection &&
+      !this.#recoveringSubs.size && this.#subscriptions.size === 1 &&
+      !!sub?.confirmedWindow && sub.request?.kind !== "subscribe";
+  }
+
   // A delivery can change the labels or provenance behind unchanged
   // text. Only the reviewed bindings participate in this comparison.
   #reviewPress(
     target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
   ) {
-    if (!this.#connected || this.#recoveringSubs.size) return () => false;
+    if (!this.#connected) return () => false;
     if (!this.#options.transport.welcome?.interaction) return;
     const sub = this.#subscriptions.values().next().value;
-    if (
-      !sub?.render || this.#subscriptions.size !== 1 || !sub.confirmedWindow ||
-      sub.request?.kind === "subscribe"
-    ) {
-      return () => false;
-    }
+    if (!sub?.render || !this.#reviewReady(sub)) return () => false;
     const epoch = this.#recoveryEpoch;
     const labels = sub.render.labels;
     const fields = { ...target, template: target.windowId };
@@ -529,10 +533,9 @@ export class RowClientHost {
     };
     const initial = digest();
     return () =>
-      initial !== undefined && this.#connected && !this.#recoveringSubs.size &&
+      initial !== undefined && this.#reviewReady(sub) &&
       this.#recoveryEpoch === epoch &&
       this.#subscriptions.get(sub.view.subId) === sub &&
-      !!sub.confirmedWindow && sub.request?.kind !== "subscribe" &&
       sub.render?.labels === labels && initial === digest();
   }
 
@@ -544,6 +547,15 @@ export class RowClientHost {
       this.#options.document === globalThis.document;
     if (direct && target.onFocus) return;
     const sub = this.#subscriptions.values().next().value;
+    // A component may submit directly without a pointer or Space press.
+    if (direct && !this.#reviewReady(sub)) {
+      this.#options.renderer?.onRefused?.({
+        kind: "Refused",
+        event: undefined,
+        reason: changedReview,
+      });
+      return;
+    }
     if (
       (!confirm && !direct) || !this.#connected ||
       this.#subscriptions.size !== 1 ||

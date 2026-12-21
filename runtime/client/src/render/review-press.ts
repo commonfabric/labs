@@ -45,7 +45,7 @@ const events = ["pointerdown", "pointercancel", "click", "keydown", "keyup"];
 export class ReviewPresses {
   readonly #controls = new WeakMap<
     EventTarget,
-    { capture: Capture; click: boolean }
+    { capture: Capture; eventType: string }
   >();
   readonly #root: DomContainer;
   readonly #refuse: () => void;
@@ -70,7 +70,7 @@ export class ReviewPresses {
 
   /** Registers the binding for one lifetime of a mounted control. */
   bind(element: Element, eventType: string, capture: Capture) {
-    this.#controls.set(element, { capture, click: eventType === "click" });
+    this.#controls.set(element, { capture, eventType });
     return () => {
       this.#controls.delete(element);
       for (const press of this.#pending()) {
@@ -119,11 +119,16 @@ export class ReviewPresses {
       if (binding && target instanceof Element) {
         // A component's semantic send can cross several internal shadow
         // roots. A click binding must own the original pointer path.
-        if (binding.click) {
+        if (binding.eventType === "click") {
           return ownsActivationPath(target, event)
             ? binding.capture
             : undefined;
         }
+        // The message input also sends directly from its text field.
+        if (
+          binding.eventType === "cf-send" && event instanceof KeyboardEvent &&
+          event.key === "Enter" && !event.shiftKey
+        ) return binding.capture;
         const root = target.shadowRoot;
         if (
           root &&
@@ -151,6 +156,10 @@ export class ReviewPresses {
       (control === press.control && !press.stale && press.unchanged())
     ) return;
     if (!press.control && !control()) return;
+    this.#reject(event);
+  }
+
+  #reject(event: Event) {
     event.preventDefault();
     event.stopImmediatePropagation();
     this.#refuse();
@@ -161,7 +170,8 @@ export class ReviewPresses {
     if (event instanceof KeyboardEvent) {
       // Enter submits on keydown. Space on a native button activates
       // on keyup. A standalone accessibility click needs no key event.
-      if (event.key !== " " && event.key !== "Spacebar") return;
+      const enter = event.key === "Enter";
+      if (!enter && event.key !== " " && event.key !== "Spacebar") return;
       if (event.type === "keydown") {
         if (!event.repeat && !event.isComposing) {
           const keyTarget = event.composedPath()[0];
@@ -171,17 +181,29 @@ export class ReviewPresses {
             (keyTarget instanceof HTMLInputElement &&
               ["button", "submit", "reset", "image", "checkbox", "radio"]
                 .includes(keyTarget.type));
-          this.#keyboard = button ? this.#begin(event) : undefined;
-          this.#spaceDown = this.#keyboard ? event : undefined;
+          // Some components forward the keydown and clear their input
+          // before a keyup, even during a connection reset.
+          const press = enter || button ? this.#begin(event) : undefined;
+          if (press && !press.unchanged()) {
+            this.#reject(event);
+            return;
+          }
+          if (enter) return;
+          this.#keyboard = press;
+          this.#spaceDown = press ? event : undefined;
         }
-      } else {
+      } else if (!enter) {
         this.#spaceDown = undefined;
         const press = this.#keyboard;
         this.#keyboard = undefined;
         this.#finish(event, press);
       }
     } else if (event.type === "click" && event instanceof MouseEvent) {
-      if (!event.detail) return;
+      if (!event.detail) {
+        // Keyboard and accessibility clicks need no pointer origin.
+        this.#finish(event, this.#begin(event));
+        return;
+      }
       const pointer = event instanceof PointerEvent ? event : undefined;
       const type = pointer?.pointerType || "mouse";
       const entry = this.#pointers.get(type);

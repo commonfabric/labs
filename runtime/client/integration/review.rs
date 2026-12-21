@@ -39,6 +39,10 @@ export default pattern((s:PatternState<Room>)=>{
   </div>
   <div role="button" data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]} onClick={()=>submit({text:"Water lilies"})}>Water lilies</div>
   <button type="button" onClick={rename(s)}>Rename room</button>
+  <cf-input aria-label="Quick note" data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]}
+    oncf-submit={()=>submit({text:"Thin carrots"})}/>
+  <cf-textarea data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" discloses={[s.title]}
+    oncf-submit={()=>submit({text:"Cut basil"})}/>
   {s.notes.map(note=><p>{note.text}</p>)}
   {s.messages.map(note=><p>{note.text}</p>)}
 </div>};

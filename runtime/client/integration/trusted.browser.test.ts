@@ -260,6 +260,47 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await radio.click();
             expect(await main.getAttribute("data-refusals")).toBe("4");
             expect(signed).toHaveLength(5);
+
+            // A new socket can be ready before the worker has reset.
+            // A press in that interval must leave the draft for retry.
+            await message.locator("input").fill("Save seeds");
+            await main.dispatchEvent("reconnect");
+            await page.locator("main[data-reset=pending]").waitFor();
+            await message.locator("cf-button").click();
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            expect(await main.getAttribute("data-refusals")).toBe("5");
+            await message.locator("input").press("Enter");
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            await message.locator("cf-button").press("Space");
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            await input.fill("Wait for the room");
+            await input.press("Enter");
+            expect(await input.inputValue()).toBe("Wait for the room");
+            expect(await main.getAttribute("data-refusals")).toBe("8");
+            const area = page.locator("cf-textarea textarea");
+            await area.fill("Keep editing");
+            await area.press("Enter");
+            expect(await area.inputValue()).toBe("Keep editing\n");
+            expect(await main.getAttribute("data-refusals")).toBe("8");
+            await area.press("Control+Enter");
+            await area.press("Meta+Enter");
+            await page.locator('cf-input[aria-label="Quick note"] input').press(
+              "Enter",
+            );
+            expect(await main.getAttribute("data-refusals")).toBe("11");
+            expect(signed).toHaveLength(5);
+            await main.dispatchEvent("release-reset");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await message.locator("cf-button").click();
+            await page.locator("main p", { hasText: "Save seeds" }).waitFor();
+            expect(signed).toHaveLength(6);
             await peer.close();
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())
@@ -268,6 +309,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 "Keep this draft",
                 "Pick mint",
                 "Plant roses",
+                "Save seeds",
                 "Sow peas",
                 "Water herbs",
               ]);

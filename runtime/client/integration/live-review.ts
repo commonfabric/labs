@@ -22,14 +22,32 @@ const socket = await sessionSocket(location.origin, identity);
 await authenticateSocket(socket, { identity, key, core: browserSupport });
 const wasm = await WebAssembly.instantiateStreaming(fetch("/review.wasm"), {});
 const transport = new WebSocketRowTransport(socket);
+const core = bindWasmCore(wasm.instance.exports);
 const root = document.querySelector("main")!;
+// Hold the worker's session reset reply before the host resubscribes.
+root.addEventListener("reconnect", async () => {
+  const next = await sessionSocket(location.origin, identity);
+  await authenticateSocket(next, { identity, key, core: browserSupport });
+  const deliver = core.deliver;
+  core.deliver = async (bytes) => {
+    core.deliver = deliver;
+    const reply = deliver(bytes);
+    root.dataset.reset = "pending";
+    await new Promise<void>((resolve) => {
+      root.addEventListener("release-reset", () => resolve(), { once: true });
+    });
+    return reply;
+  };
+  transport.connect(next);
+}, { once: true });
+
 let events = 0;
 let refusals = 0;
 const host = new RowClientHost({
   document,
   root,
   sessionId: "",
-  core: bindWasmCore(wasm.instance.exports),
+  core,
   codec: browserCoreCodec,
   transport: {
     get welcome() {
