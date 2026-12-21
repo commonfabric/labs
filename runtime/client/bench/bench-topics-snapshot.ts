@@ -42,7 +42,12 @@ const topicSchema = z.object({
   body: z.string(),
   author: person,
   confidentiality: z.string(),
-  comments: z.array(z.object({ author: person, body: z.string(), removedAt })),
+  comments: z.array(z.object({
+    author: person,
+    body: z.string(),
+    removedAt,
+    sentAt: z.number().optional(),
+  })),
   links: z.array(z.object({
     url: z.string(),
     kind: z.string(),
@@ -326,19 +331,16 @@ export async function replayTopics(
   );
   const ids = minted.map((id) => Uint8Array.fromHex(id));
   const byId = new Map(topics.map((t, i) => [t.id, ids[i]]));
-  const comments: Field[][] = [];
+  const comments: { sentAt: number; row: Field[] }[] = [];
   const links: Field[][] = [];
   const mentions: Field[][] = [];
   for (const [i, t] of topics.entries()) {
     for (const c of t.comments) {
       const [text, ...continuation] = parts(c.body.trim());
-      comments.push([
-        author(c.author),
-        continuation,
-        !!c.removedAt,
-        text,
-        ids[i],
-      ]);
+      comments.push({
+        sentAt: c.sentAt ?? 0,
+        row: [author(c.author), continuation, !!c.removedAt, text, ids[i]],
+      });
     }
     for (const l of t.links) {
       links.push([
@@ -360,6 +362,8 @@ export async function replayTopics(
   }
   await submit("link", links);
   await submit("mention", mentions);
-  await submit("comment", comments);
+  // Replies interleave across discussions in the order they were sent.
+  comments.sort((a, b) => a.sentAt - b.sentAt);
+  await submit("comment", comments.map(({ row }) => row));
   return minted;
 }

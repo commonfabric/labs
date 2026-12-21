@@ -32,10 +32,12 @@ import { buildRelease, type Metrics, workloads } from "./bench-workloads.ts";
 const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
   [--suite core|stress|topics|all] [--skip-rust-workloads]
   [--iterations 7] [--rtt-ms 0 | --with-rtt] [--topics-snapshot FILE]
+  [--topics-sizes 100,1000,10000]
   [--history FILE] [--no-record] [--fail-on-regression] [--rebuild]
   [--quick | --refresh-figures]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
-The topics suite runs the snapshot and generated boards.
+The topics suite runs the snapshot and generated boards. --topics-sizes sets
+the topic count of each generated board.
 CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
 and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
@@ -54,6 +56,7 @@ function options() {
       "only",
       "port",
       "topics-snapshot",
+      "topics-sizes",
       "history",
     ],
     boolean: [
@@ -76,7 +79,8 @@ function options() {
   }
   const port = Number(flags.port ?? 8360),
     iterations = Number(flags.iterations ?? (flags.quick ? 2 : 7)),
-    rtt = Number(flags["rtt-ms"] ?? 0);
+    rtt = Number(flags["rtt-ms"] ?? 0),
+    sizes = flags["topics-sizes"]?.split(",").map(Number);
   if (
     !Number.isSafeInteger(port) || port < 8360 || port > 65535 ||
     !["core", "stress", "topics", "all"].includes(flags.suite ?? "all") ||
@@ -85,6 +89,8 @@ function options() {
         flags.suite === "topics")) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
     !Number.isSafeInteger(rtt) || rtt < 0 ||
+    // The page's first window needs 50 discussions with replies.
+    sizes?.some((size) => !Number.isSafeInteger(size) || size < 100) ||
     (flags.only !== undefined && !["server", "browser"].includes(flags.only)) ||
     (flags["with-rtt"] && flags["rtt-ms"] !== undefined) ||
     (flags["refresh-figures"] && (flags.quick || flags.only === "browser")) ||
@@ -96,6 +102,7 @@ function options() {
     port,
     iterations,
     rtts: flags["with-rtt"] ? [0, 50] : [rtt],
+    sizes,
     history: resolve(
       flags.history ?? join(core, "workloads/demo-timings.jsonl"),
     ),
@@ -186,6 +193,7 @@ async function demos(config: ReturnType<typeof options>, release: string) {
       config.quick,
       config.suite,
       config.rebuild,
+      config.sizes,
     );
     const pattern = relative(resolve(core, "../.."), entries.topics);
     const topicsBoards = Object.fromEntries(

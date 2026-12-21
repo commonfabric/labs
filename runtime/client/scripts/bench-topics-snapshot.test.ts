@@ -99,6 +99,24 @@ describe("bench-topics-snapshot", () => {
       ]);
     });
 
+    it("submits replies in the order they were sent, keeping filing order for ties", async () => {
+      const first = topic(1), second = topic(2);
+      first.comments = [
+        { author, body: "Late", sentAt: 2 },
+        { author, body: "Undated" },
+      ];
+      second.comments = [
+        { author, body: "Early", sentAt: 1 },
+        { author, body: "Also undated" },
+      ];
+      const texts: unknown[] = [];
+      await replayTopics([first, second], (verb, batch) => {
+        if (verb === "comment") { for (const row of batch) texts.push(row[3]); }
+        return Promise.resolve(batch.map((_, i) => String(i).repeat(64)));
+      });
+      expect(texts).toEqual(["Undated", "Also undated", "Early", "Late"]);
+    });
+
     it("shrinks mention batches as the board grows without losing any edges", async () => {
       const topics = Array.from({ length: 5001 }, (_, i) => topic(i + 1));
       topics[0].mentions = topics.slice(1).map((t) => t.id);
