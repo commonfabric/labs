@@ -11,6 +11,7 @@ use commonfabric_core_exec::{
         collaborative::{Address, TextWrite, durable},
     },
 };
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
 use commonfabric_core_server::exec_core::composition::Frame;
 use commonfabric_core_store::{
@@ -26,14 +27,15 @@ use commonfabric_core_store::{
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
 
-/// DATA-43 test creation accepts an empty Members input. Keep its
-/// existence separate from the instance's ordinary scalar fields.
-struct EmptyMembers<'a> {
+/// DATA-43 test creation accepts an empty Members input. Ordinary
+/// arrays carry their own membership labels, including when empty.
+struct ProjectionInputs<'a> {
+    arrays: Map<InputId, QueryOutput>,
     plan: &'a ExecutablePlan,
     existence: TimedLabel,
 }
 
-impl EmptyMembers<'_> {
+impl ProjectionInputs<'_> {
     fn empty(&self) -> QueryOutput {
         QueryOutput {
             rows: vec![],
@@ -43,21 +45,25 @@ impl EmptyMembers<'_> {
     }
 }
 
-impl QueryBindings for EmptyMembers<'_> {
+impl QueryBindings for ProjectionInputs<'_> {
     fn input(
         &self,
         id: InputId,
         params: &PlanTable<ParameterId, Datum>,
     ) -> std::result::Result<QueryOutput, Refusal> {
+        if !params.is_empty() {
+            return Err(Refusal::Missing);
+        }
+        if let Some(array) = self.arrays.get(&id) {
+            return Ok(array.clone());
+        }
         let slot = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
-        if params.is_empty()
-            && matches!(
-                self.plan.types[slot.ty.0 as usize],
-                TypeDef::Reference {
-                    kind: RefKind::Members { .. }
-                }
-            )
-        {
+        if matches!(
+            self.plan.types[slot.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        ) {
             Ok(self.empty())
         } else {
             Err(Refusal::Missing)
@@ -737,19 +743,22 @@ impl Runner<'_> {
         }
         let bindings = Default::default();
         let authority = Default::default();
-        let mut evaluator = Evaluator::new(
-            &plan,
-            &snap.world,
-            &snap.session,
-            &snap.identity,
-            &bindings,
-            &authority,
-        );
-        let members = EmptyMembers {
+        let snapshot = || {
+            Evaluator::new(
+                &plan,
+                &snap.world,
+                &snap.session,
+                &snap.identity,
+                &bindings,
+                &authority,
+            )
+        };
+        let collection = Id::from_bytes(self.instances[index].id);
+        let mut inputs = ProjectionInputs {
+            arrays: Map::new(),
             plan: &plan,
             existence: self.labels.public(),
         };
-        evaluator.query_bindings = Some(&members);
         let mut image = views::Image::new();
         let mut counters = Default::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
@@ -758,6 +767,27 @@ impl Runner<'_> {
                 .transpose()?
                 .unwrap_or_default();
             let query = plan.views[&id].query;
+            let mut evaluator = snapshot();
+            // The view declares the bindings of its nested queries too.
+            // A wish still resolves at its own guard in the evaluator.
+            for binding in &plan.views[&id].inputs {
+                if let ViewInput::Binding { input } = binding
+                    && plan.inputs[input].wish.is_none()
+                    && matches!(
+                        plan.types[plan.inputs[input].ty.0 as usize],
+                        TypeDef::Array { .. }
+                    )
+                    && (snap.world.inputs.contains_key(input)
+                        || plan.inputs[input].default.is_some())
+                    && !inputs.arrays.contains_key(input)
+                {
+                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
+                        .ok_or(Refusal::InvalidInput)?;
+                    inputs.arrays.insert(*input, rows);
+                }
+            }
+            evaluator.query_bindings = Some(&inputs);
             let mut output =
                 evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
             if let Some(window) = window {
@@ -795,6 +825,8 @@ impl Runner<'_> {
             };
             // The renderer selects the active arms and list windows at this snapshot.
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
+            let mut evaluator = snapshot();
+            evaluator.query_bindings = Some(&inputs);
             views::check(
                 evaluator,
                 &request,

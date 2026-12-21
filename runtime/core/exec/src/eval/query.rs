@@ -7,7 +7,7 @@ use std::{cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
-    identity::{Cause, Derivation, Id, mint},
+    identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
@@ -81,6 +81,42 @@ pub struct QueryOutput {
     pub rows: Vec<OutputRow>,
     pub existence: TimedLabel,
     pub cursors: PlanTable<Id, QueryCursor>,
+}
+
+impl QueryOutput {
+    /// Each occurrence in a singleton array field has its own identity.
+    /// Membership carries the input label even when there are no elements.
+    pub fn array_input(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: Datum,
+    ) -> Option<Self> {
+        let Value::Array(items) = &*array.value else {
+            return None;
+        };
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, record)| OutputRow {
+                id: mint(
+                    identity,
+                    &Cause::Occurrence {
+                        collection,
+                        ingress: u64::from(input.0),
+                        ordinal: index as u64,
+                    },
+                ),
+                record: record.clone(),
+                order: ordinal(index),
+            })
+            .collect();
+        Some(Self {
+            rows,
+            existence: array.label,
+            cursors: Default::default(),
+        })
+    }
 }
 
 pub(super) fn recompute(
