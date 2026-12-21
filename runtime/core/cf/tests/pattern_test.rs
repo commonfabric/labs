@@ -1517,6 +1517,61 @@ export const refs = test("instance arguments", t => {
 }
 
 #[test]
+fn inactive_scalar_columns_do_not_require_staff_clearance() {
+    let main = r#"import {type Confidential, type Default, myRole, pattern, type PatternState,
+  type Principal, type UserRole, UI} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+type State = {
+  staff: Principal[];
+  status: Default<string, "Open">;
+  note: Confidential<Default<string, "Draft">, Staff>;
+  rank: Confidential<Default<number, 7>, Staff>;
+};
+export default pattern((s: PatternState<State>) => {
+  const editor = myRole() === "writer";
+  const note = s.note;
+  return { [UI]: <main>
+    <div role="group" aria-label="Status">{s.status}</div>
+    {editor && <section>
+      <input aria-label="Note" value={s.note}/>
+      {s.status === "Open" && <p role="group" aria-label="Preview">{note}</p>}
+    </section>}
+    {!editor ? <p>Welcome</p> : <p role="group" aria-label="Rank">{s.rank}</p>}
+  </main> };
+});"#;
+    let test = r#"import {control, field, test} from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const status = test("staff editor", t => {
+  const owner = t.owner("Founder");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const board = Board({staff: [sam]});
+  return [
+    lin.sees(control("group", "Status").textContent, "Open"),
+    lin.lacks(field("Note")),
+    lin.lacks(control("group", "Rank")),
+    owner.sees(control("group", "Status").textContent, "Open"),
+    owner.lacks(field("Note")),
+    sam.sees(field("Note").value, "Draft"),
+    sam.sees(control("group", "Preview").textContent, "Draft"),
+    sam.sees(control("group", "Rank").textContent, "7"),
+  ];
+});"#;
+    let dir = scenario(main, test);
+    run(dir.path(), &["main.test.ts"], 0);
+
+    // An active private column and a private selector each require clearance.
+    for condition in [r#"myRole() === "reader""#, r#"s.note === "Closed""#] {
+        let source = main.replace(r#"myRole() === "writer""#, condition);
+        let dir = scenario(&source, test);
+        let report: Value =
+            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+        let failure = &report["tests"][0]["failure"];
+        assert_eq!(failure["detail"], "projection refused: Refused", "{report}");
+    }
+}
+
+#[test]
 fn user_roles_limit_reads_to_the_bound_principal_or_roster() {
     let dir = scenario(
         r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
