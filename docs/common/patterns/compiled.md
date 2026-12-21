@@ -73,14 +73,21 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later
-handler still reads an earlier draft. In the view, define
-`const text = s.draft ?? ""` and `const send = post(s)`. Use `value={text}`
-on the input and `onClick={() => send({ text })}` on the Post button.
+handler still reads an earlier draft. Pass the displayed text to the Post
+button's handler.
 
-Give `post` a typed argument such as `{ text: string }`. Check
-`context.issuer` against the designated baker in both handlers and keep any
-role requirements on both. In `post`, trim the argument, reject a blank
-notice, then save the notice and clear the draft in the same handler.
+In the view, define `const text = s.draft ?? ""` and `const send = post(s)`.
+Use `<cf-input aria-label="Notice" value={text} oncf-input={edit(s)} />`
+and put `onClick={() => send({ text })}` on the Post button.
+
+Both handlers check `context.issuer` against the designated baker before
+writing. Keep any role requirements on both.
+
+- `edit` takes `{ detail: { value: string } }` and writes
+  `s.draft = event.detail.value`.
+- `post` takes `{ text: string }`. Trim `event.text`, reject a blank notice,
+  then save the notice and clear the draft in the same handler.
+
 Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
