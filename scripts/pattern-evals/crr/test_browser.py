@@ -296,7 +296,7 @@ class BrowserChecks(unittest.TestCase):
                 browser.deploy("cf", "server", "owner", "journal", "did", item)
             self.assertEqual(call.call_count, 3)
 
-    def run_chrome_cases(self, markup, plans):
+    def run_chrome_cases(self, markup, plans, *, visible=None):
         if not shutil.which("deno") or not (
                 Path("/Applications/Google Chrome.app").exists() or shutil.which("google-chrome")):
             self.skipTest("Needs local Chrome and Deno")
@@ -329,13 +329,31 @@ class BrowserChecks(unittest.TestCase):
                 output = self.root / case
                 output.mkdir()
                 items.append(dict(id=case, label=case, url=f"{origin}/{case}",
-                                  outDir=str(output), probe=plan))
+                                  outDir=str(output), probe=plan, visible=visible))
             try:
                 browser.run_chrome(self.root, origin, key, items, results)
             finally:
                 server.shutdown()
                 thread.join()
         return results
+
+    def test_chrome_checks_full_initial_text_at_each_width_before_clicks(self):
+        markup = b"""
+            <style>@media (max-width: 500px) { .wide { display: none } }</style>
+            <div class="row-shell"><main><cf-theme>
+              <p></p><p>Linseed</p><p class="wide">Salt Lines</p>
+              <button onclick="this.textContent='One ready'">Count</button>
+            </cf-theme></main></div>
+            <script>
+              document.querySelector("p").textContent = "Bakery ".repeat(50) + "NIGHT FERRY";
+              window.commonfabric = {viewSettled: async () => {}};
+            </script>
+        """
+        expected = ["Night Ferry", "Lin", "Salt Lines", "One ready"]
+        result = self.run_chrome_cases(markup, {"list": probe()}, visible=expected)["list"]
+        self.assertNotIn("NIGHT FERRY", result["desktop"]["mainTextSample"])
+        self.assertEqual(result["desktop"]["missingText"], ["Lin", "One ready"])
+        self.assertEqual(result["mobile"]["missingText"], ["Lin", "Salt Lines", "One ready"])
 
     def test_chrome_requires_a_new_visible_outcome_and_rejects_policy_errors(self):
         markup = b"""

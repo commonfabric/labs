@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+import first_open
 from run_crr import include_browser
 from staging import load
 
@@ -50,6 +51,8 @@ def results(directory):
                    rules=sorted({rule for t in turns for rule in t["compiler_rules"]}))
         for check in ("render", "interaction", "visual"):
             row[check] = item.get(check + "_status", "infra") if row["compiled"] else "skipped"
+        row["first_open"] = first_open.recorded(item) if row["compiled"] else None
+        row["first_open_config"] = item.get("first_open_config")
         rows.append(row)
     models = {r["model"] for r in reports}
     settings = {tuple(r[k] for k in SETTINGS) for r in reports}
@@ -63,9 +66,9 @@ def compare(directories):
     baseline = None
     for directory in directories:
         model, settings, rows = results(directory)
-        cohort = [(r["id"], r["repeat"], r["tier"]) for r in rows]
+        cohort = [(r["id"], r["repeat"], r["tier"], r["first_open_config"]) for r in rows]
         if model in by_model or (baseline and baseline != (settings, cohort)):
-            raise ValueError("Use different builders with identical settings, IDs, tiers and repeats")
+            raise ValueError("Use different builders with identical settings, IDs, tiers, repeats and first-open checks")
         baseline = settings, cohort
         by_model[model] = rows
     return dict(settings=dict(zip(SETTINGS, baseline[0])), models=by_model)
@@ -76,7 +79,7 @@ def markdown(comparison):
     lines = ["# Pattern builders", "", "All counts use the same attempts. Each column counts its own check.",
              "Suite counts complete passing independent tests, including runs with declared coverage gaps.",
              "Native requires all local gates, the independent suite and no declared gaps.",
-             "Combined additionally requires verified rendering, interaction and visual quality.", "",
+             "Combined additionally requires verified rendering, any requested first-open content, interaction and visual quality.", "",
              "| Builder | Runs | First | Final | Compiled | Suite | Native | Render | Interaction | Visual | Combined |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for model, rows in models.items():
@@ -89,6 +92,8 @@ def markdown(comparison):
         cells = []
         for row in group:
             issues = [f for f in row["failures"] if not f.startswith("browser_")]
+            if row["first_open"] not in (None, "verified"):
+                issues.append(f"first open {row['first_open']}")
             for k in ("render", "interaction", "visual"):
                 if row[k] not in ("verified", "skipped"):
                     issues.append(f"{k} {row[k] or 'missing'}")

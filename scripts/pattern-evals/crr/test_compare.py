@@ -13,7 +13,7 @@ class ComparisonTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
-    def run_dir(self, model, name="tally", gap=False, missing=False, **kwargs):
+    def run_dir(self, model, name="tally", gap=False, missing=False, opening=None, **kwargs):
         path = self.base / model
         attempt = path / name / "1"
         attempt.mkdir(parents=True)
@@ -32,6 +32,8 @@ class ComparisonTests(unittest.TestCase):
         write(attempt / "report.json", report)
         item = dict(id=name, repeat="1", render_status="verified", visual_status="verified",
                     interaction_status="verified")
+        if opening:
+            item.update(first_open_config=opening, first_open_status="failed")
         write(path / "browser_smoke_summary.json", dict(items=[] if missing else [item]))
         return path
 
@@ -48,6 +50,25 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(c["combined"])
         self.assertEqual(c["interaction"], "infra")
         self.assertIn("unverified_host_behavior", markdown(result))
+
+    def test_comparison_requires_matching_first_open_checks_and_records(self):
+        config = dict(visible=["Flour"], collections={"stock": [{"name": "Flour", "grams": 500}]})
+        a, b = self.run_dir("a", opening=config), self.run_dir("b", opening=config)
+        self.assertIn("first open failed", markdown(compare([a, b])))
+        config["collections"]["stock"][0]["grams"] = 100
+        for other in (self.run_dir("c"), self.run_dir("d", opening=config)):
+            with self.assertRaisesRegex(ValueError, "first-open"):
+                compare([a, other])
+
+    def test_compiler_rejection_skips_first_open_and_retains_the_fixture(self):
+        config = dict(visible=["Bread"])
+        a = self.run_dir("a", opening=config, phases=dict(compiler=dict(passed=False)),
+                         passed=False, failures=["compiler"])
+        b = self.run_dir("b", opening=config)
+        row = compare([a, b])["models"]["a"][0]
+        self.assertEqual(row["first_open_config"], config)
+        self.assertIsNone(row["first_open"])
+        self.assertEqual(row["failures"], ["compiler"])
 
     def test_rejects_unmatched_attempts_and_conditions(self):
         a = self.run_dir("a")

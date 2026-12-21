@@ -15,7 +15,7 @@ class EvaluationSummaryTests(unittest.TestCase):
                          interaction_status="verified", visual_status="verified")
 
     def test_every_selected_check_has_to_pass(self):
-        for field in ("render_status", "interaction_status", "visual_status"):
+        for field in ("render_status", "first_open_status", "interaction_status", "visual_status"):
             for verdict in ("failed", "unverified", "infra"):
                 with self.subTest(field=field, verdict=verdict):
                     smoke = dict(items=[dict(self.good, **{field: verdict})])
@@ -47,6 +47,13 @@ class EvaluationSummaryTests(unittest.TestCase):
         self.assertEqual(summary["browser_verdicts"], {"infra": 1, "skipped": 1})
         self.assertEqual(summary["failures"]["compiler"], 1)
         self.assertEqual(summary["failures"]["browser_infra"], 1)
+
+    def test_incomplete_first_open_record_is_infrastructure(self):
+        for extra in ({}, {"first_open_status": None}, {"first_open_status": "unknown"}):
+            item = dict(self.good, first_open_config={"visible": ["Bread"]}, **extra)
+            result, = runner.include_browser([self.report], dict(items=[item]), visual=True)
+            self.assertEqual(result["browser_status"], "infra")
+            self.assertFalse(result["passed"])
 
     def test_an_unrequested_visual_check_is_optional(self):
         smoke = dict(items=[dict(self.good, visual_status=None)])

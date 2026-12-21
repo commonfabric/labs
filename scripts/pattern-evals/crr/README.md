@@ -245,6 +245,33 @@ python3 browser_smoke.py "$root/astra" --assets "$root/assets" \
   --visual-judge --judge-model gpt-6.3-astra --judge-reasoning medium
 ```
 
+### Starting content
+
+A curriculum item can include `evaluation.firstOpen`. Its `visible` list names
+text that should appear before the first interaction. The driver looks for each
+phrase in the full rendered main text on desktop and mobile, ignoring case and
+punctuation. The bookshop checks all eight titles. The inventory checks the five
+tool names and the two borrowers. A text match cannot establish whether a
+specific borrower is linked to the correct tool.
+
+The optional `collections` object names a group of required record inputs. Each
+holds a list of flat records with matching scalar fields. The runner supplies
+the group only when every input is an inferred empty list. It resolves field IDs
+in the entry relations of the installed lock. Incompatible record fields are an
+infrastructure error.
+
+Leave defaulted lists to the pattern. An empty `Default<Tool[], []>` is an array
+of row references and does not accept records at creation. A pattern can also
+supply its own catalog and keep a separate ledger for later loans. In both cases
+the runner still checks the visible text. Use the same curriculum for deferred
+checks. The builder receives only the public spec.
+
+The browser summary records `first_open_status` separately from rendering and
+interaction. Missing text at either width fails the first-open check and the
+combined verdict. The saved browser report includes the supplied bindings and
+each viewport's `missingText` list. Cases without `firstOpen` have no additional
+gate.
+
 Each attempt retains its native `report.json`, browser measurements and any
 screenshots and judge report. Open `gallery.html` to inspect the evidence. The
 `browser_smoke_summary.json` file separates rendering, interaction and visual
@@ -289,9 +316,10 @@ python3 compare.py --json "$root/astra" "$root/sol" "$root/terra"
 ```
 
 The comparison checks the recorded builder and evaluator settings, prompt path,
-spec IDs, tiers and repeats. Pin file contents and binaries separately. Counts
-use all attempts as the denominator. First and final count all three builder
-gates. Suite counts successful independent assertions even when other behavior
-remains unverified. Native and combined exclude those gaps. The JSON also
-records builder time, reported token usage, compiler rules and individual
-outcomes per attempt.
+spec IDs, tiers, repeats and first-open configurations, including fixture
+records. Pin other file contents and binaries separately. Counts use all
+attempts as the denominator. First and final count all three builder gates.
+Suite counts successful independent assertions even when other behavior remains
+unverified. Native and combined exclude those gaps. The JSON also records
+builder time, reported token usage, compiler rules and individual outcomes per
+attempt.
