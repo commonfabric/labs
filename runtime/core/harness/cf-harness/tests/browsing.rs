@@ -813,6 +813,57 @@ fn the_latest_matching_read_supplies_the_text_and_only_citations_reach_the_resul
 }
 
 #[test]
+fn a_typed_result_cites_the_passage_a_child_selected_and_no_other() {
+    let host = host();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    // The reader selects two passages and cites one; the parent copies the
+    // reader's answer into the string field of its typed result.
+    let mut cites = says("{{capture.cited}}");
+    cites["capture"] = json!([{"name":"cited","output_of":1}]);
+    let mut submits = calls(
+        "submit_result",
+        json!({"result":{"answer":"Read: {{capture.reader}}"}}),
+    );
+    submits["capture"] = json!([{"name":"reader","output_of":0}]);
+    let world = World::new(
+        vec![
+            calls(
+                "delegate",
+                json!({"profile":"reader","goal":"Read the menu."}),
+            ),
+            observe(),
+            calls("browser_passage", json!({"text":"purchase"})),
+            calls("browser_passage", json!({"text":"button"})),
+            cites,
+            submits,
+        ],
+        json!({"loop_tools":["delegate","submit_result"],"child_profiles":["reader"]}),
+    );
+    let mut parent = world.profile.clone();
+    parent.owes = serde_json::from_value(json!([{"result":{"schema":{"type":"object",
+        "required":["answer"],"properties":{"answer":{"type":"string"}},
+        "additionalProperties":false}}}]))
+    .unwrap();
+    let mut reader = world.profile.clone();
+    reader.child_profiles.clear();
+    reader.loop_tools.clear();
+    reader.providers.push(serde_json::from_value(page).unwrap());
+    world.write_named(&[("main", &parent), ("reader", &reader)]);
+    releases(&world, json!(Label::default()));
+    turn(&world, false);
+
+    let cited = harness_audit::cited_passages(&world.export_directory("browser"), None).unwrap();
+    assert_eq!(cited.len(), 1);
+    let texts: Vec<_> = cited[0]
+        .passages
+        .iter()
+        .map(|p| p["text"].clone())
+        .collect();
+    assert_eq!(texts, [json!("purchase")]);
+}
+
+#[test]
 fn selecting_a_private_observation_never_sends_it_to_the_site() {
     let host = host();
     let mut page = entry(&host, &["browser_observe", "browser_passage"]);
