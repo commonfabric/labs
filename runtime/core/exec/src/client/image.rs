@@ -131,6 +131,15 @@ pub(super) struct Confirmed {
     lineage: LineageId,
 }
 
+fn row_edits(edits: &[RowEdit]) -> PlanMap<(RelationId, [u8; 32]), Option<&ConfirmedRow>> {
+    PlanMap::from_entries(crate::map_vec(edits, |edit| match edit {
+        RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+            ((row.relation, row.row.id), Some(row.as_ref()))
+        }
+        RowEdit::Remove { relation, id } => ((*relation, *id), None),
+    }))
+}
+
 impl Confirmed {
     pub fn new(
         plan: &ExecutablePlan,
@@ -220,12 +229,7 @@ impl Confirmed {
     pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
         // Relations and their live slots are already in key order. Sort only
         // edits, keeping the last one for each key, then merge the two streams.
-        let changes = PlanMap::from_entries(crate::map_vec(edits, |edit| match edit {
-            RowEdit::Put(row) | RowEdit::PutSupport(row) => {
-                ((row.relation, row.row.id), Some(row.as_ref()))
-            }
-            RowEdit::Remove { relation, id } => ((*relation, *id), None),
-        }));
+        let changes = row_edits(edits);
         let mut changes = changes.into_iter().peekable();
         let mut rows = Vec::new();
         for &relation in &self.relations {
@@ -411,12 +415,7 @@ impl Decoded {
                 previous: None,
             });
         }
-        let changes = PlanMap::from_entries(crate::map_vec(edits, |edit| {
-            let (RowEdit::Put(row) | RowEdit::PutSupport(row)) = edit else {
-                unreachable!()
-            };
-            ((row.relation, row.row.id), row.as_ref())
-        }));
+        let changes = row_edits(edits);
         let mut index = self.index.clone();
         if !changes.is_empty() && !index.expiry.is_empty() {
             Rc::make_mut(&mut index.expiry).retain(|(id, _)| {
@@ -427,6 +426,7 @@ impl Decoded {
         let mut added = Vec::new();
         let mut rows = Vec::with_capacity(changes.len());
         for ((relation, id), row) in changes {
+            let row = row.ok_or(Refusal::InvalidInput)?;
             if let Some(&old) = self.index.references.get(&id) {
                 if old != relation {
                     return Err(Refusal::InvalidInput);
