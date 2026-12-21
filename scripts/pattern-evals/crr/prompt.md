@@ -10,6 +10,7 @@ with the appropriate principals.
 
 Prefer native compiled-row JSX. Use a guest frame only for required custom
 visuals, audio, interactive canvas or graphics, or a missing language capability.
+Put shared types in `contract.ts` beside the declared guest script.
 For any guest write guest_fallback.json with
 `{"usedGuest":true,"reason":"specific requirement or missing capability","languageGap":true}`.
 Use false for languageGap when the spec itself requires the guest.

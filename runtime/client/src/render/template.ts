@@ -1,5 +1,6 @@
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
 import type {
+  Attribute,
   EventBinding,
   GuestNode,
   HoleId,
@@ -50,8 +51,15 @@ interface RegionTarget {
   readonly fallback?: number;
 }
 
+interface DisplayTarget {
+  readonly path: Path;
+  readonly output: boolean;
+  readonly attributes: ReadonlyMap<string, Attribute>;
+}
+
 interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
+  readonly displays: readonly DisplayTarget[];
   readonly spaceActs: readonly Path[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
@@ -108,6 +116,7 @@ export function compileTemplate(
   const forms: Path[] = [];
   const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
+  const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
   let rejectedConstants = false;
 
@@ -207,6 +216,43 @@ export function compileTemplate(
           : dom.createElement(tag);
         parent.insertBefore(element, null);
         const attributes = component ? node.properties : node.attributes;
+        // A preview can replace only ordinary text. Never take ownership of a
+        // subtree, a trusted hole, or another control's event destination.
+        const ordinary = (name: string) => {
+          const attr = attributes.get(name);
+          return attr?.kind !== "Hole" ||
+            definition.holes.get(attr.hole)?.sink.kind !== "Trusted";
+        };
+        if (
+          !svg && attributes.has("data-pending-output") &&
+          ordinary("data-pending-output") &&
+          !component && lowerTag === "span" &&
+          !node.events.size && !attributes.has("aria-busy") &&
+          node.children.length <= 1 &&
+          node.children.every((child) =>
+            child.kind === "Text" ||
+            (child.kind === "Hole" &&
+              definition.holes.get(child.hole)?.sink.kind === "Text")
+          )
+        ) {
+          displays.push({ path, output: true, attributes });
+        }
+        if (
+          !svg && attributes.has("data-pending-group") &&
+          attributes.has("data-pending-text") &&
+          (lowerTag === "button" || lowerTag === "cf-textarea") &&
+          [
+            "data-pending-group",
+            "data-pending-text",
+            "aria-pressed",
+            "data-pending-pressed",
+            "data-pending-rest",
+          ].every(
+            ordinary,
+          )
+        ) {
+          displays.push({ path, output: false, attributes });
+        }
         if (lowerTag === "cf-markdown" && node.children.length) {
           const [child] = node.children;
           if (
@@ -325,6 +371,7 @@ export function compileTemplate(
     holes,
     constants: properties,
     guests,
+    displays,
     spaceActs,
     rejectedConstants,
     regions,

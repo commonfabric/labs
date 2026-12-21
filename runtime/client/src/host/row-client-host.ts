@@ -767,6 +767,12 @@ export class RowClientHost {
           undefined,
           sub.positions?.generation ?? 0n,
         );
+        if (epoch === this.#recoveryEpoch && this.#connected) {
+          this.#renderer.pendingDisplays.start(
+            event,
+            invocation.clientEventId,
+          );
+        }
       };
       // The same published cut, clock second and gesture yield the same
       // invocation. The host supplies the exact creation time on commit.
@@ -827,6 +833,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
     this.#enqueue(() => {
@@ -1012,6 +1019,7 @@ export class RowClientHost {
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#activations.clear();
+    this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
@@ -1124,6 +1132,7 @@ export class RowClientHost {
     // reporting a failure to a handler that can throw.
     if (error && this.#pending.spaceFor(id)) {
       this.#pending.settle(frame.outcomes, this.#clock.now());
+      this.#clearInactiveDisplays();
       this.#flushEvents();
     }
     if (error && !journaled) this.#options.onError?.(error);
@@ -1649,6 +1658,7 @@ export class RowClientHost {
       return;
     }
     this.#activations.clear();
+    this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
@@ -1784,6 +1794,7 @@ export class RowClientHost {
           message.outcomes,
           this.#clock.now(),
         );
+        this.#clearInactiveDisplays();
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
           const origin = this.#activations.get(reply.clientEventId);
@@ -2008,6 +2019,7 @@ export class RowClientHost {
       if (request.kind === "subscribe") {
         sub.confirmedWindow = undefined;
         this.#pending.retire(message.subId);
+        this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
@@ -2163,9 +2175,16 @@ export class RowClientHost {
     if (issues.length) this.#options.onRenderIssues?.(issues);
   }
 
+  #clearInactiveDisplays(): void {
+    this.#renderer.pendingDisplays.clear((id) =>
+      !this.#pending.hasTransmission(id)
+    );
+  }
+
   #cancel(id: string): void {
     this.#activations.delete(id);
     this.#pending.cancel(id);
+    this.#clearInactiveDisplays();
     if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
       this.#guestCalls.get(id)?.({ kind: "fault" });
     }

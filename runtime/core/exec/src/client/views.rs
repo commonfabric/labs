@@ -1700,6 +1700,56 @@ pub(super) fn guarded_editor(
     found
 }
 
+/// A bound singleton is available for local reads. A delivered window
+/// does not establish that the browser holds an entire stored relation.
+fn local_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    query.inputs.iter().all(|input| match input {
+        ViewInput::Relation { relation } => plan.relations[relation].scope == Scope::PerSession,
+        ViewInput::Binding { input } => policy.inputs.contains_key(input),
+        ViewInput::Viewer
+        | ViewInput::PolicyPosition
+        | ViewInput::GrantPosition
+        | ViewInput::CurrentDate
+        | ViewInput::TimeBucket { .. } => true,
+        _ => false,
+    })
+}
+
+/// A local publication must leave the control that clears it usable.
+pub(super) fn needs_empty_room(
+    plan: &ExecutablePlan,
+    snapshot: &Snapshot,
+    field: &FieldUse,
+) -> bool {
+    snapshot.delivered.keys().any(|(id, _)| {
+        let query = &plan.queries[id];
+        !local_inputs(plan, &snapshot.policy, query) && query.presence_fields(plan).contains(field)
+    })
+}
+
+/// Keep the checked projection only where a local query lacks inputs.
+/// Its room observations must still match at the time of painting.
+pub(super) fn projected_rooms(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    outputs: &mut Delivered,
+) -> PlanTable<QueryId, PlanKeys<FieldUse>> {
+    let mut guarded = PlanTable::new();
+    outputs.retain(|(id, _), _| {
+        let query = &plan.queries[id];
+        let fields = query.presence_fields(plan);
+        if fields.is_empty() {
+            return true;
+        }
+        if local_inputs(plan, policy, query) {
+            return false;
+        }
+        guarded.insert(*id, fields);
+        true
+    });
+    guarded
+}
+
 /// A projection can copy a session input directly into both a hole and a
 /// captured event argument. Keep those copies in sync between keystrokes
 /// and the next confirmed window. Computed values remain server-owned.
@@ -1712,8 +1762,6 @@ pub(super) fn overlay(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
-    // A server projection cannot contain another tab's entries.
-    outputs.retain(|(id, _), _| plan.queries[id].presence_fields(plan).is_empty());
     // A server-only handler can update a captured argument even when the
     // browser cannot replay its writes. A synthesized default is not a draft.
     let edited: PlanSet<_> = local

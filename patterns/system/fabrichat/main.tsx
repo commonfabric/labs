@@ -15,6 +15,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { FilePreview } from "../fabrifile/main.tsx";
+import { removeMember, revokeAccess } from "./membership.ts";
 
 import {
   bubble,
@@ -54,22 +55,14 @@ const revoked = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
   Pick<Conversation, "invitations" | "members" | "current">
 >((event, s) => {
-  const old = s.invitations.find((r) => r.subject === event.subject);
-  if (old !== undefined) s.invitations.remove(old);
-  const participant = s.members.find((p) =>
-    p.room === s.current && p.actor === event.subject
-  );
-  if (participant !== undefined) s.members.remove(participant);
+  revokeAccess(s, event.subject);
 });
 
 const left = handler<
   void,
   Pick<Conversation, "departed" | "members" | "current">
 >((_, s, { issuer }) => {
-  const participant = s.members.find((p) =>
-    p.room === s.current && p.actor === issuer
-  );
-  if (participant !== undefined) s.members.remove(participant);
+  removeMember(s, issuer);
   s.departed = true;
 });
 const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
@@ -439,6 +432,12 @@ export const FabriChat = pattern(
               ))}
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
+              <span
+                role="status"
+                aria-label="Sending message"
+                data-pending-output={current}
+                style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
+              />
               {all.filter((m) => m === pending).map((m) => {
                 const body = m.status === "live"
                   ? m.body?.text ?? ""
@@ -551,18 +550,19 @@ export const FabriChat = pattern(
                   </div>
                 ))}
               {!editing && (
-                <div
-                  data-ui-pattern="FabriChat"
-                  data-ui-event-integrity="FabriChat"
-                >
+                <div>
                   <p>Post in {title}</p>
                   <cf-textarea
                     aria-label="Message"
                     placeholder="Write a message…"
                     value={s.draft}
                     oncf-input={input(s)}
+                    data-ui-pattern="FabriChat"
+                    data-ui-event-integrity="FabriChat"
                     data-ui-action="Post"
                     discloses={[title]}
+                    data-pending-group={current}
+                    data-pending-text={s.draft}
                     oncf-submit={() => post({ erase: false, inThread: false })}
                   />
                   <div style="display:flex;gap:6px;align-items:center">
@@ -602,8 +602,12 @@ export const FabriChat = pattern(
                       type="button"
                       style="padding:9px 18px;background-color:#315cc8;cursor:pointer;color:white;border-radius:18px;border-width:0"
                       disabled={unavailable || removing}
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
                       data-ui-action="Post"
                       discloses={[title]}
+                      data-pending-group={current}
+                      data-pending-text={s.draft}
                       onClick={() => post({ erase: false, inThread: false })}
                     >
                       Send

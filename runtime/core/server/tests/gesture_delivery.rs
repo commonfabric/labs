@@ -92,6 +92,45 @@ async fn ui_only_shared_click_reaches_server() {
 }
 
 #[tokio::test]
+async fn an_empty_room_keeps_the_checked_scalar_and_list_count_after_a_commit() {
+    let source = r#"
+import {handler, pattern, present, type Default, type PatternState, type Presence, TITLE, UI} from "@commonfabric/pattern-language";
+type Pin = { label: string };
+interface State {
+  pointer: Presence<number>;
+  stored: Default<number, 2>;
+  pins: Default<Pin[], []>;
+}
+const add = handler<void, State>((_, s) => {
+  s.stored++;
+  s.pins.push({ label: "New pin" });
+});
+export const Board = pattern((s: PatternState<State>) => ({
+  [TITLE]: "Board",
+  [UI]: <main>
+    <b>{present(s.pointer).length}</b><span>{s.stored}</span><strong>{s.pins.length}</strong>
+    <button onClick={add(s)}>Add</button>
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let check = |app: &Harness, stored: &str, pins: &str| {
+        for viewer in [0, 1] {
+            let view = app.view(viewer);
+            assert_eq!(view.one("b").text, "0");
+            assert_eq!(view.one("span").text, stored);
+            assert_eq!(view.one("strong").text, pins);
+        }
+    };
+    check(&app, "2", "0");
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    check(&app, "3", "1");
+    app.reload(1).await;
+    check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn shared_prediction_updates_the_active_conditional_arm() {
     let source = COUNTER
         .replace("return { bump,", "return {")

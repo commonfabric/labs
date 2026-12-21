@@ -132,6 +132,23 @@ shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
+**Browser limitation for live joins.**
+[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+calls for the browser to join live entries with stored rows.
+[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+requires stored rows and writes to survive a presence relay failure. A
+different problem arises when the browser receives a valid live entry
+but only a checked projection of the stored data. The projection for an
+empty room cannot tell the browser how to combine that entry with the
+missing inputs. The browser currently refuses a session-local pointer
+update in this case. A remote pointer or one published alongside a
+stored write can make the view unavailable until the pointer clears.
+
+Keep the live list independent of the stored data to avoid this limitation.
+For example, render pins in one list and map `present(s.pointer)` to a
+separate overlay of coordinates. Test with a second tab while a pointer
+is visible and again after it leaves.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -199,6 +216,28 @@ activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+## Show a pending action
+
+A browser may have enough information to show a proposed value even when a
+handler reads rows outside the window. Give a button or a submitting
+`cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
+computed in the view. Give one `span` the same group as its
+`data-pending-output`. Use an empty element or a single text value. Keep the
+output and controls in ordinary layout elements in the same pattern instance.
+A component, link, control, or trusted surface cannot contain the output.
+
+For a choice among buttons with `aria-pressed`, each button can also supply
+`data-pending-pressed` for a click on itself and `data-pending-rest` for a
+click on another control in the group. Both values are strings, `"true"` or
+`"false"`. Omit an attribute to keep that state unchanged.
+
+After any required confirmation, the browser temporarily shows the supplied
+plain text and marks the output `aria-busy`. The handler still decides the
+write. The browser removes the preview when the action settles or the
+session disconnects. If gestures overlap on one output, it shows confirmed
+values until the outstanding actions settle. Use a stable group name unique
+to the item, and keep any display that requires a confirmed result separate.
 
 ## Show a destination
 
