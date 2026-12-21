@@ -1988,7 +1988,7 @@ fn open_members_mount_and_dispatch_events_by_contract() {
 
 #[test]
 fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
-    use commonfabric_core_ir::plan::{Operator, ViewId};
+    use commonfabric_core_ir::plan::{ExportQueryId, Operator, ViewId};
     let source = r#"
     import {pattern,UI,handler,type Default,type Verb,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
     interface Attachment {title:string;summary:string;toggle:Verb<void>;rename:Verb<string>}
@@ -2060,9 +2060,46 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
             .any(|o| o.name.current.index_key() == b"[UI]")
     );
     let provider = verify_plan(&note).unwrap();
+    let member = reader
+        .member_view(id, ViewId(id.0), &provider)
+        .unwrap()
+        .unwrap();
+    assert_ne!(member, web);
+    let contract = ExportQueryId(id.0);
     assert_eq!(
-        reader.member_view(id, ViewId(id.0), &provider).unwrap(),
-        Some(web)
+        note.views[&member].row_type,
+        note.interface.provides[&id].queries[&contract].row_type
+    );
+    assert_eq!(
+        note.web_member_template(member),
+        note.views[&member].template
+    );
+    let mut invalid = note.clone();
+    invalid
+        .interface
+        .provides
+        .get_mut(&id)
+        .unwrap()
+        .queries
+        .get_mut(&contract)
+        .unwrap()
+        .row_type = note.views[&web].row_type;
+    assert!(verify_plan(&invalid).is_err());
+
+    let both = source.replace("[UI]:<article>", "[UI]:<div/>,[UI.web]:<article>");
+    let (app, _) = linked(&request(&both));
+    let note = child_plan(&app, "Note");
+    let provider = verify_plan(&note).unwrap();
+    let member = reader
+        .member_view(id, ViewId(id.0), &provider)
+        .unwrap()
+        .unwrap();
+    assert!(note.web_member_template(member).is_some());
+    assert!(
+        note.interface
+            .queries
+            .values()
+            .any(|q| q.name.current.index_key() == b"[UI]")
     );
     assert!(matches!(
         parity(&request(&source.replace("summary:String(s.count),", ""))),

@@ -1614,16 +1614,61 @@ export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
     .await;
     let relation = list.relations.active["entry#Page.items"];
     let field = list.fields[&relation].active["page"];
-    let entries = Value::Array(vec![Some(Value::Record(
-        [(field, Value::Ref(wrapped.1))].into(),
-    ))]);
-    let app = instance(&mut owner, space, &list, 6, &[("items", entries)]).await;
+    let entries = |id| Value::Array(vec![Some(Value::Record([(field, Value::Ref(id))].into()))]);
+    let app = instance(
+        &mut owner,
+        space,
+        &list,
+        6,
+        &[("items", entries(wrapped.1))],
+    )
+    .await;
     let first = shows(open(&server, 1, app, &list).await, "from row");
     let mounts =
         commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
             .unwrap();
     assert!(mounts.contains(&wrapped.1), "{mounts:?}");
     assert!(mounts.contains(&page.1), "{mounts:?}");
+
+    let local = pattern(
+        &mut owner,
+        space,
+        r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, [UI.web]: <section>{"local " + page.title}</section>
+}));
+"#,
+        7,
+    )
+    .await;
+    let selected = instance(
+        &mut owner,
+        space,
+        &local,
+        8,
+        &[("page", Value::Ref(page.1))],
+    )
+    .await;
+    let app = instance(
+        &mut owner,
+        space,
+        &list,
+        9,
+        &[("items", entries(selected.1))],
+    )
+    .await;
+    let first = shows(open(&server, 1, app, &list).await, "from row");
+    let table = &first.dictionaries.identifiers;
+    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+    assert!(mounts.ids.contains(&selected.1));
+    assert!(!mounts.ids.contains(&page.1));
+    assert!(
+        mounts
+            .windows
+            .into_iter()
+            .any(|window| contains_value(&table[window], text("local from row")))
+    );
     server.stop().await;
 }
 
