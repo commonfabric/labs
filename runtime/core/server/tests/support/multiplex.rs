@@ -293,6 +293,82 @@ async fn release_session_requires_negotiation() {
     server.stop().await;
 }
 
+/// Opens a further session as `signer`, which names its key by
+/// `signing_key`. With `unbound`, the `open` carries an interaction binding
+/// for another handshake, which the server refuses after it has verified
+/// the proof.
+async fn further_as(
+    s: &mut Socket,
+    addr: SocketAddr,
+    signer: u8,
+    signing_key: Vec<u8>,
+    unbound: bool,
+) -> Control {
+    let reply = exchange(s, Further.encode()).await;
+    let Control::Challenge {
+        nonce, identity, ..
+    } = Control::decode(&reply).unwrap()
+    else {
+        panic!("Missing challenge")
+    };
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [7; 16],
+        keys: vec![],
+        signing_key,
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    })
+    .encode()
+    .unwrap();
+    let open = if unbound {
+        commonfabric_core_protocol::interaction::Session {
+            session_slot: 0,
+            session_anchor: [9; 32],
+            welcome: None,
+        }
+        .attach(&open)
+        .unwrap()
+    } else {
+        open
+    };
+    let bytes = Routing::default().attach(open).unwrap();
+    Control::decode(&exchange(s, bytes).await).unwrap()
+}
+
+#[tokio::test]
+async fn t_conn_14_a_refused_open_presents_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::configured(dir.path(), json!({}), json!({"max_sessions":3}));
+    let (mut s, _) = open_at(server.1, 1, vec![], None).await;
+    let full = key(3).public_key().to_vec();
+    let thumbprint = commonfabric_core_identity::key_thumbprint(key(3).public_key()).to_vec();
+
+    // The proof verifies and the session is refused for its binding.
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, full.clone(), true).await,
+        Control::Refused { .. }
+    ));
+    // The server welcomed no session that presented the key, so the
+    // connection cannot name it by thumbprint.
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, thumbprint.clone(), false).await,
+        Control::Refused { .. }
+    ));
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, full, false).await,
+        Control::Welcome { .. }
+    ));
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, thumbprint, false).await,
+        Control::Welcome { .. }
+    ));
+}
+
 #[tokio::test]
 async fn t_conn_14() {
     let dir = tempfile::tempdir().unwrap();

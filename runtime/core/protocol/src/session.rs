@@ -516,6 +516,12 @@ impl Control {
                     add(10, &w.finish());
                 }
                 if !m.keys.is_empty() {
+                    // The field holds the keys end to end with no lengths,
+                    // so two keys of other sizes could add up to a length
+                    // that a reader accepts.
+                    if m.keys.iter().any(|key| key.len() != PUBLIC_KEY_BYTES) {
+                        return Err(Error::Encoding);
+                    }
                     add(12, &m.keys.concat());
                 }
                 14

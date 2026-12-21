@@ -8,7 +8,7 @@ use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
-    verify_chain, verify_sign1, verify_signature,
+    verify_chain, verify_cose, verify_sign1,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -108,6 +108,9 @@ pub struct Provenance {
 
 /// The reviewed payload comes from the host's resolution of the action.
 pub struct Gesture<'a> {
+    /// The statement the gesture's signer signed. The signature covers the
+    /// `Sig_structure` of a `COSE_Sign1` whose payload is this statement, as
+    /// every other signature of the runtime does.
     pub payload: &'a [u8],
     /// The signer's public key. The signature does not cover it.
     pub key: &'a [u8],
@@ -640,8 +643,7 @@ impl Verified {
                 .last()
                 .map_or(self.principal(), |link| &link.delegate);
             let verified = gesture.key.try_into().is_ok_and(|key| {
-                verify_signature(key, gesture.payload, gesture.signature)
-                    .is_ok_and(|key| key == *signer)
+                verify_cose(key, gesture.payload, gesture.signature).is_ok_and(|key| key == *signer)
             });
             if self.authority.acts_for || !verified {
                 return Err(ReasonClass::Evidence);

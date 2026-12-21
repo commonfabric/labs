@@ -1211,10 +1211,10 @@ record! {
 }
 
 /// An ML-DSA-65 signature, alone, on the portable succession wire.
-pub type SuccessionSignature = [u8; 3_309];
+pub type SuccessionSignature = [u8; commonfabric_core_cose::SIGNATURE_BYTES];
 
 /// The ML-DSA-65 public key of the signer of a succession statement.
-pub type SuccessionKey = [u8; 1_952];
+pub type SuccessionKey = [u8; commonfabric_core_cose::KEY_BYTES];
 
 record! {
     /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of

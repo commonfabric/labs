@@ -221,6 +221,11 @@ export function encodeControl(m: Control): Bytes {
       }
       if (m.keys?.length) {
         const keys = m.keys;
+        // The field holds the keys end to end with no lengths, so two keys
+        // of other sizes could add up to a length that a reader accepts.
+        if (keys.some((key) => key.length !== PUBLIC_KEY_LENGTH)) {
+          throw new TypeError("Invalid session keys");
+        }
         put(12, payload((w) => keys.forEach((key) => w.bytes(key))));
       }
       if (m.readsFor) put(11, m.readsFor);

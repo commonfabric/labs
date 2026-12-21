@@ -224,6 +224,10 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let person = SigningKey::from_seed(&bytes(&v["principalSeed"]).try_into().unwrap());
     let delegated = open(&v["delegated"]);
     assert_eq!(delegated.keys, [person.public_key().to_vec()]);
+    // Two keys of other sizes that add up to two keys do not encode.
+    let mut uneven = delegated.clone();
+    uneven.keys = vec![vec![0; 1951], vec![1; 1953]];
+    assert!(Control::Open(uneven).encode().is_none());
     let session = verify_open(&key(99), &delegated, &challenge, Some(&policy), time).unwrap();
     assert_eq!(session.principal(), person.did());
     assert_eq!(session.principal().as_str(), text("principal"));
@@ -288,7 +292,7 @@ fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
             },
         )
     };
-    let signed = |n: u8| key(n).try_sign(b"review").unwrap();
+    let signed = |n: u8| key(n).try_sign_cose(b"review").unwrap();
     assert_eq!(review(key(2).public_key(), &signed(2)), Ok(None));
     assert_eq!(
         review(key(1).public_key(), &signed(1)),
@@ -400,7 +404,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     .unwrap();
     let members = home(id(1));
     let copier = key(1);
-    let copied = copier.try_sign(b"review").unwrap();
+    let copied = copier.try_sign_cose(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
     assert_eq!(
         action(Event {

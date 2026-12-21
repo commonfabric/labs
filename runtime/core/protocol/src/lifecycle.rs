@@ -118,10 +118,10 @@ pub fn verify_description(
     let (Some(Value::String(protected)), Some(header), Some(Value::String(signature))) =
         (take("protected"), take("header"), take("signature"))
     else {
-        return Err(IdentityError::InvalidLength);
+        return Err(IdentityError::InvalidSignature);
     };
     let DescriptionHeader { jwk } =
-        serde_json::from_value(header).map_err(|_| IdentityError::InvalidLength)?;
+        serde_json::from_value(header).map_err(|_| IdentityError::InvalidSignature)?;
     let signer = Jws {
         protected: &protected,
         key_type: &jwk.kty,

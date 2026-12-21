@@ -153,7 +153,8 @@ pub fn space_review_signing_bytes(review: &Review) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct ReviewEvidence {
     pub review: Review,
-    /// The session key's public key, where the evidence carries it. The
+    /// The session key's public key. A verifier checks it against the
+    /// session's signing key before it verifies the signature with it. The
     /// signature does not cover it.
     pub key: Vec<u8>,
     /// The signature alone.

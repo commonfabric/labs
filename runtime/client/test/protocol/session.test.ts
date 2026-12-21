@@ -116,5 +116,14 @@ describe("session", () => {
       expect(encodeControl(decodeOpen(vectors.valid)).toHex())
         .toBe(vectors.valid);
     });
+
+    it("throws given an `open` whose keys are not each 1,952 bytes, though they add up to two keys", () => {
+      const open = decodeOpen(vectors.delegated);
+      const keys = [new Uint8Array(1951), new Uint8Array(1953)];
+
+      expect(() => encodeControl({ ...open, keys })).toThrow(
+        "Invalid session keys",
+      );
+    });
   });
 });

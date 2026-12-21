@@ -1228,16 +1228,14 @@ fn install(
     Ok(())
 }
 
+/// Keeps the key that verified a space's genesis beside its restore
+/// record, where one is held and has no key yet.
 pub(super) fn remember_genesis(
     root: &Path,
-    genesis: &commonfabric_core_abi::space::Genesis,
+    space: super::SpaceId,
+    public: &commonfabric_core_identity::PublicKey,
 ) -> HostResult<()> {
-    let Ok(public) = genesis.verify() else {
-        return Ok(());
-    };
-    let public = &public;
-    let path =
-        super::layout::locate(&root.join("restore"), genesis.space_id)?.with_extension("pub");
+    let path = super::layout::locate(&root.join("restore"), space)?.with_extension("pub");
     if path.with_extension("").is_file() && !path.try_exists()? {
         replace(&path, public)?;
     }

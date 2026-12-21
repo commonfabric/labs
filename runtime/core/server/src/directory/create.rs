@@ -1629,9 +1629,12 @@ impl Shared {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
-        if g.first_owner != actor.0 || g.verify().is_err() {
+        if g.first_owner != actor.0 {
             return Ok(Refused);
         }
+        let Ok(public) = g.verify() else {
+            return Ok(Refused);
+        };
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
         slot.discover(&self.root, id)?;
@@ -1648,7 +1651,7 @@ impl Shared {
             self.create_new(actor, g, digest, slot, reviews)?
         };
         if matches!(result, Created { .. }) {
-            super::restore::remember_genesis(&self.root, g)?;
+            super::restore::remember_genesis(&self.root, g.space_id, &public)?;
         }
         Ok(result)
     }

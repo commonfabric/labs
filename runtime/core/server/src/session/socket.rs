@@ -178,9 +178,17 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    let (lease, mut welcome) =
-        auth.deployment
-            .open(&challenge.nonce, authority, open, route.reads_for, keys)?;
+    // The connection keeps what this `open` presented only once every check
+    // below has passed: the keys it carried, and that it has had a
+    // `welcome`. A refused `open` leaves `keys` as it was (CONN-8).
+    let mut presented = keys.clone();
+    let (lease, mut welcome) = auth.deployment.open(
+        &challenge.nonce,
+        authority,
+        open,
+        route.reads_for,
+        &mut presented,
+    )?;
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
     if fields.optional_fields::<14>().map_err(|_| invalid())?[13].is_some() {
@@ -221,6 +229,7 @@ fn authenticate(
         session_signing_key: verified.signer().digest(),
         acts_for,
     };
+    *keys = presented;
     Ok((lease, (session, verified, kind), welcome))
 }
 

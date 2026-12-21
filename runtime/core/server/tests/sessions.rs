@@ -788,11 +788,11 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             ),
             (
                 |other| other["header"]["jwk"]["kid"] = json!("deployment"),
-                IdentityError::InvalidLength,
+                IdentityError::InvalidSignature,
             ),
             (
                 |other| other["header"]["alg"] = json!("ML-DSA-65"),
-                IdentityError::InvalidLength,
+                IdentityError::InvalidSignature,
             ),
             (
                 |other| {
@@ -801,7 +801,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
                     members.remove("header");
                     members.insert("key".into(), json!(hex(key(99).public_key())));
                 },
-                IdentityError::InvalidLength,
+                IdentityError::InvalidSignature,
             ),
         ];
         for (change, error) in cases {

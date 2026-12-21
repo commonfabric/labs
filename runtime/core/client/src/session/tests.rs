@@ -73,9 +73,13 @@ async fn challenge(
         panic!("Expected open")
     };
     let signer = &credentials.signer;
+    // A connection's first `open` presents the key in full, as the server
+    // requires. Each test opens its first session with nonce one.
     assert!(
         open.signing_key == signer.public_key()
-            || open.signing_key == commonfabric_core_identity::key_thumbprint(signer.public_key())
+            || (number > 1
+                && open.signing_key
+                    == commonfabric_core_identity::key_thumbprint(signer.public_key()))
     );
     let statement = cose::to_be_signed(&open_bytes(&nonce, &identity, "localhost"));
     commonfabric_core_identity::verify_signature(
