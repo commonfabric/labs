@@ -279,6 +279,22 @@ impl<'a> Checker<'a, '_> {
             ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
+            if matches!(tag, "button" | "cf-textarea") {
+                for key in ["data-pending-group", "data-pending-text"] {
+                    props.insert(key.into(), Field::new(T::String.optional()));
+                }
+            }
+            if tag == "button" {
+                for key in ["data-pending-pressed", "data-pending-rest"] {
+                    props.insert(key.into(), Field::new(T::String.optional()));
+                }
+            }
+            if matches!(tag, "span" | "article") {
+                props.insert(
+                    "data-pending-output".into(),
+                    Field::new(T::String.optional()),
+                );
+            }
             props.insert("aria-pressed".into(), Field::new(T::Bool.optional()));
             for n in [
                 "onClick",
