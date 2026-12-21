@@ -592,16 +592,69 @@ fn topics_activity_filters_by_instance_before_limiting_the_prefix() {
                 store.take_work();
                 let result = store
                     .read(|snapshot| {
-                        Ok(evaluator
-                            .with_instance_prefix(query, snapshot, key, &classes, *owner)
-                            .read_display(
-                                view,
-                                &display,
-                                &[],
-                                &mut labels,
-                                16_777_216,
-                                &mut counts,
-                            ))
+                        let scoped =
+                            evaluator.with_instance_prefix(query, snapshot, key, &classes, *owner);
+                        let selected = scoped.instance_window_ids(
+                            view,
+                            &display,
+                            &[],
+                            &mut labels,
+                            16_777_216,
+                        );
+                        if hidden && owner[0] == 1 {
+                            assert!(selected.is_none());
+                        } else {
+                            let selected = selected.unwrap();
+                            assert_eq!(selected.len(), expected.max(1));
+                            let bound = snapshot.collection_len(key, owner)?;
+                            assert_eq!(bound, 82);
+                            let mut page = world.clone();
+                            page.rows.retain(|key, _| selected.contains(&key.id));
+                            page.row_order.retain(|key, _| selected.contains(&key.id));
+                            let read = |world: &World, labels: &mut LabelDictionary| {
+                                scoped
+                                    .with_instance_page(world, bound)
+                                    .unwrap()
+                                    .read_display(
+                                        view,
+                                        &display,
+                                        &[],
+                                        labels,
+                                        16_777_216,
+                                        &mut EvalCounters::default(),
+                                    )
+                            };
+                            let rows = read(&page, &mut labels).unwrap();
+                            let full = evaluator
+                                .read_display(
+                                    view,
+                                    &display,
+                                    &[],
+                                    &mut labels,
+                                    16_777_216,
+                                    &mut EvalCounters::default(),
+                                )
+                                .unwrap();
+                            assert!(
+                                rows.rows
+                                    .iter()
+                                    .map(|r| r.id)
+                                    .eq(full.rows.iter().map(|r| r.id))
+                            );
+                            page.rows.clear();
+                            assert!(matches!(
+                                read(&page, &mut labels),
+                                Err(commonfabric_core_exec::Refusal::Missing)
+                            ));
+                        }
+                        Ok(scoped.read_display(
+                            view,
+                            &display,
+                            &[],
+                            &mut labels,
+                            16_777_216,
+                            &mut counts,
+                        ))
                     })
                     .unwrap();
                 assert_eq!(store.take_work().rows_decoded, 0);
@@ -1110,4 +1163,42 @@ export const Inventory = pattern((state: PatternState<Stock>) => {
             assert_eq!(a.record, b.record);
         }
     }
+
+    // A single omitted link to a sibling or expiring target must decline the
+    // page, even when the selected code belongs to another shelf.
+    let targets = key(&plan, shelves);
+    let links = key(&plan, items);
+    let valid = |store: &Store, supplier| {
+        store
+            .read(|s| {
+                s.collection_references(
+                    links,
+                    &owner(items),
+                    field(items, "shelf").0,
+                    targets,
+                    &supplier,
+                )
+            })
+            .unwrap()
+    };
+    assert!(valid(&store, owner(shelves)));
+    assert!(!valid(&store, [9; 32]));
+    let mut shelf = store
+        .read(|s| s.get(targets, &id(shelves, 3)))
+        .unwrap()
+        .unwrap();
+    shelf.expiry = Some(commonfabric_core_store::TimestampSecs(99));
+    shelf.labels.derived = 2;
+    shelf.field_labels.insert(field(shelves, "code").0, 0);
+    store.write(|w| w.upsert(targets, &shelf)).unwrap();
+    assert!(!valid(&store, owner(shelves)));
+    let derived = |store: &Store| {
+        store
+            .read(|s| s.uses_derived_labels(targets, &owner(shelves)))
+            .unwrap()
+    };
+    assert!(!derived(&store));
+    shelf.field_labels.clear();
+    store.write(|w| w.upsert(targets, &shelf)).unwrap();
+    assert!(derived(&store));
 }

@@ -167,24 +167,48 @@ impl ExternalInstance {
 
 impl Snapshot<'_> {
     pub fn external_instance(&self, handle: Id) -> Result<Option<ExternalInstance>> {
-        let target = self
-            .db()
-            .query(
-                "SELECT space,instance FROM external_instances WHERE handle=?",
-                [handle.as_bytes()],
-                |row| {
-                    Ok(ExternalInstance {
-                        space: row.get(0)?,
-                        instance: Id::from_bytes(row.get(1)?),
-                    })
-                },
-            )?
-            .pop();
-        if target.is_some_and(|t| t.handle() != handle) {
-            return Err(Error::Format("Mismatched instance address"));
-        }
+        let mut target = None;
+        self.db().scan(
+            "SELECT handle,space,instance FROM external_instances WHERE handle=?",
+            [handle.as_bytes()],
+            |row| {
+                target = Some(external_target(handle, row)?);
+                Ok(false)
+            },
+        )?;
         Ok(target)
     }
+
+    /// Resolve new dependency candidates in one snapshot. Local references
+    /// can greatly outnumber external handles, especially on first mount.
+    pub fn external_instances(&self, handles: &[Id]) -> Result<BTreeMap<Id, ExternalInstance>> {
+        if handles.len() > 1
+            && self
+                .db()
+                .query("SELECT 1 FROM external_instances LIMIT 1", [], |_| Ok(()))?
+                .is_empty()
+        {
+            return Ok(BTreeMap::new());
+        }
+        read_window(
+            self.db(),
+            "SELECT handle,space,instance FROM external_instances WHERE handle",
+            &[],
+            handles,
+            external_target,
+        )
+    }
+}
+
+fn external_target(handle: Id, row: &rusqlite::Row<'_>) -> Result<ExternalInstance> {
+    let target = ExternalInstance {
+        space: row.get(1)?,
+        instance: Id::from_bytes(row.get(2)?),
+    };
+    if target.handle() != handle {
+        return Err(Error::Format("Mismatched instance address"));
+    }
+    Ok(target)
 }
 
 impl Writer<'_> {
