@@ -58,8 +58,9 @@ python3 run_crr.py --backend codex --model gpt-6.3-astra --reasoning high \
   --tier 2 --seed 42 --repeats 1 --out "$(mktemp -d)" --keep-workspaces
 ```
 
-- Full builds enable independent evaluation and evolution by default.
-  `--no-run-evolution` omits changes. `--skip-evaluator` disables both.
+- Full builds enable independent evaluation and evolution by default. Source
+  upgrades need a loopback listener. `--no-run-evolution` omits changes.
+  `--skip-evaluator` disables both.
 - `--examples full` (default) stages the curated examples available in the
   checkout. `minimal` requires both counter and guest-counter. `none` keeps the
   three guides and omits the examples directory. The selection applies to
@@ -155,14 +156,22 @@ reject the old lock with a PLAN-11 additions diagnostic. The runner verifies the
 addition count, existing IDs and lineage after `--lock`, then checks the
 reconciled lock and plan again. Logic-only edits may retain the lock.
 
+For each source change, the runner starts a temporary server on loopback with a
+fresh owner and an empty space. It saves the previous source and previews the
+candidate with `cf check` at that revision. Both plan hashes must match the
+local compiler. The `step<N>_upgrade` phase records a server incompatibility as
+`evolution_fail`. A failed setup, a revision conflict or a different plan hash
+counts as `infra`. A failed step keeps the last successful source and stops the
+sequence. State changes and unrelated requests need no server.
+
 Reports mark evolution as `"evolution_mode": "replay_only"`. Independent tests
 replay requests on fresh instances using the latest source. Step N (starting at
 one) requires `change_<N>_...` and `keeps_<N>_<i>_...` tests. State steps must
 perform an action and observe its result in both. Review the chosen actions and
-payloads against the requests. Passing these checks establishes replay and lock
-compatibility only. **Live instance migration and preservation of stored state
-remain unverified.** Browser rendering, guest audio and deployed behavior also
-require separate verification.
+payloads against the requests. The server checks the upgrade without creating
+instances or applying migrations. **Live instance migration and preservation of
+stored state remain unverified.** Browser rendering, guest audio and deployed
+behavior also require separate verification.
 
 ## Results
 

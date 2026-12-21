@@ -1,4 +1,4 @@
-"""Offline contracts for the compiled-row runner. No model or network calls."""
+"""Compiled-row runner contracts with local tools and no model calls."""
 import contextlib
 import io
 import json
@@ -14,6 +14,7 @@ from unittest.mock import patch
 import gates
 import run_crr as runner
 import staging as st
+import upgrade_check
 
 LABS = st.DEFAULT_LABS
 DEBUG = LABS / "runtime/core/target/debug"
@@ -713,6 +714,38 @@ class GateTests(Temporary):
         self.assertEqual(runner.eval_failures(dict(result, kind="CompileFailed"), evidence, notes),
                          ["eval_compile_error"])
 
+    def test_upgrade_requires_the_expected_plan_and_a_checked_reply(self):
+        reply = dict(status="checked", check=True, plan_hash="candidate", diagnostics=[])
+        for code, response in [(0, None), (0, []),
+                               (4, {**reply, "status": "rejected", "class": "incompatible"}),
+                               (0, dict(reply, plan_hash="other")),
+                               (0, dict(reply, check=False)),
+                               (26, dict(reply, status="refused")),
+                               (4, {**reply, "status": "rejected", "class": "invalid"})]:
+            with self.subTest(code=code, response=response), self.assertRaises(RuntimeError):
+                upgrade_check.verdict(code, response, "candidate")
+
+    def test_upgrade_validates_diagnostics_before_scoring(self):
+        ok = {"check": True, "plan_hash": "b", "status": "checked", "class": None, "diagnostics": []}
+        error = dict(file="main.tsx", line=1, column=1, rule="migration-required",
+                     code="migration-required", severity="Error", message="A migration is required")
+        refused = {**ok, "status": "rejected", "class": "incompatible", "diagnostics": [error]}
+        self.assertTrue(upgrade_check.verdict(0, ok, "b")["passed"])
+        self.assertFalse(upgrade_check.verdict(4, refused, "b")["infra"])
+        for code, reply, diagnostics in [(0, ok, None), (0, ok, [error]),
+                                         (4, refused, [error, None]), (4, refused, [{"rule": "upgrade"}]),
+                                         (4, refused, [dict(error, column=False)]),
+                                         (4, refused, [dict(error, code="other")])]:
+            with self.subTest(diagnostics=diagnostics), self.assertRaises(RuntimeError):
+                upgrade_check.verdict(code, dict(reply, diagnostics=diagnostics), "b")
+
+    def test_upgrade_setup_failure_is_infrastructure(self):
+        with patch.object(upgrade_check, "preview", side_effect=TimeoutError("server stalled")):
+            result = upgrade_check.check(CF, self.root, self.root, "a", "b")
+        self.assertEqual(result["error"], "server stalled")
+        self.assertTrue(result["infra"])
+        self.assertFalse(result["passed"])
+
     def test_step_verdict_is_local(self):
         attempt = runner.Attempt(runner.options([]), {}, self.item, 1, self.root, self.root)
         attempt.report["failures"].append("goal_fail")
@@ -1064,6 +1097,8 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
                     source = st.read(main).replace("type Input = {", "type Input = { " + field +
                                                    ": Default<number, 0>,").replace(
                         "value: s.value,", f"value: s.value, {field}: s.{field},")
+                    if fault == "incompatible" and len(seen) == 5:
+                        source = source.replace("bonus: Default<number, 0>", 'bonus: Default<string, "">')
                     if fault == "trivial":
                         source = st.read(main) + "\n// no functional change\n"
                     elif fault == "compiler":
@@ -1105,7 +1140,10 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         record, folder = self.scripted_run()
         phases = record["phases"]
         self.assertEqual([s["status"] for s in record["evolution"]], ["passed"] * 5)
+        self.assertEqual([k for k in phases if k.endswith("_upgrade")],
+                         ["step3_upgrade", "step5_upgrade"])
         for i in (3, 5):
+            self.assertTrue(phases[f"step{i}_upgrade"]["passed"])
             probe = phases[f"step{i}_precheck"]
             self.assertFalse(probe["passed"])
             self.assertEqual([d["rule"] for d in probe["diagnostics"]], ["PLAN-11"])
@@ -1121,6 +1159,16 @@ export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement=
         old, new = [st.load(folder / name / "root.lock") for name in ("pattern", "evolved")]
         self.assertNotEqual(old, new)
         self.assertTrue(runner.stable_ids(old, new))
+
+    def test_upgrade_rejects_type_change_even_with_stable_ids(self):
+        record, folder = self.scripted_run("incompatible")
+        phases = record["phases"]
+        self.assertTrue(phases["step5_builder_test"]["passed"])
+        self.assertTrue(phases["step5_recheck"]["passed"])
+        self.assertEqual(record["failures"], ["evolution_fail"])
+        self.assertEqual(phases["step5_upgrade"]["diagnostics"][0]["rule"], "upgrade")
+        self.assertNotIn("step5_eval_test", phases)
+        self.assertIn("bonus: Default<number, 0>", st.read(folder / "evolved/main.tsx"))
 
     def test_trivial_edit_stops_mid_sequence(self):
         record, folder = self.scripted_run("trivial")

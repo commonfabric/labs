@@ -17,6 +17,7 @@ import browser_smoke
 import first_open
 import gates
 import principal_inputs
+import upgrade_check
 from staging import (CURRICULUM, DEFAULT_LABS, EXAMPLE_SETS, HERE,
                      assert_no_evaluation_leak, copy_pattern, files, load, load_curriculum, private_output, read, stage_workspace, write)
 
@@ -529,7 +530,13 @@ class Attempt:
         copy_pattern(root, candidate)
         if not self.dry:
             shutil.copyfile(pattern / "root.lock", candidate / "root.lock")
+        previous_plan = self.plan
         if self.gates(candidate, prefix, mode, step):
+            if mode == "lock":
+                result = upgrade_check.check(self.tools["CF_BIN"], pattern, candidate,
+                                             previous_plan, self.plan, dry=self.dry)
+                if not self.record(prefix + "upgrade", result, "evolution_fail"):
+                    return pattern
             self.evaluate(candidate, prefix)
         return candidate
 
