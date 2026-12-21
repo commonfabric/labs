@@ -450,7 +450,13 @@ impl Windows {
                 _ => return Err(Refusal::InvalidInput),
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
-            if interface.is_some_and(|id| !host.accepts_slot(id, &child)) {
+            if interface.is_some_and(|id| {
+                if matches!(site, TemplateNode::MemberView { .. }) {
+                    !host.accepts_mount(id, &child)
+                } else {
+                    !host.accepts_slot(id, &child)
+                }
+            }) {
                 return Err(Refusal::Refused);
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site

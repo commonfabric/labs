@@ -94,6 +94,12 @@ else.
   subscription, or invocation and uses the same credentials, parameters,
   evidence, and label checks as a direct caller. Clients refresh a
   delegated description even when the wrapper plan has not changed.
+
+  When another pattern embeds the wrapper, its private member template
+  mounts the provider under the wrapper. The parent retains the wrapper
+  handle, and the provider keeps its own identity and controls. This
+  template supplies no public export or independent read capability.
+  A local web view takes precedence and needs no forwarding template.
 - **READ-8.** Types in `described` are structural: a record with named
   fields, a union with tags, an array, a scalar, or a reference to a row
   type or an instance interface. An instance reference accepts a local

@@ -1473,8 +1473,8 @@ async fn instance_spread_projects_a_collection_member() {
         &mut owner,
         space,
         r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]:<p>{s.title}</p>}));
 "#,
         1,
     )
@@ -1512,7 +1512,7 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
 import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
 type Entry = {page:InstanceRef<{title:string}>};
 export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
-    [UI]:<div>{s.items.map(item=><p>{item.page.title}</p>)}</div>
+    [UI]:<div>{s.items.map(item=><p>{item.page.title}{item.page}</p>)}</div>
 }));
 "#,
         5,
@@ -1524,7 +1524,12 @@ export const Page = pattern((s:PatternState<{items:Entry[]}>)=>({
         [(field, Value::Ref(wrapped.1))].into(),
     ))]);
     let app = instance(&mut owner, space, &list, 6, &[("items", entries)]).await;
-    shows(open(&server, 1, app, &list).await, "from row");
+    let first = shows(open(&server, 1, app, &list).await, "from row");
+    let mounts =
+        commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
+            .unwrap();
+    assert!(mounts.contains(&wrapped.1), "{mounts:?}");
+    assert!(mounts.contains(&page.1), "{mounts:?}");
     server.stop().await;
 }
 

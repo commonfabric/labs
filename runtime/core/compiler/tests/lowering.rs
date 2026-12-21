@@ -9234,6 +9234,30 @@ export const Page = pattern((s:PatternState<{items:{name:string}[]}>)=>({
 }
 
 #[test]
+fn instance_spread_can_embed_the_default_view_in_a_child() {
+    let src = r#"
+import {pattern,UI,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+type Page = {page:InstanceRef<{title:string}>};
+export const Wrapper = pattern(({page}:PatternState<Page>)=>({...page}));
+export const App = pattern((s:PatternState<Page>)=>({
+    [UI]:<Wrapper page={s.page}/>
+}));
+"#;
+    let (app, _) = linked(&request(src));
+    let wrapper = child_plan(&app, "Wrapper");
+    assert!(wrapper.interface.delegate_mount.is_some());
+    assert!(wrapper.interface.queries.is_empty());
+    let local = src.replace("...page", "...page, [UI]:<div>{page.title}</div>");
+    let (app, _) = linked(&request(&local));
+    assert!(
+        child_plan(&app, "Wrapper")
+            .interface
+            .delegate_mount
+            .is_none()
+    );
+}
+
+#[test]
 fn instance_spread_keeps_the_static_contract() {
     use commonfabric_core_ir::plan::{InputId, RefKind, TypeDef, UiTarget, ViewId};
 
@@ -9250,6 +9274,9 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
     let lock = &compiled.updated_lock;
     let input = InputId(lock.exports.active["input:entry#Wrapper.page"]);
     assert_eq!(plan.interface.delegate, Some(input));
+    let mount = plan.interface.delegate_mount.unwrap();
+    assert!(plan.views[&mount].template.is_some());
+    assert!(!plan.interface.presentations.contains_key(&mount));
     let TypeDef::Reference {
         kind: RefKind::Instance { interface },
     } = plan.types[plan.inputs[&input].ty.0 as usize]

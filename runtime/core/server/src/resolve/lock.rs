@@ -178,6 +178,7 @@ pub(crate) fn names(
             if !interface.queries.contains_key(&ExportQueryId(id))
                 && !interface.outputs.contains_key(&ViewId(id))
                 && !interface.presentations.contains_key(&ViewId(id))
+                && interface.delegate_mount != Some(ViewId(id))
                 && plan.views.contains_key(&ViewId(id))
             {
                 for name in index.get(&("view", id)).into_iter().flatten() {

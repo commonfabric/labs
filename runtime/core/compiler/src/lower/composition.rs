@@ -373,6 +373,13 @@ pub(super) fn declarations<'a>(
             }
         }
         if let Some(source) = delegate {
+            if !outputs.contains_key("[UI]") {
+                let path = format!("{root}/delegate");
+                decl.exports.push(format!("delegate:{root}"));
+                decl.views.push(path.clone());
+                decl.templates.push(path.clone());
+                decl.derived_sites.push(format!("{path}/apply"));
+            }
             let minimum = graph.checked(&body_file, source.span())?;
             let mut inherited = Declarations::default();
             for (name, field) in output.iter().chain(minimum.fields().into_iter().flatten()) {

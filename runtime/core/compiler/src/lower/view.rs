@@ -1891,8 +1891,19 @@ impl<'a> Lower<'a, '_> {
         let base = f;
         let mut first = true;
         let title = outputs.get("[TITLE]").copied();
-        for (name, e) in outputs {
-            let path = format!("{root}.{name}");
+        // A nested mount must keep the wrapper as the parent of its provider.
+        // Give it a private member template, outside the public export set.
+        let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
+        let projections = outputs
+            .into_iter()
+            .map(|(name, e)| (name, e, false))
+            .chain(fallback.map(|source| ("[UI]".into(), source, true)));
+        for (name, e, forwarding) in projections {
+            let path = if forwarding {
+                format!("{root}/delegate")
+            } else {
+                format!("{root}.{name}")
+            };
             if declared.get(&name).is_some_and(|field| {
                 field
                     .attributes
@@ -1923,7 +1934,11 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             let verb = self.verb(&base, e)?;
-            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let key = if forwarding {
+                format!("delegate:{root}")
+            } else {
+                export_path(Some(&self.lock), &path, verb.is_some())
+            };
             let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
                 self.graph.error(
                     file,
@@ -2066,7 +2081,8 @@ impl<'a> Lower<'a, '_> {
             let mut template = None;
             let mut collection_type = None;
             let (value, dynamic) = if presentation {
-                if target.is_none()
+                if !forwarding
+                    && target.is_none()
                     && let Some(title) = title
                     && !self.undefined(&f, title)
                 {
@@ -2543,6 +2559,10 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
+            if forwarding {
+                self.plan.interface.delegate_mount = Some(view);
+                continue;
+            }
             if let Some(target) = target {
                 self.plan.interface.presentations.insert(view, target);
                 continue;

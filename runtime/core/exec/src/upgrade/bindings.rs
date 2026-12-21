@@ -600,11 +600,7 @@ fn handle_fits(
     let mut prior = bound;
     for next in inherited {
         let owns = |name: &ExportName| {
-            [prior, current].iter().any(|p| {
-                p.interface.outputs.values().any(|f| f.name.accepts(name))
-                    || p.interface.verbs.values().any(|v| v.name.accepts(name))
-                    || p.interface.queries.values().any(|q| q.name.accepts(name))
-            })
+            prior.interface.declares_member(name) || current.interface.declares_member(name)
         };
         let mut local = remaining.clone();
         local.outputs.retain(|_, f| owns(&f.name));

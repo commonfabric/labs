@@ -776,6 +776,8 @@ impl Wire for UiTarget {
 pub struct InterfaceDef {
     /// Installed instance input supplying exports absent from this plan.
     pub delegate: Option<InputId>,
+    /// Private member template used only when this plan is itself embedded.
+    pub delegate_mount: Option<ViewId>,
     /// Public template roots selected independently of the web view.
     pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
@@ -834,6 +836,15 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+}
+
+impl InterfaceDef {
+    /// A declaration of any kind prevents lookup of the same member downstream.
+    pub fn declares_member(&self, name: &ExportName) -> bool {
+        self.outputs.values().any(|f| f.name.accepts(name))
+            || self.verbs.values().any(|v| v.name.accepts(name))
+            || self.queries.values().any(|q| q.name.accepts(name))
+    }
 }
 
 impl Wire for InterfaceDef {
@@ -928,6 +939,9 @@ impl Wire for InterfaceDef {
         if let Some(input) = self.delegate {
             writer.tag(0xf3)?;
             input.write(writer)?;
+            self.delegate_mount.write(writer)?;
+        } else if self.delegate_mount.is_some() {
+            return Err(CodecError::InvalidInteger);
         }
         Ok(())
     }
@@ -1060,6 +1074,7 @@ impl Wire for InterfaceDef {
         if reader.peek_tag() == Some(0xf3) {
             reader.tag()?;
             interface.delegate = Some(Wire::read(reader)?);
+            interface.delegate_mount = Wire::read(reader)?;
         }
         Ok(interface)
     }
