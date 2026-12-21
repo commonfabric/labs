@@ -1156,6 +1156,23 @@ describe("Row shell browser", () => {
     expect(page.session.size).toBe(0);
   });
 
+  it("clears the address bar before it reads storage that the browser blocks", () => {
+    using page = browser(link + "#" + fragment);
+    const blocked = {
+      location: globalThis.location,
+      history: globalThis.history,
+      top: globalThis.top,
+      self: globalThis.self,
+      get sessionStorage(): Storage {
+        throw new Error("Storage blocked");
+      },
+    };
+    expect(() => consumeRowJoin(invitations().client, blocked)).toThrow(
+      "Storage blocked",
+    );
+    expect(page.location.href).toBe("https://shell.invalid/join");
+  });
+
   it("removes a saved copy that fails its checks on the first reload", () => {
     const session = new Map([[
       "cf-row-join",

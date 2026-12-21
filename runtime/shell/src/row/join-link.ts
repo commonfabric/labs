@@ -194,12 +194,13 @@ export function consumeRowJoin(
   now = Date.now(),
 ) {
   const opened = new URL(initialUrl);
-  const storage = page.sessionStorage;
   if (opened.pathname !== "/join" && !opened.pathname.startsWith("/join/")) {
-    storage.removeItem(pendingKey);
+    page.sessionStorage.removeItem(pendingKey);
     return;
   }
   page.history.replaceState(null, "", new URL("/join", opened).href);
+  // Read only after the scrub: a browser that blocks storage throws here.
+  const storage = page.sessionStorage;
   const saved = opened.pathname === "/join" && !opened.search && !opened.hash
     ? restore(storage, now)
     : undefined;
