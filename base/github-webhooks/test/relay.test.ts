@@ -87,27 +87,13 @@ const X25519MLKEM768 = 0x11ec;
 const SECP384R1 = 0x0018;
 
 /**
- * The random a ServerHello carries to make it a HelloRetryRequest, by which
- * a TLS 1.3 server asks the client for a key share in the group it names (RFC
- * 8446, section 4.1.3).
+ * Reads the extensions of the next ClientHello from `records`, the TLS records
+ * a client sends, skipping the change_cipher_spec record a TLS 1.3 client may
+ * send first.
  */
-const HELLO_RETRY_REQUEST_RANDOM = Uint8Array.from(
-  "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
-    .match(/../g) ?? [],
-  (byte) => parseInt(byte, 16),
-);
-
-/** The parts of a TLS ClientHello a test reads. */
-interface ClientHello {
-  readonly sessionId: Uint8Array;
-  readonly extensions: Map<number, Uint8Array>;
-}
-
-/**
- * Reads the next ClientHello from `records`, the TLS records a client sends,
- * skipping the change_cipher_spec record a TLS 1.3 client may send first.
- */
-async function readClientHello(records: FrameReader): Promise<ClientHello> {
+async function readClientHello(
+  records: FrameReader,
+): Promise<Map<number, Uint8Array>> {
   while (true) {
     const header = await records.read(5);
     if (header === undefined) throw new Error("the client sent no hello");
@@ -118,8 +104,7 @@ async function readClientHello(records: FrameReader): Promise<ClientHello> {
     const view = new DataView(record.buffer, record.byteOffset);
     if (view.getUint8(0) !== 1) throw new Error("the client sent no hello");
     let at = 4 + 2 + 32;
-    const sessionId = record.slice(at + 1, at + 1 + view.getUint8(at));
-    at += 1 + sessionId.length;
+    at += 1 + view.getUint8(at);
     at += 2 + view.getUint16(at);
     at += 1 + view.getUint8(at);
     const end = at + 2 + view.getUint16(at);
@@ -130,7 +115,7 @@ async function readClientHello(records: FrameReader): Promise<ClientHello> {
         record.subarray(at + 4, at + 4 + view.getUint16(at + 2)),
       );
     }
-    return { sessionId, extensions };
+    return extensions;
   }
 }
 
@@ -154,50 +139,6 @@ function keyShares(bytes: Uint8Array): Array<[number, number]> {
     shares.push([view.getUint16(at), view.getUint16(at + 2)]);
   }
   return shares;
-}
-
-/**
- * The TLS record of a HelloRetryRequest answering a ClientHello that carried
- * `sessionId`, choosing TLS 1.3, TLS_AES_256_GCM_SHA384, and `group`.
- */
-function helloRetryRequest(sessionId: Uint8Array, group: number): Uint8Array {
-  const body = [
-    0x03,
-    0x03,
-    ...HELLO_RETRY_REQUEST_RANDOM,
-    sessionId.length,
-    ...sessionId,
-    0x13,
-    0x02,
-    0x00,
-    0x00,
-    12,
-    0x00,
-    0x2b,
-    0x00,
-    2,
-    0x03,
-    0x04,
-    0x00,
-    0x33,
-    0x00,
-    2,
-    group >> 8,
-    group & 0xff,
-  ];
-  const length = body.length + 4;
-  return Uint8Array.from([
-    22,
-    0x03,
-    0x03,
-    length >> 8,
-    length & 0xff,
-    2,
-    0,
-    body.length >> 8,
-    body.length & 0xff,
-    ...body,
-  ]);
 }
 
 /**
@@ -472,10 +413,7 @@ describe("relay", () => {
         await accepting;
       });
 
-      it("returns a connect that answers a relay asking for X25519MLKEM768 with a key share in it", async () => {
-        // A relay that prefers X25519MLKEM768, given a ClientHello carrying
-        // no share in it, asks for one with a HelloRetryRequest.
-
+      it("returns a connect whose ClientHello offers X25519MLKEM768 first, with its first key share for it", async () => {
         using listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
         const connection = await relayAddress(
           `127.0.0.1:${listener.addr.port}`,
@@ -485,18 +423,19 @@ describe("relay", () => {
         const server = await listener.accept();
         const records = new FrameReader(server.readable);
 
-        const first = await readClientHello(records);
-        await server.write(helloRetryRequest(first.sessionId, X25519MLKEM768));
-        const second = await readClientHello(records);
+        const hello = await readClientHello(records);
         records.release();
         server.close();
 
-        expect(uint16List(first.extensions.get(0x000a) ?? new Uint8Array()))
-          .toEqual(expect.arrayContaining([X25519MLKEM768, SECP384R1]));
+        const groups = uint16List(
+          hello.get(0x000a) ?? new Uint8Array(),
+        );
+        expect(groups[0]).toBe(X25519MLKEM768);
+        expect(groups).toContain(SECP384R1);
         // An X25519MLKEM768 share is an ML-KEM-768 encapsulation key of 1184
         // bytes and an X25519 public key of 32 bytes.
-        expect(keyShares(second.extensions.get(0x0033) ?? new Uint8Array()))
-          .toEqual([[X25519MLKEM768, 1184 + 32]]);
+        expect(keyShares(hello.get(0x0033) ?? new Uint8Array())[0])
+          .toEqual([X25519MLKEM768, 1184 + 32]);
         await expect(reading).rejects.toThrow();
       });
     });
