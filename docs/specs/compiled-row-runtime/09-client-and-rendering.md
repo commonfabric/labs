@@ -2001,11 +2001,12 @@ run in a native application in place of a browser.
 This module depends on these rows of [Rulings
 needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
 ruled: verifying a trusted action by recomputing its disclosure set, release
-on a frame tick to cleared viewers, delivering a person's gestures without a
-cap per pattern, guest frames as opaque functions, what a guest frame's label
-starts from, the label of a presence entry, a label check performed by the
-kernel in the browser on a value computed from session-scope rows, and gesture
-evidence signed with the session's signing key by the shell. The last is
+on a frame tick except for committed gesture updates to UI viewers,
+delivering a person's gestures without a cap per pattern, guest frames as opaque
+functions, what a guest frame's label starts from, the label of a presence
+entry, a label check performed by the kernel in the browser on a value
+computed from session-scope rows, and gesture evidence signed with the
+session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 

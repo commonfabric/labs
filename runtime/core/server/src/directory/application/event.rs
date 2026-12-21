@@ -2,6 +2,7 @@
 //! receipt in a single sequencer turn.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
@@ -328,8 +329,15 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
-        Self::install_batch_for(engine, application, store, report, Default::default())
-            .map(|(store, _)| store)
+        Self::install_batch_for(
+            engine,
+            application,
+            store,
+            report,
+            Default::default(),
+            DeliveryOrigin::Other,
+        )
+        .map(|(store, _)| store)
     }
 
     fn install_batch_for(
@@ -338,6 +346,7 @@ impl Live {
         store: Store,
         report: &BatchReport,
         combine: std::collections::BTreeSet<SpaceId>,
+        origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
         if let Some((generation, batch, version)) = application.asset_position.get()
@@ -372,8 +381,13 @@ impl Live {
             changed: report.changed.clone(),
             ..Default::default()
         };
-        let (queue, store, state, frame) =
-            queue.committed(store, application.sequencing.state.take(), delta, combine)?;
+        let (queue, store, state, frame) = queue.committed(
+            store,
+            application.sequencing.state.take(),
+            delta,
+            combine,
+            origin,
+        )?;
         application.sequencing.state = state;
         *engine = Some(queue);
         Ok((store, frame))
@@ -746,7 +760,14 @@ impl Live {
                     minted: vec![],
                 },
             }));
-            return Ok((self, Some(outcome), Some(Publication::Session(instance))));
+            return Ok((
+                self,
+                Some(outcome),
+                Some(Publication::Session(
+                    instance,
+                    peer.verified.delivery_origin(message, true),
+                )),
+            ));
         }
         let target = EventTarget {
             instance,
@@ -991,6 +1012,7 @@ impl Live {
             self.application.reserved()?.release(burst);
         }
         let mut changed = false;
+        let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut frames = BTreeMap::new();
         let mut destination = None;
@@ -1449,6 +1471,7 @@ impl Live {
                                 session_changed = true;
                             }
                         }
+                        origin = peer.verified.delivery_origin(message, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
                         if changed && self.engine.is_some() {
                             combine.extend(self.subscribers.keys().copied());
@@ -1459,6 +1482,7 @@ impl Live {
                             store,
                             &report,
                             combine,
+                            origin,
                         )?;
                         frames = deliveries;
                         (store, Outcome::Receipt(receipt), applied)
@@ -1489,6 +1513,9 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
+            if issued {
+                origin = DeliveryOrigin::Other;
+            }
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1496,9 +1523,9 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination))
+            Some(Publication::Application(instance, destination, origin))
         } else if session_changed {
-            Some(Publication::Session(instance))
+            Some(Publication::Session(instance, origin))
         } else {
             None
         };
@@ -1530,7 +1557,15 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             if issued {
-                return Ok((self, None, Some(Publication::Application(instance, None))));
+                return Ok((
+                    self,
+                    None,
+                    Some(Publication::Application(
+                        instance,
+                        None,
+                        DeliveryOrigin::Other,
+                    )),
+                ));
             }
         }
         Ok((self, None, None))
@@ -3809,6 +3844,7 @@ impl Live {
                     store,
                     &report,
                     self.subscribers.keys().copied().collect(),
+                    DeliveryOrigin::Other,
                 )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
@@ -3822,7 +3858,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None),
+                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
                 )?;
             }
         }

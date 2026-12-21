@@ -5,6 +5,7 @@ use super::{
     Peer, SpaceId,
     create::{CreationPolicy, Live, Shared, SpaceSlot},
 };
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
@@ -371,7 +372,7 @@ impl Engine {
             .collect()
     }
 
-    fn mounted(
+    pub(super) fn mounted(
         &self,
         peer: &Peer,
         instance: SpaceId,
@@ -1160,6 +1161,7 @@ impl Live {
 
         let size = message.encode()?.len();
         if writing {
+            paused.begin_directory_event();
             for id in self.subscribers.keys() {
                 if let Some(client) = engine.clients.get(id) {
                     paused
@@ -1223,6 +1225,7 @@ impl Live {
             }
             let mut frames = BrowserFrames::new();
             let mut replies = Vec::new();
+            let origin = engine.paused().take_directory_origin();
             let mut pending = std::mem::take(engine.paused().directory_frames());
             for (&id, client) in &engine.clients {
                 let Some(Some(frame)) = pending.remove(&client.session.acting.id) else {
@@ -1249,6 +1252,7 @@ impl Live {
                 super::routing::Publication::Application(
                     target.ok_or("Missing event instance")?,
                     None,
+                    origin,
                 ),
             )?;
         }
@@ -1575,6 +1579,7 @@ impl Engine {
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
         combine: std::collections::BTreeSet<SpaceId>,
+        origin: DeliveryOrigin,
     ) -> HostResult<(
         Self,
         Store,
@@ -1645,7 +1650,7 @@ impl Engine {
                     frames.insert(peer, frame);
                 } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
-                    client.session.enqueue(
+                    client.session.enqueue_with_origin(
                         ServerMessage::Frame(crate::protocol::FrameMessage {
                             deltas: frame.deltas,
                             dictionaries: frame.dictionaries,
@@ -1653,6 +1658,7 @@ impl Engine {
                         }),
                         &ended,
                         None,
+                        origin,
                     );
                 }
                 for (session, stream) in &delivery.streams {
@@ -1864,10 +1870,13 @@ impl Engine {
                         {
                             peer.send_for(self.id, bytes);
                         } else {
-                            let delta = match &message {
-                                Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
+                            let wait = |frame: &crate::protocol::FrameMessage| {
+                                peer.wait_for_tick(frame, packet.origin)
+                            };
+                            let wait = match &message {
+                                Ok(ServerMessage::Frame(frame)) => wait(frame),
                                 Err(_) => crate::protocol::FrameMessage::decode_batch(&bytes)
-                                    .is_ok_and(|(frame, _)| !frame.deltas.is_empty()),
+                                    .is_ok_and(|(frame, _)| wait(&frame)),
                                 _ => false,
                             };
                             let bytes = if matches!(message, Ok(ServerMessage::First(_))) {
@@ -1883,7 +1892,7 @@ impl Engine {
                             } else {
                                 with_generation(bytes, generation)?
                             };
-                            peer.enqueue_for(Some(self.id), bytes, delta);
+                            peer.enqueue_for(Some(self.id), bytes, wait);
                         }
                     }
                 }
@@ -2569,6 +2578,11 @@ mod recovery {
     use std::sync::Mutex;
 
     #[test]
+    fn a_ui_commit_reaches_both_engine_sessions_without_a_tick() -> HostResult<()> {
+        exercise(Case::UiReply)
+    }
+
+    #[test]
     fn interrupted_batch_retries_each_event_and_records_the_repeat_panic() -> HostResult<()> {
         exercise(Case::Batch)
     }
@@ -2766,6 +2780,7 @@ mod recovery {
     }
 
     enum Case {
+        UiReply,
         ExternalLinks,
         ColumnBudget,
         Columns,
@@ -3307,6 +3322,31 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if matches!(case, Case::UiReply) {
+            let message = event(1);
+            let ClientMessage::Event(action) = &message else {
+                unreachable!()
+            };
+            super::super::routing::tests::attach_signature(&writer, action);
+            dispatch(&writer, message)?;
+            let (wait, own) = first.scheduled_frame()?;
+            assert!(!own.deltas.is_empty());
+            assert!(matches!(
+                own.outcomes[0].kind,
+                crate::protocol::Outcome::Committed { .. }
+            ));
+            assert!(!wait);
+            let (wait, other) = second.scheduled_frame()?;
+            assert!(!other.deltas.is_empty());
+            assert!(other.outcomes.is_empty());
+            assert!(!wait);
+            writer.verified.invocation.lock().unwrap().take();
+            dispatch(&writer, event(2))?;
+            let (wait, next) = second.scheduled_frame()?;
+            assert!(!next.deltas.is_empty());
+            assert!(wait);
+            return Ok(());
         }
         if matches!(case, Case::ExternalLinks) {
             use crate::exec_core::DirectoryLinks;
