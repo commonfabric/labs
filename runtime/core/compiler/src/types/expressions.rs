@@ -390,14 +390,21 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
-                    for key in items.keys() {
-                        if declared.contains(key) {
-                            return Err(
-                                self.error(sp.span, &format!("spread overwrites field `{key}`"))
-                            );
+                    if matches!(t, T::Instance(_)) {
+                        // An instance supplies only missing names. Explicit
+                        // fields win on either side of the delegate.
+                        for (name, field) in items {
+                            fs.entry(name.clone()).or_insert_with(|| field.clone());
                         }
+                    } else {
+                        for key in items.keys() {
+                            if declared.contains(key) {
+                                return Err(self
+                                    .error(sp.span, &format!("spread overwrites field `{key}`")));
+                            }
+                        }
+                        fs.extend(items.clone());
                     }
-                    fs.extend(items.clone());
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
                     if p.method || p.kind != PropertyKind::Init {

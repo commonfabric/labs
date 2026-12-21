@@ -67,28 +67,32 @@ impl Resolver<'_> {
         store: &Store,
         ids: &SessionIds,
         request: &Describe,
-        may_receive: impl FnOnce(PlanHash) -> bool,
+        mut may_receive: impl FnMut(PlanHash) -> bool,
     ) -> Option<Described> {
-        let roles = self.roles.clone().with_members(store.members());
-        let access = role(self.actor, &roles)?;
+        let access = self.access(store)?;
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }
-        let id = Id::from_bytes(request.instance);
-        let instance = store.read(|s| s.instance(id)).ok()??;
-        if !may_receive(instance.plan)
-            || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
-        {
-            return None;
-        }
-        let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
-        let plan = decode_executable(&bytes).ok()?;
-        if plan.header.lineage != instance.lineage || executable_hash(&plan).ok()? != instance.plan
-        {
-            return None;
-        }
-        let lock = store.source_lock(instance.plan).ok()?;
-        describe_plan(request, access, instance.plan, &plan, lock.as_deref())
+        describe_path(store, request, |member| {
+            let id = Id::from_bytes(member.instance);
+            let instance = store.read(|s| s.instance(id)).ok()??;
+            if !may_receive(instance.plan)
+                || !self.active_owner(store, member.instance).ok()?
+                || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
+            {
+                return None;
+            }
+            let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
+            let plan = decode_executable(&bytes).ok()?;
+            if plan.header.lineage != instance.lineage
+                || executable_hash(&plan).ok()? != instance.plan
+            {
+                return None;
+            }
+            let lock = store.source_lock(instance.plan).ok()?;
+            let described = describe_plan(member, access, instance.plan, &plan, lock.as_deref())?;
+            Some((std::sync::Arc::new(plan), described))
+        })
     }
 
     /// The fixed row query takes one binary identifier through the normal

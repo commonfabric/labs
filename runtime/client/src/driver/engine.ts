@@ -122,8 +122,10 @@ export class EngineSession {
   describedFirst(reply: Described) {
     const opening = this.#opening;
     if (!opening?.target) return;
-    opening.ui = interfaceExport(opening.target.designation, reply)?.id;
-    if (opening.ui === undefined) this.abandonFirst();
+    const ui = interfaceExport(opening.target.designation, reply);
+    if (!ui) return this.abandonFirst();
+    opening.ui = ui.id;
+    if (ui.origin) opening.target.instance = ui.origin.instance;
   }
 
   /** Release the reserved slot when address resolution cannot lead to a UI. */

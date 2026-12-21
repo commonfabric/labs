@@ -26,6 +26,7 @@ pub(super) struct Pattern<'a> {
     pub lists: Map<(String, u32), String>,
     pub regions: Map<(String, u32), Vec<[String; 2]>>,
     pub applications: Map<(String, u32), Application>,
+    pub delegate: Option<&'a Expression<'a>>,
     pub output: Fields,
     pub outputs: Map<String, &'a Expression<'a>>,
 }
@@ -166,11 +167,34 @@ pub(super) fn declarations<'a>(
             ));
         };
         let mut outputs = Map::new();
+        let mut delegate = None;
         let mut regions = Map::new();
         let mut lists = Map::new();
         for prop in &record.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
+            let p = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => p,
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    if !matches!(
+                        graph.checked(&body_file, spread.argument.span())?,
+                        Ty::Instance(_)
+                    ) {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "name each data output",
+                        ));
+                    }
+                    if delegate.replace(&spread.argument).is_some() {
+                        return Err(graph.error(
+                            &body_file,
+                            spread.span,
+                            "PLAN-61",
+                            "spread one instance per pattern result",
+                        ));
+                    }
+                    continue;
+                }
             };
             let target = graph
                 .facts
@@ -348,6 +372,30 @@ pub(super) fn declarations<'a>(
                     .attributes
                     .retain(|(role, _)| !schema::write_attribute(role));
                 schema::declare_policies(&path, &output, decl)?;
+            }
+        }
+        if let Some(source) = delegate {
+            if !outputs.contains_key("[UI]") {
+                let path = format!("{root}/delegate");
+                decl.exports.push(format!("delegate:{root}"));
+                decl.views.push(path.clone());
+                decl.templates.push(path.clone());
+                decl.derived_sites.push(format!("{path}/apply"));
+            }
+            let minimum = graph.checked(&body_file, source.span())?;
+            let mut inherited = Declarations::default();
+            for (name, field) in output.iter().chain(minimum.fields().into_iter().flatten()) {
+                if !outputs.contains_key(name) {
+                    schema::declare_policies(name, field, &mut inherited)?;
+                }
+            }
+            if !inherited.policies.is_empty() {
+                return Err(graph.error(
+                    &body_file,
+                    source.span(),
+                    "PLAN-50",
+                    "export a local projection to apply a policy to an inherited field",
+                ));
             }
         }
         let mut applications = Map::new();
@@ -793,6 +841,7 @@ pub(super) fn declarations<'a>(
             lists,
             regions,
             applications,
+            delegate,
             output,
             outputs,
         };
@@ -827,7 +876,9 @@ pub(super) fn declarations<'a>(
                 .filter_map(|(_, _, _, args)| args[1].fields())
                 .flat_map(|fields| fields.keys().cloned())
                 .collect::<Set<_>>();
-            let has_view = p.outputs.contains_key("[UI]") || p.outputs.contains_key(UiTarget::WEB);
+            let has_view = p.outputs.contains_key("[UI]")
+                || p.outputs.contains_key(UiTarget::WEB)
+                || p.delegate.is_some();
             (root.clone(), (has_view, fields))
         })
         .collect::<Map<_, _>>();

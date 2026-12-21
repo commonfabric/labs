@@ -247,7 +247,7 @@ export function decodeRows(
     }
   }
   const metadata = new FrameReader(bindings, "payload");
-  let selected;
+  let selected: Omit<RowDelivery, "edits"> | undefined;
   for (let i = start; i < subs.length; i++) {
     const sub = subs[i];
     if (metadata.u32() !== sub) {
@@ -262,12 +262,21 @@ export function decodeRows(
     if (subId === sub) selected = item;
   }
   metadata.end();
-  if (!selected || selected.planHash !== description.planHash) {
+  const owns = (e: Described["exports"][number]) =>
+    e.origin
+      ? e.origin.instance === selected?.instance &&
+        e.origin.planHash === selected.planHash
+      : selected?.planHash === description.planHash;
+  if (
+    !selected ||
+    selected.planHash !== description.planHash &&
+      !description.exports.some(owns)
+  ) {
     throw new TypeError("Missing interface for delivery");
   }
   const view = selected.view;
   const declaration = description.exports.find((e) =>
-    e.kind !== "verb" && e.id === view
+    e.kind !== "verb" && e.id === view && owns(e)
   );
   const bytes = message.kind === "first"
     ? message.rows

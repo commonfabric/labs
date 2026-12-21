@@ -836,6 +836,20 @@ ends.
 - **LANG-61.** A recipient states the shape it needs and nothing about how a
   provider stores it. Two providers that store their rows differently
   satisfy the same input type.
+
+  A pattern can spread one bound `InstanceRef` input into its result. In
+  `{ ...page, [UI.terminal]: terminalView, [UI.swiftUI]: swiftView }`, the
+  two named presentations belong to the wrapper. The default view and every
+  other export come from the current instance bound to `page`, including
+  exports added after the wrapper was compiled. The input type states the
+  minimum the body can use. An explicit output type must be satisfied by
+  that minimum and the local fields. A local declaration takes precedence
+  in either source order, even if the caller cannot use it.
+
+  Only the result spread delegates. Spread inside a data expression copies
+  its statically known fields. A pattern that names individual fields in
+  its result exposes only the fields it lists. A wished reference or a
+  choice between providers cannot serve as the delegate.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.

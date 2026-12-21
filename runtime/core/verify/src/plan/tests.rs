@@ -6071,6 +6071,55 @@ fn t_lang_3_verifies_unicode_sets_and_only_numeric_predicates() {
 }
 
 #[test]
+fn instance_spread_requires_an_installed_instance_input() {
+    let mut plan = fixture();
+    let interface = InterfaceId(7);
+    plan.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        },
+    );
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    });
+    let input = InputId(22);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            wish: None,
+            scope: None,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    plan.interface.delegate = Some(input);
+    mutation(&plan, InvalidBinding, |p| {
+        p.inputs.get_mut(&input).unwrap().wish = Some(WishSpec {
+            source: WishSource::Space,
+            name: "page".into(),
+        });
+    });
+    mutation(&plan, InvalidBinding, |p| {
+        p.inputs.get_mut(&input).unwrap().ty = ROW_REF;
+    });
+    mutation(&plan, InvalidBinding, |p| {
+        let contract = p.interface.requires.remove(&interface).unwrap();
+        p.interface.provides.insert(interface, contract);
+    });
+}
+
+#[test]
 fn instance_ref_exports_match_structurally_across_interface_ids() {
     let add_contract = |plan: &mut ExecutablePlan,
                         iface: InterfaceId,

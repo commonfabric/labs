@@ -777,6 +777,10 @@ impl Wire for UiTarget {
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Installed instance input supplying exports absent from this plan.
+    pub delegate: Option<InputId>,
+    /// Private member template used only when this plan is itself embedded.
+    pub delegate_mount: Option<ViewId>,
     /// Named template roots distinct from the default view.
     pub presentations: PlanMap<ViewId, UiTarget>,
     /// Each query ID names the complete expression, including its filter,
@@ -838,6 +842,13 @@ pub struct InterfaceDef {
 }
 
 impl InterfaceDef {
+    /// A declaration of any kind prevents lookup of the same member downstream.
+    pub fn declares_member(&self, name: &ExportName) -> bool {
+        self.outputs.values().any(|f| f.name.accepts(name))
+            || self.verbs.values().any(|v| v.name.accepts(name))
+            || self.queries.values().any(|q| q.name.accepts(name))
+    }
+
     /// The explicit web root, before any fallback to the default view.
     pub fn web_presentation(&self) -> Option<ViewId> {
         self.presentations
@@ -962,6 +973,13 @@ impl Wire for InterfaceDef {
         if !self.presentations.is_empty() {
             writer.tag(0xf4)?;
             self.presentations.write(writer)?;
+        }
+        if let Some(input) = self.delegate {
+            writer.tag(0xf3)?;
+            input.write(writer)?;
+            self.delegate_mount.write(writer)?;
+        } else if self.delegate_mount.is_some() {
+            return Err(CodecError::InvalidInteger);
         }
         Ok(())
     }
@@ -1090,6 +1108,11 @@ impl Wire for InterfaceDef {
             if interface.presentations.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xf3) {
+            reader.tag()?;
+            interface.delegate = Some(Wire::read(reader)?);
+            interface.delegate_mount = Wire::read(reader)?;
         }
         Ok(interface)
     }

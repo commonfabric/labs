@@ -287,6 +287,15 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       the deployment offers `first-view`. Load Home and personas separately
       from the first pattern. Keep the explicit directory requests for
       sessions without an opening view.
+- [ ] Replace the shared directory frame tick with per-batch scheduling
+      for combined releases under
+      [LABEL-54](../specs/compiled-row-runtime/08-labels-and-policy.md).
+      Change the two-gesture case in
+      [`a_directory_release_with_multiple_batches_waits_in_either_order`](../../runtime/core/server/src/queue/worker.rs)
+      to expect immediate delivery to UI viewers. For a gesture and a
+      background batch with disjoint viewers, delay only the background
+      update. Test both arrival orders and overlapping subscriptions.
+      Preserve queue order and atomic delivery of each commit.
 - [ ] Bound retained directory deliveries once all active readers have
       advanced past their replies. Exercise a reconnect with simultaneous
       pending actions in several inline views.

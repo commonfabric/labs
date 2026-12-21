@@ -312,6 +312,7 @@ pub(crate) fn build(
             lists,
             outputs,
             output,
+            delegate,
             applications,
             ..
         } = patterns.remove(&root).unwrap();
@@ -430,7 +431,7 @@ pub(crate) fn build(
                 );
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.outputs(&body_file, body, &root, outputs, &output, delegate)?;
         let named: Vec<_> = l.plan.bound_field_writers().collect();
         l.plan.interface.reviewed_writers.extend(named);
         l.link_issues()?;

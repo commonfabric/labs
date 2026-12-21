@@ -74,7 +74,7 @@ export async function rootTitle(driver: RowDriver, did: string) {
   if (scalar.kind !== "scalar" || scalar.name !== "string") return;
   const rows = await driver.read(title.id, {
     space,
-    instance,
+    instance: title.origin?.instance ?? instance,
     projection: [field],
   }, api);
   const value = singleton(rows).get(field)?.value;
@@ -150,8 +150,12 @@ export async function openDirectory(
   return personalDirectory({
     principal,
     description,
-    read: (view, field) =>
-      driver.read(view, { instance, projection: [field] }, description),
+    read: (view, field, provider) =>
+      driver.read(
+        view,
+        { instance: provider ?? instance, projection: [field] },
+        description,
+      ),
     invoke(name, args, eventId) {
       const verb = description.exports.find((e) =>
         e.kind === "verb" && e.name === name
@@ -159,8 +163,8 @@ export async function openDirectory(
       if (!verb) throw new Error("Missing directory verb " + name);
       return driver.invoke(
         driver.event(verb.id, args, eventId, {
-          instance,
-          planHash: description.planHash,
+          instance: verb.origin?.instance ?? instance,
+          planHash: verb.origin?.planHash ?? description.planHash,
         }),
       );
     },

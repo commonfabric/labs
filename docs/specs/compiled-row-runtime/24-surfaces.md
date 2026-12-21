@@ -218,7 +218,7 @@ tools from the target's `described` interface.
 | Record what a run ran under | CONN-3, CONN-5, CONN-9 | The server description lists the features and `welcome` states the limits, and neither depends on a space. |
 | Find an instance by name | ADDR-14, ADDR-15, ADDR-17 | A name resolves to an identifier or to not found, which is the same for a missing name and one the session may not learn of. |
 | Build tools from what an instance exports | READ-4, READ-5, READ-6, READ-9 | The harness makes a tool from each verb and query that `described` says the session may use, with the author's description and a class from the declared effects. |
-| Describe a type without reading values | READ-7, READ-8 | `described` depends on the plan and the principal's role, carries structural types with each field's label derivation, and carries no count of rows. |
+| Describe a type without reading values | READ-7, READ-8 | `described` depends on installed plans, authenticated bindings, and the principal's access, carries structural types with each field's label derivation, and carries no count of rows. |
 | Read a value with its label | READ-10, READ-13, CLIENT-20 | A read returns rows with their label identifiers and commits nothing, and `row` reads a row the session holds a reference to. |
 | Pass references in a tool call | CALL-4, ADDR-16, EFFECT-41 | A reference position takes an identifier the session holds or an address, a string elsewhere stays data, and a model names a row by a handle of the turn. |
 | Run each tool call once | EFFECT-43, CALL-2, CALL-20 | The client event identifier is derived from the model's response and the call's ordinal, so a response handled twice sends the same event. |

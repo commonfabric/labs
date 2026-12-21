@@ -2,6 +2,7 @@
 //! receipt in a single sequencer turn.
 
 use super::{Execution, Live, Peer, Projection, Ui, owner};
+use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
@@ -21,7 +22,7 @@ use commonfabric_core_exec::{
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -367,8 +368,15 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
-        Self::install_batch_for(engine, application, store, report, Default::default())
-            .map(|(store, _)| store)
+        Self::install_batch_for(
+            engine,
+            application,
+            store,
+            report,
+            Default::default(),
+            DeliveryOrigin::Other,
+        )
+        .map(|(store, _)| store)
     }
 
     fn install_batch_for(
@@ -377,6 +385,7 @@ impl Live {
         store: Store,
         report: &BatchReport,
         combine: std::collections::BTreeSet<SpaceId>,
+        origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
         if let Some((generation, batch, version)) = application.asset_position.get()
@@ -411,8 +420,13 @@ impl Live {
             changed: report.changed.clone(),
             ..Default::default()
         };
-        let (queue, store, state, frame) =
-            queue.committed(store, application.sequencing.state.take(), delta, combine)?;
+        let (queue, store, state, frame) = queue.committed(
+            store,
+            application.sequencing.state.take(),
+            delta,
+            combine,
+            origin,
+        )?;
         application.sequencing.state = state;
         *engine = Some(queue);
         Ok((store, frame))
@@ -785,7 +799,14 @@ impl Live {
                     minted: vec![],
                 },
             }));
-            return Ok((self, Some(outcome), Some(Publication::Session(instance))));
+            return Ok((
+                self,
+                Some(outcome),
+                Some(Publication::Session(
+                    instance,
+                    peer.verified.delivery_origin(message, true),
+                )),
+            ));
         }
         let target = EventTarget {
             instance,
@@ -997,6 +1018,7 @@ impl Live {
             self.application.reserved()?.release(burst);
         }
         let mut changed = false;
+        let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut frames = BTreeMap::new();
         let mut destination = None;
@@ -1455,6 +1477,7 @@ impl Live {
                                 session_changed = true;
                             }
                         }
+                        origin = peer.verified.delivery_origin(message, applied);
                         let mut combine = std::collections::BTreeSet::from([peer.id]);
                         if changed && self.engine.is_some() {
                             combine.extend(self.subscribers.keys().copied());
@@ -1465,6 +1488,7 @@ impl Live {
                             store,
                             &report,
                             combine,
+                            origin,
                         )?;
                         frames = deliveries;
                         (store, Outcome::Receipt(receipt), applied)
@@ -1495,6 +1519,9 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
+            if issued {
+                origin = DeliveryOrigin::Other;
+            }
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -1502,9 +1529,9 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination))
+            Some(Publication::Application(instance, destination, origin))
         } else if session_changed {
-            Some(Publication::Session(instance))
+            Some(Publication::Session(instance, origin))
         } else {
             None
         };
@@ -1536,7 +1563,15 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             if issued {
-                return Ok((self, None, Some(Publication::Application(instance, None))));
+                return Ok((
+                    self,
+                    None,
+                    Some(Publication::Application(
+                        instance,
+                        None,
+                        DeliveryOrigin::Other,
+                    )),
+                ));
             }
         }
         Ok((self, None, None))
@@ -2846,7 +2881,7 @@ impl Execution<'_> {
         let origin = (instance, installed);
         let mut forwarded = None;
         let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
-            && let Change::SendMember(target, ..) = &entry.change
+            && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
@@ -2862,10 +2897,27 @@ impl Execution<'_> {
             else {
                 return Err(ReasonClass::Invalid);
             };
-            let id = *id.as_bytes();
-            let forwarded = forwarded.insert(
-                live.instance_plan(peer, id, None)
-                    .ok_or(ReasonClass::NotFound)?,
+            let contract_verb = installed
+                .plan
+                .interface
+                .requires
+                .get(interface)
+                .and_then(|contract| contract.verbs.get(verb))
+                .ok_or(ReasonClass::Invalid)?;
+            let (id, owner) = live
+                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
+                .map_err(|_| ReasonClass::Unavailable)?
+                .ok_or(ReasonClass::NotFound)?;
+            let forwarded = forwarded.insert(owner);
+            let mut routed = entry.clone();
+            let Change::SendMember(member, ..) = &mut routed.change else {
+                return Err(ReasonClass::Invalid);
+            };
+            *member = commonfabric_core_exec::Datum::new(
+                Value::Reference(commonfabric_core_exec::Reference::Handle(Id::from_bytes(
+                    id,
+                ))),
+                target.label.clone(),
             );
             if forwarded.hash == crate::directory::system::PROPOSALS.hash()
                 || forwarded.hash == crate::directory::system::REQUESTS.hash()
@@ -2891,7 +2943,7 @@ impl Execution<'_> {
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, entry, &mut labels)
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
                 .map_err(|_| ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&handler]
                 .exported_verb
@@ -3831,6 +3883,7 @@ impl Live {
                     store,
                     &report,
                     self.subscribers.keys().copied().collect(),
+                    DeliveryOrigin::Other,
                 )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
@@ -3844,7 +3897,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None),
+                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
                 )?;
             }
         }

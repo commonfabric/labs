@@ -160,6 +160,16 @@ impl<'a> LockSnapshot<'a> {
                 self.name(LockScope::Export, id.0)?;
             }
         }
+        if let Some(id) = plan.interface.delegate_mount {
+            let view = plan.views.get(&id).ok_or(InvalidLock)?;
+            let path = self.name(LockScope::View, id.0)?;
+            let root = path.strip_suffix("/delegate").ok_or(InvalidLock)?;
+            if self.name(LockScope::Template, view.template.ok_or(InvalidLock)?.0)? != path
+                || self.name(LockScope::Export, view.query.0)? != format!("delegate:{root}")
+            {
+                return Err(InvalidLock);
+            }
+        }
         for (&id, target) in &plan.interface.presentations {
             let view = plan.views.get(&id).ok_or(InvalidLock)?;
             let path = self.name(LockScope::View, id.0)?;

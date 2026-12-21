@@ -631,6 +631,7 @@ impl Routing {
                 *auth.invocation.lock().map_err(|_| Closing::Restart)? = Some(Evidence::Event(
                     Box::new(event.clone()),
                     InvocationProof {
+                        ui_dispatch: false,
                         export: verified.export,
                         signature: verified.signature,
                         seal: false,
@@ -1286,6 +1287,7 @@ impl Edits {
         *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
             Box::new(event.clone()),
             crate::lifecycle::interaction::InvocationProof {
+                ui_dispatch: false,
                 export: false,
                 signature: seal.signature,
                 seal: true,

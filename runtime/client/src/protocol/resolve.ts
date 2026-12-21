@@ -46,7 +46,7 @@ export function interfaceExport(
 ) {
   if (designation.kind === "export") {
     return description.exports.find((e) =>
-      designation.export === e.id && designation.what === e.kind &&
+      !e.origin && designation.export === e.id && designation.what === e.kind &&
       (e.name === "[UI]" && e.kind !== "verb" ||
         e.kind === "view" && e.name.startsWith("[UI."))
     );

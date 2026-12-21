@@ -90,7 +90,8 @@ impl Inbox {
                         .find(|e| e.name == "[UI]" && e.kind != ExportKind::Verb)
                 }),
             Kind::Export { export, what } => reply.exports.iter().find(|e| {
-                export == e.id
+                reply.origin(&e.name).is_none()
+                    && export == e.id
                     && what == e.kind
                     && (e.name == "[UI]" && e.kind != ExportKind::Verb
                         || e.kind == ExportKind::View && UiTarget::from_export(&e.name).is_some())
@@ -102,7 +103,10 @@ impl Inbox {
                 sub_id: 0x10000,
                 request_id: 3,
                 space: target.space.to_vec(),
-                instance: target.instance.to_vec(),
+                instance: reply
+                    .origin(&ui.name)
+                    .map_or(target.instance, |owner| owner.instance)
+                    .to_vec(),
                 view: ui.id,
                 parameters: vec![],
                 window: ViewWindow {

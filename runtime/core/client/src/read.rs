@@ -204,6 +204,9 @@ impl Client {
             if reply.plan_hash != plan {
                 return Err(Failure(json!({"status":"plan-changed"})).into());
             }
+            if reply.origins.is_some() {
+                return Ok(reply);
+            }
             let mut cache = self.cache.lock().unwrap();
             if cache.len() >= 256 {
                 cache.pop_first();
@@ -243,8 +246,22 @@ impl Client {
             .iter()
             .map(|e| {
                 let mut item = values::export(e);
-                item["address"] =
-                    json!(at(&address, Entity::Row(instance), vec![e.name.clone()])?.to_string());
+                let origin = d.origins.as_ref().and_then(|o| o.get(&e.name));
+                if let Some(origin) = origin {
+                    item["origin"] = json!({
+                        "instance": hex::encode(origin.instance),
+                        "lineage": hex::encode(origin.lineage.0),
+                        "plan_hash": hex::encode(origin.plan_hash.0)
+                    });
+                }
+                item["address"] = json!(
+                    at(
+                        &address,
+                        Entity::Row(origin.map_or(instance, |o| o.instance)),
+                        vec![e.name.clone()]
+                    )?
+                    .to_string()
+                );
                 Ok(item)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -310,6 +327,25 @@ impl Client {
         if candidates.next().is_some() {
             return Err(usage("Ambiguous export").into());
         }
+        let (instance, description) =
+            if let Some(origin) = description.origins.as_ref().and_then(|o| o.get(name)) {
+                // Pin the event and delivery checks to the owner of these IDs.
+                let owner = self
+                    .interface(&base, origin.instance, Some(origin.plan_hash))
+                    .await?;
+                if owner.lineage != origin.lineage
+                    || owner.origins.as_ref().is_some_and(|o| o.contains_key(name))
+                    || !owner
+                        .exports
+                        .iter()
+                        .any(|e| e.name == *name && e.kind == export.kind && e.id == export.id)
+                {
+                    return Err(Failure(json!({"status":"plan-changed"})).into());
+                }
+                (origin.instance, owner)
+            } else {
+                (instance, description)
+            };
         Ok(Target {
             address: at(&base, Entity::Row(instance), vec![export.name.clone()])?,
             instance,
