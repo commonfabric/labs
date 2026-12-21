@@ -1988,7 +1988,7 @@ fn open_members_mount_and_dispatch_events_by_contract() {
 
 #[test]
 fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
-    use commonfabric_core_ir::plan::{Operator, ViewId};
+    use commonfabric_core_ir::plan::{ExportQueryId, Operator, ViewId};
     let source = r#"
     import {pattern,UI,handler,type Default,type Verb,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
     interface Attachment {title:string;summary:string;toggle:Verb<void>;rename:Verb<string>}
@@ -2048,6 +2048,59 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
         }
     }
     assert_eq!(providers, 2);
+    let web_only = source.replace("[UI]:<article>", "[UI.web]:<article>");
+    let (app, _) = linked(&request(&web_only));
+    let note = child_plan(&app, "Note");
+    let web = note.interface.web_presentation().unwrap();
+    assert!(
+        !note
+            .interface
+            .outputs
+            .values()
+            .any(|o| o.name.current.index_key() == b"[UI]")
+    );
+    let provider = verify_plan(&note).unwrap();
+    let member = reader
+        .member_view(id, ViewId(id.0), &provider)
+        .unwrap()
+        .unwrap();
+    assert_ne!(member, web);
+    let contract = ExportQueryId(id.0);
+    assert_eq!(
+        note.views[&member].row_type,
+        note.interface.provides[&id].queries[&contract].row_type
+    );
+    assert_eq!(
+        note.web_member_template(member),
+        note.views[&member].template
+    );
+    let mut invalid = note.clone();
+    invalid
+        .interface
+        .provides
+        .get_mut(&id)
+        .unwrap()
+        .queries
+        .get_mut(&contract)
+        .unwrap()
+        .row_type = note.views[&web].row_type;
+    assert!(verify_plan(&invalid).is_err());
+
+    let both = source.replace("[UI]:<article>", "[UI]:<div/>,[UI.web]:<article>");
+    let (app, _) = linked(&request(&both));
+    let note = child_plan(&app, "Note");
+    let provider = verify_plan(&note).unwrap();
+    let member = reader
+        .member_view(id, ViewId(id.0), &provider)
+        .unwrap()
+        .unwrap();
+    assert!(note.web_member_template(member).is_some());
+    assert!(
+        note.interface
+            .queries
+            .values()
+            .any(|q| q.name.current.index_key() == b"[UI]")
+    );
     assert!(matches!(
         parity(&request(&source.replace("summary:String(s.count),", ""))),
         CompileResponse::Rejected(_)
@@ -9191,5 +9244,169 @@ fn collection_defaults_reject_linked_children() {
         diagnostic
             .message
             .contains("starting rows require an entry pattern")
+    );
+}
+
+#[test]
+fn presentation_keys_bind_to_imports_and_keep_separate_template_roots() {
+    use commonfabric_core_ir::plan::{UiTarget, ViewId};
+
+    let src = r#"
+import {pattern, type PatternState, UI as Display} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{ count: number }>) => {
+  const terminalView = <span>{s.count}</span>;
+  const swiftView = <section>{s.count}</section>;
+  return { terminal: s.count, [Display]: <div>{s.count}</div>,
+    [Display.web]: <main>{s.count}</main>,
+    [Display.terminal]: terminalView, [Display.swiftUI]: swiftView,
+    [Display.kiosk]: <p>{s.count}</p> };
+});
+"#;
+    let (compiled, plan) = accepted(&request(src));
+    let lock = &compiled.updated_lock;
+    assert_eq!(
+        lock.root_view_id(),
+        Some(lock.views.active["entry#Page.[UI]"])
+    );
+    assert_eq!(plan.interface.outputs.len(), 1);
+    assert_eq!(
+        lock.web_view_id("entry#Page"),
+        Some(lock.views.active["entry#Page.[UI.web]"])
+    );
+    assert_ne!(lock.web_view_id("entry#Page"), lock.root_view_id());
+    assert_eq!(plan.interface.presentations.len(), 4);
+    for key in ["web", "terminal", "swiftUI", "kiosk"] {
+        let target = UiTarget::member(key).unwrap();
+        let view = ViewId(lock.views.active[&format!("entry#Page.{}", target.name())]);
+        assert_eq!(plan.interface.presentations[&view], target);
+        assert!(plan.views[&view].template.is_some());
+    }
+    let mut invalid = plan.clone();
+    let mut views = plan.interface.presentations.keys();
+    let other = *views.next().unwrap();
+    invalid.interface.presentations.insert(
+        other,
+        plan.interface.presentations[views.next().unwrap()].clone(),
+    );
+    assert!(verify_plan(&invalid).is_err());
+    for key in [r#"Display["terminal"]"#, "s.terminal", "Display._private"] {
+        refused(
+            &request(&src.replace("Display.terminal", key)),
+            "Unresolved type",
+        );
+    }
+    refused(
+        &request(&src.replace("[Display.terminal]", r#""[UI.terminal]""#)),
+        "PLAN-4",
+    );
+    refused(
+        &request(&src.replace("Display.terminal", r#""[UI.terminal]""#)),
+        "PLAN-4",
+    );
+    refused(
+        &request(&src.replace("[Display.terminal]", "[Display.swiftUI]")),
+        "Type error",
+    );
+    refused(
+        &request(&src.replace(
+            "const terminalView",
+            "const Display = { terminal: 'x', swiftUI: 'y' }; const terminalView",
+        )),
+        "Unresolved type",
+    );
+}
+
+#[test]
+fn default_and_web_roots_project_the_title() {
+    use commonfabric_core_ir::plan::{SinkClass, ViewId};
+    let src = r#"
+import {pattern, type PatternState, TITLE, UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    [TITLE]:s.title, [UI]:<p>{s.title}</p>, [UI.web]:<div>{s.title}</div>
+}));
+"#;
+    let (app, plan) = accepted(&request(src));
+    let default = ViewId(app.updated_lock.root_view_id().unwrap());
+    let web = plan.interface.web_presentation().unwrap();
+    assert_ne!(default, web);
+    for id in [default, web] {
+        let root = plan.views[&id].template.unwrap();
+        assert!(
+            plan.templates[&root]
+                .holes
+                .values()
+                .any(|h| h.sink == SinkClass::Title)
+        );
+    }
+}
+
+#[test]
+fn named_presentations_belong_to_pattern_results_and_can_mount_children() {
+    let src = r#"
+import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{value:string}>)=>({
+    [UI]:<span>{s.value}</span>, [UI.terminal]:<p>{s.value}</p>
+}));
+export const App=pattern((s:PatternState<{title:string}>)=>({
+    [UI.terminal]:<Leaf value={s.title}/>
+}));
+"#;
+    let (app, plan) = linked(&request(src));
+    assert_eq!(plan.interface.presentations.len(), 1);
+    assert_eq!(child_plan(&app, "Leaf").interface.presentations.len(), 1);
+    let web_only = src.replace("[UI]:<span>", "[UI.web]:<span>");
+    let (app, _) = linked(&request(&web_only));
+    assert_eq!(child_plan(&app, "Leaf").interface.presentations.len(), 2);
+    refused(
+        &request(&src.replace("{title:string}", "{title:string; [UI.kiosk]:string}")),
+        "Type error",
+    );
+    refused(
+        &request(&src.replace(
+            "[UI.terminal]:<Leaf value={s.title}/>",
+            "nested:{[UI.terminal]:<span>{s.title}</span>}",
+        )),
+        "PLAN-61",
+    );
+}
+
+#[test]
+fn named_presentations_never_become_verbs() {
+    let src = r#"
+import {pattern,handler,UI,type PatternState} from '@commonfabric/pattern-language';
+type State={count:number};
+const increment=handler<void,State>((_,s)=>{s.count=s.count+1;});
+export const App=pattern((s:PatternState<State>)=>({[UI.kiosk]:increment(s)}));
+"#;
+    let diagnostic = refused(&request(src), "Type error");
+    assert!(diagnostic.message.contains("JSX"));
+    refused(
+        &request(&src.replace("increment(s)", "s.count")),
+        "Type error",
+    );
+}
+
+#[test]
+fn presentation_lists_keep_their_own_lock_paths() {
+    let src = r#"
+import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+export const Page = pattern((s:PatternState<{items:{name:string}[]}>)=>({
+    [UI]: <ul>{s.items.map(i=><li>{i.name}</li>)}</ul>
+}));
+"#;
+    let lock = accepted(&request(src)).0.updated_lock;
+    let mut updated = request(&src.replace(
+        "[UI]:",
+        "[UI.terminal]: <div>{s.items.map(i=><p>{i.name}</p>)}</div>, [UI]:",
+    ));
+    updated.lock = Some(lock.clone());
+    updated.lock_mode = LockMode::Update;
+    let next = accepted(&updated).0.updated_lock;
+    for (path, id) in &lock.views.active {
+        assert_eq!(next.views.active.get(path), Some(id));
+    }
+    assert_ne!(
+        next.views.active["entry#Page.[UI.terminal]/list/0"],
+        next.views.active["entry#Page.[UI]/list/0"]
     );
 }

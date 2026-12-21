@@ -72,6 +72,20 @@ pub(super) fn export(
         found = Some(candidate);
         Some(())
     };
+    // A target has one canonical name. Retained data aliases cannot claim it.
+    if token.starts_with("[UI.") {
+        let (&id, _) = interface
+            .presentations
+            .iter()
+            .find(|(_, t)| t.name() == token)?;
+        return Some((
+            Kind::Export {
+                export: id.0,
+                what: ExportKind::View,
+            },
+            token.into(),
+        ));
+    }
     for (id, what, names) in interface
         .verbs
         .iter()
@@ -128,6 +142,7 @@ pub(super) fn export(
         for (key, &id) in &current.views.active {
             if !interface.queries.contains_key(&ExportQueryId(id))
                 && !interface.outputs.contains_key(&ViewId(id))
+                && !interface.presentations.contains_key(&ViewId(id))
                 && plan.views.contains_key(&ViewId(id))
                 && locks.iter().any(|l| {
                     l.views
@@ -195,5 +210,10 @@ impl Declarations {
 }
 
 fn leaf(key: &str) -> &str {
+    if let Some(at) = key.rfind(".[UI.")
+        && UiTarget::from_export(&key[at + 1..]).is_some()
+    {
+        return &key[at + 1..];
+    }
     key.rsplit('.').next().unwrap_or(key)
 }

@@ -658,7 +658,9 @@ export async function displayPanels(
         view = previewExport(description);
       }
     } else if (designation.kind !== "export") {
-      view = description.exports.find((e) => e.kind === "view");
+      view = description.exports.find((e) =>
+        e.kind === "view" && !e.name.startsWith("[UI.")
+      );
     }
     if (!view || view.kind === "verb") {
       if (history) {

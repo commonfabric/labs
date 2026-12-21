@@ -110,6 +110,65 @@ fn shows(reply: ServerMessage, title: &str) -> FirstMessage {
 }
 
 #[tokio::test]
+async fn opening_a_web_presentation_preserves_the_explicit_default() {
+    use commonfabric_core_abi::session::FIRST_VIEW;
+    use commonfabric_core_ir::identity::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {pattern, type PatternState, UI as Display} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    [Display]: <p>{"default " + s.title}</p>,
+    [Display.web]: <p>{"web " + s.title}</p>
+}));
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("page"))]).await;
+    let base = format!(
+        "cf://{}/{}/{}",
+        server.addr,
+        did(&app.0),
+        Id::from_bytes(app.1)
+    );
+    for (path, expected) in [
+        ("", "web page"),
+        ("/%5BUI%5D", "default page"),
+        ("/%5BUI.web%5D", "web page"),
+    ] {
+        let address = format!("{base}{path}");
+        let (mut tab, reply) = first_view::open(
+            server.addr,
+            app.1,
+            first_view::engine_kind(),
+            1,
+            &[address.as_bytes()],
+        )
+        .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        let resolved = ResolvedMessage::decode(&receive(&mut tab).await).unwrap();
+        assert!(
+            matches!(resolved.result, Resolved::Found { entity, .. } if entity == app.1),
+            "{resolved:?}"
+        );
+        let description = Described::decode(&receive(&mut tab).await).unwrap();
+        for name in ["[UI]", "[UI.web]"] {
+            assert!(description.exports.iter().any(
+                |e| e.name == name && e.id == lock.views.active[&format!("entry#Page.{name}")]
+            ));
+        }
+        shows(
+            ServerMessage::decode(&receive(&mut tab).await).unwrap(),
+            expected,
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn removing_a_collection_owner_only_blocks_the_borrower() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -1048,5 +1107,75 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
         open(&server, 2, app, &page).await,
         ServerMessage::Refusal(_)
     ));
+    server.stop().await;
+}
+
+async fn describe_app(owner: &mut Socket, app: Space) -> Described {
+    let request = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    Described::decode(&exchange(owner, request).await).unwrap()
+}
+
+#[tokio::test]
+async fn named_presentations_have_independent_views_and_leave_web_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = r#"
+import {pattern, type PatternState, UI as View} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{name:string}>) => ({
+    terminal: s.name,
+    [View]: <div>{"web " + s.name}</div>,
+    [View.terminal]: <p>{"terminal " + s.name}</p>,
+    [View.swiftUI]: <section>{"swift " + s.name}</section>,
+    [View.kiosk]: <span>{"kiosk " + s.name}</span>
+}));
+"#;
+    let lock = pattern(&mut owner, space, src, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[("name", text("page"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    for (key, expected) in [
+        ("[UI]", "web page"),
+        ("[UI.terminal]", "terminal page"),
+        ("[UI.swiftUI]", "swift page"),
+        ("[UI.kiosk]", "kiosk page"),
+        ("terminal", "page"),
+    ] {
+        let export = description.exports.iter().find(|e| e.name == key).unwrap();
+        assert_eq!(export.id, lock.views.active[&format!("entry#Page.{key}")]);
+        if key.starts_with("[UI.") {
+            assert_eq!(
+                export.kind,
+                commonfabric_core_abi::describe::ExportKind::View
+            );
+        }
+        assert_value(
+            &rows(&mut owner, app, export.id, None).await,
+            text(expected),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn presentation_can_mount_without_becoming_the_web_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let src = CARD.replace("[UI]", "[UI.terminal]");
+    let lock = pattern(&mut owner, space, &src, 1).await;
+    assert_eq!(lock.root_view_id(), None);
+    let app = instance(&mut owner, space, &lock, 2, &[("title", text("only"))]).await;
+    let description = describe_app(&mut owner, app).await;
+    assert!(!description.exports.iter().any(|e| e.name == "[UI]"));
+    let view = lock.views.active["entry#Page.[UI.terminal]"];
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let bytes = exchange(&mut tab, subscription(app.0, app.1, view)).await;
+    shows(ServerMessage::decode(&bytes).unwrap(), "only");
     server.stop().await;
 }

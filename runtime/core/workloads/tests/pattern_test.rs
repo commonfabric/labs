@@ -4,6 +4,45 @@ use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 use commonfabric_core_workloads::pattern_test::{ResultKind, run_test_plan};
 
 #[test]
+fn control_steps_use_the_web_presentation() {
+    let page = r#"import {pattern, handler, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {count:number};
+const add = handler<void,State>((_,s)=>{s.count++;});
+export const Page = pattern((s:PatternState<State>)=>({
+    count:s.count,
+    [UI]: <div>Default</div>,
+    [UI.web]: <button onClick={add(s)}>Add</button>
+}));"#;
+    let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
+import {Page} from "./page.tsx";
+export const web = test("presses the web button",t=>{
+    const ada=t.owner("Ada");
+    const page=Page({count:0});
+    return [ada.presses(button("Add",page)),ada.sees(page.count,1)];
+});"#;
+    for source in [
+        page.to_owned(),
+        page.replace("[UI]: <div>Default</div>,", ""),
+    ] {
+        let plan = compile_test_bundle(&CompileRequest {
+            entry: "main.test.ts".into(),
+            modules: [
+                ("main.test.ts".into(), test.into()),
+                ("page.tsx".into(), source),
+            ]
+            .into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            edits: Default::default(),
+            limits: Default::default(),
+        })
+        .unwrap();
+        let report = run_test_plan(&plan, 0, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+#[test]
 fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };

@@ -650,10 +650,15 @@ impl render::Snapshot for Library<'_> {
         let verified = installed.verified();
         let plan = verified.executable();
         let view = plan
-            .views
-            .iter()
-            .find(|(_, def)| def.template.is_some())
-            .map_or(ViewId(0), |(&id, _)| id);
+            .interface
+            .web_presentation()
+            .or_else(|| {
+                plan.views.iter().find_map(|(&id, def)| {
+                    (def.template.is_some() && !plan.interface.presentations.contains_key(&id))
+                        .then_some(id)
+                })
+            })
+            .unwrap_or(ViewId(0));
         let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone()?;
         // Copy only reachable rows, never the whole parent window per mount.
         let mut pending = Vec::with_capacity(inputs.len());

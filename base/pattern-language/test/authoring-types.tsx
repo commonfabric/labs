@@ -35,6 +35,7 @@ import {
   type Pattern,
   pattern,
   type PatternRef,
+  type PatternState,
   type PerRowRef,
   type PerSession,
   type PerSpace,
@@ -796,3 +797,47 @@ export function connectorTypes(active: boolean) {
   });
   dialog.clear({});
 }
+
+pattern((s: PatternState<{ count: number }>) => ({
+  [UI]: <div>{s.count}</div>,
+  [UI.web]: <div>{s.count}</div>,
+  [UI.terminal]: <span>{s.count}</span>,
+  [UI.swiftUI]: <section>{s.count}</section>,
+  [UI.kiosk]: <p>{s.count}</p>,
+  [UI.watch]: <b>{s.count}</b>,
+}));
+
+pattern<object, { [UI]: JSX.Element }>(() => ({
+  [UI]: <div />,
+  [TITLE]: "Web",
+  [UI.web]: <main />,
+  [UI.terminal]: <span />,
+}));
+
+/** Only the web key selects the web-specific presentation. */
+export function webKey(key: typeof UI.web) {
+  return key;
+}
+webKey(UI.web);
+// @ts-expect-error The default and web keys are distinct.
+webKey(UI);
+// @ts-expect-error The terminal and web keys are distinct.
+webKey(UI.terminal);
+// @ts-expect-error A web presentation must be JSX.
+pattern<object>(() => ({ [UI.web]: 42 }));
+
+/** Optional default views do not constrain the instance or title symbols. */
+export function optionalView(page: InstanceRef<{ name: string }>) {
+  const item: InstanceRef<{ name: string; [UI]?: JSX.Element }> = page;
+  const web: JSX.Element | undefined = item[UI];
+  return { web, title: item[TITLE] };
+}
+
+// @ts-expect-error Named presentations take views.
+pattern<object>(() => ({ [UI.terminal]: 42 }));
+// @ts-expect-error Additional presentations also take views.
+pattern<object>(() => ({ [UI.kiosk]: true }));
+// @ts-expect-error A computed presentation in an inferred result also takes a view.
+pattern(() => ({ [UI.kiosk]: "invalid" }));
+// @ts-expect-error A symbol index cannot hide nullable data.
+pattern<{ data: Record<symbol, string | null> }>(() => ({}));

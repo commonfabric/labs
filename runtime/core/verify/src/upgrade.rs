@@ -160,6 +160,18 @@ impl<'a> LockSnapshot<'a> {
                 self.name(LockScope::Export, id.0)?;
             }
         }
+        for (&id, target) in &plan.interface.presentations {
+            let view = plan.views.get(&id).ok_or(InvalidLock)?;
+            let path = self.name(LockScope::View, id.0)?;
+            let template = self.name(LockScope::Template, view.template.ok_or(InvalidLock)?.0)?;
+            let export = self.name(LockScope::Export, view.query.0)?;
+            if !path.ends_with(&format!(".{}", target.name()))
+                || template != path
+                || export != format!("output:{path}")
+            {
+                return Err(InvalidLock);
+            }
+        }
         for id in plan.interface.outputs.keys() {
             self.name(LockScope::View, id.0)?;
         }

@@ -2044,7 +2044,9 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let pipeline = if name == "[UI]" {
+            let target = UiTarget::from_export(&name);
+            let presentation = target.is_some() || name == "[UI]";
+            let pipeline = if presentation {
                 None
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
@@ -2065,7 +2067,7 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
-            if name != "[UI]"
+            if !presentation
                 && pipeline.is_none()
                 && collection_output
                 && !self
@@ -2096,8 +2098,9 @@ impl<'a> Lower<'a, '_> {
             let mut fields = Map::new();
             let mut template = None;
             let mut collection_type = None;
-            let (value, dynamic) = if name == "[UI]" {
-                if let Some(title) = title
+            let (value, dynamic) = if presentation {
+                if (target.is_none() || name == UiTarget::WEB)
+                    && let Some(title) = title
                     && !self.undefined(&f, title)
                 {
                     let value = self.expr(&mut f, title)?;
@@ -2573,6 +2576,10 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
+            if let Some(target) = target {
+                self.plan.interface.presentations.insert(view, target);
+                continue;
+            }
             let def = &self.plan.queries[&query];
             if !def.presence_fields(&self.plan).is_empty() {
                 if template.is_some() {

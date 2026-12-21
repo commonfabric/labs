@@ -244,7 +244,7 @@ pub(crate) fn view(plan: &ExecutablePlan, id: u32) -> Option<ViewId> {
             .map(|(&id, _)| id);
     }
     let view = ViewId(id);
-    (plan.interface.outputs.contains_key(&view) || crate::http::root_view(plan) == Some(view))
+    (plan.interface.outputs.contains_key(&view) || crate::http::presentation(plan, view))
         .then_some(view)
 }
 
@@ -301,14 +301,22 @@ pub(crate) fn describe_plan(
                 work: work(plan, q)?,
             });
         }
-        if let Some(id) = crate::http::root_view(plan)
-            && !interface.outputs.contains_key(&id)
-            && !interface.queries.contains_key(&ExportQueryId(id.0))
-        {
+        let default_view = crate::http::root_view(plan)
+            .filter(|id| {
+                !interface.outputs.contains_key(id)
+                    && !interface.queries.contains_key(&ExportQueryId(id.0))
+            })
+            .map(|id| (id, "[UI]"));
+        for (id, key) in default_view.into_iter().chain(
+            interface
+                .presentations
+                .iter()
+                .map(|(&id, target)| (id, target.name())),
+        ) {
             let v = plan.views.get(&id)?;
             exports.push(Export {
                 id: id.0,
-                name: "[UI]".into(),
+                name: key.into(),
                 kind: ExportKind::View,
                 description: None,
                 parameters: vec![],
@@ -437,6 +445,7 @@ pub(crate) fn describe_plan(
                 }
             }
             if export.kind == ExportKind::View
+                && !interface.presentations.contains_key(&ViewId(export.id))
                 && let Some((key, _)) = lock.views.active.iter().find(|(_, id)| **id == export.id)
             {
                 export.name = key.rsplit('.').next()?.to_owned();
