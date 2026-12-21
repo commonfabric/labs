@@ -101,6 +101,57 @@ describe("runner-jobs", () => {
         });
       });
 
+      describe("freed()", () => {
+        it("says when the job last held running on a runner ended, until the runner runs another", () => {
+          let now = 1_000;
+          const tracker = new JobTracker(() => now);
+          tracker.take(runningNews(1));
+          expect(tracker.freed("ci-mac-01-2")).toBeUndefined();
+
+          now = 2_000;
+          tracker.take(runningNews(1, { status: "completed", conclusion: "success" }));
+          expect(tracker.freed("ci-mac-01-2")).toBe(2_000);
+          expect(tracker.freed("ci-mac-01-3")).toBeUndefined();
+
+          tracker.take(runningNews(2));
+          expect(tracker.freed("ci-mac-01-2")).toBeUndefined();
+          // A run that ends frees the runners of the jobs it ends.
+          now = 3_000;
+          tracker.take(runNews(100, { status: "completed", conclusion: "success" }));
+          expect(tracker.freed("ci-mac-01-2")).toBe(3_000);
+        });
+
+        it("takes when each runner was freed from a snapshot, by how long ago, replacing what it held", () => {
+          let now = 10_000;
+          const server = new JobTracker(() => now);
+          server.take(runningNews(1, { runner: "vm-1" }));
+          server.take(runningNews(1, { runner: "vm-1", status: "completed", conclusion: "success" }));
+          now = 14_000;
+          // A page whose clock is a minute ahead of the server's.
+          const page = new JobTracker(() => now + 60_000);
+          page.take(runningNews(2, { runner: "vm-2" }));
+          page.take(runningNews(2, { runner: "vm-2", status: "completed", conclusion: "success" }));
+          const snapshot = server.snapshot();
+          expect(snapshot.freed).toEqual([["vm-1", 4_000]]);
+
+          page.restore(snapshot);
+
+          expect(page.freed("vm-1")).toBe(70_000);
+          expect(page.freed("vm-2")).toBeUndefined();
+        });
+
+        it("forgets the runners freed longest ago once more than `remembered` have been freed", () => {
+          const tracker = new JobTracker(() => 1_000);
+          for (let id = 1; id <= JobTracker.remembered + 1; id++) {
+            tracker.take(runningNews(id, { runId: id, runner: `vm-${id}` }));
+            tracker.take(runningNews(id, { runId: id, runner: `vm-${id}`, status: "completed", conclusion: "success" }));
+          }
+
+          expect(tracker.freed("vm-1")).toBeUndefined();
+          expect(tracker.freed("vm-2")).toBe(1_000);
+        });
+      });
+
       describe("take()", () => {
         it("holds a queued job, queued since it was made, with no runner", () => {
           const tracker = new JobTracker();
@@ -429,6 +480,21 @@ describe("runner-jobs", () => {
       });
 
       describe("forget()", () => {
+        it("keeps when each runner was freed, whichever jobs it forgets", () => {
+          const tracker = new JobTracker(() => 1_000);
+          tracker.take(runningNews(1, { runner: "vm-1" }));
+          tracker.take(runningNews(1, { runner: "vm-1", status: "completed", conclusion: "success" }));
+          tracker.take(runningNews(2, { runner: "vm-2" }));
+          tracker.take(runningNews(3, { runner: "vm-3" }));
+
+          tracker.forget((job) => job.id === 2);
+          expect([tracker.freed("vm-1"), [...tracker.jobs.keys()]]).toEqual([1_000, [3]]);
+          tracker.forget();
+          expect([tracker.freed("vm-1"), tracker.jobs.size]).toEqual([1_000, 0]);
+          // A runner whose job is forgotten was not freed.
+          expect(tracker.freed("vm-2")).toBeUndefined();
+        });
+
         it("forgets every job held, and still knows how jobs ended", () => {
           const tracker = new JobTracker();
           tracker.take(runningNews(1));

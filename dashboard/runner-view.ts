@@ -1023,7 +1023,18 @@ export class RunnersView {
       point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
       point.y <= rect.y + rect.height
     )?.slot;
-    return slot === undefined ? undefined : `${slot.name}: ${RunnersView.#doing(slot)}`;
+    if (slot === undefined) return undefined;
+    return `${slot.name}: ${RunnersView.#doing(slot)}${RunnersView.#howLong(slot, Date.now())}`;
+  }
+
+  /**
+   * Helper for `#words()`, which returns how long a slot's machine has done
+   * what it does, as words to follow what it does, or nothing when the board
+   * does not know.
+   */
+  static #howLong({ since }: Slot, now: number): string {
+    if (since === null) return "";
+    return ` for ${since.earlier ? "at least " : ""}${RunnersView.duration(now - since.at)}`;
   }
 
   /**
@@ -1389,6 +1400,7 @@ export function followRunners(
       // connected to it: the latest pass that succeeded, so that one that
       // failed moves nothing.
       controller?.connected && controller.pass !== null ? { [CONTROLLED_POOL]: controller.pass } : {},
+      (runner) => tracker.freed(runner),
     );
     view.show(board, (id) => tracker.outcome(id), afresh, regrow, current);
     shown = true;

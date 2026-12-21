@@ -1002,7 +1002,17 @@ larger runner's box, or that of autoscaled runners, has a place for each job its
 pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
 runners, has as many places as it has needed. A place's tooltip names its
-machine.
+machine and what it is doing. For an idle runner, or a VM that is booting,
+finishing, or in a state the board does not know, the tooltip also says for how
+long, such as `idle for 6m`. For a VM finishing, that is since the dashboard saw
+its job end. For the others, it is since the end of the controller's first pass,
+of those the dashboard read, that listed the VM in that state, so the time shown
+can fall short by as much as the time between two passes. When the dashboard did
+not read the pass before that one, as when it begins to follow the controller or
+reconnects to it, or that pass did not say where every VM was or when it ended,
+the VM may have been in that state for longer, and the tooltip says so, as in
+`job status unknown for at least 2h`. The place of a VM requested says nothing
+of how long.
 
 Every slot and place is drawn the same way, whatever its box, as a ring. The
 ring is dotted for an empty place, a place held for a VM requested, and a runner

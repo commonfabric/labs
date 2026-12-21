@@ -99,6 +99,11 @@ export interface TrackerSnapshot {
   readonly runs: readonly (readonly [number, number, number])[];
   readonly pullRequests: readonly (readonly [number, number])[];
   readonly outcomes: readonly (readonly [number, Outcome])[];
+  /**
+   * Each runner freed lately, as `JobTracker.freed()` says, with how long
+   * ago, in milliseconds, those freed longest ago first.
+   */
+  readonly freed: readonly (readonly [string, number])[];
 }
 
 /**
@@ -141,6 +146,7 @@ export class JobTracker {
   #pullRequests = new Map<number, number>();
   #outcomes = new Map<number, Outcome>();
   #recent = new Map<string, RecentKind>();
+  #freed = new Map<string, number>();
   #now: () => number;
 
   /** Constructs an instance that reads the time, in milliseconds, from `now`. */
@@ -156,6 +162,14 @@ export class JobTracker {
   /** How the job `id` ended, if it has ended lately. */
   outcome(id: number): Outcome | undefined {
     return this.#outcomes.get(id);
+  }
+
+  /**
+   * When the job last held running on `runner` ended, if it was the runner's
+   * last job and it is among the `remembered` latest to end.
+   */
+  freed(runner: string): number | undefined {
+    return this.#freed.get(runner);
   }
 
   /** The number of the pull request run `runId` is for, if known. */
@@ -190,8 +204,8 @@ export class JobTracker {
 
   /**
    * Forgets the jobs held that `drop` picks out, every one unless it is
-   * given, keeping what it knew of how jobs and runs ended and which attempt
-   * of each run is the latest.
+   * given, keeping what it knew of how jobs and runs ended, when each runner
+   * was freed, and which attempt of each run is the latest.
    */
   forget(drop: (job: ActiveJob) => boolean = () => true): void {
     for (const job of this.#jobs.values()) {
@@ -225,6 +239,7 @@ export class JobTracker {
       ),
       pullRequests: [...this.#pullRequests],
       outcomes: [...this.#outcomes],
+      freed: [...this.#freed].map(([runner, at]) => [runner, this.#now() - at] as const),
       recent: this.recent().map(({ at, ...kind }) => ({ ...kind, age: this.#now() - at })),
     };
   }
@@ -240,6 +255,7 @@ export class JobTracker {
     );
     this.#pullRequests = new Map(snapshot.pullRequests);
     this.#outcomes = new Map(snapshot.outcomes);
+    this.#freed = new Map(snapshot.freed.map(([runner, age]) => [runner, this.#now() - Math.max(0, age)]));
     this.#recent = new Map(
       snapshot.recent.map(({ age, ...kind }) => [JobTracker.#kindOf(kind), { ...kind, at: this.#now() - Math.max(0, age) }]),
     );
@@ -286,6 +302,8 @@ export class JobTracker {
       return false;
     }
     const since = Date.parse((running ? news.startedAt ?? news.createdAt : news.createdAt) ?? "");
+    const runner = running ? news.runner || held?.runner || null : null;
+    if (runner !== null) this.#freed.delete(runner);
     this.#jobs.set(news.id, {
       id: news.id,
       runId: news.runId,
@@ -299,7 +317,7 @@ export class JobTracker {
       running,
       since: Number.isNaN(since) ? null : since,
       labels: news.labels,
-      runner: running ? news.runner || held?.runner || null : null,
+      runner,
       runnerGroup: news.runnerGroup || null,
       url: news.url,
     });
@@ -328,10 +346,22 @@ export class JobTracker {
     return changed;
   }
 
-  /** Helper for the take methods, which notes that job `id` ended `outcome`. */
+  /**
+   * Helper for the take methods, which notes that job `id` ended `outcome`,
+   * now, freeing the runner it was held running on.
+   */
   #ended(id: number, outcome: Outcome): void {
     const job = this.#jobs.get(id);
     if (job) this.#leave(job);
+    if (job?.runner) {
+      this.#freed.delete(job.runner);
+      this.#freed.set(job.runner, this.#now());
+      // The runners freed longest ago are forgotten first.
+      for (const runner of this.#freed.keys()) {
+        if (this.#freed.size <= JobTracker.remembered) break;
+        this.#freed.delete(runner);
+      }
+    }
     this.#outcomes.set(id, outcome);
     JobTracker.#prune(this.#outcomes);
   }
