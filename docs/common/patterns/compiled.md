@@ -70,6 +70,14 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+**Model requests.** `generateText` and `generateObject` use a rule whose
+response persists. Neither the request nor the condition that triggers it
+can read `PerSession` state. For example, a bakery can ask about its shared
+menu while each tab keeps separate notes. Leave the notes out of the request.
+If the question or answer needs to stay in one tab, these calls do not
+support that. Moving the question to `PerUser` makes it follow the person
+across tabs. Scope alone does not set confidentiality.
+
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
 `.length + 1` and generated string keys. Reserve explicit IDs for values people

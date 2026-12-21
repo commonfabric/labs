@@ -10,6 +10,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Model requests for one tab](session-model-requests.md) proposes a way to
+  ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
   the Topics transfer and work to finish after the merge.
 - [Publish compiled patterns from main](compiled-row-index-publishing.md)
