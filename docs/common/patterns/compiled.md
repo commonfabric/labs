@@ -132,15 +132,22 @@ shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
-Keep a live list independent of stored data when the browser receives only a
-checked projection. For example, render pins in one list and map
-`present(s.pointer)` to a separate overlay of coordinates. A stored count
-beside a pointer count can display correctly while the room is empty. Once
-someone points, a query that needs stored rows the browser lacks cannot
-compute the join. The browser refuses a session-local pointer update in
-this case. A remote pointer or a pointer published alongside a stored write
-can make the view unavailable until the pointer clears. Test with a second
-tab while a pointer is visible and again after it leaves.
+**Browser limitation for live joins.**
+[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+calls for the browser to join live entries with stored rows.
+[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+requires stored rows and writes to survive a presence relay failure. A
+different problem arises when the browser receives a valid live entry
+but only a checked projection of the stored data. The projection for an
+empty room cannot tell the browser how to combine that entry with the
+missing inputs. The browser currently refuses a session-local pointer
+update in this case. A remote pointer or one published alongside a
+stored write can make the view unavailable until the pointer clears.
+
+Keep the live list independent of the stored data to avoid this limitation.
+For example, render pins in one list and map `present(s.pointer)` to a
+separate overlay of coordinates. Test with a second tab while a pointer
+is visible and again after it leaves.
 
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper

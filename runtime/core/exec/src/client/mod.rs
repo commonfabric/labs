@@ -1998,7 +1998,7 @@ impl BrowserCore {
             // A presence write can add or remove a list item. The ordinary
             // prediction mask can update only scalar holes. Paint these
             // session edits separately so other stored predictions remain masked.
-            let preview = presence::preview(
+            let mut preview = presence::preview(
                 &world,
                 &verified,
                 &request,
@@ -2016,9 +2016,11 @@ impl BrowserCore {
                     || !verified.executable().interface.requires.is_empty()
                     || !verified.executable().interface.provides.is_empty())
             {
-                world.rows.retain(|key, _| !support.contains(&key.id));
+                // The mount owners must see the same pending entries as the scene.
+                let visible = preview.as_mut().unwrap_or(&mut world);
+                visible.rows.retain(|key, _| !support.contains(&key.id));
                 let mut evaluator = Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
+                    &verified, visible, &session, &identity, &bindings, &authority,
                 );
                 evaluator.delivered = Some((&delivered, &sub.parameters));
                 evaluator.empty_rooms = Some(&empty_rooms);

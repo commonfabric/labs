@@ -505,6 +505,8 @@ impl Windows {
                         plan: &host,
                         world: &world,
                         delivered: Some((&owner_images[&m.parent], &[])),
+                        // Query IDs and their room guards belong to one plan.
+                        empty_rooms: None,
                         ..*evaluator
                     };
                     &nested
