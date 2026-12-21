@@ -339,8 +339,8 @@ impl Read<'_> {
             let mut missing = Vec::new();
             if demand.join_responses {
                 // ProviderExpiry bounds reuse in the directory provider cache.
-                // Here each publication or window read recomputes the join
-                // against the current time, even without a row edit.
+                // After a Budget error the next publication or window read
+                // checks the current interval, even with unchanged rows.
                 demand.cache.park();
                 let (_, requests) = crate::directory::application::Responses {
                     identity: self.identity,
