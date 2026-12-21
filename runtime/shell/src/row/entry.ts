@@ -18,6 +18,7 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -166,6 +167,19 @@ export function identityConnections<
   return { connect, retire };
 }
 
+/** Only a direct pattern route can run ahead of Home on this identity. */
+export function openingAddress(
+  route: ReturnType<typeof readLocation> | "personal" | undefined,
+  principal: string,
+) {
+  if (!route || route === "personal" || route.panel) return;
+  const did = localSpace(route.address);
+  if (did === principal) return;
+  return parseAddressStrict(route.address).entity
+    ? route.address
+    : `cf://${location.host}/${did}/~root`;
+}
+
 /** Handles terminal messages from every socket through the tab's one journal. */
 async function browserRuntime(
   server: Deployment,
@@ -215,24 +229,28 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
+  const personaKey = "cf.row.persona." + server.identity;
+  const requestedPersona = sessionStorage.getItem(personaKey);
+  // The root session can be needed to select a separate persona.
+  const firstView = (active: { principal: string }) =>
+    openingAddress(route, active.principal);
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
     end,
+    requestedPersona ? undefined : firstView,
   );
-  const personaKey = "cf.row.persona." + server.identity;
   let initial = enrolled;
-  const connectRoot = (did: string) => {
+  const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
     return linked?.socket.readyState === WebSocket.OPEN
       ? Promise.resolve(linked)
-      : connectDevice(server, rootDevice, did, end);
+      : connectDevice(server, rootDevice, did, end, address);
   };
   let device = rootDevice;
-  const requestedPersona = sessionStorage.getItem(personaKey);
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
     let conn: DeviceConnection | undefined;
     try {
@@ -384,8 +402,8 @@ async function browserRuntime(
   const { connect, retire } = identityConnections(
     (did) =>
       device === rootDevice
-        ? connectRoot(did)
-        : connectDevice(server, device, did, end),
+        ? connectRoot(did, firstView(device))
+        : connectDevice(server, device, did, end, firstView(device)),
     () => stopped || ending,
   );
 
@@ -433,7 +451,8 @@ async function browserRuntime(
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  let registration: ReturnType<typeof registrationStatus> | undefined;
+  const registerPending = () =>
+    registrationStatus(statements.read(statementKey).then(register));
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
@@ -478,11 +497,8 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        registration = registrationStatus(
-          register(await statements.read(statementKey)),
-        );
         if (!current) {
-          const status = await registration;
+          const status = await registerPending();
           if (!status.ready) throw new Error(status.notice);
           if (status.notice) report(new Error(status.notice));
         }
@@ -502,9 +518,12 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        const recording = registration ??
-          registrationStatus(register(await statements.read(statementKey)));
-        registration = undefined;
+        // Let Home and personas start at the first screen, independently
+        // of how long the worker takes to render it.
+        const screen = primary.engine.firstScreen;
+        const recording = screen
+          ? screen.then(registerPending, registerPending)
+          : registerPending();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
@@ -537,7 +556,7 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
-        if (rootDevice !== device) await recording;
+
         unmount = await displayPanels(
           current,
           device,

@@ -341,6 +341,7 @@ export function deviceLogin(
     server: Deployment,
     record: RecordStatement,
     end?: (message: EndSession) => Promise<void>,
+    firstView?: (device: DeviceIdentity) => string | undefined,
   ) {
     let connection: DeviceConnection | undefined;
     try {
@@ -370,6 +371,7 @@ export function deviceLogin(
               candidate,
               candidate.principal,
               (message) => end?.(message) ?? Promise.resolve(),
+              firstView?.(candidate),
             );
           },
         },
@@ -391,10 +393,11 @@ export function deviceLogin(
       server: Deployment,
       record: RecordStatement,
       end: (message: EndSession) => Promise<void>,
+      firstView?: (device: DeviceIdentity) => string | undefined,
     ) {
       if (server.now) now = server.now;
       remember = { server, record };
-      const signed = await signIn(server, record, end);
+      const signed = await signIn(server, record, end, firstView);
       if (signed) return signed;
       const device = await DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");

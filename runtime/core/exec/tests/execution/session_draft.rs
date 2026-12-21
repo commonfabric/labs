@@ -1,5 +1,4 @@
-//! Submits the shell's list fixture against a directory delivery that contains
-//! session inputs and omits the durable counter.
+//! Exercises session edits against a directory delivery that supplies only session inputs.
 
 use super::*;
 
@@ -9,10 +8,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     submit_with_plan(source, |_| {})
 }
 
-fn submit_with_plan(
-    source: &str,
-    prepare: impl FnOnce(&mut ExecutablePlan),
-) -> Result<Submission, Refusal> {
+fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
     let compiled = compile_pattern(source);
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     prepare(&mut plan);
@@ -57,6 +53,14 @@ fn submit_with_plan(
             _ => None,
         })
         .unwrap();
+    (core, instance)
+}
+
+fn submit_with_plan(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> Result<Submission, Refusal> {
+    let (mut core, instance) = mount_draft(source, prepare);
     core.submit_with(
         Gesture {
             event_type: "cf-input".into(),
@@ -75,10 +79,88 @@ fn submit_with_plan(
 }
 
 fn assert_local_typing(submission: Submission) {
+    assert_draft(submission, "Milk");
+}
+
+fn assert_draft(submission: Submission, expected: &str) {
     assert!(submission.event.is_none());
     assert!(submission.render.changes.iter().any(
-        |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text("Milk".into()))
+        |c| matches!(c, Change::SetHole { value, .. } if *value.value == Value::Text(expected.into()))
     ));
+}
+
+#[test]
+fn a_button_can_supply_or_omit_an_optional_event_field() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<{ title?: string }, List>((e, s) => {
+        s.draft = e.title ?? "Absent";
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = edit(s);
+        return { [UI]: <button onClick={() => change(CHOICE)}>{s.draft}</button> };
+    });
+    "#;
+    for (choice, expected) in [
+        (r#"{ title: "Milk" }"#, "Milk"),
+        ("{ title: undefined }", "Absent"),
+        ("{}", "Absent"),
+    ] {
+        let (mut core, instance) = mount_draft(&source.replace("CHOICE", choice), |_| {});
+        assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_bound_verb_receives_a_present_optional_argument() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, UI,
+    } from "@commonfabric/pattern-language";
+    type List = { name: Default<string, ""> };
+    const choose = handler<{ title?: string }, List>((e) => e.title ?? "Absent");
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = choose(s);
+        return { change, [UI]: <button onClick={() => change({ title: "Milk" })}>Choose</button> };
+    });
+    "#;
+    let (mut core, instance) = mount_draft(source, |plan| {
+        // Route the compiled click through a verb with the same signature.
+        let binding = plan
+            .templates
+            .values_mut()
+            .find_map(|template| {
+                let TemplateNode::Element { events, .. } = &mut template.root else {
+                    return None;
+                };
+                events.get_mut(&"click".into())
+            })
+            .unwrap();
+        let EventBindingTarget::Handler { handler } = binding.target else {
+            panic!("expected a button bound to the handler")
+        };
+        binding.target = EventBindingTarget::VerbRef {
+            reference: Binding::Verb {
+                handler,
+                state: Default::default(),
+            },
+        };
+        binding.prediction = Prediction::ConfirmedOnly;
+        let signature = plan.functions[plan.handlers[&handler].function.0 as usize].signature;
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb { signature },
+        });
+        verify_plan(plan).unwrap();
+    });
+    let event = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(matches!(event.target, Some(Target::Handler(_, _))));
+    assert_eq!(
+        *event.arguments.values().next().unwrap().value,
+        Value::Text("Milk".into())
+    );
 }
 
 #[test]

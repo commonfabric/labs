@@ -206,6 +206,61 @@ fn t_store_28_refuses_a_pass_and_keeps_sqlite_seeks_available_after_reopen() {
 }
 
 #[test]
+fn observed_rows_share_only_requested_blobs_with_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse");
+    let spec = seed(&path, 4, KIB);
+    let store = Store::open(&path).unwrap();
+    for parallel in [false, true] {
+        let arena = MemoryImage::new(Default::default()).accounting();
+        let selected = |row: &image::Row| row.owner != id(0);
+        let (_, loaded) = if parallel {
+            store
+                .relation_reader()
+                .unwrap()
+                .load_relation(&arena, A, &spec, selected, |_| {})
+        } else {
+            store.read(|s| s.load_inline(&arena, A, &spec, selected, |_| {}))
+        }
+        .unwrap();
+        // Rows 1 through 3 share the same 513-byte column value.
+        assert_eq!(arena.blob_cache_bytes(), 3 * KIB + 513);
+        store.take_work();
+        for n in 1..4 {
+            assert_eq!(loaded.try_row(Slot(n)).unwrap(), Some(row(n, KIB).into()));
+        }
+        assert_eq!(store.take_work().rows_read, 0);
+        assert_eq!(loaded.try_row(Slot(0)).unwrap(), Some(row(0, KIB).into()));
+        assert_eq!(store.take_work().rows_read, 1);
+        drop(loaded);
+        assert_eq!(arena.blob_cache_bytes(), 0);
+    }
+}
+
+#[test]
+fn observed_blob_reuse_respects_the_space_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded");
+    let spec = seed(&path, 16, 64 * KIB);
+    let store = Store::open(&path).unwrap();
+    let arena = MemoryImage::with_budget(Default::default(), 512 * KIB)
+        .unwrap()
+        .accounting();
+    let (_, loaded) = store
+        .read(|s| s.load_inline(&arena, A, &spec, |_| true, |_| {}))
+        .unwrap();
+    assert!(arena.blob_cache_bytes() <= 128 * KIB);
+    assert!(arena.total_bytes() <= arena.budget_bytes());
+    for n in 0..16 {
+        assert_eq!(
+            loaded.try_row(Slot(n)).unwrap(),
+            Some(row(n, 64 * KIB).into())
+        );
+    }
+    assert!(arena.blob_cache_bytes() <= 128 * KIB);
+}
+
+#[test]
 fn t_store_76_reads_only_requested_fields_and_parks_the_cache_and_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("large");

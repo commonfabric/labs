@@ -570,6 +570,18 @@ fn window<T: DeserializeOwned>(
     arguments: &[&dyn ToSql],
     ids: &[Id],
 ) -> Result<BTreeMap<Id, T>> {
+    read_window(db, prefix, arguments, ids, |_, row| {
+        decode(&row.get::<_, Vec<u8>>(1)?)
+    })
+}
+
+fn read_window<T>(
+    db: &Database,
+    prefix: &str,
+    arguments: &[&dyn ToSql],
+    ids: &[Id],
+    value: impl Fn(Id, &rusqlite::Row<'_>) -> Result<T>,
+) -> Result<BTreeMap<Id, T>> {
     let mut rows = BTreeMap::new();
     for chunk in ids.chunks(512) {
         let slots = vec!["?"; chunk.len()].join(",");
@@ -579,10 +591,8 @@ fn window<T: DeserializeOwned>(
             .copied()
             .chain(chunk.iter().map(|id| id.as_bytes() as &dyn ToSql));
         db.scan(&sql, params_from_iter(params), |row| {
-            rows.insert(
-                Id::from_bytes(row.get(0)?),
-                decode(&row.get::<_, Vec<u8>>(1)?)?,
-            );
+            let id = Id::from_bytes(row.get(0)?);
+            rows.insert(id, value(id, row)?);
             Ok(true)
         })?;
     }

@@ -8,6 +8,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import type { Described } from "./describe.ts";
 import { branchField, readBranch, writeHash } from "./source.ts";
 
 /** A canonical designation at the session's deployment. */
@@ -36,6 +37,17 @@ export type Designation =
   }
   | { readonly kind: "row"; readonly instance?: string }
   | { readonly kind: "field"; readonly path: readonly number[] };
+
+/** Selects the UI only when the address designates that interface. */
+export function interfaceExport(target: Designation, description: Described) {
+  return description.exports.find((e) =>
+    e.name === "[UI]" && e.kind !== "verb" &&
+    (target.kind === "instance" ||
+      target.kind === "row" && !!target.instance ||
+      target.kind === "export" && target.what === e.kind &&
+        target.export === e.id)
+  );
+}
 
 /** One sequenced response, correlated by the client's request number. */
 export interface ResolvedMessage extends Session {

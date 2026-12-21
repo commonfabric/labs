@@ -1534,7 +1534,7 @@ async fn compile_once(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let mut socket = socket;
-    let (lease, (session, _, _), welcome) =
+    let (lease, (session, _, _), welcome, _) =
         match socket::handshake(&state.auth, &authority, &mut socket).await {
             Ok(value) => value,
             Err(refusal) => {

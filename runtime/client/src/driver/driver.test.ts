@@ -22,6 +22,7 @@ import {
   decodeDescription,
   decodeResolution,
   decodeServerMessage,
+  encodeDescription,
   encodeMessage,
   encodeResolution,
   FrameWriter,
@@ -143,6 +144,7 @@ function signedDirectory(socket: WebSocket, key: SigningKey, shared = false) {
 function directoryPair(shared = false) {
   const sent: Bytes[] = [];
   const socket = Object.assign(new EventTarget(), {
+    url: "wss://home.test/ws",
     readyState: Number(WebSocket.OPEN),
     send(bytes: Bytes) {
       sent.push(bytes);
@@ -188,6 +190,152 @@ describe("EngineSession", () => {
     parameters: empty,
     window: { cursor: empty, count: 10 },
   };
+
+  const lineage = "04".repeat(32);
+  const plan = "05".repeat(32);
+  const description = encodeDescription({
+    kind: "described",
+    requestId: 2,
+    seq: 2n,
+    lineage,
+    planHash: plan,
+    exports: [{
+      kind: "view",
+      name: "[UI]",
+      id: sub.view,
+      parameters: [],
+      effects: [],
+      requirements: [],
+      rows: { kind: "record", fields: [] },
+      work: {
+        rowsReturned: true,
+        changesSinceRead: false,
+        relationsScanned: [],
+        referenceHops: 0,
+        otherSpaces: 0,
+        firstResultRoundTrips: 1,
+      },
+    }],
+  });
+
+  it("releases the pending screen when an export shares the UI number only", async () => {
+    const { target, targetKey, engine, sent, deliver } = directoryPair(true);
+    const space = parseDid(targetKey.did)!.toHex();
+    const address = `cf://home.test/${targetKey.did}/~root/action`;
+    engine!.prepareFirstView(address);
+    const pending = engine!.firstScreen;
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: {
+        kind: "found",
+        entity: sub.instance,
+        space,
+        canonical: address,
+        target: { kind: "export", what: "verb", export: sub.view },
+      },
+    }));
+    deliver(description.slice());
+    await target.resolve(address);
+    await target.describe(sub.instance);
+    await expect(pending).rejects.toThrow("No opening view");
+    expect(sent).toHaveLength(0);
+    await target.close();
+  });
+
+  it("adopts opening replies that arrive before the panel is ready", async () => {
+    const { target, targetKey, engine, sent, deliver } = directoryPair(true);
+    const space = parseDid(targetKey.did)!.toHex();
+    const address = `cf://home.test/${targetKey.did}/~root`;
+    engine!.prepareFirstView(address);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: {
+        kind: "found",
+        entity: sub.instance,
+        space,
+        canonical: address,
+        target: { kind: "instance", lineage, plan },
+      },
+    }));
+    deliver(description.slice());
+    deliver(encodeMessage({
+      kind: "first",
+      requestId: 3,
+      seq: 3n,
+      subId: 65536,
+      positions: { space: 1n, generation: 1n },
+      rows: empty,
+      plans: empty,
+      identifiers: empty,
+      supportRows: empty,
+      labels: empty,
+    }));
+    expect((await target.resolve(address)).kind).toBe("found");
+    expect((await target.describe(sub.instance)).planHash).toBe(plan);
+    const ui = {
+      ...sub,
+      space,
+      subId: 1,
+      window: { cursor: empty, count: 65536 },
+    };
+    expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
+    const first = engine!.takeFirst(ui, () => {})!;
+    expect((await first.screen).requestId).toBe(first.view.nextRequest());
+    expect(sent).toHaveLength(0);
+    expect(engine!.nextRequest()).toBe(4);
+    expect(engine!.takeFirst(ui, () => {})).toBeUndefined();
+    first.view.close();
+    await target.close();
+  });
+
+  it("lets a later resolve retry a missing opening address", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const address = "cf://home.test";
+    engine!.prepareFirstView(address);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 1,
+      seq: 1n,
+      result: { kind: "notFound" },
+    }));
+    expect((await home.resolve(address)).kind).toBe("notFound");
+    expect(engine!.takeFirst({ ...sub, subId: 1 }, () => {})).toBeUndefined();
+    const retry = home.resolve(address);
+    expect(decodeResolution(sent[0]).requestId).toBe(4);
+    deliver(encodeResolution({
+      kind: "resolved",
+      requestId: 4,
+      seq: 2n,
+      result: { kind: "notFound" },
+    }));
+    await retry;
+    await home.close();
+  });
+
+  it("releases the opening view on a directory refusal", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const address = "cf://home.test";
+    engine!.prepareFirstView(address);
+    const screen = engine!.firstScreen;
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: 0,
+      requestId: 1,
+      reason: "refused",
+      code: "not-found",
+    }));
+    await expect(home.resolve(address)).rejects.toThrow("Request refused");
+    await expect(screen).rejects.toThrow("No opening view");
+    expect(engine!.firstScreen).toBeUndefined();
+    expect(sent).toHaveLength(0);
+    expect(engine!.nextRequest()).toBe(4);
+    await home.close();
+  });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
     const { home, engine, socket, sent, deliver } = directoryPair(true);
