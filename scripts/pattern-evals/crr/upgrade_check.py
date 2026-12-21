@@ -9,16 +9,27 @@ import browser_smoke
 import runner_process
 
 
+def upgrade_error(diagnostic):
+    """The server reports an upgrade refusal as one error at the source entry."""
+    return (isinstance(diagnostic, dict)
+            and diagnostic.get("severity") == "Error"
+            and diagnostic.get("rule") in ("upgrade", "migration-required")
+            and diagnostic.get("code") == diagnostic["rule"]
+            and all(isinstance(diagnostic.get(k), str) and diagnostic[k].strip() for k in ("file", "message"))
+            and all(type(diagnostic.get(k)) is int and 1 <= diagnostic[k] <= 0xFFFFFFFF
+                    for k in ("line", "column")))
+
+
 def verdict(code, reply, plan):
     if not isinstance(reply, dict) or reply.get("plan_hash") != plan or reply.get("check") is not True:
         raise RuntimeError("The server did not check the candidate plan")
-    if code == 0 and reply.get("status") == "checked" and reply.get("class") is None:
+    diagnostics = reply.get("diagnostics")
+    if (code == 0 and reply.get("status") == "checked" and reply.get("class") is None
+            and diagnostics == []):
         return dict(passed=True, infra=False)
-    if code == 4 and reply.get("status") == "rejected" and reply.get("class") == "incompatible":
-        diagnostics = reply.get("diagnostics")
-        if (isinstance(diagnostics, list) and diagnostics and isinstance(diagnostics[0], dict)
-                and diagnostics[0].get("rule") in ("upgrade", "migration-required")):
-            return dict(passed=False, infra=False, diagnostics=diagnostics)
+    if (code == 4 and reply.get("status") == "rejected" and reply.get("class") == "incompatible"
+            and isinstance(diagnostics, list) and len(diagnostics) == 1 and upgrade_error(diagnostics[0])):
+        return dict(passed=False, infra=False, diagnostics=diagnostics)
     raise RuntimeError(f"Unexpected cf check response (exit {code})")
 
 

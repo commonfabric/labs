@@ -715,7 +715,7 @@ class GateTests(Temporary):
                          ["eval_compile_error"])
 
     def test_upgrade_requires_the_expected_plan_and_a_checked_reply(self):
-        reply = dict(status="checked", check=True, plan_hash="candidate")
+        reply = dict(status="checked", check=True, plan_hash="candidate", diagnostics=[])
         for code, response in [(0, None), (0, []),
                                (4, {**reply, "status": "rejected", "class": "incompatible"}),
                                (0, dict(reply, plan_hash="other")),
@@ -724,6 +724,20 @@ class GateTests(Temporary):
                                (4, {**reply, "status": "rejected", "class": "invalid"})]:
             with self.subTest(code=code, response=response), self.assertRaises(RuntimeError):
                 upgrade_check.verdict(code, response, "candidate")
+
+    def test_upgrade_validates_diagnostics_before_scoring(self):
+        ok = {"check": True, "plan_hash": "b", "status": "checked", "class": None, "diagnostics": []}
+        error = dict(file="main.tsx", line=1, column=1, rule="migration-required",
+                     code="migration-required", severity="Error", message="A migration is required")
+        refused = {**ok, "status": "rejected", "class": "incompatible", "diagnostics": [error]}
+        self.assertTrue(upgrade_check.verdict(0, ok, "b")["passed"])
+        self.assertFalse(upgrade_check.verdict(4, refused, "b")["infra"])
+        for code, reply, diagnostics in [(0, ok, None), (0, ok, [error]),
+                                         (4, refused, [error, None]), (4, refused, [{"rule": "upgrade"}]),
+                                         (4, refused, [dict(error, column=False)]),
+                                         (4, refused, [dict(error, code="other")])]:
+            with self.subTest(diagnostics=diagnostics), self.assertRaises(RuntimeError):
+                upgrade_check.verdict(code, dict(reply, diagnostics=diagnostics), "b")
 
     def test_upgrade_setup_failure_is_infrastructure(self):
         with patch.object(upgrade_check, "preview", side_effect=TimeoutError("server stalled")):
