@@ -104,6 +104,8 @@ fn decode<T>(
 pub struct ReadOptions {
     /// Use the exported row interface even on a mounted engine session.
     pub rows: bool,
+    /// Digest of a retained full row projection. It never authorizes a read.
+    pub row_image: Option<[u8; 32]>,
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
@@ -213,6 +215,16 @@ fn decode_extended<T>(
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
+            } else if kind == 0 && tag == 10 {
+                if options.row_image.is_some() {
+                    return Err(CodecError("Duplicate row image").into());
+                }
+                options.row_image = Some(
+                    value
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| CodecError("Invalid row image"))?,
+                );
             } else if kind == 0 && tag == 9 {
                 if options.rows || value.as_slice() != [1] {
                     return Err(CodecError("Invalid row delivery flag").into());
@@ -618,6 +630,14 @@ impl SubscribeMessage {
         if options.rows {
             fields.push((9, vec![1]));
         }
+        if let Some(image) = options.row_image {
+            if !options.rows || options.once || options.generation.is_none() {
+                return Err(CodecError(
+                    "A row image requires a resumed row subscription",
+                ));
+            }
+            fields.push((10, image.to_vec()));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -754,6 +774,11 @@ impl ClientMessage {
             )
         {
             return Err(CodecError("Missing generation positions").into());
+        }
+        if options.row_image.is_some()
+            && (!options.rows || options.once || options.generation.is_none())
+        {
+            return Err(CodecError("A row image requires a resumed row subscription").into());
         }
         Ok((message, options, branch.or(event_branch)))
     }

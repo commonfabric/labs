@@ -23,6 +23,7 @@ type Public = "public";
 export type SubmitGuest = (
   event: RenderEvent,
   signal: AbortSignal,
+  frame?: { plan: string; instance: InstanceRef; firstBinding: number },
 ) => Promise<GuestEventResult<Public>>;
 
 /** Authenticated reads shared by mounts under the same plan. */
@@ -32,6 +33,31 @@ export function guestSession(
   viewer: string,
   welcome: () => Welcome,
   report: (error: unknown) => void,
+) {
+  return guestSessionWithTransport(
+    viewer,
+    report,
+    () => {
+      const { limits } = welcome();
+      return {
+        eventsPerSecond: limits.eventsPerSecond,
+        queuedEvents: 16,
+        window: limits.window,
+        presenceBytes: limits.presence?.maxPresenceBytes ?? 0,
+        presencePerSecond: limits.presence?.maxPresenceRatePerSec ?? 1,
+      };
+    },
+    (hash) =>
+      createGuestMount(base, () => welcome().token.toHex(), space, hash),
+  );
+}
+
+/** Shares guest lifetimes and plan file caches within one reader. */
+export function guestSessionWithTransport(
+  viewer: string,
+  report: (error: unknown) => void,
+  bounds: () => GuestBounds,
+  create: (hash: string) => ReturnType<typeof createGuestMount>,
 ) {
   const plans = new Map<string, ReturnType<typeof createGuestMount>>();
   const frames = new Set<(active: boolean) => void>();
@@ -58,24 +84,12 @@ export function guestSession(
     viewer,
     report,
     get bounds(): GuestBounds {
-      const { limits } = welcome();
-      return {
-        eventsPerSecond: limits.eventsPerSecond,
-        queuedEvents: 16,
-        window: limits.window,
-        presenceBytes: limits.presence?.maxPresenceBytes ?? 0,
-        presencePerSecond: limits.presence?.maxPresenceRatePerSec ?? 1,
-      };
+      return bounds();
     },
     plan(hash: string) {
       let mount = plans.get(hash);
       if (!mount) {
-        mount = createGuestMount(
-          base,
-          () => welcome().token.toHex(),
-          space,
-          hash,
-        );
+        mount = create(hash);
         plans.set(hash, mount);
       }
       return mount;
@@ -84,7 +98,9 @@ export function guestSession(
 }
 
 /** Session services used by the renderer. */
-export type GuestSession = ReturnType<typeof guestSession>;
+export type GuestSession = ReturnType<typeof guestSession> & {
+  allows?: (node: GuestNode) => boolean;
+};
 
 function fields(shape: GuestShape): GuestFields {
   return Object.fromEntries(
@@ -401,6 +417,10 @@ export function bindGuest(
   files: FileSession | undefined,
   locate: (hole: number) => FileLocation,
 ) {
+  if (session.allows && !session.allows(node)) {
+    element.setAttribute("aria-label", "Guest unavailable");
+    return { close() {}, write: () => true };
+  }
   let lifetime = new AbortController();
   const values = new Map<number, unknown>();
   let refresh: (() => void) | undefined;
@@ -427,7 +447,8 @@ export function bindGuest(
         instance,
         index,
         values,
-        submit,
+        (event, abort) =>
+          submit(event, abort, { plan: hash, instance, firstBinding: index }),
         signal,
         files,
         locate,

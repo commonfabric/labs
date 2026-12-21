@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; script-src 'unsafe-inline'">
+<title>Fabric bridge</title>
+<body>Fabric bridge</body>
+<script>
+// The first eight characters identify an outstanding request. Payloads
+// contain exactly the requested number of single-byte ASCII characters.
+let serial = 0;
+async function run(send, views, samples) {
+  const smoke = samples === 4;
+  const ask = (command) => send(String(++serial).padStart(8, "0") + command);
+  const sizes = smoke
+    ? [64, 1048576]
+    : [64, 256, 1024, 4096, 16384, 65536, 262144, 1048576];
+
+  // Start times follow the target clock even if a reply is late. Limit
+  // queue growth and record the achieved rate at the sending endpoint.
+  async function measure(bytes, rate, from, count) {
+    const payload = "A".repeat(bytes - 9);
+    const starts = [];
+    const times = [];
+    const pending = new Set();
+    const period = 1000 / rate;
+    let due = performance.now();
+    let peak = 0;
+    let failure;
+
+    async function sample() {
+      if (from === "native") {
+        const result = await ask("N" + bytes);
+        const [started, rtt] = result.slice(8).split(",").map(Number);
+        starts.push(started);
+        times.push(rtt);
+      } else {
+        const text = String(++serial).padStart(8, "0") + "P" + payload;
+        const started = performance.now();
+        const response = await send(text);
+        const ended = performance.now();
+        if (response !== text) throw new Error("Page echo mismatch");
+        starts.push(started);
+        times.push(ended - started);
+      }
+    }
+
+    for (let i = 0; i < count; i++) {
+      if (pending.size >= 8) await Promise.race(pending);
+      const delay = due - performance.now();
+      if (delay > 0) await new Promise((done) => setTimeout(done, delay));
+      due = Math.max(due + period, performance.now() - period);
+      if (failure) throw failure;
+      const task = sample().catch((error) => {
+        failure = error;
+      })
+        .finally(() => pending.delete(task));
+      pending.add(task);
+      peak = Math.max(peak, pending.size);
+    }
+    await Promise.all(pending);
+    if (failure) throw failure;
+    if (times.length !== count || !times.every(Number.isFinite)) {
+      throw new Error("Missing round trips");
+    }
+    const elapsed = Math.max(...starts) - Math.min(...starts);
+    if (!(elapsed > 0)) throw new Error("Invalid sample clock");
+    times.sort((a, b) => a - b);
+    const median = (times[count / 2 - 1] + times[count / 2]) / 2;
+    const p95 = times[Math.ceil(count * 0.95) - 1];
+    return [
+      count,
+      (count - 1) * 1000 / elapsed,
+      peak,
+      median,
+      p95,
+      times[count - 1],
+      times.filter((t) => t > period).length,
+    ];
+  }
+
+  try {
+    for (const load of ["idle", "busy"]) {
+      await ask("L" + load);
+      for (const rate of [60, 120]) {
+        for (const bytes of sizes) {
+          for (const from of ["page", "native"]) {
+            await measure(bytes, rate, from, smoke ? 2 : 8);
+            const stats = await measure(bytes, rate, from, samples);
+            const row = [views, load, rate, bytes, from, ...stats].join(",");
+            document.body.textContent = row;
+            await ask("R" + row);
+          }
+        }
+      }
+    }
+    await ask("D");
+  } catch (error) {
+    await ask("F" + String(error));
+  }
+}
+
+// Android uses a private WebMessagePort transferred after the page loads.
+addEventListener("message", (event) => {
+  if (!event.ports.length) return;
+  const port = event.ports[0];
+  const pending = new Map();
+  port.onmessage = ({ data }) => {
+    if (data[8] === "E") {
+      port.postMessage(data);
+    } else {
+      const key = data.slice(0, 8);
+      pending.get(key)(data);
+      pending.delete(key);
+    }
+  };
+  run((text) =>
+    new Promise((resolve) => {
+      pending.set(text.slice(0, 8), resolve);
+      port.postMessage(text);
+    }), ...JSON.parse(event.data));
+});
+</script>

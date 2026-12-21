@@ -239,9 +239,9 @@ impl Binding<'_> {
             })
             && let Ok(principal) = commonfabric_core_identity::parse_mldsa65_did(viewer.user)
         {
-            read.role = crate::space_instance::role(
+            read.role = crate::roles::member_role(
                 space.store().members(),
-                crate::space_instance::PrincipalId(principal),
+                commonfabric_core_store::events::PrincipalId(principal),
                 true,
             );
             if read.role.is_some_and(|r| r.can_read()) {
@@ -292,9 +292,9 @@ impl Binding<'_> {
             let principal = commonfabric_core_identity::parse_mldsa65_did(viewer.user)
                 .map_err(|_| refused.clone())?;
             if genesis.space_id != self.export.space
-                || !crate::space_instance::role(
+                || !crate::roles::member_role(
                     store.members(),
-                    crate::space_instance::PrincipalId(principal),
+                    commonfabric_core_store::events::PrincipalId(principal),
                     false,
                 )
                 .is_some_and(|role| role.can_read())

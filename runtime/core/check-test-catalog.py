@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 TEST_ID = r"T-[A-Z]+-[0-9]+"
-PACKAGE_ID = r"(?:(?:M[0-9]+|L|LS)\.[1-9][0-9]*|[CH]\.(?:0|[1-9][0-9]*))"
+PACKAGE_ID = r"(?:(?:M[0-9]+|L|LS|N)\.[1-9][0-9]*|[CH]\.(?:0|[1-9][0-9]*))"
 TEST_RANGE = re.compile(rf"\b({TEST_ID})\b(?:\s+to\s+((?:T-|[0-9])\S*))?")
 PACKAGE_HEADING = re.compile(rf"^### ({PACKAGE_ID}) .+$", re.MULTILINE)
 MARKDOWN_TEST_ID = rf"(?:{TEST_ID}|`{TEST_ID}`)"
@@ -117,6 +117,7 @@ def assigned_tests(root, errors):
         path = plan_dir / extra
         if path.exists():
             sources.append(path)
+    sources.append(root / "docs/specs/compiled-row-runtime/14-verification.md")
     for source in sorted(sources):
         text = source.read_text(encoding="utf-8")
         for match in PACKAGE_HEADING.finditer(text):

@@ -71,6 +71,7 @@ export function buildGuestDocument(options: {
   assets?: ReadonlyMap<string, GuestBytes>;
   grants?: readonly GuestGrant[];
   version?: number;
+  nonce?: string;
 }) {
   if ((options.version ?? 1) !== 1) {
     throw new Error("Unsupported guest version");
@@ -105,8 +106,19 @@ export function buildGuestDocument(options: {
     "\\u003c",
   );
   const setup = `(${installTheme.toString()})(${initial})`;
+  // The two plan scripts need the embedding document's permission as well
+  // as the hashes in the opaque frame's own policy.
+  if (
+    options.nonce !== undefined &&
+    !/^[A-Za-z0-9+/_-]{22,}={0,2}$/.test(options.nonce)
+  ) {
+    throw new TypeError("Invalid parent script nonce");
+  }
+  const start = options.nonce
+    ? `<script nonce="${options.nonce}">`
+    : "<script>";
   const presentation =
-    `<style>${GUEST_BASE_SHEET}</style><script>${setup}</script>`;
+    `<style>${GUEST_BASE_SHEET}</style>${start}${setup}</script>`;
   const scripts = [script, setup].map((source) => `'sha256-${hash(source)}'`);
   const csp = [
     "default-src 'none'",
@@ -130,7 +142,7 @@ export function buildGuestDocument(options: {
     });
   const policy = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
   const srcdoc =
-    `<!doctype html>${policy}${presentation}${html}<script>${script}</script>`;
+    `<!doctype html>${policy}${presentation}${html}${start}${script}</script>`;
   return { srcdoc, csp, sandbox, allow };
 }
 
@@ -153,6 +165,7 @@ export function createGuestDocumentLoader(
     planHash: string,
     specifier: string,
   ) => Promise<Uint8Array<ArrayBuffer>>,
+  nonce?: string,
 ) {
   const cache = new Map<string, Promise<GuestBytes>>();
   function load(file: GuestFile) {
@@ -197,6 +210,7 @@ export function createGuestDocumentLoader(
     const decoder = new TextDecoder("utf-8", { fatal: true });
     return {
       ...buildGuestDocument({
+        nonce,
         version: node.version,
         theme: theme?.(),
         grants: node.grants,

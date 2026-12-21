@@ -20,6 +20,14 @@ use crate::{
 
 mod collaborative;
 mod evidence;
+#[cfg(not(target_arch = "wasm32"))]
+mod guest;
+#[cfg(not(target_arch = "wasm32"))]
+pub use guest::GuestAsset;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::MountedEvent;
 mod presence;
 pub use commonfabric_core_protocol::payload::outcome;
 mod render;
@@ -38,7 +46,7 @@ impl Core {
 
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
-        reply(self.deliver_message(bytes))
+        reply(self.deliver_message(bytes, true))
     }
 
     /// Resolves and runs one browser gesture.
@@ -56,14 +64,7 @@ impl Core {
                 read.u64()?;
             }
             let now_ms = time(&mut read)?;
-            let gesture = Gesture {
-                instance: render::read_instance(&mut read, 0)?,
-                binding: read.u32()?,
-                event_type: read_text(&mut read)?,
-                handles: handles(&mut read)?,
-                payload: named_values(&mut read)?,
-            };
-            read.finish()?;
+            let gesture = read_gesture(read)?;
             let mut output = self
                 .browser
                 .gesture_with(gesture, now_ms, preview, |result| {
@@ -153,7 +154,7 @@ impl Core {
         })())
     }
 
-    fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
+    fn deliver_message(&mut self, bytes: &[u8], host_paints_first: bool) -> Result<Writer> {
         let (fragment, mut read) = Reader::message(bytes)?;
         if fragment == 0x46 {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
@@ -255,7 +256,7 @@ impl Core {
                         return Err(Error::Encoding);
                     }
                 }
-                let adopt = sequence == 1 && changes.is_some();
+                let adopt = host_paints_first && sequence == 1 && changes.is_some();
                 let time = first.policy.time;
                 // A host-local history reset retires rows and predictions before
                 // applying a baseline whose counters may have moved backward.
@@ -444,6 +445,18 @@ impl Core {
         }
         Ok(output)
     }
+}
+
+fn read_gesture(mut read: Reader<'_>) -> Result<Gesture> {
+    let gesture = Gesture {
+        instance: render::read_instance(&mut read, 0)?,
+        binding: read.u32()?,
+        event_type: read_text(&mut read)?,
+        handles: handles(&mut read)?,
+        payload: named_values(&mut read)?,
+    };
+    read.finish()?;
+    Ok(gesture)
 }
 
 fn encode_reply(write: impl FnOnce() -> Result<Writer>) -> std::result::Result<Writer, Refusal> {

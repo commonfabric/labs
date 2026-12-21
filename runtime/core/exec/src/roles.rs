@@ -9,6 +9,18 @@ use commonfabric_core_store::{
     members::Members,
 };
 
+/// Resolves the stronger of the two entries under one relation lock.
+/// RULING-PENDING(SPACE-11). RULING-PENDING(SPACE-12).
+/// RULING-PENDING(SPACE-14). RULING-PENDING(SPACE-15).
+pub fn member_role(
+    members: &Members,
+    principal: PrincipalId,
+    sender_role_enabled: bool,
+) -> Option<Role> {
+    crate::roles::role(principal, &SpaceRoles::new(members))
+        .filter(|&r| r != Role::Sender || sender_role_enabled)
+}
+
 /// A live view of the durable member relation.
 #[derive(Clone, Default)]
 pub struct SpaceRoles(Members);

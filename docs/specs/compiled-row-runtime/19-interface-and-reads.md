@@ -190,6 +190,17 @@ struct Export {
   extension (tag 9, one byte of value 1), including a view it also
   renders under another subscription identifier. Each subscription
   retains its delivery format when a frame updates both.
+
+  A reader resuming a retained full export can offer the SHA-256 digest of
+  the complete projection bytes (tag 10, 32 bytes). This requires the rows
+  extension, positions and generation on a continuing read. The server
+  releases the current view under the current reader's authority before
+  comparing bytes. On an exact match of positions, generation and digest
+  with no support rows or paint, it can send an empty delta carrying the
+  subscription and request identifiers and the current dictionaries. The
+  reader decodes its copy against these dictionaries, checking the plan
+  and binding as for a fresh baseline. Any difference gives a full baseline
+  or refusal. A digest conveys no authority. Older servers can ignore it.
 - **READ-13.** The space instance exports the query `row`, which takes a
   reference and returns the row it designates, with the fields of the
   row's declared type, under the dereference rule of

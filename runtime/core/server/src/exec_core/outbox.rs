@@ -440,7 +440,7 @@ impl Invocation<'_> {
             }
         }
         let (session, viewer) =
-            checked(policy.session(&browser(&host.connections, self.actor), 0, dictionary))?;
+            checked(policy.session(&host.browser_session(self.actor), 0, dictionary))?;
         let home_inputs = homes.bind(
             verified,
             world,

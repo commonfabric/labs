@@ -245,11 +245,36 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         vec!["base".into(), "restore-gap".into()],
     )
     .await;
-    let (_, restore) = ServerMessage::decode_restore(&exchange(&mut owner, first).await).unwrap();
+    let (ClientMessage::Subscribe(mut request), _) = ClientMessage::decode_read(&first).unwrap()
+    else {
+        panic!("Expected a row subscription");
+    };
+    let (baseline, restore) =
+        ServerMessage::decode_restore(&exchange(&mut owner, first).await).unwrap();
     assert_eq!(
         (restore.generation, restore.journal_gap_gen),
         (later, Some(gap))
     );
+    // A complete projection can still match after a restore. Only First
+    // carries the outstanding journal gap to this reader.
+    let ServerMessage::First(page) = baseline else {
+        panic!("Missing restored baseline")
+    };
+    request.positions = Some(page.positions);
+    request.request_id += 1;
+    request.sub_id += 1;
+    let resume = request
+        .encode_read(&ReadOptions {
+            rows: true,
+            generation: Some(later),
+            row_image: Some(commonfabric_core_identity::sha256(&page.rows)),
+            ..Default::default()
+        })
+        .unwrap();
+    let (response, repeated) =
+        ServerMessage::decode_restore(&exchange(&mut owner, resume).await).unwrap();
+    assert!(matches!(response,ServerMessage::First(again) if again.rows==page.rows));
+    assert_eq!(repeated.journal_gap_gen, Some(gap));
     let missing = OutcomeQuery {
         client_event_id: [4; 32],
         ..query

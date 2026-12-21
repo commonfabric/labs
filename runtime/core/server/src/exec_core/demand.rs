@@ -447,6 +447,7 @@ impl Demand {
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 child.reads_membership()
+                    || !child.interface.reviewed_writers.is_empty()
                     || !child.interface.opened_handlers.is_empty()
                     || checked_destinations(&child)
             });

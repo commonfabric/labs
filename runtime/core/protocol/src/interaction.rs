@@ -12,6 +12,15 @@ use commonfabric_core_kernel::trusted::interaction::{
 };
 
 pub type Id = [u8; 16];
+
+/// Commits the sorted string pairs disclosed by a reviewed gesture.
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub fn disclosure_digest(values: &commonfabric_core_kernel::trusted::Values) -> [u8; 32] {
+    let pairs = values.iter().collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&pairs).expect("string pairs serialize");
+    identity::sha256(&bytes)
+}
+
 fn check(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Error::Encoding)
 }

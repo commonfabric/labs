@@ -3716,8 +3716,38 @@ impl Shared {
                         support_rows: vec![],
                         changes: demand.application.as_mut().and_then(|app| app.paint()),
                     });
+                    // Release the entire view before considering a retained
+                    // copy. A match saves only the row payload. The session
+                    // still supplies current labels and binding metadata.
+                    let sent = match (&first, options.row_image, m.positions) {
+                        (ServerMessage::First(page), Some(image), Some(position))
+                            if options.rows
+                                && !options.once
+                                && branch.is_none()
+                                && !(peer.verified.restore_gap && live.journal_gap_gen != 0)
+                                && options.generation == Some(live.generation)
+                                && page.positions == position
+                                && page.support_rows.is_empty()
+                                && page.changes.is_none()
+                                && commonfabric_core_identity::sha256(&page.rows) == image =>
+                        {
+                            ServerMessage::Frame(crate::protocol::FrameMessage {
+                                seq: page.seq,
+                                dictionaries: page.dictionaries.clone(),
+                                deltas: vec![crate::protocol::SubscriptionDelta {
+                                    sub_id: page.sub_id,
+                                    request_id: Some(page.request_id),
+                                    positions: page.positions,
+                                    delta: vec![],
+                                }],
+                                ..Default::default()
+                            })
+                            .encode()?
+                        }
+                        _ => first.encode()?,
+                    };
                     let bytes = crate::protocol::with_restore(
-                        first.encode()?,
+                        sent,
                         live.generation,
                         if peer.verified.restore_gap {
                             live.journal_gap_gen

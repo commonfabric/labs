@@ -1226,7 +1226,8 @@
           "npm:@viz-js/viz@3.26.0",
           "npm:htmlparser2@12",
           "npm:marked@^18.0.6",
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.56.1",
+          "npm:typescript@6.0.3"
         ]
       },
       "tasks": {

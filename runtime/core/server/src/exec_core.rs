@@ -34,6 +34,7 @@ pub use install::{
 mod links;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    fn browser_session_id(&self) -> [u8; 32];
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
@@ -947,21 +948,6 @@ fn refused(class: ReasonClass) -> Disposition {
     }
 }
 
-pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
-    let id = mint(
-        identity,
-        &Cause::Created {
-            ingress: actor.id.0,
-            site: SiteId(actor.principal.0),
-            ordinal: 0,
-        },
-    );
-    BrowserSession {
-        id: id.as_bytes().to_vec(),
-        principal: subject(actor.principal),
-    }
-}
-
 fn subscription(
     request: &SubscribeMessage,
     row: commonfabric_core_store::instances::Instance,
@@ -994,6 +980,27 @@ pub(crate) fn is_refresh(message: &EventMessage) -> bool {
 }
 
 impl BrowserBindings {
+    // The directory and each space queue serve views on the same connection.
+    // Only a standalone queue needs to derive its own browser session ID.
+    fn browser_session(&self, actor: ActingSession) -> BrowserSession {
+        let id = match self.directory_links.get(&actor.id) {
+            Some(links) => links.browser_session_id(),
+            None => *mint(
+                &self.connections,
+                &Cause::Created {
+                    ingress: actor.id.0,
+                    site: SiteId(actor.principal.0),
+                    ordinal: 0,
+                },
+            )
+            .as_bytes(),
+        };
+        BrowserSession {
+            id: id.to_vec(),
+            principal: subject(actor.principal),
+        }
+    }
+
     fn event_demands(&self, actor: ActingSession) -> Option<&BTreeMap<u32, Demand>> {
         if let Some(retry) = &self.retry {
             let (owner, demands) = retry.demands.get(&actor.id)?;
@@ -1188,10 +1195,11 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let browser = self.browser_session(actor);
         let direct = self.compose_inputs(
             &mut guard,
             actor,
-            &browser(&self.connections, actor),
+            &browser,
             &policy,
             labels,
             columns::Source::Overlay(overlay),
@@ -1204,20 +1212,13 @@ impl BrowserBindings {
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
-        self.bind_local_roles(
-            plan,
-            &policy,
-            &browser(&self.connections, actor),
-            projection,
-            |id| {
-                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
-            },
-        )?;
+        self.bind_local_roles(plan, &policy, &browser, projection, |id| {
+            crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+        })?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (mut session, viewer) =
-            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let (mut session, viewer) = checked(policy.session(&browser, 0, dictionary))?;
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -1689,7 +1690,7 @@ impl BrowserBindings {
                 demand.controls.extend(other.controls.clone());
             }
         }
-        let session = browser(&self.connections, actor);
+        let session = self.browser_session(actor);
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
@@ -2957,7 +2958,7 @@ impl Bindings for BrowserBindings {
             None,
         )?;
         let labels = &mut projection.dictionary;
-        let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        let (session, _) = checked(policy.session(&self.browser_session(actor), 0, labels))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let evaluator = Evaluator::new(

@@ -932,6 +932,43 @@ fn subset_update_preserves_ids_from_the_full_lock() {
 }
 
 #[test]
+fn native_data_and_named_jsx_are_distinct_outputs() {
+    let source = r#"
+        import {pattern, type PatternState, UI, UIterminal} from '@commonfabric/pattern-language';
+        export const App=pattern((state:PatternState<{n:number}>)=>{
+            return {[UI]:<div/>,[UI.terminal]:<span>{state.n}</span>,[UIterminal]:state.n};
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(plan.interface.presentations.len(), 1);
+    assert!(
+        plan.interface
+            .outputs
+            .values()
+            .any(|output| output.name.current.index_key() == b"[UIterminal]")
+    );
+    // TypeScript merges computed symbols when their values have the
+    // same type. Check JSX on each named target in the compiler.
+    let invalid = source.replace("[UI.terminal]:<span>{state.n}</span>", "[UI.kiosk]:state.n");
+    assert!(matches!(
+        parity(&request(&invalid)),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn typed_results_allow_presentation_keys_alongside_declared_fields() {
+    let source = r#"
+        import {pattern, type PatternState, UIterminal} from '@commonfabric/pattern-language';
+        export const App=pattern((state:PatternState<{n:number}>)=>{
+            return {count:state.n,[UIterminal]:state.n} satisfies {count:number};
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(plan.interface.outputs.len(), 2);
+}
+
+#[test]
 fn pattern_function_resolves_through_reexports() {
     let mut r = request(
         "import {pattern} from '@commonfabric/pattern-language'; import {render} from './api'; export const App=pattern(render)",

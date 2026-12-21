@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fabric · Web panel</title>
+  <style nonce="HOST_NONCE">
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: #f3f2ec;
+    color: #172f30;
+    font: 16px system-ui;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+  }
+  main {
+    width: min(450px,94vw);
+    background: white;
+    border-radius: 22px;
+    box-shadow: 0 12px 35px #15282910;
+    padding: 28px;
+  }
+  header,
+  small {
+    font-size: 12px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: .12em;
+    color: #43776a;
+  }
+  h1 {
+    font-size: 26px;
+    letter-spacing: -.04em;
+  }
+  button {
+    padding: 10px 20px;
+    border: 0;
+    border-radius: 9px;
+    background: #eaece8;
+    font: 600 15px system-ui;
+    margin-right: 8px;
+    cursor: pointer;
+    color: inherit;
+  }
+  button:disabled {
+    opacity: .48;
+    cursor: default;
+  }
+  aside {
+    background: #e0f4eb;
+    border-radius: 15px;
+    margin-top: 28px;
+    padding: 20px;
+    line-height: 1.5;
+  }
+  aside button {
+    background: #125642;
+    color: white;
+  }
+  </style>
+  <main>
+    <header>Common Fabric / Web</header>
+    <div id="view" aria-live="polite">Connecting…</div>
+  </main>
+  <script nonce="HOST_NONCE">
+  const view = document.querySelector("#view"),
+    source = new EventSource("frames");
+  function create(tag, text) {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    return el;
+  }
+  function stop() {
+    source.close();
+    view.textContent = "Session ended. Reopen the demo.";
+  }
+  function button(n) {
+    const b = create("button", n.text);
+    b.disabled = !n.action;
+    b.onclick = async (e) => {
+      if (!e.isTrusted) return;
+      if (n.kind === "trusted-web-button") b.disabled = true;
+      try {
+        const r = await fetch("press", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: n.action,
+            value: n.value,
+            implementedUI: n.reviewSurface,
+          }),
+        });
+        if (r.status === 409) {
+          view.prepend(
+            create("small", "Action refused. Use the latest controls."),
+          );
+        } else if (!r.ok) stop();
+      } catch {
+        stop();
+      }
+    };
+    return b;
+  }
+  source.onerror = stop;
+  source.onmessage = (event) => {
+    const { root, status, actionError } = JSON.parse(event.data);
+    if (
+      root.kind !== "web-stack" ||
+      root.children.some((n) =>
+        n.kind !== "web-text" && n.kind !== "web-button" &&
+        (n.kind !== "trusted-web-button" || !n.reviewBadge)
+      )
+    ) return stop();
+    view.replaceChildren(...root.children.map((n) => {
+      if (n.kind === "web-text") return create("h1", n.text);
+      if (n.kind === "web-button") return button(n);
+      const panel = create("aside", "");
+      panel.append(
+        create("small", n.reviewBadge),
+        create("p", n.style),
+      );
+      if (n.action) panel.append(button(n));
+      return panel;
+    }));
+    if (status === "stored") view.prepend(create("small", "Stored snapshot"));
+    if (actionError) view.prepend(create("small", actionError));
+  };
+  </script>
+</html>

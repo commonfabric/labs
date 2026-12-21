@@ -182,6 +182,15 @@ impl Composition {
         plan: &'a crate::VerifiedPlan,
         gesture: &crate::client::Gesture,
     ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
+        self.page_event(plan, gesture, false)
+    }
+
+    pub(crate) fn page_event<'a>(
+        &self,
+        plan: &'a crate::VerifiedPlan,
+        gesture: &crate::client::Gesture,
+        scoped: bool,
+    ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
         let (key, mount) = 'find: {
             for child in self.children.values() {
                 if let Some(root) = &child.root
@@ -196,9 +205,9 @@ impl Composition {
             return Err(Refusal::Refused);
         }
         let def = &plan.executable().templates[&mount.template];
-        let (name, binding) =
+        let (name, binding, guest) =
             event_binding(&def.root, &mut (gesture.binding as usize)).ok_or(Refusal::Missing)?;
-        if *name != gesture.event_type {
+        if (scoped && guest) || *name != gesture.event_type {
             return Err(Refusal::Refused);
         }
         Ok((key, binding, mount.row.as_ref()))

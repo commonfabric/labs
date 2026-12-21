@@ -66,9 +66,12 @@ impl LabeledOutcome {
 #[derive(Clone)]
 pub struct Journal(pub PathBuf);
 
+#[cfg(feature = "replica")]
+mod queued;
+
 // Allow one full request frame and as much space for arguments and metadata.
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
-const MAX_INSTANCES: usize = 1024;
+pub(super) const MAX_INSTANCES: usize = 1024;
 
 #[derive(Debug, PartialEq)]
 struct Entry {
@@ -177,6 +180,27 @@ impl Entry {
 
 fn space_key_name(key: &PublicKey) -> String {
     format!("{}.space", hex::encode(did_from_public_key(key).digest()))
+}
+
+// std::fs can report Unsupported on mobile. Settlement and pruning must
+// still contend on the same open file, even across app processes.
+fn lock_request(file: &File) -> io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive).map_err(Into::into);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    file.lock()
+}
+
+fn try_lock_request(file: &File) -> std::result::Result<(), fs::TryLockError> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+        |err| match err {
+            rustix::io::Errno::WOULDBLOCK => fs::TryLockError::WouldBlock,
+            _ => fs::TryLockError::Error(err.into()),
+        },
+    );
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    file.try_lock()
 }
 
 impl Journal {
@@ -296,7 +320,7 @@ impl Journal {
     /// Holds the request lock across receipt publication or removal.
     fn lock_entry(&self, name: &str) -> ClientResult<File> {
         let file = self.open_entry(name)?;
-        file.lock()?;
+        lock_request(&file)?;
         self.check_locked(name, &file)?;
         Ok(file)
     }
@@ -383,7 +407,7 @@ impl Journal {
         };
         let name = hex::encode(id);
         let lock = self.open_entry(&name)?;
-        match lock.try_lock() {
+        match try_lock_request(&lock) {
             Ok(()) => self.check_locked(&name, &lock)?,
             Err(fs::TryLockError::WouldBlock) => return Ok(false),
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
@@ -450,6 +474,13 @@ impl Journal {
 
 fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
     let target = event.outcome_target().ok_or("Invalid event target")?;
+    // The outcome service keeps variable-length browser event IDs in a
+    // separate namespace, hashing both halves of the lookup (CALL-20).
+    let target = if event.client_event_id.len() == 40 {
+        commonfabric_core_identity::sha256(&target)
+    } else {
+        target
+    };
     Ok(branch.map_or(target, |id| branch_target(target, id)))
 }
 
@@ -623,12 +654,24 @@ impl Client {
             let Some(entry) = self.optional_entry(id)? else {
                 return result;
             };
+            // A busy outcome query does not say whether a mounted gesture
+            // was admitted. Leave recovery in charge of checking its receipt.
+            if matches!(
+                ClientMessage::decode_scoped(&entry.request),
+                Ok((ClientMessage::Event(event), _, _))
+                    if (!entry.reserved && event.evidence.is_some()) || event.client_event_id.len() == 40
+            ) {
+                return result;
+            }
             let resend_at = now().saturating_add(u64::try_from(wait.as_millis())?);
             if resend_at >= entry.timestamp.saturating_add(self.retry_window_ms) {
                 return result;
             }
-            // Busy, it was not admitted: resend it without asking first.
-            self.busy.lock().unwrap().insert(id);
+            // Only an explicit busy reply to the write proves nonadmission.
+            // A busy receipt lookup still needs a receipt on the next attempt.
+            if result.is_ok() {
+                self.busy.lock().unwrap().insert(id);
+            }
             outage.pause(after, wait).await;
             if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
                 self.busy.lock().unwrap().remove(&id);
@@ -910,7 +953,7 @@ impl Client {
 
     /// Rebinds correlation to this lease while preserving the journaled proof and payload.
     fn reissue(&self, key: Key, bytes: Vec<u8>) -> Result<(Key, Vec<u8>)> {
-        if let Key::Event(_) = key {
+        if matches!(key, Key::Event(_) | Key::Gesture(_)) {
             return Ok((key, bytes));
         }
         let id = self.request_id()?;
@@ -1058,9 +1101,7 @@ impl Client {
         original: Vec<u8>,
     ) -> Result<Vec<u8>> {
         use commonfabric_core_identity::sha256;
-        use commonfabric_core_protocol::interaction::{
-            Action, Authority, Body, Event, Invocation, Signed, Target,
-        };
+        use commonfabric_core_protocol::interaction::{Authority, Signed};
         let branch = entry.branch;
         let Some(m) = event else {
             if matches!(
@@ -1072,7 +1113,7 @@ impl Client {
             return Ok(original);
         };
         let session = self.interaction.as_ref().ok_or("Missing signing session")?;
-        let plan_hash = m.plan.ok_or("Missing signing plan")?;
+        m.plan.ok_or("Missing signing plan")?;
         if let Some(proof) = &m.evidence {
             let signed = Signed::decode(proof).map_err(|_| "Expected signed review evidence")?;
             let payload = signed
@@ -1088,6 +1129,32 @@ impl Client {
             .map_err(|_| "Review belongs to another session")?;
             return Ok(proof.clone());
         }
+        if m.client_event_id.len() == 40 {
+            self.check_gesture(m)?;
+        }
+        self.sign_invocation(
+            m,
+            branch,
+            if self.config.engine && m.client_event_id.len() == 32 {
+                Authority::Export
+            } else {
+                Authority::Ordinary
+            },
+        )
+    }
+
+    pub(crate) fn sign_invocation(
+        &self,
+        m: &EventMessage,
+        branch: Option<u64>,
+        authority: commonfabric_core_protocol::interaction::Authority,
+    ) -> Result<Vec<u8>> {
+        use commonfabric_core_identity::sha256;
+        use commonfabric_core_protocol::interaction::{
+            Action, Body, Event, Invocation, Signed, Target,
+        };
+        let session = self.interaction.as_ref().ok_or("Missing signing session")?;
+        let plan_hash = m.plan.ok_or("Missing signing plan")?;
         let mut dependencies = Vec::new();
         if !m.dependencies.is_empty() {
             dependencies.extend(u32::try_from(m.dependencies.len())?.to_le_bytes());
@@ -1122,7 +1189,7 @@ impl Client {
                     arguments: m.arguments.clone(),
                     dependencies,
                     session_scope_values: m.session_values.clone(),
-                    authority: Authority::Ordinary,
+                    authority,
                 })),
             }),
             signature: vec![],
@@ -1138,13 +1205,23 @@ impl Client {
     }
 
     async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
+        let result = self.transmit_entry(&entry, replay).await?;
+        self.record(entry, result).await
+    }
+
+    // Both journals publish an immutable logical request before sending it.
+    // Each journal is responsible for settling its own record.
+    async fn transmit_entry(&mut self, entry: &Entry, replay: bool) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
         let id = entry.client_event_id;
         let bytes = &entry.request;
         let space_id = space(&address)?;
         let (event, designation) = match ClientMessage::decode_scoped(bytes) {
             Ok((ClientMessage::Event(m), _, branch))
-                if m.client_event_id == id
+                if (m.client_event_id == id
+                    || self.config.engine
+                        && m.client_event_id.len() == 40
+                        && commonfabric_core_identity::sha256(&m.client_event_id) == id)
                     && m.space == space_id
                     && matches!(address.entity(), Some(Entity::Row(row)) if m.instance == *row)
                     && branch == entry.branch =>
@@ -1171,7 +1248,11 @@ impl Client {
         let mut needs_edits = false;
         let create = Create::decode(bytes);
         let is_create = create.is_some();
-        let key = if event.is_some() || designation {
+        let key = if let Some(e) = &event
+            && e.client_event_id.len() == 40
+        {
+            Key::Gesture(e.client_event_id.as_slice().try_into()?)
+        } else if event.is_some() || designation {
             Key::Event(id)
         } else if let Some(create) = create {
             if create.genesis.space_id != space_id
@@ -1218,7 +1299,7 @@ impl Client {
         } else {
             (key, bytes)
         };
-        let bytes = self.sign_event(event.as_ref(), &entry, bytes)?;
+        let bytes = self.sign_event(event.as_ref(), entry, bytes)?;
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
             Err(e)
@@ -1238,19 +1319,22 @@ impl Client {
                 {
                     return Err(e);
                 }
-                if let Some(result) = next.recover_call(&entry).await? {
+                if let Some(result) = next.recover_call(entry).await? {
                     *self = next;
-                    return self.record(entry, result).await;
+                    return Ok(result);
                 }
-                next.resolve_instances(&entry).await?;
+                next.resolve_instances(entry).await?;
                 let (key, bytes) = next.reissue(key, entry.request.clone())?;
-                let bytes = next.sign_event(event.as_ref(), &entry, bytes)?;
+                let bytes = next.sign_event(event.as_ref(), entry, bytes)?;
                 let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
             }
             Err(e) => return Err(e),
         };
+        let gesture = event.as_ref().is_some_and(|m| {
+            (!entry.reserved && m.evidence.is_some()) || m.client_event_id.len() == 40
+        });
         let result = if event.is_some() || designation {
             let (frame, _) = FrameMessage::decode_batch(&reply)?;
             if let Ok((_, Some(generation))) =
@@ -1265,7 +1349,12 @@ impl Client {
             let item = frame
                 .replies
                 .iter()
-                .find(|m| m.client_event_id == id)
+                .find(|m| {
+                    m.client_event_id
+                        == event
+                            .as_ref()
+                            .map_or(id.as_slice(), |e| e.client_event_id.as_slice())
+                })
                 .ok_or("Missing event reply")?;
             let mut result = values::outcome(&item.kind, &address)?;
             if let Some(event) = event {
@@ -1293,7 +1382,9 @@ impl Client {
                 ..Default::default()
             }
         };
-        if result.json["status"] == "busy" {
+        // Never give a mounted gesture the ordinary same-session shortcut
+        // past outcome recovery when an application explicitly asks to replay.
+        if !gesture && result.json["status"] == "busy" {
             self.busy.lock().unwrap().insert(id);
         }
         if matches!(
@@ -1303,7 +1394,7 @@ impl Client {
         {
             self.clear_cache();
         }
-        self.record(entry, result).await
+        Ok(result)
     }
 }
 
@@ -1536,14 +1627,14 @@ mod tests {
         let vanished = journal.open_entry(&name)?;
         let stale = journal.open_entry(&name)?;
         journal.clear(id)?;
-        vanished.lock()?;
+        lock_request(&vanished)?;
         assert!(matches!(
             journal.check_locked(&name, &vanished),
             Err(ClientError::JournalUnknown(_))
         ));
         drop(vanished);
         settled(&journal, id)?;
-        stale.lock()?;
+        lock_request(&stale)?;
         assert!(matches!(
             journal.check_locked(&name, &stale),
             Err(ClientError::JournalUnknown(_))

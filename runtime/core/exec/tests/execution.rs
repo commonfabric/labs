@@ -1224,6 +1224,42 @@ fn nested_tuple_regions_display_and_submit_the_value_for_each_item() {
     }
 }
 
+// T-CLIENT-34. The event cannot reach a server until the host sends it.
+// Paint both views while the event is still in this test's hands.
+#[test]
+fn native_pages_predict_the_same_count_before_the_server_answers() {
+    let mut core = BrowserCore::default();
+    let plan = fixture();
+    for id in 1..=3 {
+        let mut first = baseline(&plan);
+        first.sequence = u64::from(id);
+        first.request_id = id;
+        first.subscription.id = id;
+        if id == 3 {
+            first.subscription.instance = vec![3];
+        }
+        core.first(first).unwrap();
+    }
+    let [left, right, _] = [1, 2, 3].map(|id| {
+        let initial = core.tick_for_with(0., Some(id), Ok).unwrap();
+        hole(&initial.roots, 1)
+    });
+    assert_ne!(left, right);
+    let submitted = core
+        .gesture_for_with(click(left), 1., Some(1), false, Ok)
+        .unwrap();
+    assert_eq!(submitted.event.unwrap().subscription, 1);
+    assert_eq!(submitted.render.changes.len(), 1);
+    assert_eq!(hole(&submitted.render, 2), left);
+    let sibling = core.tick_for_with(1., Some(2), Ok).unwrap();
+    assert_eq!(sibling.changes.len(), 1);
+    assert_eq!(hole(&sibling.roots, 2), right);
+    for id in 1..=3 {
+        let idle = core.tick_for_with(2., Some(id), Ok).unwrap();
+        assert!(idle.changes.is_empty());
+    }
+}
+
 #[test]
 fn independent_mounts_in_one_session_cannot_settle_each_others_gestures() {
     let mut first = baseline(&fixture());

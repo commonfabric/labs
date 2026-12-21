@@ -694,6 +694,15 @@ ends.
 
 ### Views
 
+The [native presentation proposal](09-client-and-rendering.md#native-presentations-proposal)
+uses separate data outputs for native renderers. In the prototype a
+separate presenter returns `...page` and writes overrides such as
+`[UIterminal]` and `[UIswift]`. The lowering pass preserves the original web
+view and compiles the overrides to ordinary data outputs. The provider
+declares its protected write once. Each target can bind its own button to
+the exported verb. Cross-plan confirmation remains a proposal under LANG-121
+and LANG-122.
+
 - **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
   property names the default view. Each static member of the imported
   `UI` object, such as `[UI.web]`, `[UI.terminal]` or `[UI.swiftUI]`, names
@@ -1151,7 +1160,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   ([CLIENT-100](09-client-and-rendering.md#guest-frames)). A verb named `add`
   is bound by the attribute `onAdd`, to whatever an event attribute is bound
   to (LANG-56): a verb reference, the arrow form, or a field reference, which
-  sets the field. What a guest sets for its own session, such as a viewport or
+  sets the field. The verifier rejects a guest binding if the handler
+  writes a field protected by a UI action, including through a writable
+  parameter. An arrow binding cannot supply reviewed gesture evidence.
+  What a guest sets for its own session, such as a viewport or
   a search text, is therefore an event bound to a `PerSession` field, and a
   view that reads that field is how a guest pages or filters what it is given.
   A presence member is bound to a presence field of the same type (LANG-130).

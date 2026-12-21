@@ -575,7 +575,7 @@ fn collect_constants(
 pub(crate) fn event_binding<'a>(
     node: &'a TemplateNode,
     index: &mut usize,
-) -> Option<(&'a Text, &'a EventBinding)> {
+) -> Option<(&'a Text, &'a EventBinding, bool)> {
     let children = match node {
         TemplateNode::Element {
             events, children, ..
@@ -584,13 +584,19 @@ pub(crate) fn event_binding<'a>(
             events, children, ..
         } => {
             if *index < events.len() {
-                return events.iter().nth(*index);
+                return events
+                    .iter()
+                    .nth(*index)
+                    .map(|(name, binding)| (name, binding, false));
             }
             *index -= events.len();
             children
         }
         TemplateNode::Guest { events, .. } => {
-            let result = events.iter().nth(*index);
+            let result = events
+                .iter()
+                .nth(*index)
+                .map(|(name, binding)| (name, binding, true));
             *index = index.saturating_sub(events.len());
             return result;
         }

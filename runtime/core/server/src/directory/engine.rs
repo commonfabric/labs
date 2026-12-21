@@ -612,6 +612,7 @@ impl Live {
 
 /// Resolves a link under the receiving session and the writer's current cut.
 struct Destinations {
+    browser_session_id: [u8; 32],
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
     columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
@@ -622,6 +623,10 @@ struct Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn browser_session_id(&self) -> [u8; 32] {
+        self.browser_session_id
+    }
+
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
         Some(self.columns.clone())
     }
@@ -784,6 +789,9 @@ pub(super) fn invocation(
     let Some(installed) = live.instance_plan(peer, instance, None) else {
         return Some(export);
     };
+    if super::gesture::mounted_export(peer, event, installed.hash) {
+        return Some(export);
+    }
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
@@ -1136,6 +1144,7 @@ impl Live {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Arc::new(Destinations {
+                    browser_session_id: peer.id,
                     columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
@@ -3368,6 +3377,7 @@ mod recovery {
             let sources = (source()?, source()?);
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
+                    browser_session_id: peer.id,
                     columns: peer.columns.clone(),
                     reads: reads.clone(),
                     space: [8; 32],

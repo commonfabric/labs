@@ -452,6 +452,28 @@ impl Deployment {
                 }
             });
         }
+        // Retiring or shortening this offer ends leases that depended
+        // on it. A new session checks the signed description again.
+        let retain = signed
+            && matches!(&m.kind, ClientKind::Engine(_))
+            && requirements
+                .understands
+                .iter()
+                .any(|name| name == "replica")
+            && commonfabric_core_protocol::session::retention_ms(&registry.features.offers)
+                .is_some();
+        if retain {
+            for offer in registry
+                .features
+                .offers
+                .iter()
+                .filter(|f| *f == "replica" || f.starts_with("retain-output-v1:"))
+            {
+                if !requirements.requires.contains(offer) {
+                    requirements.requires.push(offer.clone());
+                }
+            }
+        }
         let presence = self.config.presence.filter(|_| {
             requirements.understands.iter().any(|f| f == FEATURE)
                 && registry.features.offers.iter().any(|f| f == FEATURE)
@@ -478,6 +500,7 @@ impl Deployment {
                 .offers
                 .iter()
                 .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| retain || (*f != "replica" && !f.starts_with("retain-output-v1:")))
                 .cloned()
                 .collect(),
             principal: acting,

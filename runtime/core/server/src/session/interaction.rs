@@ -543,6 +543,39 @@ impl Renders {
         }
     }
 
+    // This checks only the receipt. Admission must also validate the installed
+    // presenter edge and independently recompute the provider disclosure.
+    pub(crate) fn mounted(
+        &self,
+        event: &EventMessage,
+        r: &Review,
+        now: u64,
+        validity: u64,
+    ) -> Option<Render> {
+        if r.instance_handle == event.instance
+            || r.row_handle != event.instance
+            || event.owning_row.is_some()
+            || r.action_node != 0
+        {
+            return None;
+        }
+        let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
+        if self
+            .history
+            .range((
+                std::ops::Bound::Excluded((r.render_seq, u32::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .any(|((_, id), _)| *id == sub)
+        {
+            return None;
+        }
+        let mut presenter = event.clone();
+        presenter.instance = r.instance_handle.clone();
+        presenter.owning_row = Some(r.row_handle.clone());
+        self.resolve(&presenter, r, now, validity)
+    }
+
     pub(crate) fn resolve(
         &self,
         event: &EventMessage,

@@ -94,9 +94,23 @@ impl Mounted {
 pub(crate) struct Renderer {
     next_id: u32,
     registered: PlanKeys<(PlanHash, TemplateId)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pages: PlanTable<u32, PlanKeys<(PlanHash, TemplateId)>>,
 }
 
 impl Renderer {
+    // Each page needs its own definitions. Mount IDs still come from
+    // the one allocator so events cannot alias a node on another page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn swap_page(&mut self, id: u32) {
+        std::mem::swap(&mut self.registered, self.pages.entry(id).or_default());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forget_page(&mut self, id: u32) {
+        self.pages.remove(&id);
+    }
+
     /// Keep local child IDs disjoint from externally mounted ancestors.
     pub(super) fn reserve_below(&mut self, first: u32) {
         self.next_id = self.next_id.max(first.saturating_sub(1));

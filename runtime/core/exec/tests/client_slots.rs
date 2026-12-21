@@ -161,3 +161,67 @@ fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
     assert!(!fields.contains_key(&0));
     assert_eq!(*fields[&1].value, Value::Int(42));
 }
+
+// A native page receives only its own command stream, including the first
+// copy of a shared template and the final refusal after a withdrawal.
+#[test]
+fn native_pages_own_their_registrations_gestures_and_refusals() {
+    use commonfabric_core_exec::Refusal;
+    let mut core = BrowserCore::default();
+    for id in 1..=2 {
+        let (_, mut first) = list::list();
+        first.sequence = u64::from(id);
+        first.request_id = id;
+        first.subscription.id = id;
+        core.first(first).unwrap();
+    }
+    let left = core.tick_for_with(0., Some(1), Ok).unwrap();
+    let failed = core.tick_for_with(0., Some(2), |batch| {
+        assert!(!batch.templates.is_empty());
+        Err::<(), _>(Refusal::Limit)
+    });
+    assert!(matches!(failed, Err(Refusal::Limit)));
+    let right = core.tick_for_with(0., Some(2), Ok).unwrap();
+    assert!(!left.templates.is_empty());
+    assert_eq!(left.templates.len(), right.templates.len());
+    let child = left
+        .children
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Command::MountSlot { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+    for candidate in [child, u32::MAX] {
+        let gesture = Gesture {
+            instance: InstanceRef::Explicit(candidate),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
+        };
+        let result: Result<(), _> =
+            core.gesture_for_with(gesture, 0., Some(2), false, |_| panic!("unowned node"));
+        assert!(matches!(result, Err(Refusal::Refused)));
+    }
+    core.refusal(3, 1, 1, false, false).unwrap();
+    core.refusal(4, 2, 2, false, false).unwrap();
+    let failed = core.tick_for_with(1., Some(2), |_| Err::<(), _>(Refusal::Limit));
+    assert!(failed.is_err());
+    for id in [2, 1] {
+        let batch = core.tick_for_with(1., Some(id), Ok).unwrap();
+        assert_eq!(
+            batch
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::Refused { .. }))
+                .count(),
+            1
+        );
+        let again = core.tick_for_with(1., Some(id), Ok).unwrap();
+        assert!(again.changes.is_empty());
+        #[cfg(not(target_arch = "wasm32"))]
+        core.retire_scope(id);
+    }
+}

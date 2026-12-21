@@ -1,5 +1,7 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
+mod engine;
+
 use super::*;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
@@ -631,19 +633,47 @@ async fn a_late_reply_cannot_complete_another_request() -> Result<()> {
 
 /// Opens a loopback lease where rediscovery would return `ClientError::Usage`.
 async fn journal_session(journal: Journal) -> Result<(Client, Socket)> {
+    signed_session(journal, false).await
+}
+
+async fn signed_session(journal: Journal, engine: bool) -> Result<(Client, Socket)> {
     let (socket, mut peer) = pair().await?;
     let server = SigningKey::from_seed(&[2; 32]);
     let person = Arc::new(credentials(1));
     let mut dest = destination(&server)?;
     dest.endpoint.clear();
     dest.journal = journal;
+    Arc::make_mut(&mut dest.config).engine = engine;
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        if engine {
+            assert_eq!(
+                open.0.kind,
+                ClientKind::Engine(session::CoreSupport {
+                    formats: vec![1],
+                    profiles: vec![commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE.0]
+                })
+            );
+        } else {
+            assert_eq!(open.0.kind, ClientKind::Row);
+        }
         welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await
     };
     let client = Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None);
     let (client, ()) = tokio::try_join!(client, respond)?;
     Ok((client, peer))
+}
+
+#[tokio::test]
+async fn gesture_time_tracks_the_challenge_despite_device_clock_skew() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = signed_session(Journal(dir.path().to_owned()), true).await?;
+    // The peer starts at the epoch. Simulate another second on this lease.
+    let before = client.gesture_time_ms();
+    assert!(before < 60000);
+    client.challenge.1 -= Duration::from_secs(1);
+    assert!(client.clone().gesture_time_ms() >= before + 1000);
+    Ok(())
 }
 
 #[tokio::test]
@@ -956,13 +986,19 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         callable: Some(Callable::Meets),
         ..query.clone()
     };
+    let view = Export {
+        id: 19,
+        name: "[UI]".into(),
+        kind: ExportKind::View,
+        ..query.clone()
+    };
     let description = Described {
         origins: None,
         seq: 2,
         request_id: request.request_id,
         lineage,
         plan_hash: plan,
-        exports: vec![query, verb],
+        exports: vec![query, verb, view],
         existence: None,
         indexes: vec![],
     };
@@ -1566,5 +1602,42 @@ async fn discovery_verifies_a_description_requiring_only_understood_features() -
     })
     .await?;
     assert_eq!(description["identity"], server.did().as_str());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_one_shot_reads_preserve_the_structured_refusal() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{Refusal, RefusalMessage};
+    let dir = tempfile::tempdir()?;
+    let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let space = client.principal().digest();
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        let sub = subscription(&mut peer).await?;
+        let ended = RefusalMessage {
+            seq: 3,
+            sub_id: sub.sub_id,
+            request_id: sub.request_id,
+            reason: Refusal::NotFound,
+        };
+        send(&mut peer, 0, ServerMessage::Refusal(ended).encode()?).await
+    };
+    let read = async {
+        let error = client
+            .read_labeled(&target, crate::Read::default())
+            .await
+            .unwrap_err();
+        let failure = error
+            .downcast_ref::<Failure>()
+            .expect("Expected a structured refusal");
+        assert_eq!(failure.0["class"], "not-found");
+        Ok(())
+    };
+    tokio::try_join!(respond, read)?;
     Ok(())
 }

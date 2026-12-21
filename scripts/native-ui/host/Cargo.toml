@@ -1,0 +1,22 @@
+[package]
+name = "fabric-ui-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+base64 = "0.22"
+commonfabric-core-abi = { path = "../../../runtime/core/abi", default-features = false }
+commonfabric-core-client = { path = "../../../runtime/core/client", features = ["replica","engine"] }
+commonfabric-core-identity = { path = "../../../runtime/core/identity" }
+hex = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1"
+
+[dev-dependencies]
+commonfabric-core-store = { path = "../../../runtime/core/store", default-features = false, features = ["replica"] }
+tempfile = "3"

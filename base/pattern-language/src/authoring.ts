@@ -59,18 +59,46 @@ type ViewKey =
 /** Optional views on an explicitly declared output. */
 type Presentations = { readonly [Key in ViewKey]?: JSXElement };
 
-/** Computed keys share a symbol index in TypeScript. Permit a title or
- * reference brand in that index only on results that carry the key. */
-type ComputedViews =
-  | { readonly [key: symbol]: JSXElement | undefined }
+/** TypeScript merges computed keys into one symbol index. Only include
+ * values of the native data outputs that the result explicitly names. */
+type NativeKey =
+  | typeof UIterminal
+  | typeof UIswift
+  | typeof UIandroid
+  | typeof UIwidget
+  | typeof UIgpu;
+
+// A native presenter can forward its provider as the default view.
+type NativeValues<
+  T,
+  Keys extends keyof Explicit<T> = NativeKey & keyof Explicit<T>,
+> = [Keys] extends [never] ? never : Explicit<T>[Keys] | InstanceRef<object>;
+
+type ComputedViews<Native = never> =
+  | { readonly [key: symbol]: JSXElement | Native | undefined }
   | {
     readonly [TITLE]: string | undefined;
-    readonly [key: symbol]: JSXElement | string | undefined;
+    readonly [key: symbol]: JSXElement | Native | string | undefined;
   }
   | {
     readonly [instance]: true;
-    readonly [key: symbol]: JSXElement | string | true | undefined;
+    readonly [key: symbol]: JSXElement | Native | string | true | undefined;
   };
+
+/** The terminal view supplied by a presentation. */
+export const UIterminal: unique symbol = Symbol("UIterminal");
+
+/** The SwiftUI view supplied by a presentation. */
+export const UIswift: unique symbol = Symbol("UIswift");
+
+/** A presentation for the Android host. */
+export const UIandroid: unique symbol = Symbol("UIandroid");
+
+/** A read-only presentation for a system widget. */
+export const UIwidget: unique symbol = Symbol("UIwidget");
+
+/** A presentation for a programmable GPU surface. */
+export const UIgpu: unique symbol = Symbol("UIgpu");
 
 /** Plain text supplied to the host by the mounted pattern. */
 export const TITLE: unique symbol = Symbol("TITLE");
@@ -464,7 +492,9 @@ export declare function pattern<
     & StoredTypeCheck<NoInfer<Output>>
     & StoredTypeCheck<NoInfer<ReturnType<Body>>>
     & (symbol extends keyof ReturnType<Body>
-      ? ReturnType<Body> extends ComputedViews ? unknown : never
+      ? ReturnType<Body> extends ComputedViews<NativeValues<ReturnType<Body>>>
+        ? unknown
+      : never
       : unknown),
 ): Pattern<Input, Output>;
 export declare function pattern<

@@ -61,6 +61,12 @@ class CatalogTest(unittest.TestCase):
                 "Unscheduled test is not in the catalog: T-EXAMPLE-2", diagnostics.getvalue()
             )
             unscheduled.unlink()
+            verification = spec / "14-verification.md"
+            catalog = verification.read_text()
+            verification.write_text(catalog + "\n### N.1 Native host\n\n- **Tests.** T-EXAMPLE-1.\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(checker.main(root), 0)
+            verification.write_text(catalog)
             package.write_text("### M0.1 A package\n\n- **Tests.** T-EXAMPLE-1.\n")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(checker.main(root), 0)

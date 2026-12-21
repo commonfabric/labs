@@ -1,0 +1,70 @@
+/** Build the arm64 lab app and its snapshot widget with a shared native host. */
+
+plugins {
+  id "com.android.application" version "9.0.1"
+  id "org.jetbrains.kotlin.plugin.compose" version "2.2.10"
+}
+
+def output = file("../target/android")
+layout.buildDirectory.set(new File(output, "app"))
+
+android {
+  namespace = "dev.commonfabric.ui"
+  compileSdk = 36
+  buildToolsVersion = "36.0.0"
+
+  defaultConfig {
+    applicationId = "dev.commonfabric.ui"
+    minSdk = 29
+    targetSdk = 36
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    def digest = new File(output, "assets/render.sha256").text.trim()
+    if (!(digest ==~ /[a-f0-9]{64}/)) throw new GradleException("Missing renderer digest")
+    buildConfigField "String", "RENDER_HASH", '"' + digest + '"'
+    versionCode = 1
+    versionName = "1.0"
+    ndk { abiFilters.add("arm64-v8a") }
+  }
+
+  sourceSets.main {
+    manifest.srcFile("AndroidManifest.xml")
+    assets.srcDirs = [new File(output, "assets")]
+    res.srcDirs = ["res"]
+    java.srcDirs = ["src"]
+    kotlin.srcDirs = ["src"]
+    jniLibs.srcDirs = [new File(output, "jni")]
+  }
+
+  sourceSets.test.kotlin.srcDirs = ["test"]
+  sourceSets.androidTest.kotlin.srcDirs = ["device-test"]
+
+  signingConfigs.debug {
+    storeFile = new File(output, "debug.jks")
+    storePassword = "android"
+    keyAlias = "androiddebugkey"
+    keyPassword = "android"
+  }
+
+  buildFeatures {
+    compose = true
+    buildConfig = true
+  }
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+  }
+}
+
+dependencies {
+  implementation "androidx.activity:activity-compose:1.11.0"
+  implementation "androidx.compose.foundation:foundation:1.9.5"
+  implementation "androidx.lifecycle:lifecycle-runtime-compose:2.9.4"
+  implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+
+  androidTestImplementation "androidx.test:runner:1.7.0"
+  androidTestImplementation "androidx.test.ext:junit:1.3.0"
+  androidTestImplementation "androidx.test.uiautomator:uiautomator:2.3.0"
+
+  testImplementation "junit:junit:4.13.2"
+  testImplementation "org.json:json:20250517"
+}

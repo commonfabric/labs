@@ -1,0 +1,10 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:layout_width="match_parent" android:layout_height="match_parent"
+  android:orientation="vertical" android:background="#103832"
+  android:padding="12dp">
+  <TextView android:id="@+id/heading" android:layout_width="match_parent"
+    android:layout_height="wrap_content" android:textColor="#a8eed2"
+    android:textSize="14sp" android:text="Open Fabric to reconnect" />
+  <LinearLayout android:id="@+id/items" android:layout_width="match_parent"
+    android:layout_height="wrap_content" android:orientation="vertical" />
+</LinearLayout>

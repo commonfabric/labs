@@ -1,4 +1,11 @@
-//! An authenticated, multiplexed row client. Only the server executes patterns.
+//! An authenticated transport for row clients and native engines.
+//!
+//! A native host opens [`Client::connect_engine`], takes one
+//! [`Client::engine_deliveries`] stream and holds an [`EngineMount`] per
+//! [`Client::mount_view`]. Deliver each packet once to the reader's core.
+//! The host submits the core's outbound event with [`Client::submit_gesture`].
+//! Renderers only receive the resulting changes. The same lease supports
+//! projected reads, exported verbs and their usual recovery APIs.
 //!
 //! Open a [`Client`] with [`Client::connect_with_config`] and share its
 //! [`ClientHandle`] across concurrent tasks. Calls publish their event IDs
@@ -29,10 +36,19 @@ mod blobs;
 pub mod burst;
 mod calls;
 mod error;
+#[cfg(feature = "engine")]
+mod guest;
 mod handle;
 mod journal;
+mod output;
 mod read;
+#[cfg(feature = "engine")]
+mod render_review;
+#[cfg(feature = "engine")]
+pub use render_review::RenderReceipts;
 pub mod releases;
+#[cfg(feature = "replica")]
+mod replica;
 mod retry;
 mod session;
 mod source;
@@ -44,7 +60,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 
 pub use blobs::UploadReceipt;
-pub use calls::Confirmation;
+pub use calls::{Confirmation, matches_reviewed_ui};
 pub use commonfabric_core_address::{Address, Entity, parse_lenient};
 pub use commonfabric_core_kernel::Label;
 pub use commonfabric_core_protocol::admin::Surface;
@@ -55,9 +71,12 @@ pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};
 pub use handle::ClientHandle;
 pub use journal::{Journal, LabeledOutcome};
+pub use output::OutputWindow;
 pub use read::{Delivery, FollowHandle, Read};
+#[cfg(feature = "replica")]
+pub use replica::{Replica, StoredDescription, StoredLease, StoredOutput};
 pub use retry::{BusyKind, BusyNotice, BusyRetry};
-pub use session::{Client, ClientConfig, Credentials};
+pub use session::{Client, ClientConfig, Credentials, EngineDelivery, EngineMount, EngineStream};
 pub use source::{Condition, Save, invalid_bundle};
 pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
 pub use values::reference_paths;

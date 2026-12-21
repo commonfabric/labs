@@ -13,6 +13,7 @@ pub(super) use context::Edit;
 mod event;
 mod member;
 pub(super) use member::Members;
+mod native;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;

@@ -14,6 +14,16 @@ use crate::{
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
+#[cfg(not(target_arch = "wasm32"))]
+mod guest;
+#[cfg(not(target_arch = "wasm32"))]
+pub use archive::VerifiedArchive;
+#[cfg(not(target_arch = "wasm32"))]
+mod passive;
+#[cfg(not(target_arch = "wasm32"))]
+pub use passive::{PassiveView, TextPart};
 mod image;
 #[cfg(test)]
 mod local_model;
@@ -22,6 +32,13 @@ pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
 mod outcome;
 mod prediction;
+#[cfg(not(target_arch = "wasm32"))]
+mod shared;
+use image::Confirmed;
+#[cfg(not(target_arch = "wasm32"))]
+mod review;
+#[cfg(not(target_arch = "wasm32"))]
+pub use review::ReviewTerms;
 pub mod presence;
 pub mod projected;
 mod slots;
@@ -293,7 +310,9 @@ fn apply_session(
 }
 
 struct Snapshot {
-    views: views::Image,
+    #[cfg(not(target_arch = "wasm32"))]
+    shared: shared::Shared,
+    views: views::ClientImage,
     // Decoded rows share this core's label dictionary. Each paint still
     // applies overlays and checks the current session and display clearance.
     delivered: views::Delivered,
@@ -307,7 +326,7 @@ struct Snapshot {
     confirmed_request_id: u32,
     latest_request_id: u32,
     request: BrowserSubscription,
-    confirmed: image::Confirmed,
+    confirmed: Confirmed,
     decoded: image::Decoded,
     support: PlanSet<Id>,
     deadlines: Deadlines,
@@ -315,12 +334,22 @@ struct Snapshot {
     user_position: Option<u64>,
 }
 
+impl Snapshot {
+    fn finish_rows(&mut self, committed: bool) {
+        self.confirmed.finish(
+            committed,
+            #[cfg(not(target_arch = "wasm32"))]
+            &self.shared,
+        );
+    }
+}
+
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
     decoded: image::Decoded,
     delta: ConfirmedDelta,
     classes: PlanTable<u32, TimedLabel>,
-    views: Option<(views::Image, views::Delivered)>,
+    views: Option<(views::ClientImage, views::Delivered)>,
     support: PlanSet<Id>,
     deadlines: Deadlines,
 }
@@ -349,6 +378,8 @@ struct Pending {
 /// The same browser execution path is available to native hosts and WebAssembly.
 #[derive(Default)]
 pub struct BrowserCore {
+    #[cfg(not(target_arch = "wasm32"))]
+    archive: Option<archive::Reservation>,
     #[cfg(test)]
     local_models: local_model::Controls,
     labels: LabelDictionary,
@@ -363,7 +394,8 @@ pub struct BrowserCore {
     session_local: Vec<SessionOverlay>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
-    staged: Vec<Change>,
+    staged: Vec<(u32, Change)>,
+    page_paints: PlanMap<u32, (u64, i64)>,
     session: Option<BrowserSession>,
     // Catch-ups carry no session ID. Keep the retired ID until a First
     // names the new session, even across several interrupted reconnects.
@@ -572,6 +604,8 @@ impl BrowserCore {
             return Err(Refusal::InvalidInput);
         }
         let mut plans = self.plans.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.include_archive(first.subscription.id, first.subscription.plan, &mut plans)?;
         install_plans(&mut plans, first.plans)?;
         let request = first.subscription;
         if let Ok(id) = request.instance.as_slice().try_into() {
@@ -615,13 +649,19 @@ impl BrowserCore {
             }
             latest_request_id = old.latest_request_id;
         }
-        let mut views = views::Image::new();
-        views::apply(&mut views, &changes)?;
-        let delivered = views::restore(plan.executable(), &views, &mut self.labels)?;
+        let mut views = views::ClientImage::new();
+        views::apply_rows(&mut views, &changes)?;
+        let delivered = views::restore_delta(plan.executable(), &views, &mut self.labels, None)?;
         let (deadlines, classes) =
             self.snapshot_labels(&decoded.index, &first.policy, &views, None)?;
-        let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
+        let confirmed = Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
+            #[cfg(not(target_arch = "wasm32"))]
+            shared: shared::Shared::for_window(
+                self.snapshots.values(),
+                &request,
+                first.policy.partition,
+            ),
             views,
             delivered,
             policy: first.policy,
@@ -650,6 +690,13 @@ impl BrowserCore {
             self.reconnect();
         }
         self.presence.retain(|(sub, _), _| *sub != id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot = {
+            let mut next = snapshot;
+            next.confirmed.intern(&next.shared);
+            next.shared.intern(&mut next.views, &mut next.delivered);
+            next
+        };
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.as_ref().is_some_and(|old| {
             let next = &self.snapshots[&id];
@@ -659,12 +706,17 @@ impl BrowserCore {
                 || old.request.view != next.request.view
         }) {
             self.trees.remove(id);
-            self.subscriptions.unsubscribe(id, &mut self.staged);
+            self.stage_removal(id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        shared::release(replaced);
         self.painted = None;
+        self.page_paints.clear();
         self.session = Some(first.session);
         self.session_id_pending = false;
         self.plans = plans;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.release_archive(id);
         self.last_sequence = first.sequence;
         self.rebase();
         Ok(())
@@ -696,7 +748,7 @@ impl BrowserCore {
             let plan = plans[&snapshot.request.plan].verified();
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
                 let mut next = snapshot.views.clone();
-                views::apply(&mut next, &edits)?;
+                views::apply_rows(&mut next, &edits)?;
                 let delivered = views::restore_delta(
                     plan.executable(),
                     &next,
@@ -760,6 +812,7 @@ impl BrowserCore {
             return Err(Refusal::InvalidInput);
         }
         let mut rejected = PlanSet::new();
+        let mut owners = PlanMap::new();
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
@@ -851,6 +904,7 @@ impl BrowserCore {
                     .iter()
                     .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
             {
+                owners.insert(entry.id.clone(), entry.subscription);
                 rejected.insert(entry.id);
             } else if completed.contains(&entry.id) {
                 if let Some((key, field)) = &entry.remote_reset {
@@ -956,11 +1010,15 @@ impl BrowserCore {
                 ..
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
-            snapshot.confirmed.finish(true);
+            snapshot.finish_rows(true);
             snapshot.decoded = decoded;
             if let Some((next, delivered)) = views {
                 snapshot.views = next;
                 snapshot.delivered = delivered;
+                #[cfg(not(target_arch = "wasm32"))]
+                snapshot
+                    .shared
+                    .intern(&mut snapshot.views, &mut snapshot.delivered);
             }
             snapshot.support = support;
             snapshot.deadlines = deadlines;
@@ -998,12 +1056,16 @@ impl BrowserCore {
                 if self.trees.contains(subscription) {
                     continue;
                 }
+                let mut changes = Vec::new();
                 self.subscriptions
-                    .rekey(subscription, old, new, &mut self.staged);
+                    .rekey(subscription, old, new, &mut changes);
+                self.staged
+                    .extend(changes.into_iter().map(|c| (subscription, c)));
             }
         }
         for event in rejected {
-            self.staged.push(Change::Refused { event: Some(event) });
+            self.staged
+                .push((owners[&event], Change::Refused { event: Some(event) }));
         }
         self.last_sequence = frame.sequence;
         self.rebase();
@@ -1017,7 +1079,11 @@ impl BrowserCore {
             let snapshot = self.snapshots.get_mut(&id).expect("validated subscription");
             snapshot
                 .confirmed
-                .stage(std::mem::take(&mut next.delta.edits))
+                .stage(
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.plans[&snapshot.request.plan].verified().executable(),
+                    std::mem::take(&mut next.delta.edits),
+                )
                 .map_err(|error| (id, error))
         });
         if let Err((id, error)) = result {
@@ -1025,8 +1091,7 @@ impl BrowserCore {
                 self.snapshots
                     .get_mut(key)
                     .expect("staged subscription")
-                    .confirmed
-                    .finish(false);
+                    .finish_rows(false);
             }
             return Err(error);
         }
@@ -1053,7 +1118,7 @@ impl BrowserCore {
             } else {
                 self.remove_subscription(sub);
             }
-            self.staged.push(Change::Refused { event: None });
+            self.staged.push((sub, Change::Refused { event: None }));
         }
         self.last_sequence = sequence;
         Ok(())
@@ -1078,11 +1143,14 @@ impl BrowserCore {
                 .get(&hole)
                 && target.sink == SinkClass::Text
             {
-                self.staged.push(Change::SetHole {
-                    instance,
-                    hole,
-                    value: Datum::new(Value::Text(text), self.labels.public()),
-                });
+                self.staged.push((
+                    sub,
+                    Change::SetHole {
+                        instance,
+                        hole,
+                        value: Datum::new(Value::Text(text), self.labels.public()),
+                    },
+                ));
                 self.last_sequence = sequence;
                 return Ok(());
             }
@@ -1114,21 +1182,33 @@ impl BrowserCore {
         preview: bool,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        self.gesture_for_with(gesture, now_ms, None, preview, publish)
+    }
+
+    /// Restricts a page's gestures to nodes beneath its own mount.
+    pub fn gesture_for_with<R>(
+        &mut self,
+        gesture: Gesture,
+        now_ms: f64,
+        only: Option<u32>,
+        preview: bool,
+        publish: impl FnOnce(Submission) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
-        {
+        let current = self.published(only, time);
+        if preview && !current {
             return Err(Refusal::Refused);
         }
         let mut gesture = gesture;
         let (id, plan, template, row, child) =
-            if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
+            if let Some((id, mount)) = self.subscriptions.mounted_for(&gesture.instance, only) {
                 if self.snapshots[&id].needs_paint {
                     return Err(Refusal::Refused);
                 }
                 (id, mount.plan, mount.template, mount.row.clone(), None)
             } else {
                 let instance = gesture.instance.clone();
-                let mut child = self.trees.event(&mut gesture, &self.plans)?;
+                let mut child = self.trees.event(&mut gesture, &self.plans, only)?;
                 let snapshot = &self.snapshots[&child.id];
                 let now = time
                     .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
@@ -1138,7 +1218,7 @@ impl BrowserCore {
                     let (_, trees, _) = self.prepare_tick(time, Some(child.id))?;
                     gesture.instance = instance;
                     let current = trees
-                        .event(&mut gesture, &self.plans)
+                        .event(&mut gesture, &self.plans, only)
                         .map_err(|_| Refusal::Refused)?;
                     if current.id != child.id
                         || current.plan != child.plan
@@ -1159,6 +1239,9 @@ impl BrowserCore {
                 )
             };
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
+        if only.is_some_and(|scope| id != scope) {
+            return Err(Refusal::Refused);
+        }
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
         let verified = installed.verified();
@@ -1176,14 +1259,21 @@ impl BrowserCore {
             (&child_binding, Some(child.world))
         } else {
             let definition = &verified.executable().templates[&template];
-            let (event_type, binding) =
+            let (event_type, binding, guest) =
                 render::event_binding(&definition.root, &mut (gesture.binding as usize))
                     .ok_or(Refusal::Missing)?;
-            if event_type != &gesture.event_type {
+            if (guest && only.is_some()) || event_type != &gesture.event_type {
                 return Err(Refusal::Refused);
             }
             (binding, None)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if only.is_some()
+            && matches!(binding.target, EventBindingTarget::Reviewed { .. })
+            && self.review_terms(id, &gesture).is_none()
+        {
+            return Err(Refusal::Refused);
+        }
         if preview && !matches!(binding.target, EventBindingTarget::Reviewed { .. }) {
             return Err(Refusal::Refused);
         }
@@ -1578,12 +1668,9 @@ impl BrowserCore {
                 session_values: payload,
             })
         };
-        // Without a handler to replay, the new pending event contributes no
-        // edits to the scene. Session-local edits have their own overlay.
-        let unchanged = !session_local
-            && handler.is_none()
-            && self.painted == Some((self.last_sequence, time))
-            && self.staged.is_empty();
+        // An event without replay contributes no predicted edits. Reuse
+        // only a current paint for the same page or the whole browser.
+        let unchanged = !session_local && handler.is_none() && current;
         let submit = |render: BrowserBatch| {
             publish(Submission {
                 render: render.roots,
@@ -1597,7 +1684,7 @@ impl BrowserCore {
         let result = if unchanged {
             submit(BrowserBatch::default())
         } else {
-            self.tick_with(now_ms, submit)
+            self.tick_for_with(now_ms, only, submit)
         };
         if session_local {
             let overlay = self.session_local.pop().expect("staged overlay");
@@ -1608,6 +1695,9 @@ impl BrowserCore {
             self.pending.pop();
         }
         let reply = result?;
+        if !unchanged && let Some(id) = only {
+            self.page_paints.retain(|key, _| *key == id);
+        }
         self.last_event = next_event;
         Ok(reply)
     }
@@ -1634,7 +1724,7 @@ impl BrowserCore {
 
     /// Cancellations to stop retransmitting before the next paint.
     pub fn cancellations(&self) -> impl Iterator<Item = &[u8]> {
-        self.staged.iter().filter_map(|c| match c {
+        self.staged.iter().filter_map(|(_, c)| match c {
             Change::Refused { event: Some(id) } => Some(id.as_slice()),
             _ => None,
         })
@@ -1662,19 +1752,53 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        self.tick_for_with(now_ms, None, publish)
+    }
+
+    fn published(&self, only: Option<u32>, time: i64) -> bool {
+        let painted = match only {
+            Some(id) => self.page_paints.get(&id).copied(),
+            None => self.painted,
+        };
+        painted == Some((self.last_sequence, time))
+            && !self
+                .staged
+                .iter()
+                .any(|(id, _)| only.is_none_or(|scope| scope == *id))
+    }
+
+    /// Publish only the selected root. A failed publisher cannot consume
+    /// commands or advance another page's view of the shared pending queue.
+    pub fn tick_for_with<R>(
+        &mut self,
+        now_ms: f64,
+        only: Option<u32>,
+        publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        let (subscriptions, trees, batch) = self.prepare_tick(time, None)?;
+        let (subscriptions, trees, batch) = self.prepare_tick(time, only)?;
         let result = publish(batch)?;
-        for snapshot in self.snapshots.values_mut() {
+        for (&id, snapshot) in self.snapshots.iter_mut() {
+            if only.is_some_and(|scope| scope != id) {
+                continue;
+            }
             snapshot.needs_paint = false;
             snapshot.deadlines.painted_at = Some(time);
         }
-        self.painted = Some((self.last_sequence, time));
+        let cut = (self.last_sequence, time);
+        if let Some(id) = only {
+            self.page_paints.insert(id, cut);
+            self.painted = None;
+            self.staged.retain(|(owner, _)| *owner != id);
+        } else {
+            self.painted = Some(cut);
+            self.staged.clear();
+            self.page_paints.clear();
+        }
         self.trees = trees;
         self.subscriptions = subscriptions;
         #[cfg(test)]
         self.reconcile_local_models();
-        self.staged.clear();
         Ok(result)
     }
 
@@ -1689,12 +1813,25 @@ impl BrowserCore {
         let mut trees = self.trees.clone();
         let mut batch = BrowserBatch {
             roots: RenderBatch {
-                changes: self.staged.clone(),
+                changes: self
+                    .staged
+                    .iter()
+                    .filter(|(id, _)| only.is_none_or(|scope| scope == *id))
+                    .map(|(_, change)| change.clone())
+                    .collect(),
                 ..Default::default()
             },
             ..Default::default()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = only {
+            subscriptions.swap_page(id);
+        }
         self.refresh(&mut subscriptions, &mut trees, &mut batch, now, only)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = only {
+            subscriptions.swap_page(id);
+        }
         // Only new registrations need the host's list-to-projection mapping.
         for template in &mut batch.roots.templates {
             let plan = self
@@ -1712,15 +1849,54 @@ impl BrowserCore {
     pub fn unsubscribe(&mut self, id: u32) -> RenderBatch {
         self.remove_subscription(id);
         RenderBatch {
-            changes: std::mem::take(&mut self.staged),
+            changes: std::mem::take(&mut self.staged)
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect(),
             ..Default::default()
         }
     }
 
+    fn stage_removal(&mut self, id: u32) {
+        let mut changes = Vec::new();
+        self.subscriptions.unsubscribe(id, &mut changes);
+        self.staged.extend(changes.into_iter().map(|c| (id, c)));
+    }
+
+    /// A closed native page has no consumer for its final unmount.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retire_scope(&mut self, id: u32) {
+        self.remove_subscription(id);
+        self.subscriptions.forget_page(id);
+        self.staged.retain(|(owner, _)| *owner != id);
+    }
+
+    /// A display ends when the core settles or drops this mount's event.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_pending_event(&self, subscription: u32, id: &[u8]) -> bool {
+        self.pending
+            .iter()
+            .any(|event| event.subscription == subscription && event.id == id)
+    }
+
+    /// Return the authenticated root even for gestures on a nested child.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mounted_root(&self, id: u32) -> Option<([u8; 32], PlanHash)> {
+        let request = &self.snapshots.get(&id)?.request;
+        Some((request.instance.as_slice().try_into().ok()?, request.plan))
+    }
+
     fn remove_subscription(&mut self, id: u32) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.release_archive(id);
         self.painted = None;
+        self.page_paints.clear();
         self.trees.remove(id);
-        self.snapshots.remove(&id);
+        let retired = self.snapshots.remove(&id);
+        #[cfg(not(target_arch = "wasm32"))]
+        shared::release(retired);
+        #[cfg(target_arch = "wasm32")]
+        drop(retired);
         #[cfg(test)]
         self.reconcile_local_models();
         self.presence.retain(|(sub, _), _| *sub != id);
@@ -1734,7 +1910,7 @@ impl BrowserCore {
                 true
             }
         });
-        self.subscriptions.unsubscribe(id, &mut self.staged);
+        self.stage_removal(id);
     }
 
     /// Ends the authenticated session and unmounts every subscription.
@@ -1950,7 +2126,10 @@ impl BrowserCore {
         };
         let identity = prediction_identity(&browser);
         let requests = match only {
-            Some(id) => vec![self.snapshots[&id].request.clone()],
+            Some(id) => match self.snapshots.get(&id) {
+                Some(snapshot) => vec![snapshot.request.clone()],
+                None => return Ok(()),
+            },
             None => crate::map_vec(self.snapshots.values(), |snapshot| snapshot.request.clone()),
         };
         let bindings = PlanTable::new();
@@ -2242,7 +2421,7 @@ impl BrowserCore {
         &self,
         index: &image::RowIndex,
         policy: &BrowserPolicy,
-        views: &views::Image,
+        views: &views::ClientImage,
         previous: Option<&Snapshot>,
     ) -> Result<(Deadlines, PlanTable<u32, TimedLabel>), Refusal> {
         let mut result = Deadlines {
@@ -2820,6 +2999,22 @@ mod tests {
 
         core.submit(click(), 1000.).unwrap();
         assert!(core.counters.query_evaluations > painted.query_evaluations);
+
+        // A sibling's staged command neither invalidates this page nor
+        // travels with its invocation.
+        core.tick_for_with(1000., Some(1), |_| Ok(())).unwrap();
+        core.staged.push((2, Change::Refused { event: None }));
+        let scoped = core.counters.clone();
+        let submission = core
+            .gesture_for_with(click(), 1001., Some(1), false, Ok)
+            .unwrap();
+        assert!(submission.event.is_some());
+        assert!(submission.render.changes.is_empty());
+        assert_eq!(core.counters, scoped);
+        assert!(matches!(
+            core.staged.as_slice(),
+            [(2, Change::Refused { event: None })]
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

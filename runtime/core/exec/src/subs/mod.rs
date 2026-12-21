@@ -248,6 +248,16 @@ impl MountState {
 }
 
 impl BrowserMounts {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn swap_page(&mut self, id: u32) {
+        self.renderer.swap_page(id);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forget_page(&mut self, id: u32) {
+        self.renderer.forget_page(id);
+    }
+
     /// Builds and publishes one composed browser scene with stable mount IDs.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(crate) fn browser_scene(
@@ -308,7 +318,18 @@ impl BrowserMounts {
     }
 
     pub(crate) fn mounted(&self, instance: &render::InstanceRef) -> Option<(u32, &Mounted)> {
+        self.mounted_for(instance, None)
+    }
+
+    pub(crate) fn mounted_for(
+        &self,
+        instance: &render::InstanceRef,
+        only: Option<u32>,
+    ) -> Option<(u32, &Mounted)> {
         self.entries.iter().find_map(|(&id, entry)| {
+            if only.is_some_and(|scope| scope != id) {
+                return None;
+            }
             entry
                 .mounted
                 .as_ref()?

@@ -141,25 +141,37 @@ impl Trees {
         &self,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        only: Option<u32>,
     ) -> Result<EventSource, Refusal> {
         let target = explicit(&mut gesture.instance);
         let (id, tree, local) = 'resolve: {
             for (&id, tree) in &self.trees {
+                if only.is_some_and(|scope| scope != id) {
+                    continue;
+                }
                 for (&local, global) in &tree.ids {
                     if *global == *target {
                         break 'resolve (id, tree, local);
                     }
                 }
             }
-            return Err(Refusal::Missing);
+            return Err(if only.is_some() {
+                Refusal::Refused
+            } else {
+                Refusal::Missing
+            });
         };
         *target = local;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows
+                .event(gesture, plans, id, only.is_some())
+                .ok_or(Refusal::Refused);
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
+            if let Ok((key, binding, row)) =
+                tree.composition.page_event(&plan, gesture, only.is_some())
+            {
                 let context = tree
                     .active
                     .iter()

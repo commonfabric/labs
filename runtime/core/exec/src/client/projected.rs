@@ -338,13 +338,15 @@ impl Windows {
         gesture: &Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         id: u32,
+        scoped: bool,
     ) -> Option<slots::EventSource> {
         let (key, node) = self.renderer.mounted(&gesture.instance)?;
         let entry = self.entries.iter().find(|e| e.id == key)?;
         let plan = plans.get(&entry.plan)?.verified();
         let def = &plan.templates[&node.template];
-        let (name, binding) = render::event_binding(&def.root, &mut (gesture.binding as usize))?;
-        if *name != gesture.event_type {
+        let (name, binding, guest) =
+            render::event_binding(&def.root, &mut (gesture.binding as usize))?;
+        if (scoped && guest) || *name != gesture.event_type {
             return None;
         }
         let mut binding = binding.clone();

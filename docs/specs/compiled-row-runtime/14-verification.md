@@ -228,6 +228,17 @@ One library of generators serves every test, in `runtime/core/testgen/`:
   messages wherever a condition says so, and Cy's observations are equal
   across the paired runs of W4, W5, and S5.
 
+## Native host checks
+
+### N.1 Widget isolation
+
+- **Tests.** T-CLIENT-35 covers snapshot eligibility, updates, withdrawal,
+  sign-out and the widget process. Exercise confidentiality and space
+  membership on a disposable board. Follow the
+  [launcher checks](../../../scripts/native-ui/README.md#check-widget-isolation)
+  to observe file access and network calls separately in each platform's
+  widget process.
+
 ## Catalog
 
 Each module lists its own tests. This table says how many there are and in
@@ -246,7 +257,7 @@ code it tests.
 | [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-31` | 31 | M2, M6 for upstream watermarks and read-only wakes (T-STORE-31), M7 for bundles, M8 for interned signers and speculative bursts (T-STORE-30, T-STORE-31), and the large-store lane (T-STORE-27, T-STORE-28, T-STORE-29) |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-29` | 29 | M3 for the recomputing evaluator, M4 for views, M6 and M8 for unified cross-space views and provisional deltas (T-VIEW-28), and the large-store lane (T-VIEW-26). No milestone holds T-VIEW-29 yet |
 | [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-43` | 43 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M6 and C.8 for point space membership (T-LABEL-43), M7 for static verdicts and for reading source, M8 for trusted actions and speculative micro-frame bounds (T-LABEL-43), M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling, including prompt and ingest checks (T-LABEL-36 and T-LABEL-37) |
-| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-35` | 35 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23). No milestone holds T-CLIENT-33 to T-CLIENT-35 yet, and T-CLIENT-33 needs no engine |
+| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-35` | 35 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23). N.1 for widget isolation (T-CLIENT-35). T-CLIENT-33 awaits physical measurements. T-CLIENT-34 covers two live Mac web views and a pending ballot. Timing on physical mobile devices remains open |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-21` | 21 | M9 and H.16 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-18` | 18 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-18` | 18 | M6 on one server, M10 across servers |

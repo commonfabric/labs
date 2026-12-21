@@ -43,7 +43,7 @@ export function createGuestMount(
     throw new TypeError("Invalid guest plan address");
   }
   const origin = base.origin;
-  const load = createGuestDocumentLoader(planHash, async (hash, specifier) => {
+  return createGuestMountFromFiles(planHash, async (hash, specifier) => {
     const path = `/spaces/${space}/plans/${hash}/files/${filePath(specifier)}`;
     const response = await fetch(new URL(path, origin), {
       headers: {
@@ -57,6 +57,15 @@ export function createGuestMount(
     if (!response.ok) throw new Error("Guest file refused");
     return new Uint8Array(await response.arrayBuffer());
   });
+}
+
+/** Uses the host's file transport while checking the plan's file digests. */
+export function createGuestMountFromFiles(
+  planHash: string,
+  read: Parameters<typeof createGuestDocumentLoader>[1],
+  nonce?: string,
+) {
+  const load = createGuestDocumentLoader(planHash, read, nonce);
 
   return async function mountGuest<L>(
     element: GuestElement,
