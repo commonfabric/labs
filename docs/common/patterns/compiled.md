@@ -70,6 +70,27 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+**Submit a guarded draft.** A baker edits a public notice in
+`draft: PerSession<string | undefined>`. If the edit handler checks the
+issuer against shared state, the server can confirm an edit while a later
+handler still reads an earlier draft. Pass the displayed text to the Post
+button's handler.
+
+In the view, define `const text = s.draft ?? ""` and `const send = post(s)`.
+Use `<cf-input aria-label="Notice" value={text} oncf-input={edit(s)} />`
+and put `onClick={() => send({ text })}` on the Post button.
+
+Both handlers check `context.issuer` against the designated baker before
+writing. Keep any role requirements on both.
+
+- `edit` takes `{ detail: { value: string } }` and writes
+  `s.draft = event.detail.value`.
+- `post` takes `{ text: string }`. Trim `event.text`, reject a blank notice,
+  then save the notice and clear the draft in the same handler.
+
+Use this technique for text the user intends and is allowed to publish.
+Passing an argument grants no permission to disclose confidential text.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
