@@ -189,7 +189,17 @@ for (const [group, tests] of Object.entries(typing)) {
   }
 }
 const child = new Deno.Command("cargo", {
-  args: ["run", "--offline", "--locked", "--quiet", "--example", "agreement"],
+  // The native lane caches only the crates its share of the tests needs.
+  args: [
+    "run",
+    "--offline",
+    "--locked",
+    "--quiet",
+    "--package",
+    "commonfabric-core-compiler",
+    "--example",
+    "agreement",
+  ],
   cwd: new URL("../../../../runtime/core/", import.meta.url),
   stdin: "piped",
   stdout: "piped",
