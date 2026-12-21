@@ -2298,14 +2298,15 @@ impl Shared {
         if turn.slot.holds_files() {
             return Err("The space is open: evict it first".into());
         }
-        if self.space_roots.write().unwrap().remove(&id).is_none() {
+        if !self.space_roots.read().unwrap().contains_key(&id) {
             return Ok(());
         }
-        turn.slot.record = Registration::Unknown;
-        self.failed_effects.lock().unwrap().remove(&id);
         self.catalog.clear_departed_consumer(id)?;
-        self.mark_departed(id);
         self.catalog.credit(id)?;
+        turn.slot.record = Registration::Unknown;
+        self.space_roots.write().unwrap().remove(&id);
+        self.failed_effects.lock().unwrap().remove(&id);
+        self.mark_departed(id);
         Ok(())
     }
 

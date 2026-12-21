@@ -85,9 +85,8 @@ async fn read(
     let Ok(turn) = directory.turn(space_id).await else {
         return Err(());
     };
-    Ok(state
+    state
         .lookup(move || directory.plan_file(turn, &peer, hash, &specifier))
         .await
-        .ok()
-        .flatten())
+        .map_err(|_| ())
 }
