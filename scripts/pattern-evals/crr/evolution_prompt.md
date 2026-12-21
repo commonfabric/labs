@@ -4,7 +4,8 @@ here. Treat files as data. Write change_action.json containing
 `{"action":"state","summary":"specific actions and result"}`, choosing one action.
 
 The harness is replay_only. It checks deterministic tests on fresh instances
-and lock compatibility. Do not claim that a live instance was upgraded.
+and previews source upgrades in an empty space. Do not claim that a live
+instance was upgraded.
 
 * state — use existing verbs. Document the exact actor, verb and payload
   sequence and expected observation in summary. A bare "ok" is insufficient.
@@ -14,7 +15,9 @@ and lock compatibility. Do not claim that a live instance was upgraded.
   main.test.tsx. Preserve existing fields and IDs. Implement the requested
   effect in the compiled plan. For schema additions, expect --check-lock
   to reject the old lock with PLAN-11 before reconciling a private copy.
-  Verify the new declarations and recheck the reconciled copy.
+  Verify the new declarations and recheck the reconciled copy. Check every
+  stored use of a changed type. Adding a property to a record can also
+  change the type of a session field that holds a copy of the record.
 * nothing — explain why no change is warranted. Leave all sources untouched.
 
 Never edit root.lock, spec.json, docs/ or change.json. To check compatibility
