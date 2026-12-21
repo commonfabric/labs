@@ -1236,6 +1236,33 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
 }
 
 #[test]
+fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
+    let f = Fixture::new("replay-demoted");
+    let mut s = populated(&f);
+    let owner = session(OWNER);
+    let id = s.branch(owner, 5).unwrap();
+    let req = SaveRequest {
+        branch: Some(id),
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    assert!(matches!(
+        save(&mut s, owner, req, &extended(true), "upgrade").unwrap(),
+        SaveResult::Rehearsed(..)
+    ));
+    grant(&mut s, OTHER, Role::Owner);
+    grant(&mut s, OWNER, Role::Writer);
+    let report = s
+        .merge_branch(session(OTHER), id, 111, |_| unreachable!())
+        .unwrap();
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(
+        report.outcomes[0].1,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
+    assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
+}
+
+#[test]
 fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let f = Fixture::new("branch");
     let mut s = populated(&f);

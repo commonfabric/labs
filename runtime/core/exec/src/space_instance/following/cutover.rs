@@ -356,7 +356,6 @@ impl SpaceInstance {
             None
         };
         let mut links = projection::load(&self.store, RELEASE_LINKS)?;
-        let prefix = self.admin.configured_entry(lineage);
         // The final directory turn holds the writer through settlement.
         let prior = match (self.running(lineage), offer.previous) {
             (None, None) => [0; 32],
@@ -370,7 +369,7 @@ impl SpaceInstance {
             _ => return self.refuse_follow(&call, ReasonClass::Guard),
         };
         let mut batch = None;
-        let result = self.settle(call, |tx| {
+        let result = self.settle(call, |tx, admin| {
             if let (Some(mut rows), Some(bytes)) = (maps.take(), offer.replacement) {
                 rows.insert(
                     lineage.0,
@@ -417,9 +416,7 @@ impl SpaceInstance {
             if offer.restored_position.is_none() {
                 link.fields.insert(4, Value::Bool(owner.is_some()));
             }
-            if let Some(prefix) = prefix {
-                commonfabric_core_store::kept::SaveReceipt::new(&prefix)?.append(tx.writer)?;
-            }
+            admin.retain_configured(tx.writer, lineage)?;
             links.insert(digest, link);
             projection::publish(tx.writer, RELEASE_LINKS, links)?;
             row.position = tx.positions.batch;

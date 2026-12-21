@@ -225,8 +225,9 @@ cf read "$app/count"
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
 - A successful update can replace the handlers and paired controls
-  authorized to modify existing fields. Look for `ReauthorizedWriters`
-  in the `check` report. It shows the target and both declarations.
+  authorized to modify existing fields or collections. Look for
+  `ReauthorizedWriters` in the `check` report. It shows the target and
+  both declarations.
   A direct save or explicit `apply` uses the owner's current update
   authority, which can be delegated. A qualifying automatic release uses
   the issuer's authority under the active automatic follow for that

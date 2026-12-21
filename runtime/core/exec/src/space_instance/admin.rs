@@ -262,7 +262,7 @@ impl Administration {
 
     // Releases and forget operations have no source save receipt to carry
     // the configured prefix. A position-zero row has no retry identity.
-    pub(super) fn configured_entry(
+    fn configured_entry(
         &self,
         lineage: LineageId,
     ) -> Option<commonfabric_core_store::kept::Element> {
@@ -270,6 +270,17 @@ impl Administration {
         let mut row = projection::row(content_hash(&lineage.0), 0, Value::Ref(lineage.0));
         row.fields.insert(4, prefix);
         Some(row)
+    }
+
+    pub(super) fn retain_configured(
+        &self,
+        writer: &Writer<'_>,
+        lineage: LineageId,
+    ) -> binding::Result<()> {
+        if let Some(row) = self.configured_entry(lineage) {
+            commonfabric_core_store::kept::SaveReceipt::new(&row)?.append(writer)?;
+        }
+        Ok(())
     }
 
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
@@ -1058,9 +1069,11 @@ impl SpaceInstance {
             return Err(ReasonClass::Guard.into());
         }
         let plan_hash = candidate.hash();
+        // Replay admits the signed save under the sender's current role
+        // (LIFE-22, LIFE-23). The merging owner approves the exact successor.
         if !can_upgrade_plan(
             self.store.members(),
-            actor,
+            authority.merger.unwrap_or(actor),
             self.space_id(),
             lineage,
             &candidate,

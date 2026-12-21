@@ -187,6 +187,19 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
     );
 }
 
+// The random addresses in the envelope can contain the same letters as
+// the title. Check every value the scalar projection actually returned.
+fn assert_title(read: serde_json::Value, expected: &str) {
+    let fields: Vec<_> = read["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edit| edit["op"] == "update")
+        .flat_map(|edit| edit["fields"].as_object().unwrap().values())
+        .collect();
+    assert_eq!(fields, [expected], "{read}");
+}
+
 async fn recover(auto: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -215,7 +228,7 @@ async fn recover(auto: bool) {
         ],
     );
     let message = format!("{}/message", consumer["instance"].as_str().unwrap());
-    assert!(s.call(1, &["read", &message]).to_string().contains("Ada"));
+    assert_title(s.call(1, &["read", &message]), "Ada");
     drop(s);
     let old = retain_rejected(&db);
     let s = Server::start(root, &cli);
@@ -227,9 +240,7 @@ async fn recover(auto: bool) {
             .to_string()
             .contains(&hex::encode(old.hash.0))
     );
-    let wish = s.call(1, &["read", &message]);
-    assert!(wish["edits"].to_string().contains("Unavailable"), "{wish}");
-    assert!(!wish.to_string().contains("Ada"));
+    assert_title(s.call(1, &["read", &message]), "Unavailable");
     fs::write(
         root.join("main.tsx"),
         ROOT.replace("Update</button>", "Save</button>"),
@@ -288,12 +299,8 @@ async fn recover(auto: bool) {
         s.call(1, &["resolve", &format!("{base}/~root")])["target"]["plan_hash"],
         saved["plan_hash"]
     );
-    assert!(
-        s.call(1, &["read", &format!("{base}/~root/title")])
-            .to_string()
-            .contains("Ada")
-    );
-    assert!(s.call(1, &["read", &message]).to_string().contains("Ada"));
+    assert_title(s.call(1, &["read", &format!("{base}/~root/title")]), "Ada");
+    assert_title(s.call(1, &["read", &message]), "Ada");
     drop(s);
     let db = Store::open(db).unwrap();
     assert_eq!(

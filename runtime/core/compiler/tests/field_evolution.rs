@@ -514,6 +514,11 @@ fn changing_writers_preserves_independent_conditions_and_stored_floors() {
     let inline =
         r#"WritePolicyAnyOf<string,[TrustedActionWrite<unknown,typeof a,"Save","Editor">]>"#;
     let scalar = r#"TrustedActionWrite<string,typeof a,"Save","Editor">"#;
+    // With one paired writer, every write requires a gesture (§8.15.12).
+    assert!(matches!(
+        compare(scalar, "WriteAuthorizedBy<string,typeof a>"),
+        Err(UpgradeRejection::LoosenedIntegrity(_))
+    ));
     for (a, b) in [(scalar, inline), (inline, scalar)] {
         assert!(compare(a, b).unwrap().changes.is_empty());
     }
