@@ -132,6 +132,16 @@ shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
+Keep a live list independent of stored data when the browser receives only a
+checked projection. For example, render pins in one list and map
+`present(s.pointer)` to a separate overlay of coordinates. A stored count
+beside a pointer count can display correctly while the room is empty. Once
+someone points, a query that needs stored rows the browser lacks cannot
+compute the join. The browser refuses a session-local pointer update in
+this case. A remote pointer or a pointer published alongside a stored write
+can make the view unavailable until the pointer clears. Test with a second
+tab while a pointer is visible and again after it leaves.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use

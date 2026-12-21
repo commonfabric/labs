@@ -1401,17 +1401,18 @@ impl BrowserCore {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
             }
+            let same_projection = |s: &&Snapshot| {
+                s.request.plan == plan
+                    && s.request.space == request.space
+                    && s.request.instance == request.instance
+                    && !s.views.is_empty()
+            };
             let inputs = views::session_fields(
                 verified.executable(),
                 &policy,
                 self.snapshots
                     .values()
-                    .filter(|s| {
-                        s.request.plan == plan
-                            && s.request.space == request.space
-                            && s.request.instance == request.instance
-                    })
-                    .filter(|s| !s.views.is_empty())
+                    .filter(same_projection)
                     .flat_map(|s| {
                         views::controllers(
                             verified.executable(),
@@ -1429,6 +1430,16 @@ impl BrowserCore {
                     relation: key.relation,
                     field: *field,
                 };
+                if verified.relations[&key.relation].fields[field].storage == StorageClass::Presence
+                    && !matches!(*value.value, Value::Undefined)
+                    && self
+                        .snapshots
+                        .values()
+                        .filter(same_projection)
+                        .any(|s| views::needs_empty_room(&verified, s, &input))
+                {
+                    return Err(Refusal::Missing);
+                }
                 if inputs.contains(&input)
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
@@ -1951,6 +1962,7 @@ impl BrowserCore {
             let snapshot = &self.snapshots[&request.id];
             let views = &snapshot.views;
             let mut delivered = snapshot.delivered.clone();
+            let empty_rooms = views::projected_rooms(&verified, &policy, &mut delivered);
             views::overlay(
                 &Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
@@ -1980,6 +1992,7 @@ impl BrowserCore {
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             // A presence write can add or remove a list item. The ordinary
@@ -2008,6 +2021,7 @@ impl BrowserCore {
                     &verified, &world, &session, &identity, &bindings, &authority,
                 );
                 evaluator.delivered = Some((&delivered, &sub.parameters));
+                evaluator.empty_rooms = Some(&empty_rooms);
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);

@@ -276,7 +276,7 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args);
+                    let base = eval.delivered_slot(query, 0, args)?;
                     let derived;
                     let output = match eval
                         .delivered_window(query, window, args, labels, BUDGET, counters)?
