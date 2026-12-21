@@ -1,7 +1,7 @@
 //! Signed sessions on the production directory listener.
 use super::*;
 use commonfabric_core_abi::session::{Closing, Further, RELEASE_SESSION, Routing, release};
-use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation};
+use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation, cose};
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
 use serde_json::json;
@@ -52,6 +52,12 @@ async fn further_with_features(
     else {
         panic!("Missing challenge")
     };
+    let socket::Detached {
+        chain,
+        grant: reads_for,
+        keys,
+    } = socket::detach(&chain, reads_for);
+    let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands: std::iter::once("base".into())
@@ -59,11 +65,9 @@ async fn further_with_features(
             .collect(),
         requires,
         client_nonce: [7; 16],
-        signing_key: did(&id(1)),
-        signature: key(1)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(1).public_key().to_vec(),
+        signature: open_proof(&key(1), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope: None,
         client: None,
@@ -120,8 +124,11 @@ async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
         assert!(
             matches!(further(&mut person,&server,vec![control()],None).await,(1,Control::Welcome{principal,..}) if principal==did(&id(2)))
         );
+        // The last byte of the signature, which the byte string of the
+        // issuer's key follows.
         let mut invalid = control();
-        *invalid.last_mut().unwrap() ^= 1;
+        let at = invalid.len() - cose::KEY_ITEM_BYTES - 1;
+        invalid[at] ^= 1;
         assert!(matches!(
             further(&mut person, &server, vec![invalid], None).await,
             (_, Control::Refused { .. })
@@ -217,7 +224,7 @@ async fn release_session_drains_the_route_and_reuses_the_socket() {
     // The first session can still renew. Its reply precedes the last release.
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };
@@ -274,7 +281,7 @@ async fn release_session_requires_negotiation() {
         .unwrap();
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };
@@ -284,6 +291,82 @@ async fn release_session_requires_negotiation() {
     ));
     drop(socket);
     server.stop().await;
+}
+
+/// Opens a further session as `signer`, which names its key by
+/// `signing_key`. With `unbound`, the `open` carries an interaction binding
+/// for another handshake, which the server refuses after it has verified
+/// the proof.
+async fn further_as(
+    s: &mut Socket,
+    addr: SocketAddr,
+    signer: u8,
+    signing_key: Vec<u8>,
+    unbound: bool,
+) -> Control {
+    let reply = exchange(s, Further.encode()).await;
+    let Control::Challenge {
+        nonce, identity, ..
+    } = Control::decode(&reply).unwrap()
+    else {
+        panic!("Missing challenge")
+    };
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [7; 16],
+        keys: vec![],
+        signing_key,
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    })
+    .encode()
+    .unwrap();
+    let open = if unbound {
+        commonfabric_core_protocol::interaction::Session {
+            session_slot: 0,
+            session_anchor: [9; 32],
+            welcome: None,
+        }
+        .attach(&open)
+        .unwrap()
+    } else {
+        open
+    };
+    let bytes = Routing::default().attach(open).unwrap();
+    Control::decode(&exchange(s, bytes).await).unwrap()
+}
+
+#[tokio::test]
+async fn t_conn_14_a_refused_open_presents_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::configured(dir.path(), json!({}), json!({"max_sessions":3}));
+    let (mut s, _) = open_at(server.1, 1, vec![], None).await;
+    let full = key(3).public_key().to_vec();
+    let thumbprint = commonfabric_core_identity::key_thumbprint(key(3).public_key()).to_vec();
+
+    // The proof verifies and the session is refused for its binding.
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, full.clone(), true).await,
+        Control::Refused { .. }
+    ));
+    // The server welcomed no session that presented the key, so the
+    // connection cannot name it by thumbprint.
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, thumbprint.clone(), false).await,
+        Control::Refused { .. }
+    ));
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, full, false).await,
+        Control::Welcome { .. }
+    ));
+    assert!(matches!(
+        further_as(&mut s, server.1, 3, thumbprint, false).await,
+        Control::Welcome { .. }
+    ));
 }
 
 #[tokio::test]
@@ -362,7 +445,7 @@ async fn t_conn_14() {
     ));
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
+            .try_sign_cose(&renew_bytes(&renewal_nonce))
             .unwrap()
             .to_vec(),
     };
@@ -460,7 +543,8 @@ async fn t_ident_14() {
     .unwrap();
     let bytes = grant.encode().unwrap();
     let mut bad = bytes.clone();
-    *bad.last_mut().unwrap() ^= 1;
+    let at = bad.len() - cose::KEY_ITEM_BYTES - 1;
+    bad[at] ^= 1;
     assert!(matches!(
         further(&mut owner, &server, vec![control()], Some(&bad)).await,
         (_, Control::Refused { .. })
@@ -797,10 +881,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(2)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(2)).unwrap();
     let target = (id(2), create(&mut profile, &g).await);
     install_pattern(&mut profile, target, &source, Some(lock)).await;
     drop(profile);
@@ -822,10 +903,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(1)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(1)).unwrap();
     let target = (id(1), create(&mut owner, &g).await);
     let home = install_pattern(&mut owner, target, HOME, Some(lock)).await;
     assert_eq!(

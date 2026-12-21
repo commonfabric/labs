@@ -162,8 +162,64 @@ pub struct LoggedEvent {
     /// The signing key is shared across acting principals in this space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_id: Option<u64>,
-    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
-    pub signature: Option<Vec<u8>>,
+    /// The session signature, as the log holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<LoggedSignature>,
+}
+
+/// A session signature as a space's log holds it (STORE-86): a `COSE_Sign1`
+/// with a detached payload, which names the algorithm that made it.
+///
+/// An earlier build logged the signature alone. Such an entry keeps its
+/// bytes, so its record reads as the same bytes it was written as, and a
+/// replay copies it unchanged. It covers other bytes than a signature made
+/// now, so [`LoggedSignature::signature`] returns none for it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoggedSignature(Vec<u8>);
+
+impl LoggedSignature {
+    /// Size of the signature a message carries, which is what a byte budget
+    /// for a queued event counts.
+    pub const CARRIED_BYTES: usize = commonfabric_core_cose::SIGNATURE_BYTES;
+
+    /// Wraps the signature a session made over the `Sig_structure` of its
+    /// statement. Returns none for bytes of another length.
+    pub fn new(signature: &[u8]) -> Option<Self> {
+        Some(Self(commonfabric_core_cose::sign1(
+            signature.try_into().ok()?,
+        )))
+    }
+
+    /// Returns the signature, or none for an entry of an earlier build.
+    pub fn signature(&self) -> Option<&[u8; commonfabric_core_cose::SIGNATURE_BYTES]> {
+        commonfabric_core_cose::read_sign1(&self.0)
+    }
+}
+
+impl Serialize for LoggedSignature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LoggedSignature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let stored = serde_bytes::ByteBuf::deserialize(deserializer)?.into_vec();
+        if commonfabric_core_cose::read_sign1(&stored).is_none() {
+            if stored.len() != Self::CARRIED_BYTES {
+                return Err(D::Error::custom("Invalid logged signature"));
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                eprintln!(
+                    "warning: a space's log holds signatures that an earlier build wrote \
+                     outside a COSE_Sign1, and they no longer verify"
+                );
+            });
+        }
+        Ok(Self(stored))
+    }
 }
 
 /// The portion of a row restored even when none of its field values changed.
@@ -383,3 +439,88 @@ pub(crate) use history::{
     apply, capture, check_replay_plans, head_batch, meta, purge_deferred, read_batch_header,
     sql_position, trim_one,
 };
+
+#[cfg(test)]
+mod logged_signature_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Entry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<LoggedSignature>,
+    }
+
+    /// An entry as an earlier build wrote it, with the signature alone.
+    fn earlier() -> Vec<u8> {
+        #[derive(Serialize)]
+        struct Earlier {
+            #[serde(with = "serde_bytes")]
+            signature: Option<Vec<u8>>,
+        }
+        rmp_serde::to_vec(&Earlier {
+            signature: Some(vec![7; 3309]),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn writes_a_signature_as_a_cose_sign1_and_reads_the_signature_back() {
+        let entry = Entry {
+            signature: LoggedSignature::new(&[7; 3309]),
+        };
+        let stored = rmp_serde::to_vec(&entry).unwrap();
+        // One array member: a byte string of 3,321 bytes.
+        assert_eq!(stored[..4], [0x91, 0xc5, 0x0c, 0xf9]);
+        assert_eq!(
+            stored[4..16],
+            [
+                0xd2, 0x84, 0x44, 0xa1, 0x01, 0x38, 0x30, 0xa0, 0xf6, 0x59, 0x0c, 0xed
+            ]
+        );
+        assert_eq!(stored[16..], [7; 3309]);
+        let read: Entry = rmp_serde::from_slice(&stored).unwrap();
+        assert_eq!(read, entry);
+        assert_eq!(read.signature.unwrap().signature(), Some(&[7; 3309]));
+    }
+
+    #[test]
+    fn wraps_no_signature_of_another_length() {
+        assert_eq!(LoggedSignature::new(&[7; 3308]), None);
+        assert_eq!(LoggedSignature::new(&[]), None);
+    }
+
+    #[test]
+    fn writes_back_the_bytes_of_a_signature_that_an_earlier_build_logged_alone() {
+        let stored = earlier();
+        let read: Entry = rmp_serde::from_slice(&stored).unwrap();
+        // The entry holds no signature that verifies now, and its record
+        // reads as the bytes it was written as.
+        assert_eq!(read.signature.as_ref().unwrap().signature(), None);
+        assert_eq!(rmp_serde::to_vec(&read).unwrap(), stored);
+    }
+
+    #[test]
+    fn reads_no_other_bytes_as_a_signature() {
+        #[derive(Serialize)]
+        struct Other {
+            #[serde(with = "serde_bytes")]
+            signature: Option<Vec<u8>>,
+        }
+        for len in [0, 3308, 3310, 3321] {
+            let stored = rmp_serde::to_vec(&Other {
+                signature: Some(vec![7; len]),
+            })
+            .unwrap();
+            assert!(rmp_serde::from_slice::<Entry>(&stored).is_err(), "{len}");
+        }
+    }
+
+    #[test]
+    fn reads_an_entry_with_no_signature() {
+        let stored = rmp_serde::to_vec(&Entry { signature: None }).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<Entry>(&stored).unwrap(),
+            Entry { signature: None }
+        );
+    }
+}

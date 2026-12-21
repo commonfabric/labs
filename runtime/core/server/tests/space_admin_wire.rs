@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -1176,10 +1176,7 @@ async fn install_instance(
     let lineage = LineageId([42; 32]);
     let mut space = genesis(number, 1, 7);
     space.genesis.root = rooted.then_some(lineage);
-    space.genesis.signature = key(number)
-        .try_sign(&space.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
     if number != 1 {
         commit(
@@ -3878,10 +3875,7 @@ async fn t_conn_13_one_form() {
     let lineage: [u8; 32] = hex::decode(known.lineage).unwrap().try_into().unwrap();
     let mut new = genesis(12, 1, 9);
     new.genesis.root = Some(commonfabric_core_ir::plan::LineageId(lineage));
-    new.genesis.signature = key(12)
-        .try_sign(&new.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    new.genesis.sign(&key(12)).unwrap();
     let app = (id(12), create(&mut owner, &new).await);
     let (saved, _) = save(
         &mut owner,
@@ -4370,11 +4364,12 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
     let proof = |signer| {
         let signature = key(signer)
-            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
             .unwrap()
             .to_vec();
         commonfabric_core_kernel::trusted::SignedGesture {
             payload: payload.clone(),
+            key: key(signer).public_key().to_vec(),
             signature,
         }
         .encode_evidence()

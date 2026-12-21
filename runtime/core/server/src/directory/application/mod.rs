@@ -2134,9 +2134,10 @@ pub(super) fn test_directory(root: &std::path::Path) -> HostResult<(super::Direc
         first_owner: id,
         root: None,
         created_at_ms: 0,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    genesis.sign(&key).unwrap();
     directory.create(PrincipalId(id), &genesis)?;
     Ok((directory, id))
 }

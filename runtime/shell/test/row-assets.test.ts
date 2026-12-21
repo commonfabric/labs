@@ -30,7 +30,7 @@ import { compileRust } from "../../client/scripts/rust-compiler.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import {
-  decodeDelegation,
+  decodeDetachedDelegation,
   didFromPublicKey,
   SigningKey,
 } from "../../client/src/identity/mod.ts";
@@ -2049,7 +2049,13 @@ describe("row-assets", () => {
             if (proof.kind === "open") {
               clients.push(proof.clientKind);
               requested.push(proof.firstView);
-              homeDid = decodeDelegation(proof.chain[0]).issuer;
+              // The delegation travels without its issuer's key, which the
+              // `open` holds in `keys`.
+              homeDid = decodeDetachedDelegation(
+                proof.chain[0],
+                (issuer) =>
+                  proof.keys?.find((key) => didFromPublicKey(key) === issuer),
+              ).issuer;
             }
           }
           if (payload[5] === 20) {

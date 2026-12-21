@@ -728,8 +728,14 @@ mod tests {
         );
         assert_ne!(session.acting.principal, session.signing_key);
         let payload = b"cf-gesture\nreview";
-        assert!(session.verify(payload, &device.try_sign(payload).unwrap()));
-        assert!(!session.verify(payload, &person.try_sign(payload).unwrap()));
+        let evidence = |key: &SigningKey| {
+            commonfabric_core_identity::cose::evidence(
+                &key.try_sign_cose(payload).unwrap(),
+                key.public_key(),
+            )
+        };
+        assert!(session.verify(payload, &evidence(&device)));
+        assert!(!session.verify(payload, &evidence(&person)));
         let vectors: serde_json::Value = serde_json::from_str(include_str!(
             "../../identity/tests/vectors/hybrid-identity.json"
         ))

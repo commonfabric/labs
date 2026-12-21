@@ -19,7 +19,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{PublicKey, SigningKey, verify_cose};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -320,11 +320,7 @@ impl Deployment {
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
-        let proof = self
-            .key
-            .try_sign(&description_bytes(authority, &body))
-            .ok()?;
-        body["signature"] = json!(hex(&proof));
+        sign_description(&self.key, authority, &mut body).ok()?;
         Some(body)
     }
 
@@ -346,8 +342,9 @@ impl Deployment {
         authority: &str,
         m: Open,
         reads_for: Option<&[u8]>,
+        keys: &mut chain::Keys,
     ) -> Result<(Lease, Control), Box<Control>> {
-        self.open_with_home(nonce, authority, m, reads_for, None)
+        self.open_with_home(nonce, authority, m, reads_for, None, keys)
     }
 
     /// A device can supply the issuer's signed personal genesis at enrollment.
@@ -358,18 +355,21 @@ impl Deployment {
         m: Open,
         reads_for: Option<&[u8]>,
         home: Option<&commonfabric_core_abi::space::Genesis>,
+        keys: &mut chain::Keys,
     ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
         let verified = chain::verify_session(
             &m,
             reads_for,
             home,
+            keys,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {
             session_slot: 0,
             session_anchor: commonfabric_core_identity::session_anchor(
@@ -420,9 +420,9 @@ impl Deployment {
         {
             return Err(Box::new(refuse(Refused::UpdateRequired, vec![])));
         }
-        let proof = self
+        let signature = self
             .key
-            .try_sign(&welcome_bytes(&m.client_nonce, &acting))
+            .try_sign1(&welcome_bytes(&m.client_nonce, &acting))
             .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
         let public_id = random()?;
         let token = random()?;
@@ -492,7 +492,8 @@ impl Deployment {
                 events_per_second: self.config.events_per_second,
             },
             token,
-            server_signature: proof.to_vec(),
+            server_key: keys.first_welcome().then(|| self.key.public_key().to_vec()),
+            server_signature: signature.to_vec(),
         };
         drop(registry);
         if presence.is_some()
@@ -515,7 +516,7 @@ impl Deployment {
                 sessions: self.sessions.clone(),
                 public_id,
                 engine: matches!(m.kind, ClientKind::Engine(_)),
-                signing_key: m.signing_key,
+                signing_key,
                 renewal_nonce,
                 configured,
                 deadline,
@@ -571,6 +572,7 @@ impl Deployment {
                     del.scope.as_deref(),
                     del.reads_for.as_deref(),
                     None,
+                    None,
                     self.config.delegations.as_ref(),
                     time,
                     *self.key.redaction_key(),
@@ -605,7 +607,7 @@ impl Deployment {
             }
         };
         verified.live(time)?;
-        let signing_key = verified.signer().to_string();
+        let signing_key = verified.public_key.clone();
         let unavailable = |_: Box<Control>| Closing::Restart;
         let public_id = random().map_err(unavailable)?;
         let token = random().map_err(unavailable)?;
@@ -728,7 +730,10 @@ pub(crate) struct Lease {
 
     pub public_id: [u8; 32],
     pub engine: bool,
-    signing_key: String,
+    /// The key `open` authenticated, which signs each renewal. A routed
+    /// session that the router did not bind to a key has none, and cannot
+    /// renew here.
+    signing_key: Option<Arc<PublicKey>>,
     renewal_nonce: Nonce,
     configured: u64,
     deadline: Option<u64>,
@@ -758,12 +763,9 @@ impl Lease {
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
-        verify_principal_signature(
-            &self.signing_key,
-            &renew_bytes(&self.renewal_nonce),
-            signature,
-        )
-        .map_err(|_| Closing::Authority)?;
+        let key = self.signing_key.as_deref().ok_or(Closing::Authority)?;
+        verify_cose(key, &renew_bytes(&self.renewal_nonce), signature)
+            .map_err(|_| Closing::Authority)?;
         let nonce = random().map_err(|_| Closing::Restart)?;
         let mut registry = self.sessions.0.lock().expect("sessions");
         let session = registry

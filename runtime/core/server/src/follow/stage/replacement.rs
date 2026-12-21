@@ -13,7 +13,7 @@ pub(super) fn install(
     let Some(bytes) = history.deprecation.as_ref() else {
         return Ok(None);
     };
-    let signed = SignedStatement::decode(bytes)?;
+    let signed = SignedStatement::decode_stored(bytes)?;
     let digest = signed.digest()?;
     let Statement::Publication(p) = signed.statement else {
         return Ok(None);

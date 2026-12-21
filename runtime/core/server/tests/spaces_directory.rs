@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -90,7 +90,9 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
     let mut invalid = grant.clone();
     *invalid.last_mut().unwrap() ^= 1;
     let mut unsigned = genesis(1, 1, start);
-    unsigned.genesis.signature[0] ^= 1;
+    // The last octet is inside the signature, so the `COSE_Sign1` still
+    // reads and its signature does not verify.
+    *unsigned.genesis.signature.last_mut().unwrap() ^= 1;
     for (chain, home) in [
         (invalid, genesis(1, 1, start)),
         (grant.clone(), unsigned),
@@ -170,7 +172,8 @@ async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let me = subscribe(&mut a, (id(10), space_instance), 1).await;
     assert!(me.rows.windows(5).any(|w| w == [7, 3, 0, 0, 0]));
     let mut wrong = genesis(11, 1, 8);
-    wrong.genesis.signature[8] ^= 1;
+    // The last byte of the signature, which ends the `COSE_Sign1`.
+    *wrong.genesis.signature.last_mut().unwrap() ^= 1;
     let mut other = server.connect(2).await;
     let no_role = exchange(&mut other, g.encode().unwrap()).await;
     let mut retry = server.connect(1).await;
@@ -561,7 +564,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
     check(&control.encode().unwrap());
     let renewal = Control::Renew {
         signature: key(1)
-            .try_sign(&commonfabric_core_server::lifecycle::renew_bytes(
+            .try_sign_cose(&commonfabric_core_server::lifecycle::renew_bytes(
                 &renewal_nonce,
             ))
             .unwrap()
@@ -926,20 +929,14 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
         let server = Server::start(dir.path(), 99).await;
         let mut s = server.connect(1).await;
         g.genesis.root = Some(LineageId([77; 32]));
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let refused = exchange(&mut s, g.encode().unwrap()).await;
         assert_eq!(
             Created::decode(&refused).unwrap().result,
             CreateResult::Refused
         );
         g.genesis.root = Some(lineage);
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let instance = create(&mut s, &g).await;
         let first = subscribe(&mut s, (id(10), instance), 2).await;
         assert!(first.rows.windows(32).any(|w| w == lineage.0));

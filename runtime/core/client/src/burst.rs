@@ -392,7 +392,7 @@ impl Setter {
         let payload = message
             .payload(binding.session_anchor, Some(&self.target), sha256)
             .map_err(|_| "Invalid burst")?;
-        message.signature = key.try_sign(&payload)?[1952..].to_vec();
+        message.signature = key.try_sign_cose(&payload)?.to_vec();
         message.encode().map_err(|_| "Invalid burst".into())
     }
 }

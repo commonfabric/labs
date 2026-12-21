@@ -37,7 +37,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{
     Covered, Delegation, DelegationId, Kind, MlDsa65Did, ReadDelegation, ReadsFor, Revocation,
-    Role as Ceiling, Scope, Target, verify_principal_signature,
+    Role as Ceiling, Scope, Target,
 };
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::{
@@ -48,7 +48,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        description_bytes, open_bytes, welcome_bytes,
+        open_proof, verify_description, verify_welcome,
     },
     protocol::{call::Value, *},
 };
@@ -218,16 +218,15 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         ]
     );
     assert_eq!(requires, ["base"]);
+    let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     Open {
         kind: ClientKind::Row,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(&id(1)),
-        signature: key(1)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
-            .to_vec(),
+        keys,
+        signing_key: key(1).public_key().to_vec(),
+        signature: open_proof(&key(1), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope: None,
         client: None,
@@ -255,7 +254,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     let (status, body) = socket::get(server.addr, "/.well-known/cf-server").await;
     assert_eq!(status, 200);
     let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let proof = body.as_object_mut().unwrap().remove("signature").unwrap();
+    verify_description(&server.addr.to_string(), &mut body).unwrap();
     assert_eq!(body["socket"], "/ws");
     assert_eq!(body["identity"], did(&id(99)));
     assert_eq!(
@@ -269,12 +268,6 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
         ])
     );
     assert_eq!(body["requires"], json!(["base"]));
-    verify_principal_signature(
-        key(99).did().as_str(),
-        &description_bytes(&server.addr.to_string(), &body),
-        &hex::decode(proof.as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
     let (mut s, open) = challenge(server.addr).await;
     s.send(Message::Binary(
         b"CRAB\x01\xfe\x03\0\0\0abc".as_slice().into(),
@@ -290,6 +283,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     let reply = exchange(&mut s, bytes).await;
     let Some(Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     }) = Control::decode(&reply)
@@ -297,9 +291,11 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
         panic!("welcome")
     };
     assert_eq!(principal, did(&id(1)));
-    verify_principal_signature(
+    verify_welcome(
         key(99).did().as_str(),
-        &welcome_bytes(&[7; 16], &principal),
+        &[7; 16],
+        &principal,
+        server_key.as_deref().unwrap(),
         &server_signature,
     )
     .unwrap();
@@ -367,7 +363,7 @@ async fn t_ident_13_only_ml_dsa_65_opens_a_session() {
         ));
     }
     let (mut s, mut open) = challenge(server.addr).await;
-    open.signing_key = did(&id(2));
+    open.signing_key = key(2).public_key().to_vec();
     let reply = exchange(&mut s, Control::Open(open).encode().unwrap()).await;
     assert!(matches!(
         Control::decode(&reply),
@@ -482,10 +478,7 @@ async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
     let lineage = commonfabric_core_ir::plan::LineageId([42; 32]);
     let mut g = genesis(n, 1, 7);
     g.genesis.root = Some(lineage);
-    g.genesis.signature = key(n)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(n)).unwrap();
     let space = (id(n), create(s, &g).await);
     let lock = PlanLock::new(hex::encode(lineage.0))
         .unwrap()
@@ -883,9 +876,14 @@ async fn profile(
     grant: &[u8],
 ) -> (u32, Control) {
     let challenge = exchange(s, Further.encode()).await;
-    let open = Control::Open(signed_open(addr, &challenge, chain));
+    let mut open = signed_open(addr, &challenge, chain);
+    let socket::Detached { grant, keys, .. } = socket::detach(&[], Some(grant));
+    for key in keys {
+        open.present(&key);
+    }
+    let open = Control::Open(open);
     let message = Routing {
-        reads_for: Some(grant),
+        reads_for: grant.as_deref(),
         ..Default::default()
     }
     .attach(open.encode().unwrap())
@@ -967,7 +965,10 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
     let grant = issue(lifetime);
     let bytes = grant.encode().unwrap();
     let mut bad = chain.clone();
-    *bad[0].last_mut().unwrap() ^= 1;
+    // The last byte of the signature, which the byte string of the
+    // issuer's key follows.
+    let at = bad[0].len() - commonfabric_core_identity::cose::KEY_ITEM_BYTES - 1;
+    bad[0][at] ^= 1;
     assert!(matches!(
         profile(&mut owner, server.addr, bad, &bytes).await,
         (

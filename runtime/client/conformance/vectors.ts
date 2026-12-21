@@ -32,16 +32,21 @@ import {
   encodeDelegation,
   encodeRevocation,
   parseDid,
-  PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
   revokes,
+  SIGNATURE_LENGTH,
   SigningKey,
   verifyChain,
   verifyControl,
-  verifyPrincipalSignature,
   verifyRevocation,
+  verifySignature,
 } from "../src/identity/mod.ts";
 import {
   type Bytes,
+  COSE_KEY_ITEM_LENGTH,
+  coseRecord,
+  coseSign1WithLength,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   decodeDescription,
@@ -56,6 +61,7 @@ import {
   encodeOutcomeQuery,
   encodeResolution,
   encodeSettled,
+  readCoseRecord,
 } from "../src/protocol/mod.ts";
 
 /** Shared inputs for clients that supply their own decoders. */
@@ -204,7 +210,9 @@ function statement(
     case undefined:
       return data;
     case "tampered":
-      data[data.length - 1] ^= 1;
+      // The last byte of the signature, which the key's byte string
+      // follows.
+      data[data.length - COSE_KEY_ITEM_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");
@@ -215,11 +223,20 @@ function statement(
       const legacy = change.startsWith("legacy");
       const proof = proofs[legacy ? change.slice(6) : change];
       if (!proof) throw new Error("Unknown proof fixture");
-      return Uint8Array.fromHex(
-        legacy
-          ? proof
-          : original.slice(0, -2 * PRINCIPAL_SIGNATURE_LENGTH) + proof,
-      );
+      const other = Uint8Array.fromHex(proof);
+      if (legacy) return other;
+      const { payload } = readCoseRecord(data);
+      if (other.length === SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH) {
+        // Another signature and key take the record's places.
+        return coseRecord(
+          payload,
+          other.subarray(0, SIGNATURE_LENGTH),
+          other.subarray(SIGNATURE_LENGTH),
+        );
+      }
+      // A proof of another form follows the payload as it is.
+      const end = coseSign1WithLength(payload.length) - 3 - SIGNATURE_LENGTH;
+      return Uint8Array.of(...data.subarray(0, end), ...other);
     }
   }
 }
@@ -285,7 +302,11 @@ function checkDelegations() {
     const key = new SigningKey(
       new Uint8Array(32).fill(delegations.keys.indexOf(link.issuer) + 1),
     );
-    assertEquals(key.sign(delegationBytes(link), true), link.signature);
+    assertEquals(link.issuerKey, key.publicKey);
+    assertEquals(
+      key.sign(coseToBeSigned(delegationBytes(link)), true),
+      link.signature,
+    );
   }
   for (const hex of Object.values(delegations.records)) {
     assertEquals(
@@ -305,7 +326,7 @@ function checkIdentity() {
     assertEquals(deriveChildSeed(seed, v.child.name).toHex(), v.child.seed);
     assertEquals(deriveSecret(seed, v.secret.label).toHex(), v.secret.value);
     assertEquals(key.did, v.mldsa65Did);
-    const pub = key.sign(new Uint8Array(), true).subarray(0, 1952);
+    const pub = key.publicKey;
     assertEquals(pub.toHex(), v.publicKey);
     assertEquals(didPeer2(pub), v.didPeer2);
     assertEquals(parseDid(v.ed25519Did), undefined);
@@ -324,23 +345,30 @@ function checkIdentity() {
       "Unsupported identity statement",
     );
     assertEquals(
-      verifyPrincipalSignature(key.did, bytes, Uint8Array.fromHex(v.signature)),
-      false,
+      verifySignature(key.publicKey, bytes, Uint8Array.fromHex(v.signature)),
+      undefined,
     );
   }
   for (const v of identity.signatures) {
     const bytes = Uint8Array.fromHex(v.payload);
     const proof = Uint8Array.fromHex(v.signature);
-    const valid = v.proof === "mldsa65";
+    // The specification signs in the context of the signer's identifier. The
+    // row protocol signs under the empty context, so of the specification's
+    // proofs it accepts the one made that way and no other.
+    // A vector's proof is a key and then a signature.
+    const valid =
+      key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
+    const signer = verifySignature(
+      proof.subarray(0, PUBLIC_KEY_LENGTH),
+      bytes,
+      proof.subarray(PUBLIC_KEY_LENGTH),
+    );
     assertEquals(
-      verifyPrincipalSignature(v.principal, bytes, proof),
+      signer !== undefined && signer === v.principal,
       valid,
       v.comment,
     );
-    if (valid) assertEquals(key.sign(bytes, true), proof);
-    else if (!parseDid(v.principal)) {
-      assertEquals(verifyPrincipalSignature(key.did, bytes, proof), false);
-    }
+    if (!valid && !parseDid(v.principal)) assertEquals(signer, undefined);
   }
   return identity.seeds.length + reserved.length + identity.signatures.length;
 }

@@ -474,12 +474,12 @@ async fn signed_export_and_handler_with_the_same_number_on_one_mount() {
             signature: vec![],
         };
         signed.signature = socket::key(1)
-            .try_sign(
+            .try_sign_cose(
                 &signed
                     .payload(session.session_anchor, None, sha256)
                     .unwrap(),
             )
-            .unwrap()[1952..]
+            .unwrap()
             .to_vec();
         browser
             .send(Message::Binary(signed.encode().unwrap().into()))

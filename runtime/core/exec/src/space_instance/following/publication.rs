@@ -189,7 +189,7 @@ macro_rules! submit_publication {
                 if let Statement::Publication(p) = &proof.statement
                     && let Action::Retract {target,..} = p.action {
                     for old in prior {
-                        if let Ok(record) = SignedStatement::decode(&old.bytes)
+                        if let Ok(record) = SignedStatement::decode_stored(&old.bytes)
                             && let Statement::Publication(previous) = record.statement
                             && matches!(previous.action,Action::Retract {target:n,..} if n == target) {
                             return Err(commonfabric_core_store::binding::Error::Format("Already retracted"));

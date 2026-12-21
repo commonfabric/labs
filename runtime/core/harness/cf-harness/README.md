@@ -238,10 +238,13 @@ Keep the export private. It contains the raw outcomes, handle table and decision
 evidence, including values withheld from the model. The exporter writes
 `seal.json` last. It signs the session identifier and a chain of the paths and
 SHA-256 digests of every other file, including the child directories. The
-signing key is derived separately for each session from its private salt.
-Without `--signer`, the audit verifies the signature with the public key in the
-export. To authenticate the source, obtain the expected DID independently, for
-example from a trusted earlier export of the same session.
+signing key is derived separately for each session from its private salt. The
+signature is a JSON Web Signature (RFC 7515) with its payload left out:
+`protected` names the algorithm, the `jwk` of `header` holds the signing key,
+and `signature` is in base64url. Without `--signer`, the audit verifies the
+signature with the public key in the export. To authenticate the source, obtain
+the expected DID independently, for example from a trusted earlier export of the
+same session.
 
 The audit replays the event log and checks the transcript, reports, decisions,
 usage, labels and handles against it. A failure names the clause on standard

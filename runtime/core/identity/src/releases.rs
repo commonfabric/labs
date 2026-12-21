@@ -3,9 +3,7 @@
 
 mod wire;
 
-use crate::{
-    Delegation, IdentityError, LineageId, MlDsa65Did, verify_chain, verify_principal_signature,
-};
+use crate::{Delegation, IdentityError, LineageId, MlDsa65Did, verify_chain};
 use IdentityError::InvalidStatement as Invalid;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +13,12 @@ pub type Hash = [u8; 32];
 #[derive(Clone, Eq, PartialEq)]
 pub struct SignedStatement {
     pub statement: Statement,
+    /// The signer's public key. The signature does not cover it.
+    pub key: Box<crate::PublicKey>,
+    /// The signature alone.
     pub signature: Vec<u8>,
+    /// How the record is laid out and signed.
+    pub(crate) form: crate::Form,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -127,16 +130,18 @@ impl Statement {
     /// Signs the envelope with a session key or the server key.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn sign(self, key: &crate::SigningKey) -> Result<SignedStatement> {
-        let signature = key.try_sign(&self.signing_bytes()?)?.to_vec();
+        let signature = key.try_sign(&self.to_be_signed()?)?.to_vec();
         Ok(SignedStatement {
             statement: self,
+            key: Box::new(*key.public_key()),
             signature,
+            form: crate::Form::Current,
         })
     }
 }
 
 impl SignedStatement {
-    /// Commits to the proof as well as the signed payload.
+    /// Commits to the signature and the key as well as the signed payload.
     pub fn digest(&self) -> Result<Hash> {
         Ok(Sha256::digest(self.encode()?).into())
     }
@@ -150,7 +155,7 @@ pub fn verify_statement(
     expected: &MlDsa65Did,
     recorded_at_ms: u64,
 ) -> Result<()> {
-    let bytes = signed.statement.signing_bytes()?;
+    let bytes = signed.to_be_signed()?;
     let signer = match &signed.statement {
         Statement::Upgrade(u) => {
             if previous.is_some() || &u.server != expected || u.number == 0 {
@@ -204,6 +209,5 @@ pub fn verify_statement(
             key
         }
     };
-    verify_principal_signature(signer.as_str(), &bytes, &signed.signature)?;
-    Ok(())
+    crate::verify_record(signed.form, signer, &signed.key, &bytes, &signed.signature)
 }

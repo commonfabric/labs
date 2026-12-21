@@ -199,8 +199,32 @@ pub struct SessionRemoval {
     pub exported_to: Option<String>,
 }
 
-/// A proof over the complete export, written last. The signer identifies
+/// A public key as a JSON Web Key (RFC 7517), with its required members
+/// alone, in the order of their names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Jwk {
+    /// The algorithm the key signs with.
+    pub alg: String,
+    /// The key type.
+    pub kty: String,
+    /// The public key, in base64url.
+    #[serde(rename = "pub")]
+    pub public: String,
+}
+
+/// The header of a seal's signature that the signature does not cover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SealHeader {
+    /// The signing key. The signer's DID is derived from it.
+    pub jwk: Jwk,
+}
+
+/// A signature over the complete export, written last. The signer identifies
 /// the session key so a reader can compare it with a previously pinned key.
+///
+/// `protected`, `header` and `signature` are the members of a JSON Web
+/// Signature (RFC 7515) in its flattened form. Its payload is detached: it
+/// is what [`ExportSeal::statement`] returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExportSeal {
     /// The record's schema.
@@ -211,8 +235,13 @@ pub struct ExportSeal {
     pub digest: Digest,
     /// The signing key's DID.
     pub signer: String,
-    /// The principal signature in hexadecimal.
-    pub proof: String,
+    /// The header the signature covers, which names the algorithm, in
+    /// base64url.
+    pub protected: String,
+    /// The header the signature does not cover.
+    pub header: SealHeader,
+    /// The signature alone, in base64url.
+    pub signature: String,
 }
 
 impl ExportSeal {
@@ -234,10 +263,11 @@ impl ExportSeal {
         )
     }
 
-    /// The domain-separated bytes signed by the exporter.
+    /// The domain-separated bytes that are the payload of the exporter's
+    /// signature.
     pub fn statement(&self) -> Vec<u8> {
         format!(
-            "commonfabric/harness/export/{}/{}",
+            "commonfabric/harness/export/v2/{}/{}",
             self.session, self.digest
         )
         .into_bytes()

@@ -366,11 +366,16 @@ async fn confirm(
     })
     .to_string();
     let signature = socket::key(signer)
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+        .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
         .unwrap()
         .to_vec();
     event.evidence = Some(
-        commonfabric_core_kernel::trusted::SignedGesture { payload, signature }.encode_evidence(),
+        commonfabric_core_kernel::trusted::SignedGesture {
+            payload,
+            key: socket::key(signer).public_key().to_vec(),
+            signature,
+        }
+        .encode_evidence(),
     );
 }
 

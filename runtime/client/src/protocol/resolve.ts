@@ -1,6 +1,7 @@
 /** Tagged address resolution requests and replies (ADDR-14). */
 
 import { parseAddressStrict } from "../address/mod.ts";
+import { PUBLIC_KEY_LENGTH } from "./cose.ts";
 import {
   type Bytes,
   FrameReader,
@@ -263,7 +264,10 @@ function readResolution(
   body.end();
   const spaceKey = fields.get(16);
   const plan = fields.get(17);
-  if (spaceKey && spaceKey.length !== 1952 || plan && plan.length !== 32) {
+  if (
+    spaceKey && spaceKey.length !== PUBLIC_KEY_LENGTH ||
+    plan && plan.length !== 32
+  ) {
     throw new TypeError("Invalid signing coordinates");
   }
   return {

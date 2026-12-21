@@ -48,12 +48,39 @@ editor continues to send carets over the collaborative text transport.
 
 ### Several sessions on one connection (CONN-24)
 
+`welcome` tag 7 holds a 3,321-byte `COSE_Sign1` in the encoding of the proof of
+an `open`: twelve bytes of structure, then the deployment's 3,309-byte
+signature. The signature covers the `Sig_structure` whose payload is
+`cf-row/welcome-v2`, a zero byte, the client's nonce and the session's
+principal. Refuse a `welcome` whose tag 7 is the signature alone. A `renew` is
+signed over the `Sig_structure` of `cf-row/renew-v2`, a zero byte and the
+renewal nonce, and its tag 1 holds the 3,309-byte signature alone. Tag 15 holds
+the deployment's 1,952-byte public key in the first `welcome` of a connection
+and is absent from a later one. Keep that key for the connection: a later
+session on it verifies its `welcome` with the same key. The server description
+holds the same key as the `jwk` of its `header` member, beside the `protected`
+and `signature` members of a JSON Web Signature.
+
 A `welcome` may state the positive u32 session limit in tag 8. Without it the
 client uses one session. To open another session, send `further` (kind 30, empty
 field list, `43524142011e0400000000000000`). Only one handshake can be pending.
 The challenge and open carry fresh proofs as for the first session. Open tag 11
-holds the encoded `reads-for` grant separately from the acting chain in tag 7. A
-refusal ends only the pending handshake.
+holds the encoded `reads-for` grant separately from the acting chain in tag 7.
+Both are encoded without their issuers' public keys. Open tag 16 holds the
+1,952-byte public keys of the issuers they name that the connection has not
+presented, one after another in increasing byte order, and is absent when there
+are none. Where the connection has presented the signing key, open tag 5 holds
+the key's 32-byte thumbprint in place of the key: the SHA-256 digest of its
+`COSE_Key` with the required members alone (RFC 9679). A refusal ends only the
+pending handshake.
+
+Open tag 6 holds a `COSE_Sign1`: the twelve bytes
+`d2 84 44 a1 01 38 30 a0 f6 59
+0c ed` and the 3,309-byte signature. The
+signature covers `84 6a`, the ASCII text `Signature1`, `44 a1 01 38 30`, `40`,
+and the statement as a byte string whose head takes its shortest form, under the
+empty ML-DSA context. The statement is `cf-row/open-v2`, a zero byte, the
+challenge's nonce, the deployment's identity and the authority.
 
 Tag 13 carries the connection-local session number as a four-byte little-endian
 u32. The first session uses no tag. A further welcome assigns a nonzero number.

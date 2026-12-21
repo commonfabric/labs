@@ -289,11 +289,18 @@ and this section is built on its proposal.
   terminal report, and the files of outputs. A file appears under its
   final name only when it is complete (AH-ART-2), and nothing is written
   outside the directory (AH-ART-3). The export holds everything AH-ART-1
-  and AH-CFC-16 list.
+  and AH-CFC-16 list. The last file written is the _seal_ of the root
+  session: the signature of a key derived for that session over the
+  session's identifier and a chain of the path and the SHA-256 digest of
+  every other file, held as the JSON Web Signature
+  [IDENT-1](22-identity-and-delegation.md) defines, with the signer's
+  identifier beside it.
 - **RUN-19.** The audit reads an export and nothing else. It checks the
   clauses the audit of the TypeScript harness checks, AUD-1 to AUD-25, and a
   clause for each requirement of module 26 that an export can show. It
-  links no crate of the harness other than the records crate.
+  verifies the seal against the files it read, and against the signer a
+  caller names where one is named. It links no crate of the harness other
+  than the records crate.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
   configuration says so. Removing one is an event of the store.

@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { SigningKey } from "../src/identity/mod.ts";
+import { coseToBeSigned } from "../src/protocol/cose.ts";
 import {
   type GuestEvent,
   type Review,
@@ -400,6 +401,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
               event: {
                 gesture: gesture && {
                   payload: gesture.payload,
+                  key: Array.from(gesture.key),
                   signature: Array.from(gesture.signature),
                 },
                 row,
@@ -420,10 +422,12 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
           return await response;
         };
         const payload = JSON.stringify(review);
+        const forger = new SigningKey();
         const forged = {
           payload,
-          signature: new SigningKey().sign(
-            new TextEncoder().encode("cf-gesture\n" + payload),
+          key: forger.publicKey,
+          signature: forger.sign(
+            coseToBeSigned(new TextEncoder().encode("cf-gesture\n" + payload)),
           ),
         };
         expect(await verify()).toBe("Missing");
@@ -442,8 +446,12 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         });
         expect(await canceled).toBe("aborted");
         const signed = await sign(review);
-        expect(signed.signature).toHaveLength(5261);
-        for (const length of [64, 5325]) {
+        expect(signed.signature).toHaveLength(3309);
+        expect(signed.key).toHaveLength(1952);
+        expect(await verify({ ...signed, key: forger.publicKey })).toBe(
+          "Signature",
+        );
+        for (const length of [64, 5261]) {
           expect(await verify({ ...signed, signature: new Uint8Array(length) }))
             .toBe("Signature");
         }

@@ -32,15 +32,16 @@ fn c1_interactions() {
             14 | 15 => {
                 let session = Session::decode(&f).unwrap();
                 assert_eq!(session.session_anchor, anchor);
-                use commonfabric_core_identity::verify_principal_signature;
-                use commonfabric_core_protocol::lifecycle::{open_bytes, welcome_bytes};
+                use commonfabric_core_protocol::lifecycle::{open_bytes, verify_welcome};
                 let server = v["serverDid"].as_str().unwrap();
                 match Control::decode(&f).unwrap() {
                     Control::Open(o) => {
-                        let public = verify_principal_signature(
-                            &o.signing_key,
-                            &open_bytes(&[1; 16], server, "example.org"),
-                            &o.signature,
+                        let public = o.signing_key.as_slice().try_into().unwrap();
+                        use commonfabric_core_protocol::cose;
+                        commonfabric_core_identity::verify_signature(
+                            &public,
+                            &cose::to_be_signed(&open_bytes(&[1; 16], server, "example.org")),
+                            cose::read_sign1(&o.signature).unwrap(),
                         )
                         .unwrap();
                         assert_eq!(
@@ -50,15 +51,44 @@ fn c1_interactions() {
                     }
                     Control::Welcome {
                         principal,
+                        server_key,
                         server_signature,
                         ..
                     } => {
-                        verify_principal_signature(
+                        verify_welcome(
                             server,
-                            &welcome_bytes(&[2; 16], &principal),
+                            &[2; 16],
+                            &principal,
+                            server_key.as_deref().unwrap(),
                             &server_signature,
                         )
                         .unwrap();
+                        // The signature covers the `Sig_structure` of the
+                        // statement, as the proof of an `open` does, and
+                        // not the statement alone.
+                        use commonfabric_core_protocol::{cose, lifecycle::welcome_bytes};
+                        let statement = welcome_bytes(&[2; 16], &principal);
+                        assert_eq!(
+                            cose::to_be_signed(&statement),
+                            bytes(&v["welcomeToBeSigned"])
+                        );
+                        let deployment = SigningKey::from_seed(&[1; 32]);
+                        assert_eq!(
+                            server_signature,
+                            cose::sign1(
+                                &deployment
+                                    .try_sign_deterministic(&cose::to_be_signed(&statement))
+                                    .unwrap()
+                            )
+                        );
+                        assert!(
+                            commonfabric_core_identity::verify_signature(
+                                deployment.public_key(),
+                                &statement,
+                                cose::read_sign1(&server_signature).unwrap(),
+                            )
+                            .is_err()
+                        );
                     }
                     _ => unreachable!(),
                 }

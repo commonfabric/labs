@@ -539,7 +539,9 @@ pub fn cf1_headers(
         format!("body-sha256: {body_sha256}"),
     ]
     .join("\n");
-    let proof = key.try_sign(base.as_bytes())?;
+    // The index verifies an old-style proof: one signed in the context of
+    // the signer's DID, with the public key ahead of the signature.
+    let proof = key.try_sign_hybrid(base.as_bytes())?;
     Ok(vec![
         ("cf-user-did", did.to_owned()),
         ("cf-request-body-sha256", body_sha256),
@@ -708,7 +710,7 @@ fn connector() -> Result<TlsConnector> {
 
 #[cfg(test)]
 mod tests {
-    use commonfabric_core_identity::verify_principal_signature;
+    use commonfabric_core_identity::verify_hybrid_signature;
 
     use super::*;
 
@@ -742,7 +744,7 @@ mod tests {
         let proof = URL_SAFE_NO_PAD
             .decode(&headers["cf-request-proof"])
             .unwrap();
-        verify_principal_signature(did, base.as_bytes(), &proof).unwrap();
+        verify_hybrid_signature(did, base.as_bytes(), &proof).unwrap();
     }
 
     #[test]

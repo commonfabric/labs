@@ -160,7 +160,8 @@ impl SpaceTransaction<'_, '_> {
             )?
             .pop()
             .map(|b| {
-                SignedStatement::decode(&b).map_err(|_| Error::Format("Invalid publication head"))
+                SignedStatement::decode_stored(&b)
+                    .map_err(|_| Error::Format("Invalid publication head"))
             })
             .transpose()?;
         if current.is_some() == audience.is_some()
@@ -236,7 +237,7 @@ impl Writer<'_> {
         lock: Option<&[u8]>,
         time: i64,
     ) -> Result<()> {
-        let Statement::Publication(p) = SignedStatement::decode(bytes)
+        let Statement::Publication(p) = SignedStatement::decode_stored(bytes)
             .map_err(|_| Error::Format("Invalid publication record"))?
             .statement
         else {

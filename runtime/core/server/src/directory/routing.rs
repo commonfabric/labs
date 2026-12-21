@@ -1798,12 +1798,7 @@ impl Shared {
                 || !peer.permits(SpaceVerbId::Grant)
                 || g.first_owner != actor.0
                 || pending.len() >= self.policy.max_unspent_reviews.unwrap_or(128)
-                || commonfabric_core_identity::verify_principal_signature(
-                    &crate::auth::did(&g.space_id),
-                    &g.signing_bytes(),
-                    &g.signature,
-                )
-                .is_err()
+                || g.verify().is_err()
             {
                 peer.refuse(&request);
                 return Ok(());
@@ -5252,7 +5247,7 @@ pub(super) mod tests {
                 Some(start + 60000),
             )
             .unwrap();
-            (vec![grant.encode().unwrap()], Some(scope.encode().unwrap()))
+            (vec![grant], Some(scope.encode().unwrap()))
         } else if matches!(case, AuthorityCase::Narrowed) {
             (
                 vec![],
@@ -5271,44 +5266,49 @@ pub(super) mod tests {
 
         let nonce = [3; 16];
         let challenge = open_bytes(&nonce, host.key.did().as_str(), "localhost");
-        let open = Open {
+        let mut open = Open {
             kind: ClientKind::Row,
             understands: vec!["base".into()],
             requires: vec![],
             client_nonce: [4; 16],
-            signing_key: signer.did().to_string(),
-            signature: signer.try_sign(&challenge).unwrap().to_vec(),
-            chain,
+            keys: chain.iter().map(|l| l.issuer_key.to_vec()).collect(),
+            signing_key: signer.public_key().to_vec(),
+            signature: signer.try_sign1(&challenge).unwrap(),
+            chain: chain.iter().map(|l| l.encode_detached().unwrap()).collect(),
             scope,
             client: None,
         };
         let grant = if let AuthorityCase::ReadsFor(issuer, space) = case {
             use commonfabric_core_identity::{ReadDelegation, ReadsFor, Role};
             let start = crate::lifecycle::now() / 1000 * 1000;
-            Some(
-                ReadDelegation::issue(
-                    &SigningKey::from_seed(&[issuer; 32]),
-                    signer.did().clone(),
-                    ReadsFor,
-                    Scope {
-                        spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
-                        role: Role::Reader,
-                        further: false,
-                        verbs: Covered::Only(vec![]),
-                        reads: None,
-                    },
-                    start,
-                    Some(start + 60000),
-                )
-                .unwrap()
-                .encode()
-                .unwrap(),
+            let grant = ReadDelegation::issue(
+                &SigningKey::from_seed(&[issuer; 32]),
+                signer.did().clone(),
+                ReadsFor,
+                Scope {
+                    spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                    role: Role::Reader,
+                    further: false,
+                    verbs: Covered::Only(vec![]),
+                    reads: None,
+                },
+                start,
+                Some(start + 60000),
             )
+            .unwrap();
+            open.present(grant.issuer_key.as_slice());
+            Some(grant.encode_detached().unwrap())
         } else {
             None
         };
         let (lease, _) = host
-            .open(&nonce, "localhost", open, grant.as_deref())
+            .open(
+                &nonce,
+                "localhost",
+                open,
+                grant.as_deref(),
+                &mut Default::default(),
+            )
             .unwrap();
         let verified = lease.verified().unwrap();
         let (peer, rx) = Peer::channel(
@@ -5345,9 +5345,10 @@ pub(super) mod tests {
             first_owner: peer.session.principal.0,
             root: None,
             created_at_ms: 0,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&key).unwrap();
         let CreateResult::Created { space_instance, .. } =
             directory.create(peer.session.principal, &genesis)?
         else {
@@ -7263,8 +7264,9 @@ export const Work = pattern((s: PatternState<State>) => {
                     root: None,
                     created_at_ms: 0,
                     signature: vec![],
+                    space_key: vec![],
                 };
-                g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                g.sign(&key).unwrap();
                 g
             })
             .collect();
@@ -7902,8 +7904,9 @@ export const Work = pattern((s: PatternState<State>) => {
                     root: None,
                     created_at_ms: 0,
                     signature: vec![],
+                    space_key: vec![],
                 };
-                g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                g.sign(&key).unwrap();
                 g
             })
             .collect();
@@ -10929,10 +10932,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             gesture_time_ms: time,
             surface: ReviewSurface::Terminal,
         };
+        let signer = SigningKey::from_seed(&[seed; 32]);
         let proof = ReviewEvidence {
             review,
-            signature: SigningKey::from_seed(&[seed; 32])
-                .try_sign(&space_review_signing_bytes(&review))
+            key: signer.public_key().to_vec(),
+            signature: signer
+                .try_sign_cose(&space_review_signing_bytes(&review))
                 .unwrap()
                 .to_vec(),
         };
@@ -13168,9 +13173,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                 first_owner: id,
                 root: None,
                 created_at_ms: 0,
+                space_key: vec![],
                 signature: vec![],
             };
-            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            g.sign(&key)?;
             directory.create(PrincipalId(id), &g)?;
             Ok(id)
         };

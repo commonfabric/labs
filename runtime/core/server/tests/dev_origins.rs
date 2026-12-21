@@ -199,11 +199,14 @@ fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
         panic!("Expected a challenge")
     };
     let key = SigningKey::from_seed(&[1; 32]);
-    let bytes = commonfabric_core_server::lifecycle::open_bytes(&nonce, &identity, authority);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
-        signing_key: key.did().to_string(),
-        signature: key.try_sign(&bytes).unwrap().to_vec(),
+        keys: vec![],
+        signing_key: key.public_key().to_vec(),
+        signature: commonfabric_core_server::lifecycle::open_proof(
+            &key, &nonce, &identity, authority,
+        )
+        .unwrap(),
         understands: vec!["base".into()],
         requires: vec![],
         chain: vec![],
@@ -473,14 +476,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
         assert_eq!(reply.all("access-control-allow-origin"), [origin]);
         assert!(reply.varies_by_origin());
         let mut body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
-        let signature = body.as_object_mut().unwrap().remove("signature").unwrap();
-        let identity = body["identity"].as_str().unwrap().to_owned();
-        commonfabric_core_identity::verify_principal_signature(
-            &identity,
-            &commonfabric_core_server::lifecycle::description_bytes(&address, &body),
-            &hex::decode(signature.as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        commonfabric_core_server::lifecycle::verify_description(&address, &mut body).unwrap();
 
         for path in SHARED {
             let method = if path.starts_with("/api/") {

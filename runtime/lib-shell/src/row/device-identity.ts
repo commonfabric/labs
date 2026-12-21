@@ -10,10 +10,15 @@ import {
   encodeSpaceMessage,
   genesisSigningBytes,
   type Open,
+  openKeys,
   type ReviewedVerb,
   type Welcome,
 } from "@commonfabric/client/protocol";
 
+import {
+  rememberServerKey,
+  welcomeServerKey,
+} from "../../../client/src/host/session-sockets.ts";
 import { bindSigningSocket } from "../../../client/src/host/transport.ts";
 import {
   checkedWelcome,
@@ -24,6 +29,7 @@ import type { EngineSession } from "../../../client/src/driver/engine.ts";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  detachDelegation,
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
@@ -31,13 +37,16 @@ import {
   fullScope,
   issueDelegation,
   parseDid,
+  proveOpen,
+  proveRenewal,
   type Scope,
   SigningKey,
   signRevocation,
   verifyChain,
   verifyDelegation,
-  verifyPrincipalSignature,
   verifyReadsFor,
+  verifySignature,
+  verifyWelcome,
 } from "../../../client/src/identity/mod.ts";
 import {
   confirmAction,
@@ -73,7 +82,8 @@ export function signGenesis(key: SigningKey, principal: string, root?: string) {
   };
   return {
     ...genesis,
-    signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+    spaceKey: key.publicKey.toHex(),
+    signature: key.signCoseSign1(genesisSigningBytes(genesis)).toHex(),
   };
 }
 
@@ -92,6 +102,7 @@ const actions = {
   6: "Recover",
 } as const;
 const utf8 = new TextEncoder();
+
 type StoragePort = Pick<Storage, "getItem" | "removeItem">;
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
@@ -103,20 +114,6 @@ export type RecordStatement = (
   bytes: Bytes,
 ) => Promise<void>;
 
-/** Encodes the fixed-width nonce and the domain of a deployment handshake. */
-function challengeBytes(
-  kind: "open" | "welcome" | "renew",
-  nonce: Bytes,
-  suffix = "",
-) {
-  if (nonce.length !== 16) throw new Error("Invalid session nonce");
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + kind + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
-
 /** Returns a host's proof payload bound to one shell, origin and space. */
 export function hostProofBytes(
   challenge: string,
@@ -124,7 +121,7 @@ export function hostProofBytes(
   space: string,
 ) {
   return utf8.encode(
-    "cf-row/host\0" + JSON.stringify([challenge, origin, space]),
+    "cf-row/host-v2\0" + JSON.stringify([challenge, origin, space]),
   );
 }
 
@@ -455,9 +452,13 @@ export class DeviceIdentity {
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;
-    const chain = this.#persona
-      ? [this.#persona.control.slice(), this.#statement.slice()]
-      : [this.#statement.slice()];
+    const links =
+      (this.#persona
+        ? [this.#persona.control, this.#statement]
+        : [this.#statement]).map(detachDelegation);
+    const readsFor = this.#persona?.readsFor &&
+      detachDelegation(this.#persona.readsFor);
+    const proof = proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
       ...(core
@@ -465,15 +466,14 @@ export class DeviceIdentity {
         : { clientKind: "row" as const }),
       ...interactionFeatures([...understands, "release-session"]),
       clientNonce: clientNonce.slice(),
-      signingKey: this.#key.did,
-      signature: this.#key.sign(
-        challengeBytes("open", challenge.nonce, identity + server.host),
+      signingKey: this.#key.publicKey,
+      signature: proof,
+      chain: links.map((link) => link.statement),
+      ...(readsFor ? { readsFor: readsFor.statement } : {}),
+      keys: openKeys(
+        (readsFor ? [...links, readsFor] : links).map((link) => link.issuerKey),
       ),
-      chain,
       ...(this.#home && { home: this.#home(homeRoot) }),
-      ...(this.#persona?.readsFor
-        ? { readsFor: this.#persona.readsFor.slice() }
-        : {}),
     };
     let used = false;
     return {
@@ -481,14 +481,17 @@ export class DeviceIdentity {
       accept: (welcome: Welcome, socket?: WebSocket) => {
         if (
           used || welcome.principal !== expectedPrincipal ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            challengeBytes("welcome", clientNonce, expectedPrincipal),
+            clientNonce,
+            expectedPrincipal,
+            welcomeServerKey(socket, welcome),
             welcome.serverSignature,
           )
         ) {
           throw new Error("Invalid device session");
         }
+        rememberServerKey(socket, welcome);
         const anchor = sessionAnchor(
           identity,
           challenge.nonce,
@@ -522,7 +525,7 @@ export class DeviceIdentity {
   renew(nonce: Bytes) {
     return {
       kind: "renew" as const,
-      signature: this.#key.sign(challengeBytes("renew", nonce)),
+      signature: proveRenewal(this.#key, nonce),
     };
   }
 
@@ -550,23 +553,27 @@ export class DeviceIdentity {
     request: {
       origin: string;
       challenge: string;
-      delegate: string;
       space: string;
-      proof: Bytes;
+
+      /** The public key of the device that asks, which the grant names. */
+      key: Bytes;
+
+      /** That key's signature over `hostProofBytes()`, alone. */
+      signature: Bytes;
       lifetimeMs: bigint;
     },
     prompt: RootPrompt,
     record: RecordStatement,
   ) {
-    const { origin, challenge, delegate, space, proof, lifetimeMs } = request;
+    const { origin, challenge, space, key, signature, lifetimeMs } = request;
+    const delegate = verifySignature(
+      key,
+      hostProofBytes(challenge, origin, space),
+      signature,
+    );
     if (
-      !parseDid(space) || delegate === this.#key.did ||
-      delegate === this.#principal ||
-      !verifyPrincipalSignature(
-        delegate,
-        hostProofBytes(challenge, origin, space),
-        proof,
-      ) ||
+      delegate === undefined || !parseDid(space) ||
+      delegate === this.#key.did || delegate === this.#principal ||
       lifetimeMs <= 0n || lifetimeMs > 3_600_000n
     ) throw new Error("Invalid delegation request");
     await confirmInShell(
@@ -781,7 +788,13 @@ export class DeviceIdentity {
     await binaryRecords(storage).write(storageKey, undefined);
   }
 
-  /** Verifies the signed link before migrating a local storage record. */
+  /**
+   * Verifies the signed link before migrating a local storage record.
+   *
+   * @returns The device, or `undefined` where no link is saved, the saved
+   *   link has expired, or its statement is not one this build reads. The
+   *   last is forgotten, so the host starts again with a new key.
+   */
   static async restore(storage: StoragePort, now = () => BigInt(Date.now())) {
     const records = binaryRecords(storage);
     const saved = await records.read(storageKey);
@@ -805,7 +818,15 @@ export class DeviceIdentity {
       !recordBytes(statement)
     ) throw new Error("Invalid stored device");
     try {
-      const { expires } = decodeDelegation(statement);
+      let expires;
+      try {
+        ({ expires } = decodeDelegation(statement));
+      } catch {
+        // A build with another statement format saved this link. No server
+        // accepts it, and it never reads as expired.
+        await DeviceIdentity.unlink(storage);
+        return;
+      }
       if (expires !== undefined && expires <= now()) {
         if (text !== null) storage.removeItem(storageKey);
         return;

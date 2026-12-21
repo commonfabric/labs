@@ -518,7 +518,9 @@ impl Queue {
                 if let Some((authority, _)) = session.delivery.get()
                     && let Some(proof) = authority.invocation_proof(&request.message)
                 {
-                    request.byte_len = request.byte_len.saturating_add(proof.signature.len());
+                    request.byte_len = request.byte_len.saturating_add(
+                        commonfabric_core_store::log::LoggedSignature::CARRIED_BYTES,
+                    );
                     request.signer = Some(Box::new(proof.key));
                     request.signature = Some(proof.signature);
                 }

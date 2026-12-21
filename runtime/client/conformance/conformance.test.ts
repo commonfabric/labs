@@ -242,9 +242,9 @@ describe("conformance", () => {
         Object.entries(vectorChecks).map(([k, f]) => [k, f()]),
       ),
     ).toEqual({
-      messages: 120,
+      messages: 121,
       addresses: 156,
-      delegations: 80,
+      delegations: 82,
       identity: 20,
     });
   });

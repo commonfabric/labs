@@ -11,9 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
+use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
-use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
 use futures_util::future::BoxFuture;
@@ -36,8 +35,6 @@ use crate::{
 };
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
-
-const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
 /// Deployment choices for reviewed transfers and integrity-sensitive listings.
 #[derive(Clone, Copy, Default, Serialize)]
@@ -2035,21 +2032,29 @@ impl Shared {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
-        if g.first_owner != actor.0
-            || verify_principal_signature(&did(&id), &bytes, &g.signature).is_err()
-        {
+        if g.first_owner != actor.0 {
             return Ok(Refused);
         }
+        let Ok(public) = g.verify() else {
+            return Ok(Refused);
+        };
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
         slot.discover(self, id)?;
         let result = if !matches!(slot.record, Registration::Unknown) {
-            slot.retry(id, digest)?
+            let known = slot.retry(id, digest)?;
+            if known == Refused {
+                // A build of the earlier genesis version registered the
+                // space by the digest of the same terms under its purpose.
+                slot.retry(id, content_hash(&g.earlier_signing_bytes()))?
+            } else {
+                known
+            }
         } else {
             self.create_new(actor, g, digest, slot, reviews)?
         };
         if matches!(result, Created { .. }) {
-            super::restore::remember_genesis(&self.space_root(id), g)?;
+            super::restore::remember_genesis(&self.space_root(id), g.space_id, &public)?;
         }
         Ok(result)
     }

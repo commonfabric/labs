@@ -116,13 +116,16 @@ impl super::chain::Verified {
         &self,
         event: &EventMessage,
     ) -> Option<commonfabric_core_store::signers::SignedBy> {
-        self.signed(event, |proof| self.proof(proof.signature.clone()))?
+        self.signed(event, |proof| self.proof(&proof.signature))
+            .flatten()
     }
 
-    fn proof(&self, signature: Vec<u8>) -> Option<commonfabric_core_store::signers::SignedBy> {
+    /// Pairs the session's key with a signature the session has verified,
+    /// in the form a space's log holds one.
+    fn proof(&self, signature: &[u8]) -> Option<commonfabric_core_store::signers::SignedBy> {
         Some(commonfabric_core_store::signers::SignedBy {
             key: **self.public_key.as_ref()?,
-            signature,
+            signature: commonfabric_core_store::log::LoggedSignature::new(signature)?,
         })
     }
 
@@ -134,7 +137,7 @@ impl super::chain::Verified {
         let Evidence::Save(key, signature) = guard.as_ref()? else {
             return None;
         };
-        (key == id).then(|| self.proof(signature.clone()))?
+        (key == id).then(|| self.proof(signature)).flatten()
     }
 
     fn signed<T>(

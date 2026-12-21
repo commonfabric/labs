@@ -30,7 +30,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -370,6 +370,37 @@ async fn delete_after_wake_leaves_a_permanent_tombstone_and_its_neighbor_intact(
     server.stop().await;
 }
 
+/// A build of the earlier genesis version registered a space by the digest
+/// of the same terms under the purpose `cf-space-genesis/v1`.
+#[test]
+fn create_returns_a_space_registered_under_the_earlier_genesis_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = PrincipalId(id(1));
+    let g = genesis(10, 1, 7);
+    let directory = Directory::open(dir.path(), policy()).unwrap();
+    let created = directory.create(actor, &g.genesis).unwrap();
+    assert!(matches!(created, CreateResult::Created { .. }));
+    assert_eq!(directory.park_idle(Duration::ZERO).unwrap(), 1);
+    drop(directory);
+    let record = sharded_path(&dir.path().join("records"), g.genesis.space_id);
+    let mut registration: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        registration["Active"]["genesis"],
+        json!(content_hash(&g.genesis.signing_bytes()))
+    );
+    registration["Active"]["genesis"] = json!(content_hash(&g.genesis.earlier_signing_bytes()));
+    fs::write(&record, serde_json::to_vec(&registration).unwrap()).unwrap();
+
+    let directory = Directory::open(dir.path(), policy()).unwrap();
+    assert_eq!(directory.create(actor, &g.genesis).unwrap(), created);
+    // Other terms for the identifier are refused as before.
+    assert_eq!(
+        directory.create(actor, &genesis(10, 1, 8).genesis).unwrap(),
+        CreateResult::Refused
+    );
+}
+
 #[test]
 fn explicit_sweep_respects_idle_age_and_keeps_quota_across_parking() {
     let dir = tempfile::tempdir().unwrap();
@@ -535,10 +566,7 @@ impl Client {
     ) -> Self {
         let mut g = genesis(n, 1, 7);
         g.genesis.root = Some(lineage);
-        g.genesis.signature = key(n)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(n)).unwrap();
         create(&mut socket, &g).await;
         let space = g.genesis.space_id;
         let request = Resolve {
@@ -1010,9 +1038,10 @@ fn dormant_directory_startup() {
                             first_owner: owner.0,
                             created_at_ms: 7,
                             root: None,
+                            space_key: vec![],
                             signature: vec![],
                         };
-                        g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                        g.sign(&key).unwrap();
                         assert!(matches!(
                             directory.create(owner, &g).unwrap(),
                             CreateResult::Created { .. }

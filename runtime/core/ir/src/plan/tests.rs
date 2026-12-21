@@ -1615,7 +1615,7 @@ fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
 #[test]
 fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
     for bundle in [None, Some([4; 32])] {
-        let mut expected = b"cf-succession\n".to_vec();
+        let mut expected = b"cf-succession-v2\n".to_vec();
         expected.extend([1; 32]);
         expected.extend([2; 32]);
         expected.extend([3; 32]);
@@ -1628,11 +1628,16 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
         expected.extend([5; 32]);
         let statement = succession(bundle)
             .sign(|message| {
-                assert_eq!(message, expected);
-                [6; 5_261]
+                assert_eq!(message, commonfabric_core_cose::to_be_signed(&expected));
+                ([6; 3_309], [7; 1_952])
             })
             .unwrap();
-        expected.extend([6; 5_261]);
+        let expected = commonfabric_core_cose::SignedRecord {
+            statement: &expected,
+            signature: &[6; 3_309],
+            key: &[7; 1_952],
+        }
+        .encode();
         assert_eq!(statement.encode().unwrap(), expected);
         assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
     }
@@ -1641,7 +1646,7 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
 #[test]
 fn t_life_15_succession_rejects_noncanonical_frames() {
     let mut frame = succession(None)
-        .sign(|_| [0; 5_261])
+        .sign(|_| ([0; 3_309], [0; 1_952]))
         .unwrap()
         .encode()
         .unwrap();
@@ -1654,7 +1659,8 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
         Err(CodecError::TrailingBytes)
     );
     frame.pop();
-    frame[b"cf-succession\n".len() + 96] = 2;
+    // The payload follows eight bytes of `COSE_Sign1` and a two-byte head.
+    frame[10 + b"cf-succession-v2\n".len() + 96] = 2;
     assert_eq!(
         SuccessionStatement::decode(&frame),
         Err(CodecError::UnknownTag(codec::detail(2)))

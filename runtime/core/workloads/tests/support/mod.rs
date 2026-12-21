@@ -3,14 +3,14 @@
 use std::{fs, net::SocketAddr, path::Path, time::Duration};
 
 use commonfabric_core_abi::session::{ClientKind, Control, CoreSupport, Open};
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, random_key},
     compile::{CompileConfig, CompileMode},
     directory::Directory,
     http::serve,
-    lifecycle::{SessionConfig, open_bytes, welcome_bytes},
+    lifecycle::{SessionConfig, open_proof, verify_welcome},
     queue::Limits,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -104,11 +104,9 @@ impl Server {
             understands: vec!["base".into()],
             requires: vec!["base".into()],
             client_nonce,
-            signing_key: key.did().to_string(),
-            signature: key
-                .try_sign(&open_bytes(&nonce, &identity, &self.address.to_string()))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: key.public_key().to_vec(),
+            signature: open_proof(key, &nonce, &identity, &self.address.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,
@@ -119,6 +117,7 @@ impl Server {
             .unwrap();
         let Control::Welcome {
             principal,
+            server_key,
             server_signature,
             ..
         } = control(&mut socket).await
@@ -126,9 +125,11 @@ impl Server {
             panic!("Expected welcome")
         };
         assert_eq!(principal, key.did().as_str());
-        verify_principal_signature(
+        verify_welcome(
             &identity,
-            &welcome_bytes(&client_nonce, &principal),
+            &client_nonce,
+            &principal,
+            server_key.as_deref().unwrap(),
             &server_signature,
         )
         .unwrap();

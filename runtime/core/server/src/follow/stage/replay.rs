@@ -82,7 +82,7 @@ fn pairing(
     let history =
         History::read(&records, Key::from(&predecessor)).ok_or("Invalid replacement history")?;
     let bytes = history.deprecation.ok_or("Missing deprecation")?;
-    let Statement::Publication(p) = SignedStatement::decode(&bytes)?.statement else {
+    let Statement::Publication(p) = SignedStatement::decode_stored(&bytes)?.statement else {
         return Err("Invalid deprecation".into());
     };
     let Action::Deprecate {

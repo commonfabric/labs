@@ -7,9 +7,9 @@ use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
-    ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target, verify_chain,
-    verify_principal_signature,
+    Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
+    verify_chain, verify_cose, verify_sign1,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -115,8 +115,14 @@ pub struct Provenance {
 
 /// The reviewed payload comes from the host's resolution of the action.
 pub struct Gesture<'a> {
+    /// The statement the gesture's signer signed. The signature covers the
+    /// `Sig_structure` of a `COSE_Sign1` whose payload is this statement, as
+    /// every other signature of the runtime does.
     pub payload: &'a [u8],
-    pub proof: &'a [u8],
+    /// The signer's public key. The signature does not cover it.
+    pub key: &'a [u8],
+    /// The signature alone.
+    pub signature: &'a [u8],
 }
 
 /// The resolved verb and its requirements, supplied by the host at each use.
@@ -152,6 +158,49 @@ pub struct Verified {
     policy: Option<Policy>,
 }
 
+/// The public keys one connection has presented (CONN-8). A later `open` on
+/// the connection names its signing key by thumbprint and does not send it
+/// again, and a delegation names its issuer by identifier. The server's own
+/// key goes the other way once, in the connection's first `welcome`
+/// (CONN-9).
+#[derive(Clone, Default)]
+pub struct Keys {
+    presented: std::collections::BTreeMap<MlDsa65Did, PublicKey>,
+    /// The identifier of each presented key, by the key's thumbprint.
+    thumbprints: std::collections::BTreeMap<[u8; 32], MlDsa65Did>,
+    welcomed: bool,
+}
+
+impl Keys {
+    /// Bounds what one connection makes the server hold.
+    const LIMIT: usize = 64;
+
+    fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
+        let id = commonfabric_core_identity::did_from_public_key(&key);
+        self.thumbprints
+            .insert(commonfabric_core_identity::key_thumbprint(&key), id.clone());
+        self.presented.insert(id, key);
+        if self.presented.len() > Self::LIMIT {
+            return Err(Refused::Authentication);
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
+        self.presented.get(id).copied()
+    }
+
+    fn by_thumbprint(&self, thumbprint: &[u8]) -> Option<PublicKey> {
+        self.get(self.thumbprints.get(thumbprint)?)
+    }
+
+    /// Returns whether the connection has yet to receive a `welcome`, and
+    /// records that it now has one.
+    pub(super) fn first_welcome(&mut self) -> bool {
+        !std::mem::replace(&mut self.welcomed, true)
+    }
+}
+
 /// Verifies the challenge before doing any work on the presented chain.
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
 pub fn verify_open(
@@ -161,15 +210,7 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(
-        open,
-        None,
-        None,
-        challenge,
-        policy,
-        time,
-        *host.redaction_key(),
-    )
+    verify_further_open(host, open, &mut Keys::default(), challenge, policy, time)
 }
 
 /// Verifies an `open` for a router to attribute a routed session to: only
@@ -184,7 +225,18 @@ pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, 
         return Err(Refused::Authentication);
     }
     // With no chain there is no policy to consult and no label to redact.
-    let verified = verify_session(open, None, None, challenge, None, super::now(), [0; 32])?;
+    // A routed `open` is the first its connection presents, so it carries
+    // its key in full.
+    let verified = verify_session(
+        open,
+        None,
+        None,
+        &mut Keys::default(),
+        challenge,
+        None,
+        super::now(),
+        [0; 32],
+    )?;
     Ok(PrincipalId(verified.principal().digest()))
 }
 
@@ -220,40 +272,83 @@ pub(crate) fn direct(
     })
 }
 
+/// Verifies an `open` on a connection that has presented `keys`. On success
+/// `keys` also holds the keys this `open` presented.
+pub fn verify_further_open(
+    host: &commonfabric_core_identity::SigningKey,
+    open: &Open,
+    keys: &mut Keys,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    verify_session(
+        open,
+        None,
+        None,
+        keys,
+        challenge,
+        policy,
+        time,
+        *host.redaction_key(),
+    )
+}
+
+/// On success, `keys` also holds the keys this `open` presented. A refused
+/// `open` leaves it as it was.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
     home: Option<&Genesis>,
+    keys: &mut Keys,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
-    let signer = open.signing_key.parse().map_err(|_| invalid)?;
-    let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
-        .map_err(|_| invalid)?;
-    verify_delegated(
+    let mut presented = keys.clone();
+    let public_key: PublicKey = match open.signing_key.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => presented.by_thumbprint(&open.signing_key).ok_or(invalid)?,
+    };
+    let signer = verify_sign1(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
+    presented.present(public_key)?;
+    for key in &open.keys {
+        presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;
+    }
+    let key_of = |id: &MlDsa65Did| presented.get(id);
+    let verified = verify_delegated(
         signer,
         public_key,
         &open.chain,
         open.scope.as_deref(),
         reads_for,
         home,
+        Some(&key_of),
         policy,
         time,
         redaction,
-    )
+    )?;
+    *keys = presented;
+    Ok(verified)
 }
 
+/// Verifies a chain from `signer`, whose key is `public_key`, to the
+/// principal it acts for. With `key_of`, each delegation and the `reads_for`
+/// grant come without their issuer's key, as an `open` carries them, and
+/// `key_of` gives the key. Without it, each carries its own key, as the
+/// interconnect forwards them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delegated(
     signer: MlDsa65Did,
-    public_key: commonfabric_core_identity::PublicKey,
+    public_key: PublicKey,
     chain: &[Vec<u8>],
     scope: Option<&[u8]>,
     reads_for: Option<&[u8]>,
     home: Option<&Genesis>,
+    key_of: Option<KeyOf<'_>>,
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
@@ -266,7 +361,11 @@ pub(crate) fn verify_delegated(
     let links = chain
         .iter()
         .map(|bytes| {
-            let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+            let link = match key_of {
+                Some(key_of) => Delegation::decode_detached(bytes, key_of),
+                None => Delegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             policy
                 .filter(|p| p.accepts(&link))
                 .map(|_| link)
@@ -306,7 +405,11 @@ pub(crate) fn verify_delegated(
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
-            let grant = ReadDelegation::decode(bytes).map_err(|_| invalid)?;
+            let grant = match key_of {
+                Some(key_of) => ReadDelegation::decode_detached(bytes, key_of),
+                None => ReadDelegation::decode(bytes),
+            }
+            .map_err(|_| invalid)?;
             if grant
                 .expires
                 .ok_or(invalid)?
@@ -673,10 +776,10 @@ impl Verified {
                 .links
                 .last()
                 .map_or(self.principal(), |link| &link.delegate);
-            if self.authority.acts_for
-                || verify_principal_signature(signer.as_str(), gesture.payload, gesture.proof)
-                    .is_err()
-            {
+            let verified = gesture.key.try_into().is_ok_and(|key| {
+                verify_cose(key, gesture.payload, gesture.signature).is_ok_and(|key| key == *signer)
+            });
+            if self.authority.acts_for || !verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {

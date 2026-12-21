@@ -24,7 +24,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };
@@ -393,12 +393,12 @@ fn reviewed_with_card(
         }),
     };
     signed.signature = key(1)
-        .try_sign(
+        .try_sign_cose(
             &signed
                 .payload(session.session_anchor, None, sha256)
                 .unwrap(),
         )
-        .unwrap()[1952..]
+        .unwrap()
         .to_vec();
     signed.encode().unwrap()
 }
@@ -1055,8 +1055,8 @@ async fn exercise_burst(
             .path
             .resize(review.path.len() + 9 * 1024 * 1024 - 5000 - bytes.len(), 0);
         large.signature = signer
-            .try_sign(&large.payload(session.session_anchor, None, sha256).unwrap())
-            .unwrap()[1952..]
+            .try_sign_cose(&large.payload(session.session_anchor, None, sha256).unwrap())
+            .unwrap()
             .to_vec();
         oversized = Some(large.encode().unwrap());
         // The same sequence and keys are available when the slot opens.
@@ -1257,8 +1257,8 @@ async fn exercise_burst(
                     }),
                 };
                 send.signature = signer
-                    .try_sign(&send.payload(session.session_anchor, None, sha256).unwrap())
-                    .unwrap()[1952..]
+                    .try_sign_cose(&send.payload(session.session_anchor, None, sha256).unwrap())
+                    .unwrap()
                     .to_vec();
                 let reply = exchange(&mut browser, send.encode().unwrap()).await;
                 let frame = FrameMessage::decode_batch(&reply).unwrap().0;
@@ -1630,6 +1630,7 @@ fn parked(
             first_owner: genesis.first_owner.0,
             created_at_ms: genesis.created_at_ms as u64,
             root: None,
+            space_key: vec![],
             signature: vec![],
         };
         registration["Active"]["genesis"] = json!(content_hash(&public.signing_bytes()));
@@ -2584,8 +2585,8 @@ async fn base_only_session_rejects_signed_invocation_after_compact_withdrawal() 
         ),
     };
     signed.signature = key(1)
-        .try_sign(&signed.payload(anchor, None, sha256).unwrap())
-        .unwrap()[1952..]
+        .try_sign_cose(&signed.payload(anchor, None, sha256).unwrap())
+        .unwrap()
         .to_vec();
     let closing = exchange(&mut tab, signed.encode().unwrap()).await;
     assert_eq!(closing[5], 19);
@@ -3169,7 +3170,7 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         session.session_slot,
         session.session_slot,
         payload,
-        &event.signature.unwrap(),
+        event.signature.unwrap().signature().unwrap(),
     )?;
     assert_eq!(
         sha256(slice),

@@ -10,20 +10,24 @@ import {
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeResolution,
   type Described,
   encodeMessage,
   encodeResolution,
+  joseToBeSigned,
+  jws,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
+  descriptionStatement,
   parseDid,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
+  verifySignature,
 } from "../../client/src/identity/mod.ts";
 import {
   identityConnections,
@@ -581,9 +585,9 @@ describe("Row shell browser", () => {
       socket: "/socket",
       validFor: 60_000,
     };
-    const signature = key.sign(new TextEncoder().encode(
-      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
-    )).toHex();
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement("shell.invalid", description)),
+    );
     const restore = installGlobals({
       document: { ...document, querySelector: () => ({ content: key.did }) },
     });
@@ -597,7 +601,10 @@ describe("Row shell browser", () => {
         origin: page.location.origin,
         received: performance.now(),
         date: Date.now(),
-        body: JSON.stringify({ ...description, signature }),
+        body: JSON.stringify({
+          ...description,
+          ...jws(signature, key.publicKey),
+        }),
       });
       await opening;
       expect(page.requests).toEqual([]);
@@ -613,10 +620,13 @@ describe("Row shell browser", () => {
     const key = new SigningKey();
     const pin = new SigningKey().did;
     const description = { identity: key.did, socket: "/socket" };
-    const signature = key.sign(new TextEncoder().encode(
-      "cf-row/description\0shell.invalid\0" + JSON.stringify(description),
-    )).toHex();
-    const body = JSON.stringify({ ...description, signature });
+    const signature = key.sign(
+      joseToBeSigned(descriptionStatement("shell.invalid", description)),
+    );
+    const body = JSON.stringify({
+      ...description,
+      ...jws(signature, key.publicKey),
+    });
     for (const update of [true, false]) {
       using page = browser();
       let requests = 0;
@@ -699,8 +709,10 @@ describe("Row shell browser", () => {
     const request = {
       kind: "delegate",
       space,
-      delegate: external.did,
-      proof: external.sign(hostProofBytes(host.challenge, origin, space)),
+      key: external.publicKey,
+      signature: external.sign(
+        hostProofBytes(host.challenge, origin, space),
+      ),
     };
     for (
       const message of [
@@ -965,15 +977,15 @@ describe("Row shell browser", () => {
     approve.onclick!({ isTrusted: false });
     expect(modal.open).toBe(true);
     approve.onclick!({ isTrusted: true });
-    const { payload, signature } = await pending;
+    const { payload, key: signer, signature } = await pending;
     expect(JSON.parse(payload).nonce).toBe("single-use");
     expect(
-      verifyPrincipalSignature(
-        decodeDelegation(records[0]).delegate,
-        new TextEncoder().encode("cf-gesture\n" + payload),
+      verifySignature(
+        signer,
+        coseToBeSigned(new TextEncoder().encode("cf-gesture\n" + payload)),
         signature,
       ),
-    ).toBe(true);
+    ).toBe(decodeDelegation(records[0]).delegate);
   });
 
   it("scrubs the fragment before startup and sends nothing until a trusted click (T-SHARE-5)", async () => {

@@ -2,9 +2,10 @@
 
 use super::*;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
-use commonfabric_core_protocol::interaction;
+use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
 use commonfabric_core_protocol::session::{Closing, Refused};
+use commonfabric_core_protocol::{cose, interaction};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::Role as SocketRole;
 
@@ -71,24 +72,33 @@ async fn challenge(
     let Some(Control::Open(open)) = Control::decode(&bytes) else {
         panic!("Expected open")
     };
-    assert_eq!(open.signing_key, credentials.signer.did().as_str());
-    verify_principal_signature(
-        &open.signing_key,
-        &open_bytes(&nonce, &identity, "localhost"),
-        &open.signature,
+    let signer = &credentials.signer;
+    // A connection's first `open` presents the key in full, as the server
+    // requires. Each test opens its first session with nonce one.
+    assert!(
+        open.signing_key == signer.public_key()
+            || (number > 1
+                && open.signing_key
+                    == commonfabric_core_identity::key_thumbprint(signer.public_key()))
+    );
+    let statement = cose::to_be_signed(&open_bytes(&nonce, &identity, "localhost"));
+    commonfabric_core_identity::verify_signature(
+        signer.public_key(),
+        &statement,
+        cose::read_sign1(&open.signature).expect("COSE_Sign1"),
     )?;
     assert_eq!(
         open.chain,
         credentials
             .chain
             .iter()
-            .map(|link| link.encode().unwrap())
+            .map(|link| link.encode_detached().unwrap())
             .collect::<Vec<_>>()
     );
     let route = Routing::decode(&bytes).unwrap();
     assert_eq!(
         route.reads_for,
-        grant.map(|g| g.encode().unwrap()).as_deref()
+        grant.map(|g| g.encode_detached().unwrap()).as_deref()
     );
     let binding = interaction::Session {
         session_slot: 0,
@@ -149,19 +159,24 @@ fn welcome_message(
             events_per_second: 1,
         },
         token: [3 + session as u8; 32],
+        server_key: Some(server.public_key().to_vec()),
         server_signature: server
-            .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
+            .try_sign1(&welcome_bytes(&open.client_nonce, principal.as_str()))?
             .to_vec(),
     })
 }
 
-async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8) -> Result<()> {
+async fn renewal(peer: &mut Socket, session: u32, signer: &SigningKey, nonce: u8) -> Result<()> {
     let bytes = binary(peer).await?;
     assert_eq!(Routing::decode(&bytes).unwrap().session, session);
     let Some(Control::Renew { signature }) = Control::decode(&bytes) else {
         panic!("Expected renewal")
     };
-    verify_principal_signature(signer.as_str(), &renew_bytes(&[nonce; 16]), &signature)?;
+    commonfabric_core_identity::verify_cose(
+        signer.public_key(),
+        &renew_bytes(&[nonce; 16]),
+        &signature,
+    )?;
     Ok(())
 }
 
@@ -223,7 +238,7 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 2000).await?;
-        renewal(&mut peer, 0, person.signer.did(), 4).await?;
+        renewal(&mut peer, 0, &person.signer, 4).await?;
         send(
             &mut peer,
             0,
@@ -235,7 +250,7 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
             .unwrap(),
         )
         .await?;
-        renewal(&mut peer, 0, person.signer.did(), 5).await?;
+        renewal(&mut peer, 0, &person.signer, 5).await?;
         send(
             &mut peer,
             0,
@@ -361,7 +376,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .unwrap(),
         )
         .await?;
-        renewal(&mut peer, 7, profile.signer.did(), 11).await?;
+        renewal(&mut peer, 7, &profile.signer, 11).await?;
         send(
             &mut peer,
             7,

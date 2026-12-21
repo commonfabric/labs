@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { PendingEventsStore } from "../src/host/pending-events.ts";
-import { parseDid, SigningKey } from "../src/identity/mod.ts";
+import { parseDid, SigningKey, welcomeStatement } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   RowClientHost,
@@ -1062,7 +1062,6 @@ describe("D52 session-bound interactions", () => {
     const { key, binding, opening, sent, deliver, open, socket } = openDriver(
       offers,
     );
-    const utf8 = (s: string) => new TextEncoder().encode(s);
     const bindWelcome = bind ? attachSession : (bytes: Bytes) => bytes;
     deliver(bindWelcome(
       encodeControl({
@@ -1074,12 +1073,9 @@ describe("D52 session-bound interactions", () => {
         retryWindowMs: 100n,
         token: bytes(),
         limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-        serverSignature: key.sign(
-          Uint8Array.of(
-            ...utf8("cf-row/welcome\0"),
-            ...open.clientNonce,
-            ...utf8(key.did),
-          ),
+        serverKey: key.publicKey,
+        serverSignature: key.signCoseSign1(
+          welcomeStatement(open.clientNonce, key.did),
         ),
       }),
       {

@@ -10,7 +10,7 @@ use commonfabric_core_protocol::{
     interaction::Session,
     wire::{Reader, Writer},
 };
-use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
 use futures_util::StreamExt;
 use std::net::SocketAddr;
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
@@ -44,10 +44,7 @@ pub(super) async fn open(
     else {
         panic!()
     };
-    let signature = key(signer)
-        .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-        .unwrap()
-        .to_vec();
+    let signature = open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap();
     let mut requires = vec!["base".into()];
     let client_nonce = [1; 16];
     if !addresses.is_empty() {
@@ -59,7 +56,8 @@ pub(super) async fn open(
         understands,
         requires,
         client_nonce,
-        signing_key: key(signer).did().to_string(),
+        keys: vec![],
+        signing_key: key(signer).public_key().to_vec(),
         signature,
         chain: vec![],
         scope: None,

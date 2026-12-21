@@ -15,12 +15,11 @@ mod socket;
 use std::{fs, net::SocketAddr, path::Path};
 
 use commonfabric_core_abi::session::*;
-use commonfabric_core_identity::verify_principal_signature;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::{SessionConfig, description_bytes, open_bytes},
+    lifecycle::{SessionConfig, open_proof, verify_description},
     protocol::*,
 };
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -118,11 +117,9 @@ impl Server {
             understands: vec!["base".into()],
             requires: vec![],
             client_nonce: [2; 16],
-            signing_key: key(1).did().to_string(),
-            signature: key(1)
-                .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-                .unwrap()
-                .to_vec(),
+            keys: vec![],
+            signing_key: key(1).public_key().to_vec(),
+            signature: open_proof(&key(1), &nonce, &identity, &self.addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,
@@ -173,13 +170,8 @@ impl Server {
         let (status, bytes) = get(self.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
         let mut body: Value = serde_json::from_slice(&bytes).unwrap();
-        let signature = body.as_object_mut().unwrap().remove("signature").unwrap();
-        verify_principal_signature(
-            key(99).did().as_str(),
-            &description_bytes(&self.addr.to_string(), &body),
-            &hex::decode(signature.as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        verify_description(&self.addr.to_string(), &mut body).unwrap();
+        assert_eq!(body["identity"], key(99).did().as_str());
         body["builds"].as_array().unwrap().clone()
     }
 }

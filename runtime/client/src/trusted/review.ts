@@ -3,8 +3,13 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { PRINCIPAL_SIGNATURE_LENGTH, SigningKey } from "../identity/mod.ts";
+import { SigningKey } from "../identity/mod.ts";
 import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
+import {
+  coseRecord,
+  coseRecordLength,
+  coseToBeSigned,
+} from "../protocol/cose.ts";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {
@@ -25,33 +30,48 @@ export interface Review {
   readonly nonce: string;
 }
 
-/** UTF-8 JSON is signed as transmitted, with a separate signature. */
+/**
+ * UTF-8 JSON is signed as transmitted. The signature and the signer's public
+ * key are separate fields, and the signature does not cover the key.
+ */
 export interface SignedGesture {
   readonly payload: string;
+  readonly key: Uint8Array;
   readonly signature: Uint8Array;
 }
 
+/** The purpose that opens the signed statement, ahead of the payload. */
+const gesturePurpose = "cf-gesture\n";
+
 /**
- * Frames the exact signed UTF-8 bytes and raw principal proof for the kernel.
- * Throws a `RangeError` for lengths outside the gesture envelope.
+ * Returns what the signature of a gesture with `payload` covers: the
+ * `Sig_structure` of the `COSE_Sign1` whose payload is the purpose and then
+ * `payload`.
+ */
+export function gestureToBeSigned(payload: string): Bytes {
+  return coseToBeSigned(gestureStatement(payload));
+}
+
+/** Returns the statement of a gesture: the purpose, and then `payload`. */
+function gestureStatement(payload: string): Bytes {
+  return new TextEncoder().encode(gesturePurpose + payload);
+}
+
+/**
+ * Writes the evidence for the kernel: a `COSE_Sign1` that carries the purpose
+ * and the exact UTF-8 payload, and then the signer's public key.
+ *
+ * @throws {RangeError} For lengths outside the gesture envelope.
  */
 export function encodeSignedGestureEvidence(gesture: SignedGesture): Bytes {
-  const header = 5;
-  const payload = new TextEncoder().encode(gesture.payload);
-  const { signature } = gesture;
-  const length = header + payload.length + signature.length;
+  const statement = gestureStatement(gesture.payload);
   if (
-    !payload.length || signature.length !== PRINCIPAL_SIGNATURE_LENGTH ||
-    length > MAX_FRAME_BYTES
+    !gesture.payload.length ||
+    coseRecordLength(statement.length) > MAX_FRAME_BYTES
   ) {
     throw new RangeError("Invalid signed gesture length");
   }
-  const bytes = new Uint8Array(length);
-  bytes[0] = 1;
-  new DataView(bytes.buffer).setUint32(1, payload.length, false);
-  bytes.set(payload, header);
-  bytes.set(signature, header + payload.length);
-  return bytes;
+  return coseRecord(statement, gesture.signature, gesture.key);
 }
 
 /** Hashes the ordered, displayed string pairs. */
@@ -157,10 +177,9 @@ export function confirmAction(
         let signature: Uint8Array | undefined;
         return {
           payload,
+          key: key.publicKey,
           get signature() {
-            return signature ??= key.sign(
-              new TextEncoder().encode("cf-gesture\n" + payload),
-            );
+            return signature ??= key.sign(gestureToBeSigned(payload));
           },
         };
       }),

@@ -67,6 +67,23 @@ export type {
   Shown,
 } from "./outcome.ts";
 export {
+  COSE_KEY_ITEM_LENGTH,
+  coseEvidence,
+  coseKey,
+  coseRecord,
+  coseRecordLength,
+  coseSign1,
+  coseSign1With,
+  coseSign1WithLength,
+  coseToBeSigned,
+  readCoseEvidence,
+  readCoseKeyItem,
+  readCoseRecord,
+  readCoseSign1,
+  readCoseSign1With,
+} from "./cose.ts";
+export { joseToBeSigned, type Jws, jws, readJws } from "./jose.ts";
+export {
   type Challenge,
   type Control,
   type CoreSupport,
@@ -74,6 +91,7 @@ export {
   encodeControl,
   type EndSession,
   type Open,
+  openKeys,
   type Welcome,
 } from "./session.ts";
 export {

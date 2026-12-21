@@ -8,7 +8,6 @@ publish = false
 commonfabric-core-identity = { path = "../../identity" }
 commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
 harness-records = { path = "../records" }
-hex = "0.4"
 rustix = { version = "1", features = ["fs"] }
 serde = "1"
 serde_json = "1"

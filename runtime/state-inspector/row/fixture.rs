@@ -28,7 +28,7 @@ mod follow_fixture;
 struct Crypto;
 
 impl SessionCrypto for Crypto {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(&self, key: &[u8; 32], _: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
         signature == content_hash(&[key.as_slice(), bytes].concat())
     }
 
@@ -214,10 +214,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gesture_time_ms: 18,
         surface: ReviewSurface::Terminal,
     };
+    // A review's signature covers the `Sig_structure` of its signing bytes.
+    let covered =
+        commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review));
     let evidence = ReviewEvidence {
         review,
-        signature: content_hash(&[owner.0.to_vec(), space_review_signing_bytes(&review)].concat())
-            .to_vec(),
+        key: vec![],
+        signature: content_hash(&[owner.0.to_vec(), covered].concat()).to_vec(),
     };
     space_instance
         .invite(

@@ -6,11 +6,13 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, unitOnly, withShell } from "../../integration/browser.ts";
 import { build } from "../../scripts/build-browser.ts";
-import { SigningKey } from "../identity/mod.ts";
+import { descriptionStatement, SigningKey } from "../identity/mod.ts";
 import {
   decodeClientMessage,
   decodeOutcomeQuery,
   encodeControl,
+  joseToBeSigned,
+  jws,
   outcomeQuery,
 } from "../protocol/mod.ts";
 import { assetPath, type BuildManifest } from "./manifest.ts";
@@ -40,19 +42,18 @@ describe("reload", { ignore: unitOnly }, () => {
             builds: [{ ...info, manifest: path }],
             identity: key.did,
           };
-          const signature = key.sign(new TextEncoder().encode(
-            "cf-row/description\0" + authority + "\0" +
-              JSON.stringify(description),
-          )).toHex();
+          const signature = key.sign(
+            joseToBeSigned(descriptionStatement(authority, description)),
+          );
           await page.route("**/.well-known/cf-server", (route) =>
-            route.fulfill({ json: { ...description, signature } }));
+            route.fulfill({
+              json: { ...description, ...jws(signature, key.publicKey) },
+            }));
           const reads: string[] = [];
           await page.route("**/assets/*/*", (route) => {
             const name = new URL(route.request().url()).pathname;
             reads.push(name);
-            const file = files.find((f) =>
-              f.path === name
-            );
+            const file = files.find((f) => f.path === name);
             if (!file && name !== path) return route.abort();
             return route.fulfill({
               path: dir + "/public" + name,
