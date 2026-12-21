@@ -55,6 +55,41 @@ function imported(expr, names) {
   ) return expr.name.text;
 }
 
+// LANG-133 resolves a literal script from the declaring module. The file must
+// exist under that exact name, without an extension or index lookup.
+function guestScripts(source, names) {
+  const scripts = [];
+  for (const st of source.statements) {
+    if (!ts.isVariableStatement(st)) continue;
+    for (const decl of st.declarationList.declarations) {
+      const call = decl.initializer &&
+        ts.skipOuterExpressions(decl.initializer);
+      if (
+        !call || !ts.isCallExpression(call) || call.arguments.length !== 1 ||
+        imported(call.expression, names) !== "guest"
+      ) continue;
+      const options = ts.skipOuterExpressions(call.arguments[0]);
+      if (!ts.isObjectLiteralExpression(options)) continue;
+      const props = options.properties;
+      if (
+        props.some((p) =>
+          !ts.isPropertyAssignment(p) || ts.isComputedPropertyName(p.name)
+        )
+      ) continue;
+      const paths = props.filter((p) => p.name.text === "script");
+      if (paths.length !== 1) continue;
+      const script = ts.skipOuterExpressions(paths[0].initializer);
+      if (
+        !ts.isStringLiteral(script) || !/^\.\.?\//.test(script.text) ||
+        /[\\\0\r\n:#?]|\/\//.test(script.text)
+      ) continue;
+      const file = path.join(path.dirname(source.fileName), script.text);
+      if (available.has(file) && !/\.tsx?$/.test(file)) scripts.push(file);
+    }
+  }
+  return scripts;
+}
+
 function inspect(file) {
   if (graph.has(file)) return;
   const source = ts.createSourceFile(
@@ -63,9 +98,16 @@ function inspect(file) {
     ts.ScriptTarget.Latest,
     true,
   );
-  const info = { dependencies: [], imports: [], runtime: [], guest: false };
-  graph.set(file, info);
   const names = bindings(source, [language]);
+  const info = {
+    dependencies: [],
+    imports: [],
+    runtime: [],
+    staticRuntime: [],
+    guest: false,
+    scripts: guestScripts(source, names),
+  };
+  graph.set(file, info);
   function error(at, message) {
     const { line, character } = source.getLineAndCharacterOfPosition(at);
     errors.push(`${file}:${line + 1}:${character + 1} ${message}`);
@@ -144,7 +186,10 @@ function inspect(file) {
         const items = (clause?.namedBindings ?? node.exportClause)?.elements;
         const onlyTypes = clause?.isTypeOnly || node.isTypeOnly ||
           (!clause?.name && items?.length && items.every((n) => n.isTypeOnly));
-        if (!onlyTypes) info.runtime.push(local);
+        if (!onlyTypes) {
+          info.runtime.push(local);
+          info.staticRuntime.push(local);
+        }
       } else if (local && ts.isCallExpression(node)) {
         // Report guests reached by import() even when native compilation
         // rejects the expression. Keep these modules in the browser check.
@@ -261,16 +306,22 @@ const modules = files.filter((file) => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(file));
 for (const file of modules) inspect(file);
 const entry = graph.has("main.tsx") ? "main.tsx" : "main.ts";
 const roots = graph.has(entry) ? [entry] : [];
-const native = reachable([
-  ...roots,
-  ...modules.filter((file) => /\.test\.tsx?$/.test(file)),
-]);
+const testFiles = new Set(modules.filter((file) => /\.test\.tsx?$/.test(file)));
+const native = reachable([...roots, ...testFiles]);
+const contracts = new Set();
+for (const file of reachable(roots, "staticRuntime")) {
+  if (testFiles.has(file)) continue;
+  for (const script of graph.get(file).scripts) {
+    contracts.add(path.join(path.dirname(script), "contract.ts"));
+  }
+}
+function shared(file) {
+  return contracts.has(file) ||
+    (path.basename(file) === "contract.ts" &&
+      available.has(path.join(path.dirname(file), "guest.js")));
+}
 // A submission has one pattern entry. Keep auxiliary modules that neither
 // the pattern nor its tests load under the offline workspace check.
-function shared(file) {
-  return path.basename(file) === "contract.ts" &&
-    available.has(path.join(path.dirname(file), "guest.js"));
-}
 // Evaluation removes the builder's tests. Their private helpers no longer
 // have an importer, and there is no browser check in the evaluator phase.
 const browser = evaluate
@@ -278,9 +329,10 @@ const browser = evaluate
   : modules.filter((file) => !native.has(file) || shared(file));
 for (const file of reachable(browser, "dependencies")) {
   if (native.has(file) && !shared(file)) {
-    errors.push(
-      `Browser code imports native module ${file}. Share contract.ts instead.`,
-    );
+    const hint = path.basename(file) === "contract.ts"
+      ? "Place contract.ts beside the declared guest script."
+      : "Share contract.ts instead.";
+    errors.push(`Browser code imports native module ${file}. ${hint}`);
   }
 }
 console.log(
