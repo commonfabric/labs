@@ -94,7 +94,8 @@ do it either, because no stored plan writes the member relation
   is sent. The server knows these fields because the verbs and the view are
   the space instance's, and no pattern's verb has a field of this kind. The
   secret is in no other part of any message, address, route, or log. A
-  client this repository ships puts it in the fragment of a link, removes
+  client this repository ships puts it in the fragment of a join link
+  (SHARE-26), removes
   the fragment from the address bar and from history before it sends any
   request, and sends `redeem` only after the person asks to join.
 - **SHARE-7.** An invitation stops holding when its expiry passes, when
@@ -103,6 +104,70 @@ do it either, because no stored plan writes the member relation
   the issuer's `owner` entry withdraws the issuer's invitations in the
   same transaction, so they do not hold again if the issuer becomes an
   owner later. `withdraw` needs no evidence.
+
+### The link
+
+An open invitation reaches a person as a link in an email or a chat, and
+more than one product hands such links out through a public link domain
+such as `https://fbrc.social`. A link that one page accepts and another
+refuses, or that a carrier rewrites into something the shell refuses, is
+an invitation the person cannot use. The link is therefore defined here
+once, and every page that reads it reads it the same way.
+
+- **SHARE-26.** A _join link_ is a URL on any origin with this path and
+  query and a fragment:
+
+  ```text
+  /join?address=<address>&invite=<identifier>&instance=<instance>#<secret>
+  ```
+
+  | Part | Form |
+  | --- | --- |
+  | Path | `/join`, with nothing after it |
+  | `address` | The canonical address of the space's `~space` instance, which the strict reader accepts ([ADDR-20](18-addresses.md)), with no token after it |
+  | `invite` | The invitation's identifier (SHARE-3), as 32 lowercase hexadecimal digits |
+  | `instance` | Optional. The identifier of the space instance the issuer saw, as 64 lowercase hexadecimal digits |
+  | Fragment | The secret (SHARE-6) in unpadded base64url, at least 16 bytes long, and the text that encoding the decoded bytes again produces |
+
+  The query holds these parameters and no others, each once. `address`
+  alone names the deployment that holds the space
+  ([ADDR-3](18-addresses.md#the-authority)); the origin the link is
+  written on names nothing. A page that is not the top-level page of its
+  tab reads no join link.
+- **SHARE-27.** A page that reads a join link replaces the URL in the
+  address bar and in history with `/join` before it checks the link, so a
+  link it refuses leaves nothing behind either. It refuses the whole link
+  when any part fails SHARE-26. Every page that reads a join link, which
+  is the shell, Weaver, CFS, and a link domain, checks exactly what
+  SHARE-26 says of the parts it reads, no more and no fewer, so that a
+  link one of them accepts the others accept. The shell redeems a link
+  only for an address whose authority is its own host and port. Until the
+  person joins, dismisses the invitation, or the copy's window ends, the
+  shell keeps the link, with its secret, in the tab's session storage, so
+  that a reload or the screens that make an identity do not lose it. The
+  window is an hour, or the invitation's expiry once a preview has shown
+  it, whichever ends first. The shell reads that copy only on a `/join`
+  page that has no query and no fragment, and any other start of the
+  shell in the tab removes it.
+- **SHARE-28.** A _carrier_ is a server on another origin, such as a
+  link domain, that brings a person from a join link to the deployment
+  its `address` names. It checks the query as SHARE-26 says, and answers
+  with a redirect to `/join` at the origin of the address's authority,
+  with `address`, `invite`, and `instance`, when present, written again in
+  that order and every other parameter dropped. A messaging app that adds
+  its own parameters to a link therefore does not break it. A carrier
+  answers with a redirect and serves no page that runs script, so the
+  fragment never reaches it: the browser does not send a fragment, and
+  keeps it across a redirect whose target has none. A carrier that
+  refuses a link redirects nowhere.
+- **SHARE-29.** A _space link_ designates a space, or a row in it, and
+  grants nothing ([ADDR-18](18-addresses.md)). Its path is `/` followed by
+  the canonical address as one percent-encoded component
+  ([ADDR-21](18-addresses.md)), and its query holds at most `panel`, one
+  of `members`, `history`, and `inspector`. It has no fragment. A page
+  that reads it accepts only a URL that writing the same address and
+  panel produces again, and a carrier writes it again the same way. It
+  opens the space only for a principal that has a role there.
 
 ### Redemption
 
@@ -257,7 +322,7 @@ from, and what the engine does not hold for it.
 
 | Need | Built from | Held by the product |
 | --- | --- | --- |
-| Invite a person by a link | An open invitation (SHARE-4) | The link, and the page that previews and asks to join |
+| Invite a person by a link | An open invitation (SHARE-4) and its join link (SHARE-26) | The link, and the page that previews and asks to join |
 | Add a person whose principal is known | `grant`, or an addressed invitation the person accepts | The picker that finds the principal |
 | Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders. With `sender_role` off, an offer reaches only a person who shares a space with the offerer, and otherwise the product gives the offerer a link | The offer's rows, and the rule in the home pattern that lists them |
 | A person's list of spaces | Rows in the home space, written after `create` and after `redeem` | The rows and their view |
@@ -405,7 +470,9 @@ from, and what the engine does not hold for it.
   space. In the shell, the address bar and the history hold no fragment
   after the join page loads, no request is sent before the fragment is
   removed and the person acts, and no `redeem` is sent before the person
-  asks to join.
+  asks to join. A reload of `/join` before the person acts shows the same
+  invitation, and after a join or a dismissal the tab's session storage
+  holds no secret (SHARE-27).
 - **T-SHARE-6. The issuer's ownership.** An owner issues an invitation,
   is lowered to `writer`, and is raised to `owner` again: the invitation
   does not hold at any later time, and a second owner's invitation is not

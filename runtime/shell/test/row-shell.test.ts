@@ -100,7 +100,10 @@ class Control {
 }
 
 /** Installs a top-level shell document and a single replaceable history entry. */
-function browser(href = "https://shell.invalid/") {
+function browser(
+  href = "https://shell.invalid/",
+  session = new Map<string, string>(),
+) {
   const body = new Control();
   const location = new URL(href);
   const entries = [location.href];
@@ -146,7 +149,11 @@ function browser(href = "https://shell.invalid/") {
       },
     },
     localStorage: { setItem: (...args: unknown[]) => writes.push(args) },
-    sessionStorage: { setItem: (...args: unknown[]) => writes.push(args) },
+    sessionStorage: {
+      getItem: (key: string) => session.get(key) ?? null,
+      setItem: (key: string, value: string) => session.set(key, value),
+      removeItem: (key: string) => session.delete(key),
+    },
     console: {
       log: (...args: unknown[]) => logs.push(args),
       error: (...args: unknown[]) => logs.push(args),
@@ -165,6 +172,7 @@ function browser(href = "https://shell.invalid/") {
     location,
     entries,
     writes,
+    session,
     requests,
     logs,
     activation,
@@ -1054,6 +1062,81 @@ describe("Row shell browser", () => {
       expect(wire).toEqual([]);
       expect(page.location.hash).toBe("");
     }
+  });
+
+  it("opens the same invitation after a reload of the bare join page (SHARE-27)", async () => {
+    const session = new Map<string, string>();
+    {
+      using page = browser(link + "#" + fragment, session);
+      const { client } = invitations();
+      const first = consumeRowJoin(client, globalThis, page.location.href, 0)!;
+      first.release();
+      expect(page.location.href).toBe("https://shell.invalid/join");
+    }
+    using page = browser("https://shell.invalid/join", session);
+    const { client, wire } = invitations();
+    const reloaded = consumeRowJoin(
+      client,
+      globalThis,
+      page.location.href,
+      1000,
+    )!;
+    await reloaded.join();
+    expect(wire).toEqual([{
+      address,
+      arguments: { invitationId, secret },
+    }]);
+    expect(session.size).toBe(0);
+    expect(page.location.hash).toBe("");
+  });
+
+  it("removes the tab's copy on dismissal, at the window's end and on another start", () => {
+    const session = new Map<string, string>();
+    const reload = (now: number) => () => {
+      using _page = browser("https://shell.invalid/join", session);
+      return consumeRowJoin(invitations().client, globalThis, undefined, now);
+    };
+    const open = (url: string) => {
+      using _page = browser(url, session);
+      return consumeRowJoin(invitations().client, globalThis, undefined, 0);
+    };
+
+    open(link + "#" + fragment)!.cancel();
+    expect(session.size).toBe(0);
+    expect(reload(1)).toThrow("Invalid invitation");
+
+    open(link + "#" + fragment);
+    expect(reload(60 * 60 * 1000)).toThrow("Invalid invitation");
+    expect(session.size).toBe(0);
+
+    open(link + "#" + fragment);
+    expect(open("https://shell.invalid/")).toBeUndefined();
+    expect(session.size).toBe(0);
+  });
+
+  it("narrows the tab's copy to the expiry a preview shows", async () => {
+    const session = new Map<string, string>();
+    {
+      using _page = browser(link + "#" + fragment, session);
+      const { client, terms } = invitations();
+      const join = consumeRowJoin(
+        {
+          ...client,
+          preview: () => Promise.resolve({ ...terms, expires: 500n }),
+        },
+        globalThis,
+        undefined,
+        0,
+      )!;
+      await join.preview();
+      join.release();
+    }
+    using _page = browser("https://shell.invalid/join", session);
+    expect(() =>
+      consumeRowJoin(invitations().client, globalThis, undefined, 500)
+    )
+      .toThrow("Invalid invitation");
+    expect(session.size).toBe(0);
   });
 
   it("round-trips one canonical address beside panel and embedding state (ADDR-21)", () => {
