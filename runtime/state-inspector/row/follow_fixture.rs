@@ -20,7 +20,10 @@ use commonfabric_core_verify::{
     verify_plan,
 };
 
-pub fn create(file: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn create(
+    file: &str,
+    import: Option<commonfabric_core_ir::plan::PlanHash>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let publisher = SigningKey::from_seed(&[21; 32]);
     let successor = SigningKey::from_seed(&[22; 32]);
     let server = SigningKey::from_seed(&[23; 32]);
@@ -48,6 +51,20 @@ pub fn create(file: &str) -> Result<(), Box<dyn std::error::Error>> {
     verb.handler = HandlerId(2);
     verb.effects = Default::default();
     p.interface.verbs.insert(VerbId(1), verb);
+    if let Some(hash) = import {
+        use commonfabric_core_ir::plan::{
+            SiteId, SubPlanMode, SubPlanTarget, SubPlanUse, SubPlanUseId,
+        };
+        p.sub_plans.insert(
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SiteId([4; 32]),
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+    }
     let mut initial = p.clone();
     initial.types.push(TypeDef::Bool);
     let mut added = p.clone();
@@ -60,8 +77,10 @@ pub fn create(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         [
             (1, LockScope::Export, Some("add")),
             (2, LockScope::Handler, Some("add")),
-        ],
-        Default::default(),
+        ]
+        .into_iter()
+        .chain(import.map(|_| (3, LockScope::Site, Some("child")))),
+        p.sub_plans.values().map(|sub| (3, sub.site)).collect(),
     )
     .unwrap();
     let locks = || LockUpgradeInput {
@@ -150,6 +169,15 @@ pub fn create(file: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut store = open(file, space, owner)?;
     store.prepare_instances()?;
     store.install_plan(&base)?;
+    if let Some(hash) = import {
+        commonfabric_core_exec::space_instance::following::retain_imports(
+            &mut store,
+            vec![(
+                hash,
+                commonfabric_core_ir::plan::encode_executable(&fixture::fixture())?,
+            )],
+        )?;
+    }
     let id = store.configured_instance(lineage)?;
     store.write(|w| {
         w.create_instance(
@@ -186,6 +214,9 @@ pub fn create(file: &str) -> Result<(), Box<dyn std::error::Error>> {
             )
             .unwrap(),
         );
+    }
+    if import.is_some() {
+        return Ok(());
     }
     let origin = Origin {
         owner,

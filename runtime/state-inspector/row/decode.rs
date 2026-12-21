@@ -28,7 +28,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // Visit only executable references. A bundle can also contain unused
 // declarations whose admission has no bearing on the active root.
-fn execution(space: &SpaceInstance, root: PlanHash) -> Result<Json> {
+fn execution(
+    lineage: commonfabric_core_ir::plan::LineageId,
+    root: PlanHash,
+    read: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Vec<u8>>>,
+) -> Result<Json> {
     let mut stack = vec![(root, None::<Vec<u8>>)];
     let mut checked = BTreeMap::new();
     while let Some((hash, pending)) = stack.pop() {
@@ -49,7 +53,7 @@ fn execution(space: &SpaceInstance, root: PlanHash) -> Result<Json> {
             }
             continue;
         }
-        let Some(bytes) = following::retained(space.executable_bytes(hash))? else {
+        let Some(bytes) = following::retained(read(hash))? else {
             return Ok(
                 json!({"executable":null,"plan":hex(&hash.0),"reason":"Missing retained plan"}),
             );
@@ -61,6 +65,11 @@ fn execution(space: &SpaceInstance, root: PlanHash) -> Result<Json> {
         };
         if actual != hash {
             return Ok(json!({"executable":false,"plan":hex(&hash.0),"reason":"Hash mismatch"}));
+        }
+        if hash == root && plan.header.lineage != lineage {
+            return Ok(
+                json!({"executable":false,"plan":hex(&hash.0),"reason":"Wrong root lineage"}),
+            );
         }
         stack.push((hash, Some(bytes)));
         for sub in plan.sub_plans.values() {
@@ -158,7 +167,7 @@ fn main() -> Result<()> {
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
         {
-            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(&space,item.plan_hash)?}));
+            versions.push(json!({"lineage":hex(&item.lineage.0),"hash":hex(&item.plan_hash.0),"revision":item.revision,"execution":execution(item.lineage, item.plan_hash, |hash| space.executable_bytes(hash))?}));
         }
         for item in space
             .instances(actor)

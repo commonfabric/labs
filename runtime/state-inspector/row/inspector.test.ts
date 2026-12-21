@@ -60,6 +60,22 @@ describe("Compiled space inspection", () => {
     using data = backup();
     const fixture = buildDecoder(tools.dir, "fixture");
     const decoder = buildDecoder(tools.dir);
+    using imported = backup();
+    const cutover = new Deno.Command(fixture, {
+      args: [imported.file, "--standalone-import"],
+    }).outputSync();
+    if (!cutover.success) {
+      throw new Error(new TextDecoder().decode(cutover.stderr));
+    }
+    const standalone = inspectCompiledRowSpace(
+      imported.file,
+      undefined,
+      decoder,
+    );
+    expect(standalone.revisions[0]).toMatchObject({
+      revision: 2,
+      execution: { executable: true },
+    });
     const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })
       .outputSync();
     if (!result.success) {

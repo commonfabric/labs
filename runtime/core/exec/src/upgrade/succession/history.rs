@@ -74,8 +74,8 @@ pub struct Installation {
     pub admitted_by: AdmittedBy,
 }
 
-fn metadata(space: &UpgradeSpace<'_>, ingress: u64) -> PathBuf {
-    let mut name = space.home().path().as_os_str().to_owned();
+fn metadata(home: &Store, ingress: u64) -> PathBuf {
+    let mut name = home.path().as_os_str().to_owned();
     name.push(format!(".upgrade-{ingress:016x}"));
     PathBuf::from(name).join("succession")
 }
@@ -92,7 +92,7 @@ pub(super) fn prepare(
     let head = space.home().reader()?.read(|s| s.image_positions())?;
     let batch = head.batch.checked_add(1).ok_or(Error::InvalidGeneration)?;
     let write = || -> std::io::Result<()> {
-        let mut file = fs::File::create_new(metadata(space, ingress))?;
+        let mut file = fs::File::create_new(metadata(space.home(), ingress))?;
         file.write_all(&space.generation().to_be_bytes())?;
         // A committed generation always has a nonzero batch. Zero in
         // the batch slot introduces the versioned provenance fields.
@@ -113,20 +113,32 @@ impl UpgradeSpace<'_> {
     /// Reads committed links only, including source saves before the first
     /// private generation. Batch zero denotes an unsequenced base install.
     pub fn succession_chain(&self) -> Result<Vec<Installation>> {
-        let lineage = self.plan().header.lineage;
-        let mut cursor = self.generation();
-        let mut chain = Vec::with_capacity(self.history().len());
-        for link in self.history().iter().rev() {
+        Self::read_chain(
+            self.home(),
+            self.plan().header.lineage,
+            self.generation(),
+            self.history(),
+        )
+    }
+
+    pub(in crate::upgrade) fn read_chain(
+        home: &Store,
+        lineage: LineageId,
+        mut cursor: u64,
+        history: &[Succession],
+    ) -> Result<Vec<Installation>> {
+        let mut chain = Vec::with_capacity(history.len());
+        for link in history.iter().rev() {
             let mut admitted_by = AdmittedBy::Owner(None);
             let (batch_position, bundle_hash, compiler_version) = if cursor == 0 {
-                let source = self.home().source_bundle(link.successor)?;
+                let source = home.source_bundle(link.successor)?;
                 (
                     0,
                     source.as_ref().map(|s| s.bundle_hash),
                     source.map(|s| s.compiler_version),
                 )
             } else {
-                let bytes = fs::read(metadata(self, cursor)).map_err(binding::Error::from)?;
+                let bytes = fs::read(metadata(home, cursor)).map_err(binding::Error::from)?;
                 let mut source = bytes.as_slice();
                 cursor = u64::from_be_bytes(take(&mut source)?);
                 let mut batch = u64::from_be_bytes(take(&mut source)?);

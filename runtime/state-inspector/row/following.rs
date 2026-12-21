@@ -5,7 +5,7 @@ use super::{
     Connection, Json, MlDsa65Did as Did, OpenFlags, Result, Store, hex, json, sections::position,
 };
 use commonfabric_core_exec::upgrade::{
-    UpgradeSpace,
+    PublishedGeneration,
     follow::{Difference, Reach, reach},
     succession::AdmittedBy,
 };
@@ -378,12 +378,7 @@ fn read_plans(db: &Connection, wanted: &BTreeSet<Hash>, plans: &mut Plans) -> Re
     Ok(())
 }
 
-fn succession(
-    db: &Connection,
-    store: &mut Store,
-    space: Option<Hash>,
-    report: &mut Json,
-) -> Result<Plans> {
+fn succession(db: &Connection, store: &Store, report: &mut Json) -> Result<Plans> {
     let mut plans = Plans::new();
     let links = report["succession"].as_array_mut().unwrap();
     for link in links.iter_mut() {
@@ -405,23 +400,21 @@ fn succession(
         let lineage = entry?;
         // A standalone cutover leaves the layout in the home store. The
         // published generation identifies the executable that runs now.
-        let chain = UpgradeSpace::open(store, space.unwrap_or_default(), LineageId(lineage))
-            .and_then(|upgrades| {
-                let chain = upgrades.succession_chain()?;
-                let execution = match commonfabric_core_verify::verify_plan(upgrades.plan()) {
-                    Ok(_) => json!({"executable":true}),
-                    Err(reason) => json!({"executable":false,"plan":hex(&upgrades.hash().0),"reason":reason.to_string()}),
-                };
-                generations.push(json!({"lineage":hex(&lineage),"hash":hex(&upgrades.hash().0),
-                    "revision":position(chain.len() as u64 + 1),"execution":execution}));
-                Ok(chain)
-            });
-        let Ok(chain) = chain else {
+        let chain = PublishedGeneration::open(store, LineageId(lineage))
+            .and_then(|published| Ok((published.succession_chain()?, published)));
+        let Ok((chain, published)) = chain else {
             generations.push(json!({"lineage":hex(&lineage),"hash":null,"revision":null,
                 "execution":{"executable":null,"reason":"Missing or invalid upgrade generation"}}));
             links.push(json!({"lineage":hex(&lineage),"valid":false,"error":"Missing or invalid upgrade generation"}));
             continue;
         };
+        let execution = super::execution(LineageId(lineage), published.hash(), |hash| {
+            published.plan_bytes(hash)
+        })?;
+        generations.push(
+            json!({"lineage":hex(&lineage),"hash":hex(&published.hash().0),
+            "revision":position(chain.len() as u64 + 1),"execution":execution}),
+        );
         for link in chain {
             if link.batch_position == 0 {
                 continue;
@@ -500,7 +493,7 @@ pub fn inspect(
         publications.read(&source, Some(id), &mut json!({}))?;
     }
     let follows = follows(store, &publications, report)?;
-    let mut plans = succession(db, store, space, report)?;
+    let mut plans = succession(db, store, report)?;
     let mut directory = BTreeMap::new();
     let installs = store
         .admin_changes(0)?

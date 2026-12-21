@@ -43,8 +43,22 @@ impl SessionCrypto for Crypto {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
-    if std::env::args().nth(2).as_deref() == Some("--follow") {
-        return follow_fixture::create(&file);
+    match std::env::args().nth(2).as_deref() {
+        Some("--follow") => return follow_fixture::create(&file, None),
+        Some("--standalone-import") => {
+            use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
+            let child = fixture::fixture();
+            let hash = executable_hash(&child)?;
+            let bytes = commonfabric_core_ir::plan::encode_executable(&child)?;
+            let mut imports = [(
+                hash,
+                InstalledPlan::install_with_imports(&bytes, hash, &[])?,
+            )]
+            .into_iter()
+            .collect();
+            return with_plan_imports(&mut imports, || follow_fixture::create(&file, Some(hash)));
+        }
+        _ => {}
     }
     let owner = PrincipalId([1; 32]);
     let space = [9; 32];
