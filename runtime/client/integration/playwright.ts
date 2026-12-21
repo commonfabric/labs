@@ -6,17 +6,18 @@
  * `PLAYWRIGHT_BROWSERS_PATH`.
  */
 export function playwrightInstalled(name: string) {
-  // Playwright's own choice of cache for each platform. Browsers kept in
-  // the package itself, `0`, are left to the launch to report.
-  const configured = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH");
+  // Playwright's own choice of cache for each platform, which an empty
+  // variable leaves as it is. Browsers kept in the package itself, `0`, are
+  // left to the launch to report.
+  const configured = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH") || undefined;
   if (configured === "0") return true;
   const home = Deno.env.get("HOME") ?? "";
   const cache = configured ??
     (Deno.build.os === "darwin"
       ? home + "/Library/Caches/ms-playwright"
       : Deno.build.os === "windows"
-      ? (Deno.env.get("LOCALAPPDATA") ?? "") + "/ms-playwright"
-      : (Deno.env.get("XDG_CACHE_HOME") ?? home + "/.cache") +
+      ? (Deno.env.get("LOCALAPPDATA") || "") + "/ms-playwright"
+      : (Deno.env.get("XDG_CACHE_HOME") || home + "/.cache") +
         "/ms-playwright");
   try {
     return [...Deno.readDirSync(cache)].some((entry) =>
