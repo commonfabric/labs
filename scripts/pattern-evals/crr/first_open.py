@@ -28,11 +28,12 @@ def validate(config):
 
 def supply(config, bindings, saved):
     """Resolve fields in the saved entry relation, never in a builder-provided lock."""
-    for name, rows in config.get("collections", {}).items():
-        # A pattern can own its initial rows or use different input names.
-        if bindings.get(name) != []:
-            continue
-        lock = json.loads(saved["lock"])
+    collections = config.get("collections", {})
+    if not collections or any(bindings.get(name) != [] for name in collections):
+        return
+    lock = json.loads(saved["lock"])
+    records = {}
+    for name, rows in collections.items():
         paths = [key.removeprefix("input:") for key in lock["exports"]["active"]
                  if key.startswith("input:entry#") and key.endswith("." + name)]
         if len(paths) != 1:
@@ -43,7 +44,8 @@ def supply(config, bindings, saved):
         fields = lock["fields"][str(relation)]["active"]
         if fields.keys() != rows[0].keys():
             raise ValueError(f"First-open fixture does not match the installed fields of {name}")
-        bindings[name] = [{str(fields[k]): v for k, v in row.items()} for row in rows]
+        records[name] = [{str(fields[k]): v for k, v in row.items()} for row in rows]
+    bindings.update(records)
 
 
 def recorded(item):

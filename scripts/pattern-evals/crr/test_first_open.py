@@ -43,18 +43,28 @@ class FirstOpenTests(unittest.TestCase):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 first_open.validate(config)
 
-    def test_only_the_configured_empty_record_default_gets_a_fixture(self):
+    def test_defaulted_lists_are_reference_arrays_and_do_not_accept_record_bindings(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for kind in ("Default<Food[], []>", "Confidential<Default<Array<Food>, []>, Team>"):
-                (root / "main.tsx").write_text(
-                    "type Input = { supplies: Default<Food[], []>; ingredients: " + kind +
-                    "; drafts: PerSession<Default<Food[], []>>; labels: Default<string[], ['Salt']> };")
-                self.assertEqual(browser.infer_input_bindings(root, "owner", "Menu"), {})
-                bindings = browser.infer_input_bindings(root, "owner", "Menu",
-                                                        collections=["ingredients", "labels", "drafts"])
-                first_open.supply(self.config, bindings, {"lock": json.dumps(self.lock)})
-                self.assertEqual(bindings, {"ingredients": [{"47": "Flour"}]})
+            for kind in ("Default<Food[], []>", "Confidential<Default<Array<Food>, []>, Team>",
+                         "Default<Food[], [{ name: 'Salt' }]>"):
+                (root / "main.tsx").write_text("type Input = { ingredients: " + kind + " };")
+                bindings = browser.infer_input_bindings(root, "owner", "Menu")
+                first_open.supply(self.config, bindings, {})
+                self.assertEqual(bindings, {})
+
+    def test_a_ledger_without_its_catalog_keeps_its_pattern_owned_state(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.tsx").write_text(
+                "type State = { participants: Principal[]; loans: Confidential<Default<Loan[], []>, Team> };")
+            config = dict(collections={"tools": [{"name": "Drill"}], "loans": [{"tool": "Drill"}]})
+            bindings = browser.infer_input_bindings(root, "owner", "Register")
+            first_open.supply(config, bindings, {})
+            self.assertEqual(bindings, {"participants": ["owner"]})
+            required = {"tools": []}
+            first_open.supply(config, required, {})
+            self.assertEqual(required, {"tools": []})
 
     def test_missing_evidence_is_distinct_from_absent_content(self):
         self.assertEqual(first_open.verdict(dict(status="failed")), "unverified")

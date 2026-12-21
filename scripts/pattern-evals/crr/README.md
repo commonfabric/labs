@@ -253,13 +253,17 @@ punctuation. The bookshop checks all eight titles. The inventory checks the five
 tool names and the two borrowers. A text match cannot establish whether a
 specific borrower is linked to the correct tool.
 
-The optional `collections` object names creation inputs. Each holds a list of
-flat records with matching scalar fields. The runner supplies records for
-required record lists and recognized empty defaults such as
-`Default<Tool[], []>`. It resolves field IDs in the entry relation of the
-installed lock. It leaves nonempty defaults and other inputs alone. A fixture
-that cannot bind to a declared collection is an infrastructure error. Use the
-same curriculum for deferred checks. The builder receives only the public spec.
+The optional `collections` object names a group of required record inputs. Each
+holds a list of flat records with matching scalar fields. The runner supplies
+the group only when every input is an inferred empty list. It resolves field IDs
+in the entry relations of the installed lock. Incompatible record fields are an
+infrastructure error.
+
+Leave defaulted lists to the pattern. An empty `Default<Tool[], []>` is an array
+of row references and does not accept records at creation. A pattern can also
+supply its own catalog and keep a separate ledger for later loans. In both cases
+the runner still checks the visible text. Use the same curriculum for deferred
+checks. The builder receives only the public spec.
 
 The browser summary records `first_open_status` separately from rendering and
 interaction. Missing text at either width fails the first-open check and the

@@ -36,7 +36,7 @@ def run_cli(argv, *, cwd=None):
     return proc.stdout.strip()
 
 
-def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, collections=()):
+def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF):
     """Inspect pattern state/input interface across pattern sources to supply defaults for required inputs."""
     main_tsx = pattern_dir / "main.tsx"
     if not main_tsx.is_file():
@@ -117,14 +117,6 @@ def infer_input_bindings(pattern_dir, owner_did, title, *, cf_bin=DEFAULT_CF, co
                 "Default<Principal[],[]>", "Default<Array<Principal>,[]>"):
             bindings[field] = [owner_did]
             continue
-        if not opt and field in collections and field not in role_inputs:
-            # A fixture may initialize an explicitly empty record list. Leave
-            # nonempty defaults and session fields to the pattern.
-            empty = r"Default<(?:\w+\[\]|Array<\w+>),\[\]>"
-            if re.fullmatch(rf"{empty}|(?:Confidential|Private|Secret|WriteOnly)<{empty},\w+>",
-                            re.sub(r"\s+", "", typ)):
-                bindings[field] = []
-                continue
         if opt == "?" or "Default<" in typ or "PerSession<" in typ or "PerUser<" in typ or "Presence<" in typ or "| undefined" in typ:
             continue
         t = typ.strip()
@@ -427,9 +419,7 @@ def deploy(cf_bin, ws_origin, owner_key, journal_dir, owner_did, item):
 
     space = cli("create")["address"]
     saved = cli("save", "--first", space, item["pattern_dir"] / "main.tsx")
-    collections = (item.get("opening") or {}).get("collections", {})
-    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"],
-                                    cf_bin=cf_bin, collections=collections)
+    bindings = infer_input_bindings(item["pattern_dir"], owner_did, item["title"], cf_bin=cf_bin)
     if item.get("opening"):
         first_open.supply(item["opening"], bindings, saved)
     inst = cli("instantiate", "--bindings", json.dumps(bindings), space, saved["lineage"])
