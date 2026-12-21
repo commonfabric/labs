@@ -245,7 +245,7 @@ describe("conformance", () => {
       messages: 121,
       addresses: 156,
       delegations: 82,
-      identity: 20,
+      identity: 12,
     });
   });
   it("reports a failed contract with its diagnostic", async () => {

@@ -175,8 +175,8 @@ no second way to write.
   counts events and not rows or bytes, so such a client stays within a
   rate a person can reach while it writes megabytes a second. There is no
   other path for rows into a space: the core has no entry point for
-  importing them ([LIFE-28](13-lifecycle-and-migration.md)), and a bulk
-  write passes the checks, the log, and the sync of every other event.
+  importing them, and a bulk write passes the checks, the log, and the
+  sync of every other event.
 - **SERVER-25.** Input a machine paces is capped before admission: key
   autorepeat, a stream of pointer positions, and events from a guest frame
   ([LABEL-58](08-labels-and-policy.md#timing)). Successive values for one
@@ -712,7 +712,7 @@ relies on are taken outside the code they measure:
 - [Across spaces and servers](12-across-spaces-and-servers.md) defines
   messages between servers, which use this transport's framing.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) defines the
-  tools that connect as sessions, the transition tool among them.
+  tools that connect as sessions.
 
 ## Open questions
 

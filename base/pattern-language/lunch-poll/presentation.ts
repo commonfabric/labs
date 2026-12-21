@@ -2,12 +2,12 @@
 
 /** Keeps development profile identifiers from stretching the cards. */
 export function displayName(name: string): string {
-  return name.startsWith("did:key:") ? "…" + name.slice(-6) : name;
+  return name.startsWith("did:") ? "…" + name.slice(-6) : name;
 }
 
 /** Uses initials for names and a suffix for development profiles. */
 export function initials(name: string): string {
-  return name.startsWith("did:key:")
+  return name.startsWith("did:")
     ? name.slice(-2)
     : name.slice(0, 2).toUpperCase();
 }

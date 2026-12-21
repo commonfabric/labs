@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Removing Ed25519 identities from labs](development/2026-12-21-ed25519-removal.md) — 2026-12-21; what the removal found, what still names Ed25519 and why, and recommendations.
 - [Spec to pattern browser replay](scripts/pattern-evals/crr/2026-12-20-browser-replay.md) — 2026-12-20, 92 programs, independent assertions, starting records and optional draft controls.
 - [Pattern language evaluation findings](scripts/pattern-evals/crr/LANGUAGE-IMPROVEMENTS.md) — 2026-12-19, authoring, compiler and test runner findings from the builder evaluation suites.
 

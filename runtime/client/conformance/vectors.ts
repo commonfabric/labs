@@ -329,26 +329,15 @@ function checkIdentity() {
     const pub = key.publicKey;
     assertEquals(pub.toHex(), v.publicKey);
     assertEquals(didPeer2(pub), v.didPeer2);
-    assertEquals(parseDid(v.ed25519Did), undefined);
     assertEquals(parseDid(v.didPeer2), undefined);
   }
   const key = new SigningKey(Uint8Array.fromHex(identity.seeds[0].seed));
-  const reserved = [
-    ...identity.bindingStatements,
-    ...identity.replacementStatements,
-  ];
-  for (const v of reserved) {
-    const bytes = Uint8Array.fromHex(v.bytes);
-    assertThrows(
-      () => key.sign(bytes),
-      Error,
-      "Unsupported identity statement",
-    );
-    assertEquals(
-      verifySignature(key.publicKey, bytes, Uint8Array.fromHex(v.signature)),
-      undefined,
-    );
-  }
+  const reserved = new TextEncoder().encode("commonfabric/identity/statement");
+  assertThrows(
+    () => key.sign(reserved),
+    Error,
+    "Unsupported identity statement",
+  );
   for (const v of identity.signatures) {
     const bytes = Uint8Array.fromHex(v.payload);
     const proof = Uint8Array.fromHex(v.signature);
@@ -356,8 +345,10 @@ function checkIdentity() {
     // row protocol signs under the empty context, so of the specification's
     // proofs it accepts the one made that way and no other.
     // A vector's proof is a key and then a signature.
-    const valid =
-      key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
+    // The signer refuses a payload in the reserved namespace.
+    const valid = !new TextDecoder().decode(bytes).startsWith(
+      "commonfabric/identity/",
+    ) && key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
     const signer = verifySignature(
       proof.subarray(0, PUBLIC_KEY_LENGTH),
       bytes,
@@ -368,9 +359,8 @@ function checkIdentity() {
       valid,
       v.comment,
     );
-    if (!valid && !parseDid(v.principal)) assertEquals(signer, undefined);
   }
-  return identity.seeds.length + reserved.length + identity.signatures.length;
+  return identity.seeds.length + 1 + identity.signatures.length;
 }
 
 /** Offline checks return the number of verified cases or throw on disagreement. */

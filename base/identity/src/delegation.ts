@@ -24,64 +24,34 @@ import { sha256 } from "multiformats/hashes/sha2";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
-  MLDSA65_PUB_CODE,
-  varintBytes,
-} from "./principals/mldsa65-principal.ts";
-import { signatureKindOf } from "./principals/principal-signature.ts";
-import {
   DAG_CBOR_CODE,
   type DagCborValue,
   decodeDagCbor,
   encodeDagCbor,
   isDagCborMap,
 } from "./dag-cbor.ts";
-import type { PrincipalDID } from "./did.ts";
-import {
-  BEFORE_CUT_OVER,
-  type VerificationPolicy,
-  verifySignatureSync,
-} from "./identity.ts";
-import type { AsBytes, SignatureKind, Signer } from "./interface.ts";
-import { isPrincipalDID } from "./principal.ts";
+import type { DIDPeer } from "./did.ts";
+import type { AsBytes, Signer } from "./interface.ts";
+import { isPrincipalDID } from "./peer.ts";
+import { MLDSA65_PUB_TAG, verifyHybridSignature } from "./principal.ts";
 
 /** The envelope tag of a UCAN delegation. */
 export const DELEGATION_TAG = "ucan/dlg@1.0.0";
 
 /**
- * The varsig v1 header of an ed25519 signature over DAG-CBOR: the varsig
- * prefix, the version, the EdDSA algorithm, the ed25519 curve, the SHA-512
- * multihash ed25519 hashes with, and the DAG-CBOR payload encoding.
- */
-export const ED25519_DAG_CBOR_VARSIG: Uint8Array = new Uint8Array([
-  0x34,
-  0x01,
-  0xed,
-  0x01,
-  0xed,
-  0x01,
-  0x13,
-  DAG_CBOR_CODE,
-]);
-
-/**
  * The varsig v1 header of a principal signature made with an ML-DSA-65 key over
  * DAG-CBOR: the varsig prefix, the version, the code `mldsa-65-pub`, and the
- * DAG-CBOR payload encoding. Varsig names EdDSA by the code of an Ed25519
- * public key; this names ML-DSA-65 by the code of its public key the same way.
- * Pure ML-DSA signs the message itself, so no hash follows.
+ * DAG-CBOR payload encoding. Varsig names an algorithm by the multicodec code
+ * of its public key, and this names ML-DSA-65 by `mldsa-65-pub` (0x1211, whose
+ * varint is `91 24`). Pure ML-DSA signs the message itself, so no hash
+ * follows.
  */
-export const MLDSA65_DAG_CBOR_VARSIG: Uint8Array = new Uint8Array([
+export const MLDSA65_DAG_CBOR_VARSIG: Uint8Array = Uint8Array.of(
   0x34,
   0x01,
-  ...varintBytes(MLDSA65_PUB_CODE),
+  ...MLDSA65_PUB_TAG,
   DAG_CBOR_CODE,
-]);
-
-/** The varsig header of each kind of signature a delegation may carry. */
-const VARSIG_HEADERS: Readonly<Record<SignatureKind, Uint8Array>> = {
-  "ed25519": ED25519_DAG_CBOR_VARSIG,
-  "mldsa65": MLDSA65_DAG_CBOR_VARSIG,
-};
+);
 
 /** The bytes of randomness a delegation's nonce carries when none is given. */
 const NONCE_LENGTH = 12;
@@ -89,17 +59,17 @@ const NONCE_LENGTH = 12;
 /** The fields of a delegation, as its issuer signed them. */
 export interface DelegationPayload {
   /** The issuer: the principal handing authority down. */
-  readonly iss: PrincipalDID;
+  readonly iss: DIDPeer;
 
   /** The audience: the principal receiving it. */
-  readonly aud: PrincipalDID;
+  readonly aud: DIDPeer;
 
   /**
    * The subject: the space the authority is over, or `null` for authority
    * over any subject. The codec supports both; the memory server requires
    * a space subject.
    */
-  readonly sub: PrincipalDID | null;
+  readonly sub: DIDPeer | null;
 
   /**
    * The command the authority covers, as a path: `/` covers every command,
@@ -137,15 +107,12 @@ export interface Delegation {
 
   /** The issuer's signature over the DAG-CBOR encoding of the signed payload. */
   readonly signature: Uint8Array;
-
-  /** The varsig header the signed payload carries, naming the signature's kind. */
-  readonly header: Uint8Array;
 }
 
 /** What {@link issueDelegation} takes: the payload less what it fills in. */
 export interface DelegationFields {
-  readonly aud: PrincipalDID;
-  readonly sub: PrincipalDID | null;
+  readonly aud: DIDPeer;
+  readonly sub: DIDPeer | null;
   readonly cmd: string;
   /** The policy; `[]`, since no other is admitted. */
   readonly pol: readonly unknown[];
@@ -173,10 +140,10 @@ const payloadToDagCbor = (payload: DelegationPayload): DagCborValue => ({
 });
 
 /** The signed payload: the varsig header beside the delegation's fields. */
-const signedPayload = (
-  header: Uint8Array,
-  payload: DelegationPayload,
-): DagCborValue => ({ h: header, [DELEGATION_TAG]: payloadToDagCbor(payload) });
+const signedPayload = (payload: DelegationPayload): DagCborValue => ({
+  h: MLDSA65_DAG_CBOR_VARSIG,
+  [DELEGATION_TAG]: payloadToDagCbor(payload),
+});
 
 /** The CID of a delegation's envelope bytes, in base58btc. */
 export async function delegationCid(bytes: Uint8Array): Promise<string> {
@@ -189,11 +156,10 @@ export async function delegationCid(bytes: Uint8Array): Promise<string> {
 
 /**
  * Issues a delegation from `signer` with `fields`, returning it in every form
- * a holder needs. The signer's DID is the issuer, and the varsig header names
- * the kind of signature the signer makes.
+ * a holder needs. The signer's DID is the issuer.
  */
 export async function issueDelegation(
-  signer: Signer<PrincipalDID>,
+  signer: Signer<DIDPeer>,
   fields: DelegationFields,
 ): Promise<Delegation> {
   const payload: DelegationPayload = {
@@ -208,16 +174,16 @@ export async function issueDelegation(
     ...(fields.nbf === undefined ? {} : { nbf: fields.nbf }),
   };
   checkPayload(payload);
-  const header = VARSIG_HEADERS[signer.signatureKind];
+  const toSign = signedPayload(payload);
   const signed = await signer.sign(
-    encodeDagCbor(signedPayload(header, payload)) as AsBytes<
+    encodeDagCbor(toSign) as AsBytes<
       DelegationPayload
     >,
   );
   if (signed.error) throw signed.error;
   const signature = new Uint8Array(signed.ok);
-  const bytes = encodeDagCbor([signature, signedPayload(header, payload)]);
-  return { bytes, cid: await delegationCid(bytes), payload, signature, header };
+  const bytes = encodeDagCbor([signature, toSign]);
+  return { bytes, cid: await delegationCid(bytes), payload, signature };
 }
 
 const checkPayload = (payload: DelegationPayload): void => {
@@ -314,10 +280,10 @@ export async function decodeDelegation(bytes: Uint8Array): Promise<Delegation> {
   const header = signed.h;
   if (
     !(header instanceof Uint8Array) ||
-    !bytesEqual(header, VARSIG_HEADERS[signatureKindOf(signature)])
+    !bytesEqual(header, MLDSA65_DAG_CBOR_VARSIG)
   ) {
     throw new DelegationError(
-      "varsig header does not name the signature's kind over DAG-CBOR",
+      "varsig header does not name ML-DSA-65 over DAG-CBOR",
     );
   }
   const fields = signed[DELEGATION_TAG];
@@ -342,9 +308,9 @@ export async function decodeDelegation(bytes: Uint8Array): Promise<Delegation> {
     );
   }
   const payload: DelegationPayload = {
-    iss: iss as PrincipalDID,
-    aud: aud as PrincipalDID,
-    sub: sub as PrincipalDID | null,
+    iss: iss as DIDPeer,
+    aud: aud as DIDPeer,
+    sub: sub as DIDPeer | null,
     cmd,
     pol,
     nonce,
@@ -357,25 +323,20 @@ export async function decodeDelegation(bytes: Uint8Array): Promise<Delegation> {
     cid: await delegationCid(bytes),
     payload,
     signature,
-    header,
   };
 }
 
 /**
- * Verifies `delegation`'s signature against its issuer under `policy`.
- * Throws a {@link DelegationError} when it does not verify.
+ * Verifies `delegation`'s signature against its issuer. Throws a
+ * {@link DelegationError} when it does not verify.
  */
-export function verifyDelegation(
-  delegation: Delegation,
-  policy: VerificationPolicy = BEFORE_CUT_OVER,
-): Promise<void> {
-  const { header, signature, payload } = delegation;
+export function verifyDelegation(delegation: Delegation): Promise<void> {
+  const { signature, payload } = delegation;
   if (
-    !verifySignatureSync(
+    !verifyHybridSignature(
       payload.iss,
-      encodeDagCbor(signedPayload(header, payload)),
+      encodeDagCbor(signedPayload(payload)),
       signature,
-      policy,
     )
   ) {
     return Promise.reject(

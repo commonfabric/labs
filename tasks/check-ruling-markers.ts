@@ -9,6 +9,7 @@ import { join } from "@std/path";
 import { repositoryFiles } from "./repository-files.ts";
 
 const roots = [
+  "base/identity/src/",
   "runtime/core/",
   "runtime/client/",
   "runtime/lib-shell/src/row/",

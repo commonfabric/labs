@@ -106,15 +106,15 @@ Each of these gates fails CI on its own, and none of them run as part of
 - `deno task check-action-pins` checks the release named beside each external
   action against its pinned commit.
 - `deno task check-ruling-markers` validates compiled row ruling markers.
-- `deno task check-key-creation` — production code outside `base/identity`
-  that makes an Ed25519 or P-256 key: through WebCrypto's `generateKey()` or
+- `deno task check-key-creation` — production code that makes an Ed25519 or
+  P-256 key: through WebCrypto's `generateKey()` or
   `importKey()`, through Node's `generateKeyPair()`, `generateKeyPairSync()` or
   `createPrivateKey()`, or by importing `@noble/ed25519` or the Ed25519,
   NIST-curve, generic Edwards-curve, generic Weierstrass-curve or WebCrypto
-  modules of `@noble/curves`, or `tweetnacl`. Every principal's keys come from `base/identity`,
-  which signs with ML-DSA-65 keys and keeps Ed25519 only for identities made
-  before them (`docs/specs/hybrid-identity.md`); a key made elsewhere would
-  sign with a forgeable algorithm alone. Tests are exempt, by name or by the
+  modules of `@noble/curves`, or `tweetnacl`. Every principal's keys come from
+  `base/identity`, which signs with ML-DSA-65 keys
+  (`docs/specs/hybrid-identity.md`); a key made elsewhere would sign with a
+  forgeable algorithm alone. Tests are exempt, by name or by the
   `test` Git attribute
 - `deno task check-test-aliases` — a test-identity alias line that was edited or
   removed rather than appended, mapped an identity twice, or formed a cycle. The

@@ -289,7 +289,7 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-action-pins` — action revisions that disagree with their release tags
 - `check-host-boundary` — application logic inside compiled row hosts
 - `check-ruling-markers` — invalid compiled row ruling markers
-- `check-key-creation` — an Ed25519 or P-256 key made outside `base/identity`
+- `check-key-creation` — an Ed25519 or P-256 key made in production code
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
 - `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
