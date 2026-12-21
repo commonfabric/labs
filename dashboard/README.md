@@ -554,9 +554,18 @@ nothing for a subscriber that is not connected. A subscriber that falls behind
 is disconnected rather than skipped, so a connection that is still open has
 carried every delivery made since the relay started writing to it.
 `github-webhooks.ts` holds the dashboard's connection. The server opens it when
-it starts, at the `host:port` that `GITHUB_WEBHOOK_RELAY` names, by default the
-stage relay's subscriber address, and turns TCP keepalive on for it. An empty
-`GITHUB_WEBHOOK_RELAY` turns the relay off.
+it starts, at the `host:port` that `GITHUB_WEBHOOK_RELAY_ADDRESS` names, by
+default `github-webhooks.stage.commonfabric.dev:443`, the stage relay's
+subscriber listener at its public name, and turns TCP keepalive on for it. The
+connection runs TLS, and the relay has to present a certificate for
+`github-webhooks.stage.commonfabric.dev` from an authority Deno trusts,
+whatever address the connection reached it at. So a pod in the stage cluster
+names the relay's cluster address and still checks the public name. The TLS
+handshake completes as the connection is first read. A relay that never
+completes it is therefore a connection that carries nothing. A connection whose
+handshake fails ends before it carries anything. As with a connection that
+cannot be opened, its failure is logged unless the attempt before it failed
+too. An empty `GITHUB_WEBHOOK_RELAY_ADDRESS` turns the relay off.
 
 A connection vouches for what was read under it: data read from GitHub while
 the connection was open is still current for as long as that connection is
@@ -2412,7 +2421,7 @@ it.
 | `PROD_PROXY` | production, onboarding | optional proxy for reaching tailnet hosts. Use `socks5h://127.0.0.1:1055` with the Tailscale userspace proxy. Also accepts `socks5://`, `http://`, and `https://`; invalid values and URLs containing credentials fail closed instead of fetching directly. Setting it also moves the tailnet name checks onto the proxy, since a dashboard that needs a proxy cannot resolve MagicDNS names itself. The bastion check needs a SOCKS5 proxy to do that, and stays gray over an `http://` or `https://` one. |
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
-| `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
+| `GITHUB_WEBHOOK_RELAY_ADDRESS` | GitHub tiles | the `host:port` of the GitHub webhook relay's TLS subscriber listener (default `github-webhooks.stage.commonfabric.dev:443`), whose certificate has to name `github-webhooks.stage.commonfabric.dev` at any address. An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
 | `CI_RUNNER_CONTROLLER_STATUS` | runners page | the `host:port` of the status stream of the controller that sizes the `cf-spot` runner fleet (default `ci-runner-controller-status.ci-runner-controller.svc.cluster.local:8090`, its Service in the stage cluster, which only the dashboard's pod there may reach). An empty value follows no controller. See [The runners page](#the-runners-page). |
 | `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts, and the `fabric-wall-runners-recent.json` and `fabric-wall-runners-labels.json` files that keep the runners page's kinds of job and runners' labels across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, the runtime benchmark history, or one of the runners page's files, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
@@ -2944,11 +2953,11 @@ adaptation golink gets for free from its embedded tsnet).
    `Recreate` Deployment; pod replacement reuses the same non-ephemeral
    Tailscale node ID and `dashboard.<tailnet>.ts.net` name.
 4. To follow the GitHub webhook relay, the pod has to be able to open a TCP
-   connection to the relay's subscriber listener, and `GITHUB_WEBHOOK_RELAY`
-   has to name the address it reaches the listener at. The Tailscale sidecar
-   runs in userspace, so the pod's own connections do not cross the tailnet,
-   and both the dashboard's egress policy and the relay's ingress policy have
-   to admit the connection. A pod that cannot connect logs the first failure,
+   connection to the relay's TLS subscriber listener, and
+   `GITHUB_WEBHOOK_RELAY_ADDRESS` has to name the address it reaches the
+   listener at. The Tailscale sidecar runs in userspace, so the pod's own
+   connections do not cross the tailnet, and both the dashboard's egress
+   policy and the relay's ingress policy have to admit the connection. A pod that cannot connect logs the first failure,
    tries again on each serving tick, and reads GitHub on its intervals.
 5. To follow the CI runner controller, the pod has to be able to open a TCP
    connection to its status stream, at the address `CI_RUNNER_CONTROLLER_STATUS`

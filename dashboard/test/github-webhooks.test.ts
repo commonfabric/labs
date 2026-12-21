@@ -301,6 +301,23 @@ describe("github-webhooks", () => {
           expect(errors).toEqual([refused, refused]);
         });
 
+        it("logs only the first of a series of connections that fail before they carry a delivery, until one carries one", async () => {
+          const failed =
+            "GitHub webhook relay: the connection failed: handshake failed";
+          const relay = new FakeRelay();
+          for (const _ of [1, 2]) {
+            await relay.webhooks.connect();
+            await relay.fail(new Error("handshake failed"));
+          }
+          expect(errors).toEqual([failed]);
+
+          await relay.open();
+          await relay.fail(new Error("handshake failed"));
+          await relay.webhooks.connect();
+          await relay.fail(new Error("handshake failed"));
+          expect(errors).toEqual([failed, failed, failed]);
+        });
+
         it("ends and replaces a connection that has carried nothing for RELAY_QUIET_MS", async () => {
           const relay = new FakeRelay();
           await relay.open();

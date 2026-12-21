@@ -132,6 +132,17 @@ export class FakeRelay {
     await open.closed.promise;
   }
 
+  /**
+   * Fails the connection open with `error`, as a TLS handshake that fails
+   * does, and resolves once the subscriber has closed its end.
+   */
+  async fail(error: Error): Promise<void> {
+    const open = this.#accepted.at(-1);
+    if (open === undefined) throw new Error("no connection is open");
+    void open.writer.abort(error);
+    await open.closed.promise;
+  }
+
   /** Helper for the subscriber's connect, which accepts a connection. */
   #accept(): Promise<RelayConnection> {
     if (this.#refusing) {
