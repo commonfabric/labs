@@ -41,6 +41,7 @@ describe("reload", { ignore: unitOnly }, () => {
           const description = {
             builds: [{ ...info, manifest: path }],
             identity: key.did,
+            requires: ["base", "next"],
           };
           const signature = key.sign(
             joseToBeSigned(descriptionStatement(authority, description)),

@@ -19,6 +19,7 @@ import {
 import {
   checkedWelcome,
   decodeFailure,
+  type Feature,
   interactionFeatures,
   type Session,
   sessionAnchor,
@@ -91,7 +92,7 @@ export interface SessionOptions {
   scope?: Bytes;
   chain?: readonly Bytes[];
   core?: CoreSupport;
-  understands?: readonly string[];
+  understands?: readonly Feature[];
   requires?: readonly string[];
   client?: { name: string; build: string };
   onEnd?: (message: EndSession) => void;
@@ -571,6 +572,8 @@ export function authenticateSocket(
   options: SessionOptions,
 ): Promise<Welcome> {
   const { identity, key } = options;
+  const understands: readonly Feature[] = options.understands ??
+    ["base", "presence"];
   const authority = new URL(socket.url).host;
   const ready = Promise.withResolvers<Welcome>();
   let nonce: Bytes | undefined;
@@ -636,10 +639,7 @@ export function authenticateSocket(
           signingKey,
           signature: proof,
           ...interactionFeatures(
-            [
-              ...(options.understands ?? ["base", "presence"]),
-              ...(options.core ? ["mount-reuse"] : []),
-            ],
+            options.core ? [...understands, "mount-reuse"] : understands,
             options.requires,
           ),
           scope: options.scope,

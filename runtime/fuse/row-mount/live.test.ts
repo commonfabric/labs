@@ -32,7 +32,11 @@ describe("row mount connections", () => {
     }, (request) => {
       const { host, pathname } = new URL(request.url);
       if (pathname === "/.well-known/cf-server") {
-        const body = { identity: deployment.did, socket: "/socket" };
+        const body = {
+          identity: deployment.did,
+          requires: ["base"],
+          socket: "/socket",
+        };
         const signature = deployment.sign(
           joseToBeSigned(descriptionStatement(host, body)),
         );

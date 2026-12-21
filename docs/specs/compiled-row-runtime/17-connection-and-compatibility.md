@@ -139,11 +139,16 @@ named features.
   retires clients by adding to what it requires, and withdraws a feature
   by removing it from what it offers. A change that clients without it
   cannot follow, such as a new form of the description's signature or of
-  `open`, adds a feature that the deployment requires. A row client
-  compares the description's Requires with what it understands before it
-  verifies the signature. When one is missing, it reports
-  `update-required` naming those features, as the server would refuse its
-  `open`, and takes no other action on a description it has not verified.
+  `open`, adds a feature that the deployment requires. A client rejects a
+  description without Requires. When a client cannot verify the
+  description's signature, it compares the description's Requires with
+  the features any of its sessions can list as understood. When one is
+  missing, it reports `update-required` naming those features, as the
+  server would refuse its `open`, and takes no other action on that
+  description. A row client loads nothing from the description, so it may
+  make this comparison before it verifies the signature. An engine client
+  uses a verified description that requires a feature it lacks to load
+  the newest build it lists (CONN-21).
 
 ### Opening a session
 
@@ -540,7 +545,7 @@ struct Welcome {
 - **T-CONN-2. Features.** A client that requires a feature the server
   lacks is refused with `features` and the name. A client that does not
   list a feature the server requires is refused with `update-required`. A
-  row client given a description that requires features it does not
+  client given a description that requires features it does not
   understand, and whose signature it cannot read, reports
   `update-required` naming those features. A client and a server built
   from different commits that share the required features open a

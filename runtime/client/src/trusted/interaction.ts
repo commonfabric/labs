@@ -881,9 +881,23 @@ export function checkDelivery(
 
 const compactEvidence = "d52-compact";
 
+/** Every feature a session of this client can list as understood (CONN-7). */
+export const understoodFeatures = [
+  "base",
+  "presence",
+  "release-session",
+  "mount-reuse",
+  "first-view",
+  "d52",
+  compactEvidence,
+] as const;
+
+/** A feature a session of this client can list as understood. */
+export type Feature = typeof understoodFeatures[number];
+
 /** Requires compact reviewed evidence on every signed session (CONN-7). */
 export function interactionFeatures(
-  understands: readonly string[],
+  understands: readonly Feature[],
   requires: readonly string[] = ["base"],
 ) {
   return {

@@ -6,6 +6,7 @@ import type {
 } from "../host/pending-events.ts";
 import { verifyDescription } from "../identity/mod.ts";
 import type { EndSession } from "../protocol/mod.ts";
+import { understoodFeatures } from "../trusted/interaction.ts";
 import { loadBuild } from "./manifest.ts";
 
 /** Signals a failed description transfer that the shell can retry. */
@@ -85,6 +86,8 @@ export async function deploymentDescription(
   );
 }
 
+const understood: ReadonlySet<string> = new Set(understoodFeatures);
+
 /** Checks the signed authority and optional pin before using any metadata. */
 function checkDescription(
   base: URL,
@@ -94,15 +97,28 @@ function checkDescription(
   if (signed.origin !== base.origin) {
     throw new Error("Unexpected deployment origin");
   }
-  // deno-lint-ignore no-explicit-any
-  const description: any = verifyDescription(
-    base.host,
-    JSON.parse(signed.body),
-  );
+  const body = JSON.parse(signed.body);
+  const requires: unknown = body?.requires;
   if (
-    description === undefined ||
-    (identity !== undefined && description.identity !== identity)
-  ) throw new Error("Invalid server description signature");
+    !Array.isArray(requires) ||
+    !requires.every((feature): feature is string => typeof feature === "string")
+  ) throw new Error("Invalid description requirements");
+  // deno-lint-ignore no-explicit-any
+  const description: any = verifyDescription(base.host, body);
+  if (description === undefined) {
+    // A deployment that requires a feature this client lacks may sign its
+    // description in a form the client cannot read. The client then reports
+    // what the deployment would answer to its `open` (CONN-7).
+    const absent = requires.filter((feature) => !understood.has(feature));
+    throw new Error(
+      absent.length
+        ? "update-required " + absent.join(", ")
+        : "Invalid server description signature",
+    );
+  }
+  if (identity !== undefined && description.identity !== identity) {
+    throw new Error("Invalid server description signature");
+  }
   return {
     description,
     signed,

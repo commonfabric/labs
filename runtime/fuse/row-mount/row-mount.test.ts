@@ -953,4 +953,20 @@ describe("RowMountVfs", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("returns the advertised identity whatever form its signature takes", async () => {
+    // Session discovery verifies the signature. When it cannot read it, it
+    // reports `update-required` naming the features the client lacks.
+    const advertise = (description: object) => () =>
+      Promise.resolve(
+        Response.json({ identity: did, socket: "/s", ...description }),
+      );
+    for (const signature of [{ form: "later" }, "abc"]) {
+      expect(await rowServer("https://example.test", advertise({ signature })))
+        .toBe(did);
+    }
+    await expect(
+      rowServer("https://example.test", advertise({ identity: "not a did" })),
+    ).rejects.toThrow("EACCES");
+  });
 });

@@ -582,6 +582,7 @@ describe("Row shell browser", () => {
     const key = new SigningKey();
     const description = {
       identity: key.did,
+      requires: ["base"],
       socket: "/socket",
       validFor: 60_000,
     };
@@ -619,7 +620,11 @@ describe("Row shell browser", () => {
   it("checks the page pin on both sides of a build update before using a device link", async () => {
     const key = new SigningKey();
     const pin = new SigningKey().did;
-    const description = { identity: key.did, socket: "/socket" };
+    const description = {
+      identity: key.did,
+      requires: ["base"],
+      socket: "/socket",
+    };
     const signature = key.sign(
       joseToBeSigned(descriptionStatement("shell.invalid", description)),
     );
