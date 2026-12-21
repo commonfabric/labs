@@ -115,7 +115,7 @@ impl Peer {
     }
 
     fn discover(&self, offers: &[&str]) {
-        let mut body = json!({"identity":self.server.did().as_str(),"socket":"/ws","offers":offers,
+        let mut body = json!({"identity":self.server.did().as_str(),"socket":"/ws","offers":offers,"requires":["base"],
             "system_patterns":{"proposals":hex::encode(INBOX)}});
         let host = self.listener.local_addr().unwrap().to_string();
         sign_description(&self.server, &host, &mut body).unwrap();

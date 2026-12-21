@@ -137,7 +137,13 @@ named features.
   server does not offer, and a session that does not list a feature the
   server requires, and the refusal names the features. A deployment
   retires clients by adding to what it requires, and withdraws a feature
-  by removing it from what it offers.
+  by removing it from what it offers. A change that clients without it
+  cannot follow, such as a new form of the description's signature or of
+  `open`, adds a feature that the deployment requires. A row client
+  compares the description's Requires with what it understands before it
+  verifies the signature. When one is missing, it reports
+  `update-required` naming those features, as the server would refuse its
+  `open`, and takes no other action on a description it has not verified.
 
 ### Opening a session
 
@@ -534,8 +540,11 @@ struct Welcome {
 - **T-CONN-2. Features.** A client that requires a feature the server
   lacks is refused with `features` and the name. A client that does not
   list a feature the server requires is refused with `update-required`. A
-  client and a server built from different commits that share the
-  required features open a session. No comparison of a build identifier
+  row client given a description that requires features it does not
+  understand, and whose signature it cannot read, reports
+  `update-required` naming those features. A client and a server built
+  from different commits that share the required features open a
+  session. No comparison of a build identifier
   or a version string is reachable on the path that decides, shown by a
   session whose `open` carries an arbitrary name and build.
 - **T-CONN-3. Retirement.** With sessions open, the deployment adds a

@@ -1451,3 +1451,107 @@ async fn a_subscription_ended_as_busy_resumes_with_a_fresh_baseline() -> Result<
     );
     Ok(())
 }
+
+/// Serves the description that `describe` makes for the listener's
+/// authority to one request, and returns what discovery makes of it.
+async fn discovered(describe: impl FnOnce(&str) -> Json) -> Result<Json> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let authority = listener.local_addr()?.to_string();
+    let text = describe(&authority).to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await?);
+        }
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        );
+        stream.write_all(reply.as_bytes()).await
+    });
+    let result = discover(&authority, false, &ClientConfig::default()).await;
+    server.await??;
+    result
+}
+
+#[tokio::test]
+async fn discovery_refuses_a_description_requiring_an_unknown_feature_before_its_signature()
+-> Result<()> {
+    let server = SigningKey::from_seed(&[3; 32]);
+    // The signature is in a form no client reads.
+    let error = discovered(|_| {
+        json!({
+            "identity": server.did().as_str(),
+            "requires": ["base", "later", "newer"],
+            "signature": "unreadable",
+        })
+    })
+    .await
+    .unwrap_err();
+    let Some(Failure(refusal)) = error.downcast_ref() else {
+        panic!("Expected a refusal, not {error}")
+    };
+    assert_eq!(
+        *refusal,
+        json!({
+            "status": "refused", "reason": "update-required", "features": ["later", "newer"],
+            "retry_after_ms": null,
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_rejects_a_description_without_its_requirements() -> Result<()> {
+    let server = SigningKey::from_seed(&[3; 32]);
+    let error = discovered(|authority| {
+        let mut description = json!({"identity": server.did().as_str()});
+        commonfabric_core_protocol::lifecycle::sign_description(
+            &server,
+            authority,
+            &mut description,
+        )
+        .unwrap();
+        description
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid description requirements");
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_verifies_a_description_requiring_only_understood_features() -> Result<()> {
+    let server = SigningKey::from_seed(&[3; 32]);
+    let error = discovered(|_| {
+        json!({
+            "identity": server.did().as_str(),
+            "requires": UNDERSTANDS,
+            "signature": "unreadable",
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<commonfabric_core_identity::IdentityError>(),
+        Some(&commonfabric_core_identity::IdentityError::InvalidSignature)
+    );
+    let description = discovered(|authority| {
+        let mut description = json!({
+            "identity": server.did().as_str(),
+            "requires": UNDERSTANDS,
+        });
+        commonfabric_core_protocol::lifecycle::sign_description(
+            &server,
+            authority,
+            &mut description,
+        )
+        .unwrap();
+        description
+    })
+    .await?;
+    assert_eq!(description["identity"], server.did().as_str());
+    Ok(())
+}
