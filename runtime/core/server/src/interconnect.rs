@@ -800,8 +800,11 @@ pub trait InterconnectGate: Send + Sync + 'static {
     /// request on the session socket or a connector's response.
     fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal>;
 
-    /// Changes whenever the gate's answer for `space` may have changed, so an
-    /// idle stream is refused too. Its sender lives as long as the gate.
+    /// Changes whenever the gate's answer or [`space_location`](Self::space_location)
+    /// for `space` may have changed, so an idle stream is refused and deferred
+    /// local work re-checks promptly. Implementations that override
+    /// `space_location` must signal `changes(space)` whenever its value
+    /// changes. Its sender lives as long as the gate.
     fn changes(&self, space: &str) -> watch::Receiver<()>;
 
     /// Resolves once no admitted write to `space` is outstanding. It means
@@ -928,6 +931,18 @@ impl GateTable {
             slot.view = None;
             slot.changed.send_replace(());
         });
+    }
+
+    /// Notifies waiters on [`changes`](InterconnectGate::changes) for `space`
+    /// without altering its open/closed gate state (for example when a host's
+    /// placement feed learns `space` moved to [`SpaceLocation::Elsewhere`]).
+    ///
+    /// Only signals an existing slot so updates for spaces nobody is watching
+    /// never allocate unbounded entries in the table.
+    pub fn notify_changed(&self, space: &str) {
+        if let Some(slot) = self.slots().get(space) {
+            slot.changed.send_replace(());
+        }
     }
 
     /// How many admitted writes to `space` have not settled.
@@ -1484,5 +1499,28 @@ mod authority_tests {
         );
         // Leading-zero port does not alias `:443`.
         assert!(!portless.verify_binding_proof_for_authority("router.example.com:0443"));
+    }
+
+    #[test]
+    fn gate_table_notify_changed_wakes_waiters_without_allocating_unwatched_slots() {
+        let table = GateTable::default();
+        // Calling notify_changed for an unwatched space does not allocate a slot.
+        table.notify_changed("did:cf:unwatched");
+        assert!(table.slots().is_empty());
+
+        // Watching a space allocates its slot; notify_changed wakes the watcher
+        // without altering open/closed state.
+        let rx = table.changes("did:cf:watched");
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(
+            table.admit_local("did:cf:watched").unwrap_err(),
+            GateRefusal::GateClosed { current: None }
+        );
+        table.notify_changed("did:cf:watched");
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            table.admit_local("did:cf:watched").unwrap_err(),
+            GateRefusal::GateClosed { current: None }
+        );
     }
 }

@@ -1897,11 +1897,15 @@ impl Shared {
             || self.departed_consumers.lock().unwrap().contains(&id)
     }
 
+    pub(super) fn is_marked_departed(&self, id: SpaceId) -> bool {
+        self.departed_consumers.lock().unwrap().contains(&id)
+    }
+
     pub(super) fn departed_token(&self, id: SpaceId) -> tokio_util::sync::CancellationToken {
         self.departed.lock().unwrap().entry(id).or_default().clone()
     }
 
-    fn mark_departed(&self, id: SpaceId) {
+    pub(super) fn mark_departed(&self, id: SpaceId) {
         self.departed_consumers.lock().unwrap().insert(id);
         if let Some(token) = self.departed.lock().unwrap().remove(&id) {
             token.cancel();
@@ -2287,8 +2291,8 @@ impl Shared {
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
-        self.mark_departed(id);
         self.catalog.clear_departed_consumer(id)?;
+        self.mark_departed(id);
         self.catalog.credit(id)?;
         Ok(())
     }
@@ -2352,8 +2356,8 @@ impl Shared {
             Err(GateRefusal::GateClosed { current: None })
         ) && !self.space_roots.read().unwrap().contains_key(&id)
         {
-            self.mark_departed(id);
             self.catalog.clear_departed_consumer(id)?;
+            self.mark_departed(id);
         }
         if let Some(active) = self.catalog.active(id)? {
             self.defer_recovery(active);
