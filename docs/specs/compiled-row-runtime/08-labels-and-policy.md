@@ -715,7 +715,8 @@ none (D6).
   state passes the check of LABEL-53 against the current state of the main
   line and is admitted for an authenticated principal. This covers a merge,
   an undo, a recovery, a migration, and a plan upgrade. A restored value is
-  written as a fresh write.
+  written as a fresh write. The check on stored labels still applies when
+  an update replaces writers under LABEL-103.
 
 ### Timing
 
@@ -919,9 +920,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   reads before and after an expiry, a reopen, a revocation, and an edit to
   an approved document.
 - **T-LABEL-19. Attempts to widen.** A merge, an undo, a recovery, a
-  migration, and a plan upgrade each attempt to loosen a declared label, to
-  lower an integrity floor, to change a skip policy, and to add a writer.
-  Each is refused. An undo by a principal with no authority is refused.
+  migration and a plan upgrade each attempt to loosen a declared label,
+  lower an integrity floor or change a skip policy. Each attempt is
+  refused. Adding a writer without an admitted pattern update is also
+  refused. An admitted update that adds a writer under LABEL-103 keeps
+  the stored values and labels. The same update fails if it also
+  weakens an independent requirement or drops a required gesture.
+  An undo by a principal with no authority is refused.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.
