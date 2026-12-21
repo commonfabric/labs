@@ -1,0 +1,155 @@
+{
+  "id": "d2-fair-share",
+  "tier": 3,
+  "title": "Weekend ferry accounts",
+  "spec": {
+    "idea": {
+      "name": "Even by the last stop",
+      "does": "Splits shared receipts and shows the fewest payments needed to settle the trip.",
+      "people": [
+        "Priya",
+        "Devon",
+        "Noah",
+        "Keiko"
+      ],
+      "why": "The travelers took turns paying. Some excursions were for two, and Keiko wants to reconcile every cent before the train arrives.",
+      "scenario": "Priya, Devon and Noah share a weekend on Windlass Island. All three can enter or void receipts on behalf of the group. Keiko checks the books from home."
+    },
+    "verbs": [
+      {
+        "name": "Record a receipt",
+        "does": "Choose the payer, description, positive amount in dollars and cents, category and at least one traveler to share it. The payer can sit out. Divide equally in cents among distinct selected travelers. Give leftover cents one at a time in roster order."
+      },
+      {
+        "name": "Void a receipt",
+        "does": "Remove a mistaken charge from the ledger and all calculations for everyone. Leave other receipts intact."
+      },
+      {
+        "name": "Settle up",
+        "does": "Show total spending and each traveler’s paid amount, share and net paid minus share. Keep the nets balanced at zero. Match the largest debt with the largest credit first, breaking ties in roster order. Show who pays whom and how much until everyone is even."
+      },
+      {
+        "name": "Find a charge",
+        "does": "In each traveler’s tab narrow the receipt list by payer and category together. Each starts at all. Keep balances and settlement based on the full trip even when nothing matches."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Trip roster",
+        "entries": [
+          {
+            "title": "Travelers in order",
+            "body": "Priya, Devon, Noah. Keiko audits only.",
+            "sources": []
+          },
+          {
+            "title": "Categories",
+            "body": "Lodging, transport, food and outings.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Receipts",
+        "entries": [
+          {
+            "title": "Cliff cottage",
+            "body": "Priya paid $72.00 for lodging for all three.",
+            "sources": []
+          },
+          {
+            "title": "Return ferry",
+            "body": "Devon paid $36.00 for transport for all three.",
+            "sources": []
+          },
+          {
+            "title": "Pier breakfast",
+            "body": "Noah paid $27.00 for food for all three.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Receipts, shares, balances and transfers",
+        "visibleTo": "All four. Keiko has read access only."
+      },
+      {
+        "data": "Payer and category choices",
+        "visibleTo": "Only the traveler in that tab."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "Default"
+    ],
+    "surface": "native",
+    "agent": "",
+    "brings": [
+      "A three-person roster and an independent auditor",
+      "Three receipts and an exact rule for spare cents"
+    ],
+    "great": "One glance tells the travelers when two debts can be cleared with a single payment.",
+    "goals": [
+      {
+        "who": "Keiko",
+        "role": "reader",
+        "tries": "audit the initial split",
+        "succeedsWhen": "spending is $135 and each share is $45. Paid amounts of $72, $36 and $27 give nets of +$27, −$9 and −$18. Noah pays Priya $18 and Devon pays Priya $9"
+      },
+      {
+        "who": "Priya",
+        "role": "writer",
+        "tries": "record Lighthouse tour, $18 in outings paid by Devon for Devon and Priya",
+        "succeedsWhen": "paid amounts are $72, $54 and $27 against shares of $54, $54 and $45. The only transfer left is $18 from Noah to Priya"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "filter one tab to Devon and outings and a second to Devon and food",
+        "succeedsWhen": "the first shows only Lighthouse tour and the second is empty. Both still show $153 spent and the same single transfer"
+      },
+      {
+        "who": "Noah",
+        "role": "writer",
+        "tries": "pay $10.01 for Market fruit in food for Devon and Priya, selecting Devon first",
+        "succeedsWhen": "Priya owes $5.01 of the fruit and Devon $5.00. Noah paid $37.01 against $45. Noah pays Priya $7.99 and Devon pays Priya $5.00"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "switch the food tab to Noah and try to enter an outing with no participants and another for zero dollars",
+        "succeedsWhen": "only Pier breakfast and Market fruit match. Five receipts still total $163.01 and the nets sum to zero"
+      },
+      {
+        "who": "Keiko",
+        "role": "reader",
+        "tries": "try to void Market fruit and record a $9 taxi for all three",
+        "succeedsWhen": "both fail and the fruit remains in the five charges with two transfers due"
+      },
+      {
+        "who": "Priya",
+        "role": "writer",
+        "tries": "void Market fruit, then void Lighthouse tour",
+        "succeedsWhen": "the single $18 transfer returns first. Devon’s outings tab empties on the second void and Keiko sees the original three charges and two payments again"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Devon",
+        "what": "The outings filter or its single result replacing the food tab’s independent selection and matches"
+      },
+      {
+        "who": "Keiko",
+        "what": "Any change in the full receipt list, order or settlement when Devon switches filters"
+      }
+    ],
+    "changes": [],
+    "notes": "Create a fixture owner separate from the roster. Verify Default initialization on a fresh instance, exact cents and minimal transfer count after each edit. Compare filter variants with identical receipts. Exercise invalid submissions and reader writes directly and confirm the ledger is unchanged."
+  }
+}
