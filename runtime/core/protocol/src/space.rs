@@ -65,8 +65,7 @@ impl Genesis {
         &mut self,
         key: &commonfabric_core_identity::SigningKey,
     ) -> Result<(), commonfabric_core_identity::IdentityError> {
-        let signature = key.try_sign(&crate::cose::to_be_signed(&self.signing_bytes()))?;
-        self.signature = crate::cose::sign1(&signature);
+        self.signature = key.try_sign1(&self.signing_bytes())?;
         self.space_key = key.public_key().to_vec();
         Ok(())
     }
@@ -84,13 +83,8 @@ impl Genesis {
             .as_slice()
             .try_into()
             .map_err(|_| IdentityError::InvalidLength)?;
-        let signature =
-            crate::cose::read_sign1(&self.signature).ok_or(IdentityError::InvalidSignature)?;
-        let signer = commonfabric_core_identity::verify_signature(
-            &key,
-            &crate::cose::to_be_signed(&self.signing_bytes()),
-            signature,
-        )?;
+        let signer =
+            commonfabric_core_identity::verify_sign1(&key, &self.signing_bytes(), &self.signature)?;
         if signer.digest() != self.space_id {
             return Err(IdentityError::KeyMismatch);
         }
@@ -419,7 +413,11 @@ mod event {
     /// Evidence is a `COSE_Sign1` that carries the exact signed domain and
     /// all six fields, and then the signer's key.
     pub fn decode_evidence(bytes: &[u8]) -> Option<ReviewEvidence> {
-        let (signed, signature, key) = crate::cose::read_record(bytes)?;
+        let crate::cose::SignedRecord {
+            statement: signed,
+            signature,
+            key,
+        } = crate::cose::SignedRecord::read(bytes)?;
         let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v2\0")?);
         let review = Gesture {
             space_id: r.fixed().ok()?,

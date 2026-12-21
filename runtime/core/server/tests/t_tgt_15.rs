@@ -393,7 +393,7 @@ fn reviewed_with_card(
         }),
     };
     signed.signature = key(1)
-        .try_sign_indexed(
+        .try_sign_cose(
             &signed
                 .payload(session.session_anchor, None, sha256)
                 .unwrap(),
@@ -1055,7 +1055,7 @@ async fn exercise_burst(
             .path
             .resize(review.path.len() + 9 * 1024 * 1024 - 5000 - bytes.len(), 0);
         large.signature = signer
-            .try_sign_indexed(&large.payload(session.session_anchor, None, sha256).unwrap())
+            .try_sign_cose(&large.payload(session.session_anchor, None, sha256).unwrap())
             .unwrap()
             .to_vec();
         oversized = Some(large.encode().unwrap());
@@ -1257,7 +1257,7 @@ async fn exercise_burst(
                     }),
                 };
                 send.signature = signer
-                    .try_sign_indexed(&send.payload(session.session_anchor, None, sha256).unwrap())
+                    .try_sign_cose(&send.payload(session.session_anchor, None, sha256).unwrap())
                     .unwrap()
                     .to_vec();
                 let reply = exchange(&mut browser, send.encode().unwrap()).await;
@@ -2585,7 +2585,7 @@ async fn base_only_session_rejects_signed_invocation_after_compact_withdrawal() 
         ),
     };
     signed.signature = key(1)
-        .try_sign_indexed(&signed.payload(anchor, None, sha256).unwrap())
+        .try_sign_cose(&signed.payload(anchor, None, sha256).unwrap())
         .unwrap()
         .to_vec();
     let closing = exchange(&mut tab, signed.encode().unwrap()).await;

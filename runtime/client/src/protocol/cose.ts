@@ -18,8 +18,11 @@
 
 import type { Bytes } from "./binary.ts";
 
-const signatureBytes = 3309;
-const keyBytes = 1952;
+/** Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form. */
+export const SIGNATURE_LENGTH = 3309;
+
+/** Size of an ML-DSA-65 public key in FIPS 204 `pkEncode` form. */
+export const PUBLIC_KEY_LENGTH = 1952;
 const utf8 = new TextEncoder();
 
 /** `{1: -49}`, the algorithm ML-DSA-65, as a byte string. */
@@ -47,10 +50,11 @@ const keyHead = [0x59, 0x07, 0xa0];
 const coseKeyHead = [0xa3, 0x01, 0x07, 0x03, 0x38, 0x30, 0x20];
 
 /** Size of a `COSE_Sign1` with a detached payload. */
-const sign1Bytes = sign1Head.length + 1 + signatureHead.length + signatureBytes;
+const sign1Bytes = sign1Head.length + 1 + signatureHead.length +
+  SIGNATURE_LENGTH;
 
 /** Size of the byte string that carries a key. */
-const keyItemBytes = keyHead.length + keyBytes;
+const keyItemBytes = keyHead.length + PUBLIC_KEY_LENGTH;
 
 /** Size of the byte string that carries a key after a `COSE_Sign1`. */
 export const COSE_KEY_ITEM_LENGTH = keyItemBytes;
@@ -79,7 +83,12 @@ function concat(parts: readonly ArrayLike<number>[]): Bytes {
   return out;
 }
 
-function fixed(bytes: Uint8Array, length: number, what: string) {
+/**
+ * Returns `bytes`, which has to be `length` bytes long.
+ *
+ * @throws {RangeError} For bytes of another length, naming `what` they are.
+ */
+export function fixed(bytes: Uint8Array, length: number, what: string) {
   if (!(bytes instanceof Uint8Array) || bytes.length !== length) {
     throw new RangeError(`Invalid ${what} length`);
   }
@@ -120,7 +129,7 @@ export function coseSign1(signature: Uint8Array): Bytes {
     sign1Head,
     [nil],
     signatureHead,
-    fixed(signature, signatureBytes, "signature"),
+    fixed(signature, SIGNATURE_LENGTH, "signature"),
   ]);
 }
 
@@ -156,7 +165,7 @@ export function coseSign1With(
     head(payload.length),
     payload,
     signatureHead,
-    fixed(signature, signatureBytes, "signature"),
+    fixed(signature, SIGNATURE_LENGTH, "signature"),
   ]);
 }
 
@@ -185,14 +194,14 @@ export function readCoseSign1With(bytes: Bytes) {
   if (
     !Number.isInteger(length) ||
     head(length).length !== at - sign1Head.length ||
-    at + length + signatureHead.length + signatureBytes > bytes.length
+    at + length + signatureHead.length + SIGNATURE_LENGTH > bytes.length
   ) throw new TypeError("Invalid COSE_Sign1");
   const payload = bytes.subarray(at, at + length);
   at = expect(bytes, at + length, signatureHead);
   return {
     payload,
-    signature: bytes.subarray(at, at + signatureBytes),
-    rest: bytes.subarray(at + signatureBytes),
+    signature: bytes.subarray(at, at + SIGNATURE_LENGTH),
+    rest: bytes.subarray(at + SIGNATURE_LENGTH),
   };
 }
 
@@ -202,7 +211,7 @@ export function readCoseSign1With(bytes: Bytes) {
  * @throws {RangeError} If `key` is not as long as an ML-DSA-65 public key.
  */
 function keyItem(key: Uint8Array) {
-  return [keyHead, fixed(key, keyBytes, "key")];
+  return [keyHead, fixed(key, PUBLIC_KEY_LENGTH, "key")];
 }
 
 /**

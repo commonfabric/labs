@@ -80,10 +80,11 @@ pub fn sign_description(
     use commonfabric_core_identity::jose;
     let signature = jose::sign(key, &description_bytes(authority, body))?;
     body["protected"] = jose::PROTECTED.into();
+    let jwk = jose::jwk(key.public_key());
     body["header"] = serde_json::json!({ "jwk": {
-        "alg": jose::ALGORITHM,
-        "kty": jose::KEY_TYPE,
-        "pub": jose::base64url(key.public_key()),
+        "alg": jwk.alg,
+        "kty": jwk.kty,
+        "pub": jwk.public,
     } });
     body["signature"] = signature.into();
     Ok(())
@@ -143,16 +144,7 @@ pub fn open_proof(
     identity: &str,
     authority: &str,
 ) -> Result<Vec<u8>, commonfabric_core_identity::IdentityError> {
-    sign_open(key, &open_bytes(nonce, identity, authority))
-}
-
-/// Signs `statement` as [`open_proof`] signs the statement of an `open`.
-pub fn sign_open(
-    key: &commonfabric_core_identity::SigningKey,
-    statement: &[u8],
-) -> Result<Vec<u8>, commonfabric_core_identity::IdentityError> {
-    let signature = key.try_sign(&crate::cose::to_be_signed(statement))?;
-    Ok(crate::cose::sign1(&signature))
+    key.try_sign1(&open_bytes(nonce, identity, authority))
 }
 
 pub fn welcome_bytes(nonce: &Nonce, principal: &str) -> Vec<u8> {

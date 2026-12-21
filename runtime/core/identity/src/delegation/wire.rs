@@ -114,7 +114,7 @@ impl Scope {
 
 /// Whether a record that carries `payload` bytes fits the frame limit.
 pub(crate) fn fits(payload: usize) -> bool {
-    payload <= MAX_BYTES && cose::record_len(payload) <= MAX_BYTES
+    payload <= MAX_BYTES && cose::SignedRecord::encoded_len(payload) <= MAX_BYTES
 }
 
 /// Whether a record in `form` whose statement is `payload` bytes fits the
@@ -126,68 +126,81 @@ pub(crate) fn fits_in(form: Form, payload: usize) -> bool {
     }
 }
 
-/// Writes a record of the earlier version: the statement, then the signer's
-/// key, then the signature.
-pub(crate) fn earlier_record(
-    statement: Vec<u8>,
-    key: &PublicKey,
-    signed_by: &[u8],
-) -> Result<Vec<u8>> {
-    if !fits_in(Form::Earlier, statement.len()) {
-        return Err(Invalid);
-    }
-    let mut out = statement;
-    out.extend(&key[..]);
-    out.extend(signature(signed_by)?);
-    Ok(out)
-}
-
-/// The statement, the signature and the signer's key of a record of the
-/// earlier version.
-pub(crate) type Earlier<'a> = (&'a [u8], Vec<u8>, Box<PublicKey>);
-
-/// Splits a record of the earlier version, which opens with `purpose`.
-/// Returns none for bytes that open another way.
-pub(crate) fn open_earlier<'a>(bytes: &'a [u8], purpose: &[u8]) -> Result<Option<Earlier<'a>>> {
-    if bytes.len() > MAX_BYTES {
-        return Err(Invalid);
-    }
-    if !bytes.starts_with(purpose) {
-        return Ok(None);
-    }
-    let at = bytes
-        .len()
-        .checked_sub(PRINCIPAL_SIGNATURE_LEN)
-        .filter(|at| *at >= purpose.len())
-        .ok_or(Invalid)?;
-    let (statement, proof) = bytes.split_at(at);
-    let (key, signature) = proof.split_at(PUBLIC_KEY_LEN);
-    crate::note_earlier();
-    Ok(Some((
-        statement,
-        signature.to_vec(),
-        Box::new(key.try_into().map_err(|_| Invalid)?),
-    )))
-}
-
 fn signature(bytes: &[u8]) -> Result<&Signature> {
     bytes.try_into().map_err(|_| Invalid)
 }
 
-/// Writes the `COSE_Sign1` that carries `payload`, and then the key that
-/// signed it.
-pub(crate) fn signed(payload: &[u8], signed_by: &[u8], key: &PublicKey) -> Result<Vec<u8>> {
-    if !fits(payload.len()) {
-        return Err(Invalid);
+/// Returns what the signature of a record in `form` covers: the
+/// `Sig_structure` of the `COSE_Sign1` that carries `statement`. For a
+/// record of the earlier version it is the statement itself.
+pub(crate) fn covered(form: Form, statement: Vec<u8>) -> Vec<u8> {
+    match form {
+        Form::Current => cose::to_be_signed(&statement),
+        Form::Earlier => statement,
     }
-    Ok(cose::record(payload, signature(signed_by)?, key))
 }
 
-/// Returns the payload and the signature of a record, and the bytes after
-/// its `COSE_Sign1`, which hold the key where the record carries one.
-pub(crate) fn open(bytes: &[u8]) -> Result<(&[u8], Vec<u8>, &[u8])> {
+/// Writes a record in `form`: the `COSE_Sign1` that carries `statement`, and
+/// then the key that signed it. A record of the earlier version is the
+/// statement, then the key, then the signature.
+pub(crate) fn write(
+    form: Form,
+    statement: Vec<u8>,
+    key: &PublicKey,
+    signed_by: &[u8],
+) -> Result<Vec<u8>> {
+    if !fits_in(form, statement.len()) {
+        return Err(Invalid);
+    }
+    match form {
+        Form::Current => Ok(cose::SignedRecord {
+            statement: &statement,
+            signature: signature(signed_by)?,
+            key,
+        }
+        .encode()),
+        Form::Earlier => {
+            let mut out = statement;
+            out.extend(&key[..]);
+            out.extend(signature(signed_by)?);
+            Ok(out)
+        }
+    }
+}
+
+/// The parts of a record as a reader finds them.
+pub(crate) struct Opened<'a> {
+    pub form: Form,
+    /// The statement, which opens with the purpose of its kind and form.
+    pub statement: &'a [u8],
+    pub signature: Vec<u8>,
+    /// The signer's key, or none where a `COSE_Sign1` has nothing after it
+    /// because its reader holds the key.
+    pub key: Option<Box<PublicKey>>,
+}
+
+/// Reads a record. With `stored`, bytes that open with `earlier` are a
+/// record of the earlier version. Any others are a `COSE_Sign1` in the
+/// current form, with the signer's key after it or with nothing after it.
+pub(crate) fn read<'a>(bytes: &'a [u8], earlier: &[u8], stored: bool) -> Result<Opened<'a>> {
     if bytes.len() > MAX_BYTES {
         return Err(Invalid);
+    }
+    if stored && bytes.starts_with(earlier) {
+        let at = bytes
+            .len()
+            .checked_sub(PRINCIPAL_SIGNATURE_LEN)
+            .filter(|at| *at >= earlier.len())
+            .ok_or(Invalid)?;
+        let (statement, proof) = bytes.split_at(at);
+        let (key, signature) = proof.split_at(PUBLIC_KEY_LEN);
+        crate::note_earlier();
+        return Ok(Opened {
+            form: Form::Earlier,
+            statement,
+            signature: signature.to_vec(),
+            key: Some(Box::new(key.try_into().map_err(|_| Invalid)?)),
+        });
     }
     if let Some((_, record)) = PREVIOUS
         .iter()
@@ -195,15 +208,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<(&[u8], Vec<u8>, &[u8])> {
     {
         crate::warn_old_style(record);
     }
-    let (payload, signature, rest) = cose::read_sign1_with(bytes).ok_or(Invalid)?;
-    Ok((payload, signature.to_vec(), rest))
-}
-
-/// Returns the key that ends a record.
-pub(crate) fn key(rest: &[u8]) -> Result<Box<PublicKey>> {
-    cose::read_key(rest)
-        .map(|key| Box::new(*key))
-        .ok_or(Invalid)
+    let (statement, signature, rest) = cose::read_sign1_with(bytes).ok_or(Invalid)?;
+    Ok(Opened {
+        form: Form::Current,
+        statement,
+        signature: signature.to_vec(),
+        key: (!rest.is_empty())
+            .then(|| {
+                cose::read_key(rest)
+                    .map(|key| Box::new(*key))
+                    .ok_or(Invalid)
+            })
+            .transpose()?,
+    })
 }
 
 /// Distinct decoders keep a read grant out of the acting chain.
@@ -277,21 +294,18 @@ impl<K: WireKind> SignedDelegation<K> {
     /// `COSE_Sign1` whose payload is [`Self::signing_bytes`]. For a record
     /// of the earlier version it is those bytes themselves.
     pub fn to_be_signed(&self) -> Result<Vec<u8>> {
-        let statement = self.signing_bytes()?;
-        Ok(match self.form {
-            Form::Current => cose::to_be_signed(&statement),
-            Form::Earlier => statement,
-        })
+        Ok(covered(self.form, self.signing_bytes()?))
     }
 
     /// Writes the `COSE_Sign1` and then the issuer's key. A record of the
     /// earlier version is written as it was read.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let statement = self.signing_bytes()?;
-        match self.form {
-            Form::Current => signed(&statement, &self.signature, &self.issuer_key),
-            Form::Earlier => earlier_record(statement, &self.issuer_key, &self.signature),
-        }
+        write(
+            self.form,
+            self.signing_bytes()?,
+            &self.issuer_key,
+            &self.signature,
+        )
     }
 
     /// Encodes for a reader that already holds the issuer's key: the
@@ -332,25 +346,17 @@ impl<K: WireKind> SignedDelegation<K> {
     }
 
     fn read(bytes: &[u8], key_of: Option<KeyOf<'_>>, stored: bool) -> Result<Self> {
-        let earlier = if stored {
-            open_earlier(bytes, EARLIER_DELEGATION)?
-        } else {
-            None
-        };
-        let (form, payload, signature, rest, held) = match earlier {
-            Some((statement, signature, held)) => {
-                (Form::Earlier, statement, signature, &[][..], Some(held))
-            }
-            None => {
-                let (payload, signature, rest) = open(bytes)?;
-                (Form::Current, payload, signature, rest, None)
-            }
-        };
+        let Opened {
+            form,
+            statement,
+            signature,
+            key: held,
+        } = read(bytes, EARLIER_DELEGATION, stored)?;
         let purpose = match form {
             Form::Current => DELEGATION,
             Form::Earlier => EARLIER_DELEGATION,
         };
-        let mut r = Reader::new(payload, purpose)?;
+        let mut r = Reader::new(statement, purpose)?;
         let id = r.fixed()?;
         let issuer = r.did()?;
         let delegate = r.did()?;
@@ -366,11 +372,12 @@ impl<K: WireKind> SignedDelegation<K> {
             None
         };
         r.end()?;
+        // A reader that holds the issuers' keys takes a record with no key
+        // after it, and any other reader takes one with its key.
         let issuer_key = match (held, key_of) {
-            (Some(held), _) => held,
-            (None, Some(key_of)) if rest.is_empty() => Box::new(key_of(&issuer).ok_or(Invalid)?),
-            (None, Some(_)) => return Err(Invalid),
-            (None, None) => key(rest)?,
+            (Some(held), None) => held,
+            (None, Some(key_of)) => Box::new(key_of(&issuer).ok_or(Invalid)?),
+            _ => return Err(Invalid),
         };
         let link = Self {
             id,
@@ -416,21 +423,13 @@ impl Revocation {
     /// `COSE_Sign1` whose payload is [`Self::signing_bytes`].
     /// For a record of the earlier version it is those bytes themselves.
     pub fn to_be_signed(&self) -> Vec<u8> {
-        let statement = self.signing_bytes();
-        match self.form {
-            Form::Current => cose::to_be_signed(&statement),
-            Form::Earlier => statement,
-        }
+        covered(self.form, self.signing_bytes())
     }
 
     /// Writes the `COSE_Sign1` and then the signer's key. A record of the
     /// earlier version is written as it was read.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let statement = self.signing_bytes();
-        match self.form {
-            Form::Current => signed(&statement, &self.signature, &self.key),
-            Form::Earlier => earlier_record(statement, &self.key, &self.signature),
-        }
+        write(self.form, self.signing_bytes(), &self.key, &self.signature)
     }
 
     /// Reads a record in the current form, which is the only form a client
@@ -447,23 +446,17 @@ impl Revocation {
     }
 
     fn read(bytes: &[u8], stored: bool) -> Result<Self> {
-        let earlier = if stored {
-            open_earlier(bytes, EARLIER_REVOCATION)?
-        } else {
-            None
-        };
-        let (form, payload, signature, held) = match earlier {
-            Some((statement, signature, held)) => (Form::Earlier, statement, signature, held),
-            None => {
-                let (payload, signature, rest) = open(bytes)?;
-                (Form::Current, payload, signature, key(rest)?)
-            }
-        };
+        let Opened {
+            form,
+            statement,
+            signature,
+            key: held,
+        } = read(bytes, EARLIER_REVOCATION, stored)?;
         let purpose = match form {
             Form::Current => REVOCATION,
             Form::Earlier => EARLIER_REVOCATION,
         };
-        let mut r = Reader::new(payload, purpose)?;
+        let mut r = Reader::new(statement, purpose)?;
         let issuer = r.did()?;
         let target = if r.flag()? {
             Target::Delegate(r.did()?)
@@ -474,7 +467,7 @@ impl Revocation {
         Ok(Self {
             issuer,
             target,
-            key: held,
+            key: held.ok_or(Invalid)?,
             signature,
             form,
         })

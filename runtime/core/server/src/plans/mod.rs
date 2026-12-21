@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
-use commonfabric_core_identity::{MlDsa65Did, cose, verify_signature};
+use commonfabric_core_identity::{MlDsa65Did, cose, verify_cose, verify_signature};
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::binding::{Result, Store};
@@ -56,8 +56,7 @@ impl Authenticate for ReviewedSurface {
     /// and then the signer's public key.
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool {
         cose::read_evidence(evidence).is_some_and(|(signature, key)| {
-            verify_signature(key, &cose::to_be_signed(message), signature)
-                .is_ok_and(|signer| signer == self.0)
+            verify_cose(key, message, signature).is_ok_and(|signer| signer == self.0)
         })
     }
 }
@@ -71,10 +70,7 @@ mod tests {
     fn verifies_only_the_reviewed_payload_and_pinned_signer() {
         let key = SigningKey::from_seed(&[7; 32]);
         let verifier = ReviewedSurface(key.did().clone());
-        let evidence = cose::evidence(
-            &key.try_sign(&cose::to_be_signed(b"reviewed")).unwrap(),
-            key.public_key(),
-        );
+        let evidence = cose::evidence(&key.try_sign_cose(b"reviewed").unwrap(), key.public_key());
         // The signature and the key with no `COSE_Sign1` around them.
         assert!(!verifier.verify(
             b"reviewed",

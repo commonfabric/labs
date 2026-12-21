@@ -1046,7 +1046,7 @@ fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
         client_nonce: [7; 16],
         keys: vec![link.issuer_key.to_vec()],
         signing_key: signer.public_key().to_vec(),
-        signature: commonfabric_core_server::lifecycle::sign_open(&signer, b"scope").unwrap(),
+        signature: signer.try_sign1(b"scope").unwrap(),
         chain: vec![link.encode_detached().unwrap()],
         scope: None,
         client: None,

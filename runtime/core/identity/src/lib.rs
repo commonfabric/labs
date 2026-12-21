@@ -44,6 +44,9 @@ pub const PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 /// Length of FIPS 204 `sigEncode` in bytes.
 pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
+// The encoding of a record and the algorithm agree on both sizes.
+const _: () = assert!(PUBLIC_KEY_LEN == cose::KEY_BYTES && SIGNATURE_LEN == cose::SIGNATURE_BYTES);
+
 /// Length in bytes of an old-style proof: the public key followed by the
 /// signature.
 pub const PRINCIPAL_SIGNATURE_LEN: usize = PUBLIC_KEY_LEN + SIGNATURE_LEN;
@@ -236,13 +239,22 @@ impl SigningKey {
         self.raw_signature(payload, &[0; 32], &[])
     }
 
-    /// Makes a key-indexed session signature, which [`verify_indexed`]
-    /// checks: the signature of the `Sig_structure` of a `COSE_Sign1` whose
-    /// detached payload is `payload`. A message carries the signature alone,
-    /// and a space's log stores it inside that `COSE_Sign1`.
+    /// Signs `statement` as a `COSE_Sign1` does: the signature covers the
+    /// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`, so
+    /// what is signed names the algorithm. Returns the signature alone, which
+    /// [`verify_cose`] checks. Every statement of this runtime that is not a
+    /// JSON document is signed this way, whether the `COSE_Sign1` travels
+    /// with it or not.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
-    pub fn try_sign_indexed(&self, payload: &[u8]) -> Result<Signature, IdentityError> {
-        self.try_sign(&cose::to_be_signed(payload))
+    pub fn try_sign_cose(&self, statement: &[u8]) -> Result<Signature, IdentityError> {
+        self.try_sign(&cose::to_be_signed(statement))
+    }
+
+    /// Signs `statement` and returns the tagged `COSE_Sign1` with a detached
+    /// payload, which [`verify_sign1`] checks.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn try_sign1(&self, statement: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        Ok(cose::sign1(&self.try_sign_cose(statement)?))
     }
 
     /// Makes an old-style proof: one signed in the ML-DSA context of this
@@ -449,8 +461,30 @@ pub fn verify_indexed(
     if slot != expected_slot {
         return Err(IdentityError::KeyMismatch);
     }
-    verify_signature(key, &cose::to_be_signed(payload), signature)?;
+    verify_cose(key, payload, signature)?;
     Ok(())
+}
+
+/// Verifies what [`SigningKey::try_sign_cose`] made: a signature over the
+/// `Sig_structure` of a `COSE_Sign1` whose payload is `statement`. Returns
+/// the identifier of the key.
+pub fn verify_cose(
+    key: &PublicKey,
+    statement: &[u8],
+    signature: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
+    verify_signature(key, &cose::to_be_signed(statement), signature)
+}
+
+/// Verifies what [`SigningKey::try_sign1`] made: a tagged `COSE_Sign1` with
+/// a detached payload, over `statement`. Returns the identifier of the key.
+pub fn verify_sign1(
+    key: &PublicKey,
+    statement: &[u8],
+    sign1: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
+    let signature = cose::read_sign1(sign1).ok_or(IdentityError::InvalidSignature)?;
+    verify_cose(key, statement, signature)
 }
 
 /// Returns the thumbprint of `key` (RFC 9679): the SHA-256 digest of its

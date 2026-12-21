@@ -13,7 +13,6 @@ import {
   coseRecord,
   coseRecordLength,
   coseSign1With,
-  coseToBeSigned,
   readCoseKeyItem,
   readCoseSign1With,
 } from "../protocol/cose.ts";
@@ -22,8 +21,8 @@ import {
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
+  verifyCose,
   verifyEarlierSignature,
-  verifySignature,
 } from "./principal.ts";
 
 const encoder = new TextEncoder();
@@ -335,24 +334,12 @@ export function delegationBytes(link: Unsigned) {
 }
 
 /**
- * Writes the `COSE_Sign1` that carries `payload`, and then the key that
- * signed it.
- */
-function signed(payload: Bytes, signature: Bytes, key: Bytes) {
-  return coseRecord(
-    payload,
-    fixed(signature, SIGNATURE_LENGTH),
-    fixed(key, PUBLIC_KEY_LENGTH),
-  );
-}
-
-/**
  * Writes the `COSE_Sign1` and then the issuer's key. A record of the earlier
  * version is written as it was read.
  */
 export function encodeDelegation(link: Delegation) {
   const payload = delegationBytes(link);
-  if (!link.earlier) return signed(payload, link.signature, link.issuerKey);
+  if (!link.earlier) return coseRecord(payload, link.signature, link.issuerKey);
   return Uint8Array.of(
     ...payload,
     ...fixed(link.issuerKey, PUBLIC_KEY_LENGTH),
@@ -479,7 +466,7 @@ export function issueDelegation(
   return {
     ...link,
     issuerKey: key.publicKey,
-    signature: key.sign(coseToBeSigned(delegationBytes(link))),
+    signature: key.signCose(delegationBytes(link)),
   };
 }
 
@@ -527,11 +514,7 @@ export function verifyDelegation(link: Delegation, time: bigint) {
         delegationBytes(link),
         link.signature,
       )
-      : verifySignature(
-        link.issuerKey,
-        coseToBeSigned(delegationBytes(link)),
-        link.signature,
-      ) ===
+      : verifyCose(link.issuerKey, delegationBytes(link), link.signature) ===
         link.issuer);
 }
 
@@ -577,13 +560,13 @@ export function signRevocation(
     issuer,
     target,
     key: key.publicKey,
-    signature: key.sign(coseToBeSigned(revocationBytes({ issuer, target }))),
+    signature: key.signCose(revocationBytes({ issuer, target })),
   };
 }
 
 /** Writes the `COSE_Sign1` and then the revoker's key. */
 export function encodeRevocation(statement: Revocation) {
-  return signed(
+  return coseRecord(
     revocationBytes(statement),
     statement.signature,
     statement.key,
@@ -735,10 +718,6 @@ export function verifyRevocation(
   const signer = chain.at(-1)?.delegate ?? record.issuer;
   const authority = verifyChain(chain, signer, undefined, time, revoked);
   return !authority.actsFor && authority.principal === record.issuer &&
-    verifySignature(
-        record.key,
-        coseToBeSigned(revocationBytes(record)),
-        record.signature,
-      ) ===
+    verifyCose(record.key, revocationBytes(record), record.signature) ===
       signer;
 }

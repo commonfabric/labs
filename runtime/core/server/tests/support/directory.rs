@@ -328,9 +328,14 @@ fn evidence_on(
         surface,
     });
     let signature = key(signer)
-        .try_sign(&commonfabric_core_identity::cose::to_be_signed(&payload))
+        .try_sign_cose(&payload)
         .unwrap();
-    commonfabric_core_identity::cose::record(&payload, &signature, key(signer).public_key())
+    commonfabric_core_identity::cose::SignedRecord {
+        statement: &payload,
+        signature: &signature,
+        key: key(signer).public_key(),
+    }
+    .encode()
 }
 
 fn event(

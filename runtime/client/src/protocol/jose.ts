@@ -16,9 +16,8 @@
  */
 
 import type { Bytes } from "./binary.ts";
+import { fixed, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH } from "./cose.ts";
 
-const signatureBytes = 3309;
-const keyBytes = 1952;
 const utf8 = new TextEncoder();
 
 /** `{"alg":"ML-DSA-65"}` in base64url. */
@@ -50,13 +49,6 @@ export type Jws = {
 
 function base64url(bytes: Uint8Array) {
   return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
-}
-
-function fixed(bytes: Uint8Array, length: number, what: string) {
-  if (!(bytes instanceof Uint8Array) || bytes.length !== length) {
-    throw new RangeError(`Invalid ${what} length`);
-  }
-  return bytes;
 }
 
 /** Returns the `length` bytes that `text` spells as `base64url()` does. */
@@ -104,10 +96,10 @@ export function jws(signature: Uint8Array, key: Uint8Array): Jws {
       jwk: {
         alg: algorithm,
         kty: keyType,
-        pub: base64url(fixed(key, keyBytes, "key")),
+        pub: base64url(fixed(key, PUBLIC_KEY_LENGTH, "key")),
       },
     },
-    signature: base64url(fixed(signature, signatureBytes, "signature")),
+    signature: base64url(fixed(signature, SIGNATURE_LENGTH, "signature")),
   };
 }
 
@@ -134,7 +126,7 @@ export function readJws(
     throw new TypeError("Invalid JSON Web Signature");
   }
   return {
-    signature: read(signature, signatureBytes),
-    key: read(pub, keyBytes),
+    signature: read(signature, SIGNATURE_LENGTH),
+    key: read(pub, PUBLIC_KEY_LENGTH),
   };
 }

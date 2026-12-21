@@ -1607,7 +1607,12 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
                 ([6; 3_309], [7; 1_952])
             })
             .unwrap();
-        let expected = commonfabric_core_cose::record(&expected, &[6; 3_309], &[7; 1_952]);
+        let expected = commonfabric_core_cose::SignedRecord {
+            statement: &expected,
+            signature: &[6; 3_309],
+            key: &[7; 1_952],
+        }
+        .encode();
         assert_eq!(statement.encode().unwrap(), expected);
         assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
     }

@@ -7,9 +7,9 @@ import {
   didFromDigest,
   didFromPublicKey,
   type SigningKey,
-  verifySignature,
+  verifyCose,
 } from "../identity/mod.ts";
-import { coseToBeSigned } from "../protocol/cose.ts";
+import { PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH } from "../protocol/cose.ts";
 import {
   type Bytes,
   FrameReader,
@@ -101,7 +101,7 @@ export function sessionAnchor(
     text.encode(serverDid),
     fixed(challenge, 16),
     fixed(client, 16),
-    fixed(key, 1952),
+    fixed(key, PUBLIC_KEY_LENGTH),
   );
 }
 
@@ -535,7 +535,11 @@ function unsigned(i: Interaction) {
   w.messageKind(i.kind === "seal" ? 40 : i.kind === "event" ? 41 : 42);
   w.u32(i.requestId);
   short(w, i.sessionSlot);
-  w.bytes(i.kind === "seal" ? fixed(i.spaceDigest) : fixed(i.spaceId, 1952));
+  w.bytes(
+    i.kind === "seal"
+      ? fixed(i.spaceDigest)
+      : fixed(i.spaceId, PUBLIC_KEY_LENGTH),
+  );
   if (i.kind === "seal") {
     writeLive(w, i.burst);
     w.u64(i.sealedAtMs);
@@ -582,7 +586,7 @@ function unsigned(i: Interaction) {
 }
 export function encodeSigned(i: Signed) {
   const w = unsigned(i);
-  w.bytes(fixed(i.signature, 3309));
+  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
   return w.finishMessage();
 }
 function readAuthority(r: FrameReader): Event["authority"] {
@@ -627,7 +631,7 @@ function readAction(kind: number, r: FrameReader): Interaction {
   }
   const stamp = {
     ...common,
-    spaceId: r.bytes(1952),
+    spaceId: r.bytes(PUBLIC_KEY_LENGTH),
     branch: r.bool() ? r.u64() : undefined,
     clientEventId: r.blob(),
     eventSeq: r.u64(),
@@ -677,7 +681,7 @@ export function decodeSigned(bytes: Bytes): Signed {
   const { kind, body } = readEnvelope(bytes);
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
-  const signature = r.bytes(3309);
+  const signature = r.bytes(SIGNATURE_LENGTH);
   check(!r.endMessage((tag) => check(tag !== 6)).session);
   unsigned(i);
   return { ...i, signature };
@@ -763,7 +767,7 @@ export function sign(
 ): Signed {
   return {
     ...i,
-    signature: key.sign(coseToBeSigned(signingPayload(i, anchor, sealTarget))),
+    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
   };
 }
 export function verify(
@@ -787,11 +791,10 @@ export function verify(
     ) return false;
     if (reserved && i.sealedBurst) return false;
   }
-  return session.sessionSlot === i.sessionSlot && key.length === 1952 &&
-    i.signature.length === 3309 &&
-    verifySignature(
+  return session.sessionSlot === i.sessionSlot &&
+    verifyCose(
         key,
-        coseToBeSigned(signingPayload(i, session.sessionAnchor, sealTarget)),
+        signingPayload(i, session.sessionAnchor, sealTarget),
         i.signature,
       ) !== undefined;
 }

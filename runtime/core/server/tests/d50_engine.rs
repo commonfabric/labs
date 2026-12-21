@@ -1740,7 +1740,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         arguments: vec![],
         // A `COSE_Sign1` over the reviewed row, and then the signer's key.
         evidence: Some(commonfabric_core_identity::cose::evidence(
-            &signer.try_sign(&commonfabric_core_identity::cose::to_be_signed(&reviewed))?,
+            &signer.try_sign_cose(&reviewed)?,
             signer.public_key(),
         )),
         admitted_at_ms: 0,

@@ -8,10 +8,9 @@ use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
-    verify_chain, verify_signature,
+    verify_chain, verify_sign1, verify_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
-use commonfabric_core_protocol::cose;
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -239,9 +238,7 @@ pub(super) fn verify_session(
         Ok(key) => key,
         Err(_) => presented.by_thumbprint(&open.signing_key).ok_or(invalid)?,
     };
-    let signature = cose::read_sign1(&open.signature).ok_or(invalid)?;
-    let signer = verify_signature(&public_key, &cose::to_be_signed(challenge), signature)
-        .map_err(|_| invalid)?;
+    let signer = verify_sign1(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
     presented.present(public_key)?;
     for key in &open.keys {
         presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;

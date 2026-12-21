@@ -1156,8 +1156,7 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                     client_nonce: [0; 16],
                     keys: vec![],
                     signing_key: signer.public_key().to_vec(),
-                    signature: commonfabric_core_server::lifecycle::sign_open(signer, &challenge)
-                        .unwrap(),
+                    signature: signer.try_sign1(&challenge).unwrap(),
                     chain: vec![],
                     scope: None,
                     client: None,

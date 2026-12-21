@@ -275,6 +275,7 @@ pub(crate) fn write_below(
     // Sign exactly what was written through the held descriptors. A reader
     // can pin the same key across exports of this session.
     let key = signing_key(&salt);
+    let jwk = jose::jwk(key.public_key());
     let mut seal = ExportSeal {
         schema: Stamp::current(),
         session: session.clone(),
@@ -282,9 +283,9 @@ pub(crate) fn write_below(
         protected: jose::PROTECTED.into(),
         header: SealHeader {
             jwk: Jwk {
-                alg: jose::ALGORITHM.into(),
-                kty: jose::KEY_TYPE.into(),
-                public: jose::base64url(key.public_key()),
+                alg: jwk.alg.into(),
+                kty: jwk.kty.into(),
+                public: jwk.public,
             },
         },
         signature: String::new(),

@@ -5,8 +5,7 @@ use super::*;
 use crate::{
     Form, MAX_DELEGATION_CHAIN_LEN,
     delegation::wire::{
-        EARLIER_FOLLOW, MAX_BYTES, MAX_ITEMS, Reader, earlier_record, fits_in, key, open,
-        open_earlier, signed,
+        EARLIER_FOLLOW, MAX_BYTES, MAX_ITEMS, Opened, Reader, covered, fits_in, read, write,
     },
 };
 
@@ -52,7 +51,7 @@ impl Statement {
     /// Returns what the signature covers: the `Sig_structure` of the
     /// `COSE_Sign1` whose payload is [`Self::signing_bytes`].
     pub fn to_be_signed(&self) -> Result<Vec<u8>> {
-        Ok(crate::cose::to_be_signed(&self.signing_bytes()?))
+        Ok(covered(Form::Current, self.signing_bytes()?))
     }
 
     /// Returns the domain and the fields, which are the payload of the
@@ -240,11 +239,12 @@ impl SignedStatement {
     /// Writes the `COSE_Sign1` and then the signer's key. A record of the
     /// earlier version is written as it was read.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let statement = self.statement.statement_in(self.form)?;
-        match self.form {
-            Form::Current => signed(&statement, &self.signature, &self.key),
-            Form::Earlier => earlier_record(statement, &self.key, &self.signature),
-        }
+        write(
+            self.form,
+            self.statement.statement_in(self.form)?,
+            &self.key,
+            &self.signature,
+        )
         .map_err(|_| Invalid)
     }
 
@@ -252,11 +252,7 @@ impl SignedStatement {
     /// `COSE_Sign1` whose payload is the statement. For a record of the
     /// earlier version it is the statement itself.
     pub fn to_be_signed(&self) -> Result<Vec<u8>> {
-        let statement = self.statement.statement_in(self.form)?;
-        Ok(match self.form {
-            Form::Current => crate::cose::to_be_signed(&statement),
-            Form::Earlier => statement,
-        })
+        Ok(covered(self.form, self.statement.statement_in(self.form)?))
     }
 
     /// Whether the record is one of the earlier version.
@@ -279,18 +275,12 @@ impl SignedStatement {
     }
 
     fn read(bytes: &[u8], stored: bool) -> Result<Self> {
-        let earlier = if stored {
-            open_earlier(bytes, EARLIER_FOLLOW)?
-        } else {
-            None
-        };
-        let (form, payload, signature, held) = match earlier {
-            Some((statement, signature, held)) => (Form::Earlier, statement, signature, held),
-            None => {
-                let (payload, signature, rest) = open(bytes)?;
-                (Form::Current, payload, signature, key(rest)?)
-            }
-        };
+        let Opened {
+            form,
+            statement: payload,
+            signature,
+            key: held,
+        } = read(bytes, EARLIER_FOLLOW, stored)?;
         let purpose = match form {
             Form::Current => DOMAIN,
             Form::Earlier => EARLIER_FOLLOW,
@@ -346,7 +336,7 @@ impl SignedStatement {
         r.end()?;
         let result = Self {
             statement,
-            key: held,
+            key: held.ok_or(Invalid)?,
             signature,
             form,
         };

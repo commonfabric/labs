@@ -700,8 +700,7 @@ mod tests {
         let payload = b"cf-gesture\nreview";
         let evidence = |key: &SigningKey| {
             commonfabric_core_identity::cose::evidence(
-                &key.try_sign(&commonfabric_core_identity::cose::to_be_signed(payload))
-                    .unwrap(),
+                &key.try_sign_cose(payload).unwrap(),
                 key.public_key(),
             )
         };

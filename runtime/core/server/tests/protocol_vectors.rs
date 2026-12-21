@@ -156,8 +156,14 @@ fn t_space_12_native_grant_signing_bytes() {
     };
     let mut bytes = space_review_signing_bytes(&review);
     assert_eq!(hex::encode(&bytes), corpus()["spaces"]["nativeGrant"]);
-    let evidence =
-        |bytes: &[u8]| commonfabric_core_identity::cose::record(bytes, &[0; 3309], &[0; 1952]);
+    let evidence = |bytes: &[u8]| {
+        commonfabric_core_identity::cose::SignedRecord {
+            statement: bytes,
+            signature: &[0; 3309],
+            key: &[0; 1952],
+        }
+        .encode()
+    };
     assert_eq!(decode_evidence(&evidence(&bytes)).unwrap().review, review);
     *bytes.last_mut().unwrap() = 4;
     assert!(decode_evidence(&evidence(&bytes)).is_none());

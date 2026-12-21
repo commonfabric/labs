@@ -4417,7 +4417,7 @@ pub(super) mod tests {
             client_nonce: [4; 16],
             keys: chain.iter().map(|l| l.issuer_key.to_vec()).collect(),
             signing_key: signer.public_key().to_vec(),
-            signature: crate::lifecycle::sign_open(&signer, &challenge).unwrap(),
+            signature: signer.try_sign1(&challenge).unwrap(),
             chain: chain.iter().map(|l| l.encode_detached().unwrap()).collect(),
             scope,
             client: None,
@@ -6540,9 +6540,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             review,
             key: signer.public_key().to_vec(),
             signature: signer
-                .try_sign(&commonfabric_core_identity::cose::to_be_signed(
-                    &space_review_signing_bytes(&review),
-                ))
+                .try_sign_cose(&space_review_signing_bytes(&review))
                 .unwrap()
                 .to_vec(),
         };

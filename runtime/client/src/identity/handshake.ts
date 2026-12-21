@@ -5,7 +5,6 @@
  */
 
 import type { Bytes } from "../protocol/binary.ts";
-import { coseSign1, coseToBeSigned } from "../protocol/cose.ts";
 import { joseToBeSigned, readJws } from "../protocol/jose.ts";
 import { type SigningKey, verifySignature } from "./principal.ts";
 
@@ -42,7 +41,7 @@ export function proveOpen(
     challenge.identity,
     authority,
   );
-  return coseSign1(key.sign(coseToBeSigned(statement)));
+  return key.signCoseSign1(statement);
 }
 
 /**

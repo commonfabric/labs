@@ -105,7 +105,7 @@ fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]
             .into_iter()
             .collect(),
         signing_key: key(signer).public_key().to_vec(),
-        signature: commonfabric_core_server::lifecycle::sign_open(&key(signer), challenge).unwrap(),
+        signature: key(signer).try_sign1(challenge).unwrap(),
         chain: links
             .iter()
             .map(|link| link.encode_detached().unwrap())

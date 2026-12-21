@@ -11,7 +11,13 @@ import { sha256 } from "@commonfabric/content-hash";
 
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 
-import { coseKey } from "../protocol/cose.ts";
+import {
+  coseKey,
+  coseSign1,
+  coseToBeSigned,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+} from "../protocol/cose.ts";
 
 export { didFromDigest, parseDid };
 
@@ -20,11 +26,7 @@ const domain = "commonfabric/identity/";
 const reserved = utf8.encode(domain);
 const peer2 = "did:peer:2";
 
-/** Byte length of an ML-DSA-65 public key. */
-export const PUBLIC_KEY_LENGTH = 1952;
-
-/** Byte length of a pure ML-DSA-65 signature alone. */
-export const SIGNATURE_LENGTH = 3309;
+export { PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH };
 
 const keyLength = PUBLIC_KEY_LENGTH;
 
@@ -153,6 +155,25 @@ export class SigningKey {
       extraEntropy: deterministic ? false : undefined,
     });
   }
+  /**
+   * Signs `statement` as a `COSE_Sign1` does: the signature covers the
+   * `Sig_structure` of a `COSE_Sign1` whose payload is `statement`, so what is
+   * signed names the algorithm. Returns the signature alone, which
+   * `verifyCose()` checks. Every statement of the row protocol that is not a
+   * JSON document is signed this way, whether the `COSE_Sign1` travels with
+   * it or not.
+   */
+  signCose(statement: Uint8Array, deterministic = false) {
+    return this.sign(coseToBeSigned(statement), deterministic);
+  }
+
+  /**
+   * Signs `statement` and returns the tagged `COSE_Sign1` with a detached
+   * payload.
+   */
+  signCoseSign1(statement: Uint8Array) {
+    return coseSign1(this.signCose(statement));
+  }
 }
 
 /**
@@ -173,6 +194,20 @@ export function verifyEarlierSignature(
   return key.length === keyLength && signature.length === SIGNATURE_LENGTH &&
     !isStatement(payload) && didFromPublicKey(key) === did &&
     ml_dsa65.verify(signature, payload, key, { context: utf8.encode(did) });
+}
+
+/**
+ * Checks what `SigningKey.signCose()` made: a signature over the
+ * `Sig_structure` of a `COSE_Sign1` whose payload is `statement`.
+ *
+ * @returns The key's identifier, or `undefined` when the check fails.
+ */
+export function verifyCose(
+  key: Uint8Array,
+  statement: Uint8Array,
+  signature: Uint8Array,
+) {
+  return verifySignature(key, coseToBeSigned(statement), signature);
 }
 
 /**

@@ -73,7 +73,11 @@ fn t_follow_1_shared_statements() {
     let mut records = BTreeMap::new();
     for (id, record) in corpus.records {
         let bytes = hex::decode(record.bytes).unwrap();
-        let (payload, signature, signer) = cose::read_record(&bytes).unwrap();
+        let cose::SignedRecord {
+            statement: payload,
+            signature,
+            key: signer,
+        } = cose::SignedRecord::read(&bytes).unwrap();
         let key = SigningKey::from_seed(&[record.seed; 32]);
         assert_eq!(
             (signature, signer),
@@ -129,7 +133,7 @@ fn t_follow_1_shared_statements() {
         let mut bytes = records[&c.id].clone();
         // The payload sits between the head of its byte string and the
         // head of the signature's.
-        let (payload, ..) = cose::read_record(&bytes).unwrap();
+        let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
         let end = cose::sign1_with_len(payload.len()) - 3 - cose::SIGNATURE_BYTES;
         let start = end - payload.len();
         match c.change.as_str() {

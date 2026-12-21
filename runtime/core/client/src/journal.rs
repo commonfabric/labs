@@ -983,7 +983,7 @@ impl Client {
                 commonfabric_core_identity::sha256,
             )
             .map_err(|_| "Invalid save payload")?;
-        signed.signature = self.credentials.signer.try_sign_indexed(&payload)?.to_vec();
+        signed.signature = self.credentials.signer.try_sign_cose(&payload)?.to_vec();
         signed.encode().map_err(|_| "Invalid signed save".into())
     }
 
@@ -1064,7 +1064,7 @@ impl Client {
             signature: vec![],
         };
         signed.signature = signer
-            .try_sign_indexed(
+            .try_sign_cose(
                 &signed
                     .payload(session.session_anchor, None, sha256)
                     .map_err(|_| "Invalid event payload")?,

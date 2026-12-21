@@ -1174,11 +1174,12 @@ impl super::Succession {
 impl super::SuccessionStatement {
     /// Encodes a single statement for storage or transport.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        Ok(commonfabric_core_cose::record(
-            &self.claim.signing_bytes()?,
-            &self.signature,
-            &self.key,
-        ))
+        Ok(commonfabric_core_cose::SignedRecord {
+            statement: &self.claim.signing_bytes()?,
+            signature: &self.signature,
+            key: &self.key,
+        }
+        .encode())
     }
 
     /// Whether `bytes` open as the earlier version of a statement does.

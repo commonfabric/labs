@@ -11,7 +11,6 @@ import {
 import {
   coseRecord,
   coseRecordLength,
-  coseToBeSigned,
   readCoseRecord,
 } from "../protocol/cose.ts";
 import {
@@ -26,8 +25,8 @@ import {
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   type SigningKey,
+  verifyCose,
   verifyEarlierSignature,
-  verifySignature,
 } from "./principal.ts";
 
 const utf8 = new TextEncoder();
@@ -386,7 +385,7 @@ export function signStatement(
   return {
     statement,
     key: key.publicKey,
-    signature: key.sign(coseToBeSigned(statementBytes(statement))),
+    signature: key.signCose(statementBytes(statement)),
   };
 }
 
@@ -559,9 +558,7 @@ export function verifyStatement(
   recordedAtMs: bigint,
 ) {
   const s = signed.statement;
-  const payload = signed.earlier
-    ? statementBytes(s, true)
-    : coseToBeSigned(statementBytes(s));
+  const payload = statementBytes(s, signed.earlier);
   check(
     s.number > 0n && recordedAtMs >= 0n &&
       recordedAtMs <= 0xffff_ffff_ffff_ffffn,
@@ -608,7 +605,7 @@ export function verifyStatement(
   check(
     signed.earlier
       ? verifyEarlierSignature(signer, signed.key, payload, signed.signature)
-      : verifySignature(signed.key, payload, signed.signature) === signer,
+      : verifyCose(signed.key, payload, signed.signature) === signer,
   );
   return true;
 }

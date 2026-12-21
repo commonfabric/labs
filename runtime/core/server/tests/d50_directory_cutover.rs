@@ -845,11 +845,13 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         gesture_time_ms: time,
         surface: ReviewSurface::Terminal,
     });
-    let signature = socket::key(1)
-        .try_sign(&commonfabric_core_identity::cose::to_be_signed(&payload))
-        .unwrap();
-    let proof =
-        commonfabric_core_identity::cose::record(&payload, &signature, socket::key(1).public_key());
+    let signature = socket::key(1).try_sign_cose(&payload).unwrap();
+    let proof = commonfabric_core_identity::cose::SignedRecord {
+        statement: &payload,
+        signature: &signature,
+        key: socket::key(1).public_key(),
+    }
+    .encode();
     let message = ClientMessage::Event(EventMessage {
         space: space.to_vec(),
         instance: instance.as_bytes().to_vec(),

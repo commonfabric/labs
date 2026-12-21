@@ -3,11 +3,7 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import {
-  PUBLIC_KEY_LENGTH,
-  SIGNATURE_LENGTH,
-  SigningKey,
-} from "../identity/mod.ts";
+import { SigningKey } from "../identity/mod.ts";
 import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
 import {
   coseRecord,
@@ -53,7 +49,12 @@ const gesturePurpose = "cf-gesture\n";
  * `payload`.
  */
 export function gestureToBeSigned(payload: string): Bytes {
-  return coseToBeSigned(new TextEncoder().encode(gesturePurpose + payload));
+  return coseToBeSigned(gestureStatement(payload));
+}
+
+/** Returns the statement of a gesture: the purpose, and then `payload`. */
+function gestureStatement(payload: string): Bytes {
+  return new TextEncoder().encode(gesturePurpose + payload);
 }
 
 /**
@@ -63,16 +64,14 @@ export function gestureToBeSigned(payload: string): Bytes {
  * @throws {RangeError} For lengths outside the gesture envelope.
  */
 export function encodeSignedGestureEvidence(gesture: SignedGesture): Bytes {
-  const statement = new TextEncoder().encode(gesturePurpose + gesture.payload);
-  const { key, signature } = gesture;
+  const statement = gestureStatement(gesture.payload);
   if (
-    !gesture.payload.length || signature.length !== SIGNATURE_LENGTH ||
-    key.length !== PUBLIC_KEY_LENGTH ||
+    !gesture.payload.length ||
     coseRecordLength(statement.length) > MAX_FRAME_BYTES
   ) {
     throw new RangeError("Invalid signed gesture length");
   }
-  return coseRecord(statement, signature, key);
+  return coseRecord(statement, gesture.signature, gesture.key);
 }
 
 /** Hashes the ordered, displayed string pairs. */

@@ -170,25 +170,72 @@ pub fn read_key(bytes: &[u8]) -> Option<&[u8; KEY_BYTES]> {
     bytes.strip_prefix(&KEY_HEAD)?.try_into().ok()
 }
 
-/// Writes a `COSE_Sign1` that carries `payload`, and then the signer's key.
-pub fn record(payload: &[u8], signature: &[u8; SIGNATURE_BYTES], key: &[u8; KEY_BYTES]) -> Vec<u8> {
-    let mut out = sign1_with(payload, signature);
-    push_key(&mut out, key);
-    out
+/// A statement, the signature over it, and the key that made the signature:
+/// what each stored record of the runtime holds. It is written as a
+/// `COSE_Sign1` that carries the statement, and then the signer's key.
+///
+/// A delegation, a revocation, a release statement, a succession statement,
+/// an endorsement and the evidence of a gesture are each one of these. They
+/// differ in the statement, which opens with the purpose of its kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignedRecord<'a> {
+    /// The statement: a purpose, and the fields that purpose governs.
+    pub statement: &'a [u8],
+    /// The signature over [`SignedRecord::to_be_signed`].
+    pub signature: &'a [u8; SIGNATURE_BYTES],
+    /// The signer's key. The signature does not cover it.
+    pub key: &'a [u8; KEY_BYTES],
 }
 
-/// Size of what [`record`] writes for a payload of `payload` bytes.
-pub const fn record_len(payload: usize) -> usize {
-    sign1_with_len(payload) + KEY_ITEM_BYTES
-}
+impl<'a> SignedRecord<'a> {
+    /// Pairs a statement with a signature and a key. Returns none where
+    /// either has another length than its kind has.
+    pub fn new(statement: &'a [u8], signature: &'a [u8], key: &'a [u8]) -> Option<Self> {
+        Some(Self {
+            statement,
+            signature: signature.try_into().ok()?,
+            key: key.try_into().ok()?,
+        })
+    }
 
-/// The payload, the signature and the key of a record.
-pub type Record<'a> = (&'a [u8], &'a [u8; SIGNATURE_BYTES], &'a [u8; KEY_BYTES]);
+    /// Size of what [`SignedRecord::encode`] writes for a statement of
+    /// `statement` bytes.
+    pub const fn encoded_len(statement: usize) -> usize {
+        sign1_with_len(statement) + KEY_ITEM_BYTES
+    }
 
-/// Returns the parts of exactly what [`record`] writes.
-pub fn read_record(bytes: &[u8]) -> Option<Record<'_>> {
-    let (payload, signature, rest) = read_sign1_with(bytes)?;
-    Some((payload, signature, read_key(rest)?))
+    /// Returns what the signature covers: the `Sig_structure` of the
+    /// `COSE_Sign1` that carries the statement.
+    pub fn to_be_signed(&self) -> Vec<u8> {
+        to_be_signed(self.statement)
+    }
+
+    /// Returns what `check` says of the signature. It is given the key, what
+    /// the signature covers, and the signature, and decides whose key it has
+    /// to be.
+    pub fn verify(
+        &self,
+        check: impl FnOnce(&[u8; KEY_BYTES], &[u8], &[u8; SIGNATURE_BYTES]) -> bool,
+    ) -> bool {
+        check(self.key, &self.to_be_signed(), self.signature)
+    }
+
+    /// Writes the `COSE_Sign1` that carries the statement, and then the key.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = sign1_with(self.statement, self.signature);
+        push_key(&mut out, self.key);
+        out
+    }
+
+    /// Returns the parts of exactly what [`SignedRecord::encode`] writes.
+    pub fn read(bytes: &'a [u8]) -> Option<Self> {
+        let (statement, signature, rest) = read_sign1_with(bytes)?;
+        Some(Self {
+            statement,
+            signature,
+            key: read_key(rest)?,
+        })
+    }
 }
 
 /// Writes a `COSE_Sign1` with a detached payload, and then the signer's key.
@@ -220,6 +267,15 @@ mod tests {
 
     const SIGNATURE: [u8; SIGNATURE_BYTES] = [7; SIGNATURE_BYTES];
     const KEY: [u8; KEY_BYTES] = [9; KEY_BYTES];
+
+    /// A record whose statement is `hi`.
+    fn hi() -> SignedRecord<'static> {
+        SignedRecord {
+            statement: b"hi",
+            signature: &SIGNATURE,
+            key: &KEY,
+        }
+    }
 
     #[test]
     fn writes_the_structures_rfc_9052_defines() {
@@ -270,13 +326,10 @@ mod tests {
     fn writes_a_payload_and_a_key_after_the_signature() {
         for len in [0, 23, 24, 255, 256, 0xffff, 0x10000] {
             let payload = vec![5; len];
-            let bytes = record(&payload, &SIGNATURE, &KEY);
-            assert_eq!(bytes.len(), record_len(len));
-            assert_eq!(
-                read_record(&bytes),
-                Some((&payload[..], &SIGNATURE, &KEY)),
-                "{len}"
-            );
+            let record = SignedRecord::new(&payload, &SIGNATURE, &KEY).unwrap();
+            let bytes = record.encode();
+            assert_eq!(bytes.len(), SignedRecord::encoded_len(len));
+            assert_eq!(SignedRecord::read(&bytes), Some(record), "{len}");
             let alone = sign1_with(&payload, &SIGNATURE);
             assert_eq!(alone.len(), sign1_with_len(len));
             assert_eq!(bytes[..alone.len()], alone);
@@ -286,7 +339,7 @@ mod tests {
             );
         }
         assert_eq!(
-            record(b"hi", &SIGNATURE, &KEY)[..14],
+            hi().encode()[..14],
             [
                 0xd2, 0x84, 0x44, 0xa1, 0x01, 0x38, 0x30, 0xa0, 0x42, b'h', b'i', 0x59, 0x0c, 0xed
             ]
@@ -302,7 +355,8 @@ mod tests {
         let tail = [&SIGNATURE_HEAD[..], &SIGNATURE, &KEY_HEAD, &KEY].concat();
         let open = [0xd2, 0x84, 0x44, 0xa1, 0x01, 0x38, 0x30, 0xa0];
         let read = |head: &[u8], payload: &[u8]| {
-            read_record(&[&open[..], head, payload, &tail].concat()).map(|(p, ..)| p.len())
+            SignedRecord::read(&[&open[..], head, payload, &tail].concat())
+                .map(|record| record.statement.len())
         };
         assert_eq!(read(&[0x42], b"hi"), Some(2));
         assert_eq!(read(&[0x58, 2], b"hi"), None);
@@ -320,21 +374,39 @@ mod tests {
     }
 
     #[test]
+    fn pairs_only_a_signature_and_a_key_of_their_lengths() {
+        assert_eq!(SignedRecord::new(b"hi", &SIGNATURE, &KEY), Some(hi()));
+        assert_eq!(SignedRecord::new(b"hi", &SIGNATURE[1..], &KEY), None);
+        assert_eq!(SignedRecord::new(b"hi", &SIGNATURE, &KEY[1..]), None);
+        assert_eq!(SignedRecord::new(b"hi", &KEY, &SIGNATURE), None);
+    }
+
+    #[test]
+    fn gives_the_check_the_key_the_sig_structure_and_the_signature() {
+        let record = hi();
+        assert!(record.verify(|key, covered, signature| {
+            key == &KEY && covered == to_be_signed(b"hi") && signature == &SIGNATURE
+        }));
+        assert!(!record.verify(|_, _, _| false));
+        assert_eq!(record.to_be_signed(), to_be_signed(b"hi"));
+    }
+
+    #[test]
     fn reads_no_other_record() {
-        let bytes = record(b"hi", &SIGNATURE, &KEY);
-        assert_eq!(read_record(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(read_record(&[&bytes[..], &[0]].concat()), None);
+        let bytes = hi().encode();
+        assert_eq!(SignedRecord::read(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(SignedRecord::read(&[&bytes[..], &[0]].concat()), None);
         // The key is a byte string of its own, so a record without its head
         // is refused, and so is one with no key.
         let at = sign1_with_len(2);
-        assert_eq!(read_record(&bytes[..at]), None);
+        assert_eq!(SignedRecord::read(&bytes[..at]), None);
         assert_eq!(
-            read_record(&[&bytes[..at], &bytes[at + 3..]].concat()),
+            SignedRecord::read(&[&bytes[..at], &bytes[at + 3..]].concat()),
             None
         );
         let mut header = bytes.clone();
         header[7] = 0xa1;
-        assert_eq!(read_record(&header), None);
+        assert_eq!(SignedRecord::read(&header), None);
         let evidence = evidence(&SIGNATURE, &KEY);
         assert_eq!(read_evidence(&evidence[..evidence.len() - 1]), None);
         assert_eq!(read_evidence(&[&evidence[..], &[0]].concat()), None);

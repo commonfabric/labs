@@ -7,7 +7,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
-import { readCoseSign1 } from "./cose.ts";
+import { PUBLIC_KEY_LENGTH, readCoseSign1, SIGNATURE_LENGTH } from "./cose.ts";
 import { checkPresenceLimits, type PresenceLimits } from "./presence.ts";
 
 /** Formats and execution profiles accepted by an engine. */
@@ -128,8 +128,6 @@ const tags = {
   closing: 19,
   further: 30,
 };
-const keyBytes = 1952;
-const signatureBytes = 3309;
 /** Size of a key's thumbprint (RFC 9679). */
 const thumbprintBytes = 32;
 /** One key for each link of a chain and one for a read grant. */
@@ -330,18 +328,19 @@ export function decodeControl(bytes: Bytes): Control {
   };
   const signingKey = (tag: number) => {
     const key = field(tag);
-    if (key.length !== thumbprintBytes) field(tag, keyBytes);
+    if (key.length !== thumbprintBytes) field(tag, PUBLIC_KEY_LENGTH);
     return key;
   };
   const keys = (tag: number) => {
     const all = field(tag);
-    const count = all.length / keyBytes;
+    const count = all.length / PUBLIC_KEY_LENGTH;
     if (!Number.isInteger(count) || count < 1 || count > maxOpenKeys) {
       throw new TypeError("Invalid session keys");
     }
     const list = Array.from(
       { length: count },
-      (_, i) => all.subarray(i * keyBytes, (i + 1) * keyBytes),
+      (_, i) =>
+        all.subarray(i * PUBLIC_KEY_LENGTH, (i + 1) * PUBLIC_KEY_LENGTH),
     );
     for (let i = 1; i < count; i++) {
       if (compareBytes(list[i - 1], list[i]) >= 0) {
@@ -446,8 +445,8 @@ export function decodeControl(bytes: Bytes): Control {
           }),
         ),
         token: field(6, 32),
-        ...(fields.has(15) && { serverKey: field(15, keyBytes) }),
-        serverSignature: field(7, signatureBytes),
+        ...(fields.has(15) && { serverKey: field(15, PUBLIC_KEY_LENGTH) }),
+        serverSignature: field(7, SIGNATURE_LENGTH),
       };
     }
     case 16: {
@@ -462,7 +461,7 @@ export function decodeControl(bytes: Bytes): Control {
       };
     }
     case 17:
-      return { ...route, kind: "renew", signature: field(1, signatureBytes) };
+      return { ...route, kind: "renew", signature: field(1, SIGNATURE_LENGTH) };
     case 18:
       return {
         ...route,

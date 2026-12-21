@@ -40,33 +40,33 @@ impl SignedGesture {
     // Bound allocation by the row protocol's frame limit.
     const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
 
-    fn statement(&self) -> Vec<u8> {
-        [Self::PURPOSE, self.payload.as_bytes()].concat()
+    /// Returns the statement of a gesture with `payload`: the purpose, and
+    /// then the payload.
+    fn statement(payload: &str) -> Vec<u8> {
+        [Self::PURPOSE, payload.as_bytes()].concat()
     }
 
     /// Returns what the signature of a gesture with `payload` covers: the
     /// `Sig_structure` of the `COSE_Sign1` whose payload is the purpose and
     /// then `payload`.
     pub fn to_be_signed(payload: &str) -> Vec<u8> {
-        cose::to_be_signed(&[Self::PURPOSE, payload.as_bytes()].concat())
+        cose::to_be_signed(&Self::statement(payload))
     }
 
     /// Encodes the `COSE_Sign1` that carries the purpose and the exact
     /// payload, and then the key. Invalid or oversized inputs yield no frame.
     pub fn encode_evidence(&self) -> Vec<u8> {
-        let (Ok(signature), Ok(key)) = (
-            self.signature.as_slice().try_into(),
-            self.key.as_slice().try_into(),
-        ) else {
-            return Vec::new();
-        };
         if self.payload.is_empty()
             || self.payload.len() > Self::MAX_BYTES
-            || cose::record_len(Self::PURPOSE.len() + self.payload.len()) > Self::MAX_BYTES
+            || cose::SignedRecord::encoded_len(Self::PURPOSE.len() + self.payload.len())
+                > Self::MAX_BYTES
         {
             return Vec::new();
         }
-        cose::record(&self.statement(), signature, key)
+        let statement = Self::statement(&self.payload);
+        cose::SignedRecord::new(&statement, &self.signature, &self.key)
+            .map(|record| record.encode())
+            .unwrap_or_default()
     }
 
     /// Returns the payload, the signature and the key.
@@ -74,9 +74,9 @@ impl SignedGesture {
         if bytes.len() > Self::MAX_BYTES {
             return None;
         }
-        let (statement, signature, key) = cose::read_record(bytes)?;
-        let payload = statement.strip_prefix(Self::PURPOSE)?;
-        (!payload.is_empty()).then_some((payload, &signature[..], &key[..]))
+        let record = cose::SignedRecord::read(bytes)?;
+        let payload = record.statement.strip_prefix(Self::PURPOSE)?;
+        (!payload.is_empty()).then_some((payload, &record.signature[..], &record.key[..]))
     }
 
     /// Borrows the binary payload for challenge lookup. A caller must verify
@@ -473,11 +473,12 @@ mod tests {
     #[test]
     fn rejects_oversized_gestures_even_when_the_declared_length_matches() {
         let payload = vec![b' '; SignedGesture::MAX_BYTES];
-        let bytes = cose::record(
-            &[SignedGesture::PURPOSE, &payload].concat(),
-            &[0; 3309],
-            &[0; 1952],
-        );
+        let bytes = cose::SignedRecord {
+            statement: &[SignedGesture::PURPOSE, &payload].concat(),
+            signature: &[0; 3309],
+            key: &[0; 1952],
+        }
+        .encode();
         assert!(bytes.len() > SignedGesture::MAX_BYTES);
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
         assert!(SignedGesture::evidence_payload(&bytes).is_none());

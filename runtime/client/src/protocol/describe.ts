@@ -7,6 +7,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import { PUBLIC_KEY_LENGTH } from "./cose.ts";
 import {
   type ObservationLabel,
   readObservation,
@@ -329,7 +330,9 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
     if (kind === 23 && tag === 16) {
-      if (b.length !== 1952) throw new TypeError("Invalid space key");
+      if (b.length !== PUBLIC_KEY_LENGTH) {
+        throw new TypeError("Invalid space key");
+      }
     } else if (tag < 1 || tag > (kind === 23 ? 7 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);

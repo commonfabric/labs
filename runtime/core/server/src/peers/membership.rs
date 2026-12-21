@@ -15,6 +15,18 @@ pub struct Point {
     pub principal: Key,
 }
 
+/// Returns what the signature of a role check covers: its purpose, and then
+/// the proof.
+fn check_statement(proof: &Proof) -> Outcome<Vec<u8>> {
+    encode(&("cf-row-peer/RoleCheck/v2", proof))
+}
+
+/// Returns what the signature of a role lease covers: its purpose, and then
+/// the fact.
+fn lease_statement(fact: &Fact) -> Outcome<Vec<u8>> {
+    encode(&("cf-row-peer/RoleLease/v2", fact))
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 struct Proof {
     point: Point,
@@ -46,7 +58,7 @@ impl RoleCheck {
             nonce: crate::auth::random_key().map_err(invalid)?.to_bytes(),
         };
         let signature = viewer
-            .try_sign(&encode(&("cf-row-peer/RoleCheck/v2", proof))?)
+            .try_sign(&check_statement(&proof)?)
             .map_err(invalid)?
             .to_vec();
         Ok(Self {
@@ -77,12 +89,8 @@ impl RoleCheck {
             return Err(Refusal);
         }
         let key = self.key.as_slice().try_into().map_err(invalid)?;
-        let signer = verify_signature(
-            key,
-            &encode(&("cf-row-peer/RoleCheck/v2", self.proof))?,
-            &self.signature,
-        )
-        .map_err(invalid)?;
+        let signer = verify_signature(key, &check_statement(&self.proof)?, &self.signature)
+            .map_err(invalid)?;
         if signer.digest() != p.principal {
             return Err(Refusal);
         }
@@ -107,7 +115,7 @@ impl RoleCheck {
             .map_err(invalid)?;
         let signature = peer
             .key()
-            .try_sign(&encode(&("cf-row-peer/RoleLease/v2", fact))?)
+            .try_sign(&lease_statement(&fact)?)
             .map_err(invalid)?
             .to_vec();
         Ok(RoleLease { fact, signature })
@@ -142,12 +150,8 @@ impl RoleLease {
         {
             return Err(Refusal);
         }
-        verify_signature(
-            peer.remote_key(),
-            &encode(&("cf-row-peer/RoleLease/v2", f))?,
-            &self.signature,
-        )
-        .map_err(invalid)?;
+        verify_signature(peer.remote_key(), &lease_statement(&f)?, &self.signature)
+            .map_err(invalid)?;
         Ok(())
     }
 }

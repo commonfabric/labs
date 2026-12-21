@@ -61,6 +61,28 @@ pub fn to_be_signed(payload: &[u8]) -> Vec<u8> {
     format!("{PROTECTED}.{}", base64url(payload)).into_bytes()
 }
 
+/// The members of a public key's JSON Web Key (RFC 9964), in the order of
+/// their names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Jwk {
+    /// `alg`.
+    pub alg: &'static str,
+    /// `kty`.
+    pub kty: &'static str,
+    /// `pub`.
+    pub public: String,
+}
+
+/// Returns the JSON Web Key of `key`, which a document carries as the `jwk`
+/// of its `header`.
+pub fn jwk(key: &PublicKey) -> Jwk {
+    Jwk {
+        alg: ALGORITHM,
+        kty: KEY_TYPE,
+        public: base64url(key),
+    }
+}
+
 /// Signs `payload` and returns the `signature` member.
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 pub fn sign(key: &crate::SigningKey, payload: &[u8]) -> Result<String, IdentityError> {

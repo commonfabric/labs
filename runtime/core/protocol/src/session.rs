@@ -60,10 +60,10 @@ pub fn bind_first_session(identifiers: &mut [u8], id: &[u8; 32]) -> Option<()> {
 }
 
 /// Size of an ML-DSA-65 public key in FIPS 204 `pkEncode` form.
-pub const PUBLIC_KEY_BYTES: usize = 1952;
+pub const PUBLIC_KEY_BYTES: usize = crate::cose::KEY_BYTES;
 
 /// Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form.
-pub const SIGNATURE_BYTES: usize = 3309;
+pub const SIGNATURE_BYTES: usize = crate::cose::SIGNATURE_BYTES;
 
 /// Most keys one `open` presents beside its signing key: one for each of
 /// the four links a chain may hold and one for a read grant.

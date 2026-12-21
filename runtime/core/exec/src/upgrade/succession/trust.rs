@@ -104,23 +104,9 @@ impl UpgradeSpace<'_> {
         &mut self,
         crypto: &dyn SessionCrypto,
         root: &PlanEndorsement,
-        (signature, signer): &(SuccessionSignature, SuccessionKey),
+        signed: &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
-        let payload = root.signing_bytes();
-        if !self.holds(root)
-            || !crypto.verify_principal(
-                &root.issuer,
-                signer,
-                &cose::to_be_signed(&payload),
-                signature,
-            )
-        {
-            return Err(Error::InvalidSignature);
-        }
-        self.persist(
-            key(root.lineage, ROOT, content_hash(&payload)),
-            cose::record(&payload, signature, signer),
-        )
+        self.record(crypto, root, ROOT, &root.signing_bytes(), signed)
     }
 
     /// Only the original issuer can end the statement, including before delivery.
@@ -128,22 +114,32 @@ impl UpgradeSpace<'_> {
         &mut self,
         crypto: &dyn SessionCrypto,
         root: &PlanEndorsement,
+        signed: &(SuccessionSignature, SuccessionKey),
+    ) -> Result<()> {
+        self.record(crypto, root, REVOKE, &root.revocation_bytes(), signed)
+    }
+
+    /// Verifies `statement` about `root` as its issuer's, and persists the
+    /// signed record under `kind` and the digest of the endorsement.
+    fn record(
+        &mut self,
+        crypto: &dyn SessionCrypto,
+        root: &PlanEndorsement,
+        kind: &'static [u8],
+        statement: &[u8],
         (signature, signer): &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
-        let payload = root.revocation_bytes();
-        if !self.holds(root)
-            || !crypto.verify_principal(
-                &root.issuer,
-                signer,
-                &cose::to_be_signed(&payload),
-                signature,
-            )
-        {
+        let record = cose::SignedRecord {
+            statement,
+            signature,
+            key: signer,
+        };
+        if !self.holds(root) || !by_principal(crypto, &root.issuer, &record) {
             return Err(Error::InvalidSignature);
         }
         self.persist(
-            key(root.lineage, REVOKE, content_hash(&root.signing_bytes())),
-            cose::record(&payload, signature, signer),
+            key(root.lineage, kind, content_hash(&root.signing_bytes())),
+            record.encode(),
         )
     }
 
@@ -299,13 +295,17 @@ fn verify_record(
     signed: &[u8],
 ) -> Result<()> {
     // A `COSE_Sign1` that carries the payload, then the signer's key.
-    let (_, signature, signer) = cose::read_record(signed)
-        .filter(|(carried, ..)| *carried == payload)
-        .ok_or(Error::InvalidSignature)?;
-    crypto
-        .verify_principal(issuer, signer, &cose::to_be_signed(payload), signature)
-        .then_some(())
+    cose::SignedRecord::read(signed)
+        .filter(|record| record.statement == payload && by_principal(crypto, issuer, record))
+        .map(|_| ())
         .ok_or(Error::InvalidSignature)
+}
+
+/// Whether `issuer` signed `record`: the key is the one its identifier is
+/// derived from, and the signature verifies.
+fn by_principal(crypto: &dyn SessionCrypto, issuer: &Digest, record: &cose::SignedRecord) -> bool {
+    record
+        .verify(|key, covered, signature| crypto.verify_principal(issuer, key, covered, signature))
 }
 
 // RULING-PENDING(LABEL-97). Use the canonical IR domain and the native

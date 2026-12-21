@@ -73,15 +73,16 @@ impl Vectors {
             }
             Some(name) => {
                 let proof = hex::decode(&self.proof[name]).unwrap();
-                let (payload, ..) = cose::read_record(&bytes).unwrap();
+                let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
                 if proof.len() == SIGNATURE_LEN + PUBLIC_KEY_LEN {
                     // Another signature and key take the record's places.
                     let (signature, key) = proof.split_at(SIGNATURE_LEN);
-                    return cose::record(
-                        payload,
-                        signature.try_into().unwrap(),
-                        key.try_into().unwrap(),
-                    );
+                    return cose::SignedRecord {
+                        statement: payload,
+                        signature: signature.try_into().unwrap(),
+                        key: key.try_into().unwrap(),
+                    }
+                    .encode();
                 }
                 // A proof of another form follows the payload as it is.
                 let end = cose::sign1_with_len(payload.len()) - 3 - SIGNATURE_LEN;
@@ -353,7 +354,11 @@ fn shared_read_and_chain_vectors() {
     for (name, statement) in extra.links {
         let bytes = hex::decode(&statement.bytes).unwrap();
         let key = SigningKey::from_seed(&[statement.signed_by + 1; 32]);
-        let (payload, signature, signer) = cose::read_record(&bytes).unwrap();
+        let cose::SignedRecord {
+            statement: payload,
+            signature,
+            key: signer,
+        } = cose::SignedRecord::read(&bytes).unwrap();
         assert_eq!(signer, key.public_key());
         assert_eq!(
             signature,
@@ -414,7 +419,7 @@ fn reads_for_requires_a_reader_scope_and_expiry() {
     assert_eq!(read.reads_for_principal, *key.did());
 
     let mut bytes = grant.encode().unwrap();
-    let (payload, ..) = cose::read_record(&bytes).unwrap();
+    let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
     let start = cose::sign1_with_len(payload.len()) - 3 - SIGNATURE_LEN - payload.len();
     let kind = start + b"cf-row/delegation-v2\0".len() + grant.id.len() + 2 * DID_LEN;
     assert_eq!(bytes[kind], 2);

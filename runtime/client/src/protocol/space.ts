@@ -10,7 +10,12 @@ import {
   type Session,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
-import { coseRecord, readCoseSign1 } from "./cose.ts";
+import {
+  coseRecord,
+  PUBLIC_KEY_LENGTH,
+  readCoseSign1,
+  SIGNATURE_LENGTH,
+} from "./cose.ts";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 
@@ -97,10 +102,8 @@ export type SpaceReply =
   );
 
 const kinds = { create: 26, created: 27, review: 28, nonce: 29 };
-const keyLength = 1952;
-const signatureLength = 3309;
 // Evidence holds at least a signature and the key that made it.
-const proofLength = signatureLength + keyLength;
+const proofLength = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
 
 function field(write: (w: FrameWriter) => void): Bytes {
   const w = new FrameWriter("payload");
@@ -186,17 +189,13 @@ export function spaceReviewSigningBytes(review: {
  * Writes the event evidence: a `COSE_Sign1` that carries all signed bytes,
  * and then the session key's public key.
  *
- * @throws {TypeError} If `signature` or `key` has the wrong length.
+ * @throws {RangeError} If `signature` or `key` has the wrong length.
  */
 export function spaceReviewEvidence(
   signed: Bytes,
   signature: Bytes,
   key: Bytes,
 ): Bytes {
-  if (signature.length !== signatureLength) {
-    throw new TypeError("Invalid signature");
-  }
-  if (key.length !== keyLength) throw new TypeError("Invalid key");
   return coseRecord(signed, signature, key);
 }
 
@@ -217,7 +216,8 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
       const signature = Uint8Array.fromHex(g.signature);
       genesisSignature(signature);
       if (
-        g.spaceKey.length !== keyLength * 2 || !/^[0-9a-f]+$/.test(g.spaceKey)
+        g.spaceKey.length !== PUBLIC_KEY_LENGTH * 2 ||
+        !/^[0-9a-f]+$/.test(g.spaceKey)
       ) {
         throw new TypeError("Invalid genesis key");
       }
@@ -324,7 +324,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
         firstOwner: fixed(3).toHex(),
         ...(fields.get(4)!.length ? { root: fixed(4).toHex() } : {}),
         createdAtMs: time(5),
-        spaceKey: fixed(7, keyLength).toHex(),
+        spaceKey: fixed(7, PUBLIC_KEY_LENGTH).toHex(),
         signature: genesisSignature(fields.get(6)!).toHex(),
       },
     };
