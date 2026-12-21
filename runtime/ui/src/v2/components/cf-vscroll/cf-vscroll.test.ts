@@ -294,6 +294,15 @@ describe("CFVScroll", () => {
       await settle();
       expect(container.scrollTop).toBe(0);
     });
+
+    it("snaps to the bottom when snapToBottom is enabled after first render", async () => {
+      const { element, container } = await vscrollWith();
+      expect(container.scrollTop).toBe(0);
+      element.snapToBottom = true;
+      await element.updateComplete;
+      await settle();
+      expect(container.scrollTop).toBe(400);
+    });
   });
 
   describe("scrollToY()", () => {

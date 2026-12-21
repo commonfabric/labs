@@ -27,6 +27,10 @@ describe("template properties", () => {
       ["cf-badge", "color"],
       ["cf-message-input", "buttonText"],
       ["cf-image-input", "maxImages"],
+      ...["flex", "showScrollbar", "fadeEdges", "snapToBottom"].map((n) => [
+        "cf-vscroll",
+        n,
+      ]),
       ["cf-vstack", "gap"],
       ...["variant", "tone", "block", "truncate"].map((n) => ["cf-text", n]),
       ["cf-heading", "level"],

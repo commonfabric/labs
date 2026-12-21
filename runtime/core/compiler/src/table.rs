@@ -721,6 +721,20 @@ pub fn language() -> Table {
         ("cf-theme", "CFTheme", vec![("theme", "?theme")]),
         ("cf-screen", "CFScreen", vec![("scrollable", "?boolean")]),
         (
+            "cf-vscroll",
+            "CFVScroll",
+            vec![
+                ("flex", "?boolean"),
+                ("showScrollbar", "?boolean"),
+                ("fadeEdges", "?boolean"),
+                ("snapToBottom", "?boolean"),
+                (
+                    "oncf-scroll",
+                    "?EventHandler<{ scrollTop?: number; scrollHeight?: number; clientHeight?: number; scrollLeft?: number; scrollWidth?: number; clientWidth?: number; }>",
+                ),
+            ],
+        ),
+        (
             "cf-text",
             "CFText",
             vec![

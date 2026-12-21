@@ -210,6 +210,13 @@ export class CFVScroll extends BaseElement {
     this.observeContent();
   }
 
+  override updated(changed: Map<string, unknown>) {
+    super.updated(changed);
+    if (changed.has("snapToBottom") && this.snapToBottom) {
+      this.snapIfFollowing();
+    }
+  }
+
   override connectedCallback() {
     super.connectedCallback();
     // A disconnected element loses its scroll position, so it opens afresh.
