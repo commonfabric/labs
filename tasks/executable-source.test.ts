@@ -67,6 +67,14 @@ const COVERAGE_FIXTURES: Fixture[] = [
 
 describe("executable-source", () => {
   describe("hasExecutableCode()", () => {
+    it("returns whether a Rust file declares a function", () => {
+      expect(hasExecutableCode("pub mod embed;\nuse crate::a;\n", "mod.rs"))
+        .toBe(false);
+      expect(hasExecutableCode("pub struct A;\nconst B: u8 = 1;\n", "a.rs"))
+        .toBe(false);
+      expect(hasExecutableCode("pub fn run() {}\n", "run.rs")).toBe(true);
+    });
+
     const declarationOnly: [string, string][] = [
       [
         "interfaces and type aliases",

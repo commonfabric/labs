@@ -160,7 +160,7 @@ describe("manifest", () => {
     });
 
     it("throws for what Cargo refuses and for what the reading does not follow", async () => {
-      const unfollowed = "does not follow and must be extended to";
+      const unfollowed = "does not follow: extend the reading";
       const refused: [Record<string, string | { link: string }>, string][] = [
         [{ "Cargo.toml": "[workspace" }, "cannot be read as a Cargo manifest"],
         [

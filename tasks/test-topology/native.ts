@@ -19,9 +19,10 @@ import { DENO_TEST_FILE } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
 /**
- * Where `deno test` runs each group of such tests, the scope their records
- * are kept under where it is not that directory's, and the tests themselves: a path ending in `/` holds
- * every test file under it, and a pattern every file it matches.
+ * Each group of such tests: `packageDir` is where `deno test` runs them,
+ * `scope` the directory whose records scope they are kept under where that is
+ * not `packageDir`, and `tests` the tests, each a file, a directory ending in
+ * `/` holding every test file under it, or a pattern every file it matches.
  */
 const PARTS: readonly {
   packageDir: string;

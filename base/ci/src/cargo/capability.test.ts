@@ -43,6 +43,19 @@ describe("cargoCapability()", () => {
     expect(calls).toEqual([]);
   });
 
+  it("asks which toolchain a directory pins without installing it", async () => {
+    const envs: (Record<string, string> | undefined)[] = [];
+    const exec: Exec = (_command, args, options) => {
+      envs.push(options?.env);
+      return Promise.resolve(
+        args[0] === "--print" ? "/sysroot\n" : "host: aarch64\n",
+      );
+    };
+    await cargoCapability(["core"]).missing?.({ root: "/r", exec });
+    expect(envs.length).toBeGreaterThan(0);
+    expect(envs.every((env) => env?.RUSTUP_AUTO_INSTALL === "0")).toBe(true);
+  });
+
   it("returns what a machine without the coverage tools lacks", async () => {
     const sysroot = await Deno.makeTempDir();
     try {

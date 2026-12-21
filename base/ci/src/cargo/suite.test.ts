@@ -114,6 +114,15 @@ describe("cargoSuite()", () => {
     ).toThrow("only with the features search turned on");
   });
 
+  it("throws for a build or a preparation for a unit it does not hold", () => {
+    expect(() =>
+      suiteOf({ builds: [{ args: ["-p", "tools"], for: ["core/gone.rs"] }] })
+    ).toThrow("prepares for core/gone.rs, which it does not run");
+    expect(() =>
+      suiteOf({ prepares: [{ command: ["true"], for: ["core/gone.rs"] }] })
+    ).toThrow("prepares for core/gone.rs, which it does not run");
+  });
+
   it("throws for a target without Rust's harness in a suite of ignored tests", () => {
     expect(() => suiteOf({ ignored: "only" })).toThrow(
       `${WHOLE} runs without Rust's test harness`,

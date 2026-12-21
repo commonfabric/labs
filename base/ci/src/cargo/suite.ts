@@ -144,6 +144,17 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     }
     byUnit.set(target.unit, target);
   }
+  // A step for a unit the suite does not hold would never run.
+  for (
+    const unit of [...options.builds ?? [], ...options.prepares ?? []]
+      .flatMap((step) => step.for)
+  ) {
+    if (!byUnit.has(unit)) {
+      throw new Error(
+        `the suite ${options.id} prepares for ${unit}, which it does not run`,
+      );
+    }
+  }
   const records = { ...options.records, qualifiedByFile: true };
   const packages = [...new Set(options.targets.map((t) => t.package))].sort();
   const suite: Suite = {

@@ -5,7 +5,12 @@
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import * as path from "@std/path";
-import { type Capability, execOf, exported } from "../ci-capabilities.ts";
+import {
+  type Capability,
+  type Exec,
+  execOf,
+  exported,
+} from "../ci-capabilities.ts";
 import { coverageTools } from "./coverage.ts";
 
 /**
@@ -26,7 +31,13 @@ export function cargoCapability(directories: readonly string[]): Capability {
     description: "Cargo, its pinned toolchains, and their coverage tools",
     preparesRunner: true,
     async missing(context) {
-      const exec = execOf(context);
+      // Asking which toolchain a directory pins installs it unless rustup
+      // is told not to, and asking changes nothing.
+      const exec: Exec = (command, args, options) =>
+        execOf(context)(command, args, {
+          ...options,
+          env: { ...options?.env, RUSTUP_AUTO_INSTALL: "0" },
+        });
       for (const directory of directories) {
         try {
           await coverageTools(path.join(context.root, directory), exec);

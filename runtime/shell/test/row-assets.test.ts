@@ -15,12 +15,12 @@ import {
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   chrome,
+  packagedAssets,
   root,
   run,
   withServer,
@@ -150,22 +150,7 @@ async function build(dir: string) {
       release: undefined,
     };
   }
-  const result = await runDenoCommandWithTemporaryLock({
-    root: fromFileUrl(root),
-    args: (
-      lock,
-    ) => [
-      "run",
-      "-A",
-      "--frozen",
-      "--lock",
-      lock,
-      "runtime/shell/scripts/row-assets.ts",
-      "--out",
-      assets,
-    ],
-  });
-  expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
+  await packagedAssets(assets);
   const core = new URL("runtime/core/", root);
   const release = Deno.env.get("CF_RELEASE");
   await run("cargo", [

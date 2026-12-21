@@ -181,8 +181,8 @@ export async function readWorkspace(
 function unfollowed(directory: string, what: string): never {
   throw new Error(
     `${directory}/Cargo.toml has ${what}, which the manifest reading ` +
-      "(base/ci/src/cargo/manifest.ts) does not follow and must be " +
-      "extended to",
+      "(base/ci/src/cargo/manifest.ts) does not follow: extend the reading " +
+      "to follow it as Cargo does",
   );
 }
 
