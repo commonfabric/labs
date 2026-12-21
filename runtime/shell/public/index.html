@@ -21,5 +21,37 @@
   </head>
   <body>
     <script type="module" src="/scripts/bootstrap.js"></script>
+    <script>
+    // Start discovery alongside the module. Links need the shell to clear
+    // their fragments first, and updates select a build independently.
+    {
+      const entry = document.currentScript.previousElementSibling;
+      if (
+        !location.hash && !location.pathname.startsWith("/join") &&
+        !history.state?.cfUpdate &&
+        entry?.matches("script[data-worker][data-wasm]") &&
+        new URL(entry.src).origin === location.origin
+      ) {
+        const url = new URL("/.well-known/cf-server", location.origin);
+        const transfer = fetch(url, {
+          credentials: "omit",
+          cache: "no-store",
+          redirect: "error",
+        }).then(async (response) => {
+          if (!response.ok || response.url !== url.href) return;
+          return {
+            origin: url.origin,
+            received: performance.now(),
+            date: Date.parse(response.headers.get("Date") ?? ""),
+            body: await response.text(),
+          };
+        }).catch(() => undefined);
+        Object.defineProperty(entry, "cfDescription", {
+          value: transfer,
+          configurable: true,
+        });
+      }
+    }
+    </script>
   </body>
 </html>

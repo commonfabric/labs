@@ -2,12 +2,14 @@ import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
   decodeClientMessage,
   decodeControl,
+  decodeSpaceMessage,
   encodeControl,
   encodeMessage,
   type EventMessage,
@@ -34,7 +36,11 @@ import {
   verifyRevocation,
 } from "../../client/src/identity/mod.ts";
 import {
+  browserDeployment,
+  connectDevice,
   createRoom,
+  deviceChannel,
+  DeviceHandshakeInterrupted,
   DeviceIdentity,
   guestChannel,
   type RecoveryPeer,
@@ -83,6 +89,7 @@ function deployment(tamper = false) {
   const bytes = encoder.encode(JSON.stringify(manifest));
   const path = assetPath("build-manifest.json", sha256(bytes).toHex());
   const body = {
+    socket: "/socket",
     builds: [{ manifest: path }, { manifest: "old" }],
     identity: key.did,
   };
@@ -105,6 +112,95 @@ function deployment(tamper = false) {
     return Promise.resolve(new Response(bytes, { status: bytes ? 200 : 404 }));
   };
   return { base: origin, identity: key.did, request, manifest };
+}
+
+/** Controls each side of a device handshake while routing is in progress. */
+async function handshake(root = new SigningKey()) {
+  const key = new SigningKey();
+  const device = await DeviceIdentity.link(
+    disk(),
+    () => Promise.resolve(root),
+    BigInt(Date.now() + 60_000),
+    () => Promise.resolve(),
+  );
+  const listening = Promise.withResolvers<void>();
+  const genesis = Promise.withResolvers<Bytes | undefined>();
+  const closed = Promise.withResolvers<void>();
+  class Handshake extends EventTarget {
+    override addEventListener(
+      ...args: Parameters<EventTarget["addEventListener"]>
+    ) {
+      super.addEventListener(...args);
+      if (args[0] === "message") listening.resolve();
+    }
+  }
+  const nonce = new Uint8Array(16);
+  const now = BigInt(Date.now());
+  const socket = Object.assign(new Handshake(), {
+    readyState: Number(WebSocket.OPEN),
+    close() {
+      socket.readyState = WebSocket.CLOSED;
+      socket.dispatchEvent(new CloseEvent("close"));
+      closed.resolve();
+    },
+    send(bytes: Bytes) {
+      const open = decodeControl(bytes);
+      if (open.kind !== "open" || open.clientKind !== "engine") {
+        throw new Error("Expected engine proof");
+      }
+      genesis.resolve(open.home);
+      deliver(boundWelcome(
+        {
+          kind: "welcome",
+          principal: device.principal,
+          expires: now + 30_000n,
+          renewalNonce: nonce,
+          retryWindowMs: 1n,
+          limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+          token: new Uint8Array(32),
+          serverSignature: key.sign(Uint8Array.of(
+            ...encoder.encode("cf-row/welcome\0"),
+            ...open.clientNonce,
+            ...encoder.encode(device.principal),
+          )),
+        },
+        key.did,
+        nonce,
+        open,
+      ));
+    },
+  });
+  function deliver(message: Parameters<typeof encodeControl>[0]) {
+    socket.dispatchEvent(
+      new MessageEvent("message", { data: encodeControl(message).buffer }),
+    );
+  }
+  return {
+    socket,
+    listening: listening.promise,
+    genesis: genesis.promise,
+    closed: closed.promise,
+    device,
+    deliver,
+    welcome: () =>
+      deliver({
+        kind: "challenge",
+        identity: key.did,
+        nonce,
+        time: now,
+        offers: ["base"],
+        requires: [],
+      }),
+    server: {
+      base: origin,
+      identity: key.did,
+      channels: {
+        open: () => Promise.resolve({ socket: socket as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close: () => socket.close(),
+      },
+    },
+  };
 }
 
 const updates = [
@@ -312,6 +408,208 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  it("shares a discovery retry and retires the unproved device session on close", async () => {
+    const original = deployment();
+    const request = globalThis.fetch;
+    const transport = globalThis.WebSocket;
+    const endpoints: string[] = [];
+    try {
+      globalThis.WebSocket = new Proxy(transport, {
+        construct(_target, [url]) {
+          endpoints.push(url);
+          return Object.assign(new EventTarget(), {
+            url,
+            close() {},
+          });
+        },
+      });
+      globalThis.fetch = original.request;
+      const server = await browserDeployment(origin);
+      const channels = server.channels!;
+      const { socket: old } = await deviceChannel(server);
+      let attempts = 0;
+      globalThis.fetch = (input) =>
+        ++attempts === 1
+          ? Promise.reject(new TypeError("Offline"))
+          : original.request(input);
+      const refresh = channels.refresh();
+      expect(channels.refresh()).toBe(refresh);
+      expect(old.readyState).toBe(WebSocket.CLOSED);
+      const { socket: replacement } = await deviceChannel(server);
+      expect(attempts).toBe(2);
+      expect(endpoints).toEqual([
+        "wss://server.invalid/socket",
+        "wss://server.invalid/socket",
+      ]);
+      expect(replacement.readyState).toBe(WebSocket.CONNECTING);
+      channels.close();
+      expect(replacement.readyState).toBe(WebSocket.CLOSED);
+      await expect(deviceChannel(server)).rejects.toThrow("Deployment closed");
+    } finally {
+      globalThis.fetch = request;
+      globalThis.WebSocket = transport;
+    }
+  });
+
+  it("signs and installs the personal lineage from the opened channel", async () => {
+    const root = new SigningKey();
+    const { server, socket, listening, genesis, welcome } = await handshake(
+      root,
+    );
+    const homeRoot = "ab".repeat(32);
+    const profileRoot = "cd".repeat(32);
+    const channel = { socket: socket as WebSocket, homeRoot, profileRoot };
+    const refreshing = Promise.withResolvers<typeof channel>();
+    const deployment = {
+      ...server,
+      channels: { ...server.channels, open: () => refreshing.promise },
+    };
+    const linked = DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(root),
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+      undefined,
+      {
+        async open(device) {
+          const conn = await connectDevice(
+            deployment,
+            device,
+            root.did,
+            () => Promise.resolve(),
+          );
+          expect([conn.homeRoot, conn.profileRoot]).toEqual([
+            homeRoot,
+            profileRoot,
+          ]);
+        },
+      },
+    );
+    try {
+      refreshing.resolve(channel);
+      await listening;
+      channel.homeRoot = "ef".repeat(32);
+      channel.profileRoot = "12".repeat(32);
+      welcome();
+      await linked;
+      const create = decodeSpaceMessage((await genesis)!);
+      if (create.kind !== "create") throw new Error("Missing genesis");
+      expect(create.genesis.root).toBe(homeRoot);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it("rejects a lost device handshake before a driver is ready", async () => {
+    const { server, device, socket, listening } = await handshake();
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    socket.close();
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("negotiates one device engine and reports its terminal message once", async () => {
+    const { server, device, socket, listening, deliver, welcome } =
+      await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    welcome();
+    const connection = await opening;
+    expect(connection.socket).toBe(socket);
+    expect(connection.welcome.principal).toBe(device.principal);
+    deliver({ kind: "closing", reason: "authority" });
+    expect(ended).toEqual(["authority"]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("reports a refused engine before exposing the driver", async () => {
+    const { server, device, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({ kind: "refused", reason: "authentication", features: [] });
+    await expect(opening).rejects.toThrow("Session ended (authentication)");
+    expect(ended).toEqual(["authentication"]);
+  });
+
+  it("releases waiting devices immediately when closed during backoff", async () => {
+    const request = globalThis.fetch;
+    try {
+      globalThis.fetch = deployment().request;
+      const server = await browserDeployment(origin);
+      using time = new FakeTime();
+      let attempts = 0;
+      globalThis.fetch = () => {
+        attempts++;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      };
+      const channels = server.channels!;
+      const refresh = channels.refresh();
+      const open = deviceChannel(server);
+      await time.runMicrotasks();
+      channels.close();
+      const settled = Promise.all([
+        refresh,
+        expect(open).rejects.toThrow("Deployment closed"),
+      ]);
+      expect(
+        await Promise.race([
+          settled.then(() => true),
+          time.runMicrotasks().then(() => false),
+        ]),
+      ).toBe(true);
+      time.tick(10_000);
+      expect(attempts).toBe(1);
+    } finally {
+      globalThis.fetch = request;
+    }
+  });
+
+  it("holds device opens until the replacement endpoint verifies", async () => {
+    const original = deployment();
+    const other = deployment();
+    const request = globalThis.fetch;
+    try {
+      globalThis.fetch = original.request;
+      const server = await browserDeployment(origin, original.identity);
+      const response = Promise.withResolvers<Response>();
+      globalThis.fetch = () => response.promise;
+      const refresh = server.channels!.refresh();
+      const open = deviceChannel(server);
+      response.resolve(
+        other.request(new URL("/.well-known/cf-server", origin)),
+      );
+      await Promise.all([
+        expect(refresh).rejects.toThrow("Invalid server description signature"),
+        expect(open).rejects.toThrow("Invalid server description signature"),
+      ]);
+    } finally {
+      globalThis.fetch = request;
+    }
+  });
 
   it("retires a projected action on a terminal send failure", async () => {
     const { original, peer, events } = run(disk());

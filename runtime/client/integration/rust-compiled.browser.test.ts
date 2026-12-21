@@ -167,7 +167,7 @@ function checkNativeModules(modules: string[]) {
   );
   expect(
     modules.filter((url) =>
-      /\/base\/(?:js|pattern)-compiler\/|\/typescript\/lib\/typescript\.js$|^npm:typescript@/
+      /\/base\/(?:(?:js|pattern)-compiler|pattern-language\/test)\/|\/typescript\/lib\/typescript\.js$|^npm:typescript@/
         .test(url)
     ),
   ).toEqual([]);
@@ -278,12 +278,17 @@ async function exercise(
 
 describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
   it("keeps the native build graph free of TypeScript compiler imports", async () => {
-    const graph = JSON.parse(
-      await run(Deno.execPath(), ["info", "--json", "--frozen", builder]),
-    );
-    checkNativeModules(
-      graph.modules.map((m: { specifier: string }) => m.specifier),
-    );
+    // The builder bundles the host in a separate module graph.
+    const modules: string[] = [];
+    for (
+      const entry of [builder, "runtime/client/src/host/row-client-host.ts"]
+    ) {
+      const graph = JSON.parse(
+        await run(Deno.execPath(), ["info", "--json", "--frozen", entry]),
+      );
+      for (const { specifier } of graph.modules) modules.push(specifier);
+    }
+    checkNativeModules(modules);
   });
 
   it("renders a linked native view and updates its styled projection", async () => {

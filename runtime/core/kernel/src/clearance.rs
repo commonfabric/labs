@@ -75,6 +75,13 @@ impl Clearance {
         self.requirements == other.requirements && self.derivations == other.derivations
     }
 
+    /// Compares the inputs to a clearance except the clock. This comparison
+    /// cannot justify reusing a decision that depends on time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn same_except_time(&self, other: &Self) -> bool {
+        self.position == other.position && self.same_requirements(other)
+    }
+
     /// Attaches the verified derivations for this read and its acting principal.
     pub fn with_trust_closure(mut self, derivations: Arc<[IntegrityDerivation]>) -> Self {
         self.derivations = derivations;

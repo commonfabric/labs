@@ -8,6 +8,9 @@ restrictions on stored values, symbol resolution, and reference provenance.
 Those rules disallow `any` and reserve `unknown` for opaque values. The package
 uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
+The [reference tests](test/README.md) cover plain evaluation, agreement with
+strict TypeScript and binary plan compatibility.
+
 For plain evaluation, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.

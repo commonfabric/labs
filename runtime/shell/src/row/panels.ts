@@ -1,7 +1,6 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
-  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
@@ -156,7 +155,6 @@ export type MountInline = (
 function watchInlineSpaces(
   app: HTMLElement,
   hostSpace: string,
-  personalSpace: string,
   connect: Connect,
   mountInline: MountInline,
 ): () => Promise<void> {
@@ -164,31 +162,13 @@ function watchInlineSpaces(
     Element,
     {
       address: string;
-      targetSpace: string;
       container: HTMLElement;
       close?: () => Promise<void>;
-      acquired?: boolean;
       token: number;
     }
   >();
-  const spaceConnections = new Map<
-    string,
-    { connection: DeviceConnection; refs: number }
-  >();
   let seq = 0;
   let disposed = false;
-
-  const releaseConnection = (space: string) => {
-    const held = spaceConnections.get(space);
-    if (!held) return;
-    held.refs -= 1;
-    if (held.refs <= 0) {
-      spaceConnections.delete(space);
-      if (space !== hostSpace && space !== personalSpace) {
-        held.connection.socket.close();
-      }
-    }
-  };
 
   const teardown = async (host: Element): Promise<void> => {
     const state = active.get(host);
@@ -196,11 +176,8 @@ function watchInlineSpaces(
     active.delete(host);
     state.token = -1;
     state.container.remove();
-    try {
-      await state.close?.();
-    } finally {
-      if (state.acquired) releaseConnection(state.targetSpace);
-    }
+    // The view releases its subscription. The shell keeps the engine.
+    await state.close?.();
   };
 
   const showFailure = (
@@ -247,31 +224,17 @@ function watchInlineSpaces(
       container.className = "row-inline-space";
       host.append(container);
       const token = ++seq;
-      const entry = { address, targetSpace, container, token } as {
+      const entry = { address, container, token } as {
         address: string;
-        targetSpace: string;
         container: HTMLElement;
         close?: () => Promise<void>;
-        acquired?: boolean;
         token: number;
       };
       active.set(host, entry);
       void (async () => {
         try {
           const connection = await connect(targetSpace);
-          if (disposed || active.get(host)?.token !== token) {
-            if (
-              !spaceConnections.has(targetSpace) &&
-              targetSpace !== hostSpace && targetSpace !== personalSpace
-            ) {
-              connection.socket.close();
-            }
-            return;
-          }
-          const held = spaceConnections.get(targetSpace);
-          if (held) held.refs += 1;
-          else spaceConnections.set(targetSpace, { connection, refs: 1 });
-          entry.acquired = true;
+          if (disposed || active.get(host)?.token !== token) return;
           const resolved = await connection.driver.resolve(address);
           if (disposed || active.get(host)?.token !== token) return;
           if (resolved.kind !== "found") {
@@ -322,6 +285,27 @@ function watchInlineSpaces(
   };
 }
 
+/**
+ * Observe enrollment immediately, even if a panel takes longer to mount.
+ * A queued retry can still use Home. A rejected enrollment cannot.
+ */
+export async function registrationStatus(recording: Promise<boolean>) {
+  try {
+    if (await recording) {
+      return {
+        ready: true,
+        notice: "Device linked. Recording the delegation is pending.",
+      };
+    }
+    return { ready: true };
+  } catch {
+    return {
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    };
+  }
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -331,6 +315,7 @@ export async function displayPanels(
   mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
+  recording?: ReturnType<typeof registrationStatus>,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -341,6 +326,14 @@ export async function displayPanels(
   const app = element("main");
   if (state.panel) app.className = "row-panel";
   const notices = element("section");
+  const notify = (message: string) => {
+    if (notices.isConnected) notices.append(element("output", message));
+  };
+  async function registrationReady() {
+    const status = await recording;
+    if (status?.notice) notify(status.notice);
+    return notices.isConnected && status?.ready !== false;
+  }
   const page = element("div");
   page.className = "row-shell";
   const directoryFirst = did === principal || !!state.panel;
@@ -581,6 +574,7 @@ export async function displayPanels(
   // join can make an initially missing address accessible.
   const initial = directoryFirst ? undefined : await driver.resolve(address);
   const deferSidebar = initial?.kind === "found";
+  if (!deferSidebar && !await registrationReady()) return;
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
     await membersPanel(app, device, connection, did, directory);
@@ -639,13 +633,12 @@ export async function displayPanels(
         const stopInline = watchInlineSpaces(
           app,
           did,
-          principal,
           connect,
           mountInline,
         );
         return async () => {
-          await stopInline();
-          await unmountHistory?.();
+          // Start both teardowns during pagehide, while the socket is open.
+          await Promise.all([unmountHistory?.(), stopInline()]);
         };
       }
       return unmountHistory;
@@ -701,6 +694,10 @@ export async function displayPanels(
     globalThis.addEventListener("pagehide", projection.close, { once: true });
   } finally {
     // Let the session resume journaled actions without waiting for Home.
-    if (deferSidebar && notices.isConnected) void populateSidebar(true);
+    if (deferSidebar) {
+      registrationReady().then((ready) => {
+        if (ready) return populateSidebar(true);
+      }).catch(() => notify("Could not load the sidebar."));
+    }
   }
 }

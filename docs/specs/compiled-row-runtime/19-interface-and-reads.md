@@ -157,7 +157,11 @@ struct Export {
   ([CONN-1](17-connection-and-compatibility.md#kinds-of-client)). Each
   `first` and `frame` it receives names, for the rows it carries, the
   hash of the plan whose interface gives their types, and the client
-  decodes with the interface it got from `describe`.
+  decodes with the interface it got from `describe`. An engine client
+  can request this same delivery for a subscription with the `rows`
+  extension (tag 9, one byte of value 1), including a view it also
+  renders under another subscription identifier. Each subscription
+  retains its delivery format when a frame updates both.
 - **READ-13.** The space instance exports the query `row`, which takes a
   reference and returns the row it designates, with the fields of the
   row's declared type, under the dereference rule of

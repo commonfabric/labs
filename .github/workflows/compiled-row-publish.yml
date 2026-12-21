@@ -1,11 +1,11 @@
 # Publish cf with its browser assets embedded. Watershed selects the
-# attested Linux artifact from successful compiled-row/v2 runs. Consumers
+# attested Linux artifact from successful main runs. Consumers
 # pin either artifact by run ID, source commit and binary SHA-256.
 name: Compiled row publish
 
 on:
   push:
-    branches: [compiled-row/v2, main]
+    branches: [main]
     paths:
       - "runtime/core/**"
       - "runtime/client/**"
@@ -15,7 +15,6 @@ on:
       - "base/content-hash/**"
       - "patterns/**"
       - "base/pattern-language/**"
-      - "base/pattern-compiler/**"
       - "deno.jsonc"
       - "deno.lock"
       - ".github/row-binaryen/**"
@@ -32,7 +31,7 @@ permissions:
 
 jobs:
   build:
-    if: &release github.ref == 'refs/heads/compiled-row/v2' || github.ref == 'refs/heads/main'
+    if: &release github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       - &checkout
@@ -83,9 +82,6 @@ jobs:
 
   build-macos-arm64:
     if: *release
-    # Watershed selects successful runs by workflow conclusion on staging.
-    # A macOS failure blocks main releases and leaves staging Linux available.
-    continue-on-error: ${{ github.ref == 'refs/heads/compiled-row/v2' }}
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"

@@ -36,6 +36,10 @@ export type Open = Session & {
   chain: readonly Bytes[];
   scope?: Bytes;
   readsFor?: Bytes;
+
+  /** A signed personal-space creation request for this device's issuer. */
+  home?: Bytes;
+
   client?: { name: string; build: string };
 } & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
 
@@ -175,6 +179,7 @@ export function encodeControl(m: Control): Bytes {
         );
       }
       if (m.readsFor) put(11, m.readsFor);
+      if (m.home) put(12, m.home);
       break;
     case "welcome":
       put(1, encoder.encode(m.principal));
@@ -232,12 +237,19 @@ export function encodeControl(m: Control): Bytes {
   return bytes;
 }
 
+/** Requests release of one negotiated session in its mailbox order. */
+export function encodeRelease(session: number): Bytes {
+  const writer = new FrameWriter();
+  writer.messageKind(44);
+  return writer.finishMessage([], session);
+}
+
 /** Decodes exactly one control, skipping unknown extensions. */
 export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
   const lastTag = kind === tags.further
     ? 0
-    : [5, 11, 12, 3, 1, 2, 2][kind - 13];
+    : [5, 12, 12, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
@@ -313,6 +325,7 @@ export function decodeControl(bytes: Bytes): Control {
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
+        ...(fields.has(12) && { home: field(12) }),
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
           core: read(

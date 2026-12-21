@@ -225,7 +225,9 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         std::fs::copy(module.dir.path().join("spaces").join(file), copy).unwrap();
     }
-    let turns = || (0..100).map(|n| module.cast(100 + n, option, if n % 2 == 0 { 1 } else { 0 }));
+    // The directory admits 100 events per member each second. Reserve two
+    // for the redelivery and join so both runs fit even on a fast host.
+    let turns = || (0..98).map(|n| module.cast(100 + n, option, if n % 2 == 0 { 1 } else { 0 }));
     let service = module.start().await;
     let mut again = service.socket(1).await;
     again.subscribe(3).await;

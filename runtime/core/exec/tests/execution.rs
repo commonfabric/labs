@@ -1153,6 +1153,38 @@ fn click(instance: u32) -> Gesture {
 }
 
 #[test]
+fn independent_mounts_in_one_session_cannot_settle_each_others_gestures() {
+    let mut first = baseline(&fixture());
+    first.session.id = vec![7; 32];
+    let mount = |id| {
+        let mut core = BrowserCore::default();
+        let mut view = first.clone();
+        view.subscription.id = id;
+        core.first(view).unwrap();
+        let instance = hole(&core.tick(0.).unwrap(), 1);
+        let event = core.submit(click(instance), 1.).unwrap().event.unwrap();
+        (core, instance, event)
+    };
+    let (_, _, main) = mount(1);
+    let (mut inline, instance, own) = mount(2);
+    assert_ne!(own.id, main.id);
+
+    // A receipt for an identical gesture in the other mount cannot roll back
+    // this prediction. Its own receipt still works after session replacement.
+    inline.frame(settled(2, main.id, Outcome::Refused)).unwrap();
+    assert!(inline.tick(2.).unwrap().changes.is_empty());
+    inline.reconnect();
+    first.session.id = vec![8; 32];
+    first.subscription.id = 2;
+    first.sequence = 3;
+    first.request_id = 2;
+    inline.first(first).unwrap();
+    inline.tick(3.).unwrap();
+    inline.frame(settled(4, own.id, Outcome::Refused)).unwrap();
+    assert_eq!(hole(&inline.tick(4.).unwrap(), 1), instance);
+}
+
+#[test]
 fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     let mut core = BrowserCore::default();
     core.first(baseline(&fixture())).unwrap();

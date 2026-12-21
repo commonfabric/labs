@@ -7,86 +7,15 @@ import {
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
-import * as chat from "./fabrichat.ts";
-import {
-  type Counterpart,
-  type ParityMap,
-  runParity,
-  validateParityMap,
-} from "./harness.ts";
-import * as home from "./home.ts";
-import * as poll from "./lunch-poll.ts";
+import { type Counterpart, runParity } from "./harness.ts";
 import { build } from "./test/native.ts";
 import { patternTests } from "./test/patterns.ts";
-import * as topics from "./topics.ts";
+import { suites } from "./test/suites.ts";
 
 const native =
   (await Deno.permissions.query({ name: "run", command: "cargo" })).state ===
     "granted";
 describe("parity", () => {
-  const suites = Object.entries({
-    "system/fabrichat": chat,
-    "apps/topics": topics,
-    "system/home": home,
-    "apps/lunch-poll": poll,
-  });
-  const cases = ["original"];
-  const map: ParityMap = [{
-    originalTest: "original",
-    status: "covered",
-    counterpart: "trace",
-  }];
-  it("rejects an unmapped original, a stale entry and duplicate decisions", () => {
-    const passes = new Map([[
-      "trace",
-      new Set(["plain", "rendered"] as const),
-    ]]);
-    expect(() => validateParityMap(cases, [], passes)).toThrow("Unmapped");
-    expect(() => validateParityMap(["renamed"], map, passes)).toThrow(
-      "Unknown",
-    );
-    expect(() => validateParityMap(cases, [...map, ...map], passes)).toThrow(
-      "duplicate",
-    );
-  });
-  it("requires a reason for a dropped behavior", () => {
-    expect(() =>
-      validateParityMap(cases, [{
-        originalTest: "original",
-        status: "dropped",
-        reason: " ",
-      }], new Map())
-    ).toThrow("reason");
-  });
-  it("requires both routes to have passed for the named counterpart", async () => {
-    for (const routes of [[], ["plain"], ["rendered"]] as const) {
-      expect(() =>
-        validateParityMap(
-          cases,
-          map,
-          new Map([["trace", new Set<"plain" | "rendered">(routes)]]),
-        )
-      ).toThrow("Missing passing");
-    }
-    await expect(runParity(cases, map, new Map())).rejects.toThrow(
-      "Missing passing",
-    );
-    const ran: string[] = [];
-    await expect(runParity(
-      cases,
-      map,
-      new Map([["trace", {
-        plain() {
-          ran.push("plain");
-        },
-        rendered() {
-          ran.push("rendered");
-          throw new Error("rejected");
-        },
-      }]]),
-    )).rejects.toThrow("failed in rendered");
-    expect(ran).toEqual(["plain", "rendered"]);
-  });
   it("checks rewrite functions and controls through `cf test`", {
     ignore: !native,
   }, async () => {

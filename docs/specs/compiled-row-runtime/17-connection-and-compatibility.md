@@ -158,6 +158,7 @@ reads them only after it has sent `welcome`.
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
+| `release` | Client to server | The session number to retire when both sides support `release-session` (CONN-24) |
 
 - **CONN-8.** `open` carries the client's kind, the features it understands
   and requires, a nonce of its own, the signing key, the signature of
@@ -171,6 +172,15 @@ reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  When enrolling a device, the client may include the issuer's signed
+  home-space genesis as a `create` message in tag 12. The issuer must be
+  both the space identifier and its first owner. This requires one direct,
+  unrestricted, expiring `represents` link, with no additional session
+  scope or `reads-for` grant. The server verifies the device signature and
+  delegation before using the genesis. It creates a home space only for
+  a missing local registration, under the ordinary creation policy and
+  quota. It must establish that the delegation is unrevoked before it
+  sends `welcome`. There is no separate reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -304,8 +314,11 @@ struct Welcome {
   adds. A `welcome` carries a number for its session, and every later
   message of either side states the number of the session it belongs to. A
   message with no number belongs to the connection's first session, and a
-  message with a number of no open session is refused. The number names a
-  session that its own proof opened. It names no principal, and SERVER-14
+  message with a number never issued is refused. A message in flight for
+  an ended session is discarded without another reply. In particular,
+  a late request on the first session cannot elicit a refusal that looks
+  like a failed `further` handshake. The number names a session that its own
+  proof opened. It names no principal, and SERVER-14
   holds for each session. Sessions on one connection are as separate as
   sessions on two: each has its own principal, scope, expiry, limits,
   subscriptions, and sequence, nothing sent on one depends on another, and
@@ -314,6 +327,14 @@ struct Welcome {
   `closing` names the session it ends or the connection. A deployment's
   configuration bounds the sessions of a connection, and `welcome` states
   the bound.
+
+  When the client lists `release-session` in `open` and the server offers it
+  in `welcome`, the client may send `release` to end that session. The server
+  processes earlier requests on the session first, drops its authority and
+  subscriptions, then acknowledges with a `closing` for that session. The
+  client sends nothing more on the released session. Other sessions keep
+  running. After the last release the connection can accept a fresh `further`
+  handshake for a bounded time. A new session always gets a fresh number.
 - **CONN-16.** A `first` and a `frame` state the space's generation
   ([STORE-70](06-store-and-commit.md#positions)), and `first` also states any
   `journal_gap_gen` ([SERVER-49](11-server-host.md)). A client that holds
@@ -340,7 +361,7 @@ struct Welcome {
 
   | Reason | Meaning | What a client does |
   | --- | --- | --- |
-  | `restart` | The process is stopping or the deployment is being upgraded | Waits the stated time, reads the server description again, and connects |
+  | `restart` | The process is stopping, the deployment is being upgraded, or the client released this session | On a requested release, expects no retry delay and stops. Otherwise waits the stated time, reads the server description again, and connects |
   | `expired` | The session was not renewed | Connects again |
   | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
@@ -529,8 +550,12 @@ struct Welcome {
   sent nothing that only the other's principal may read, an event with the
   second number runs as the profile, and an event with no number runs as the
   person. A further `open` with a chain that does not verify is refused, and
-  both sessions continue. A message with a number of no session is refused.
-  One session expires and the other still renews. A session over the
+  both sessions continue. A message with a never-issued number is refused.
+  A message on a retired number gets no second reply.
+  One session expires and the other still renews. Releasing a session
+  also leaves its sibling able to renew. A release after a renewal receives
+  its acknowledgment after the renewal reply. Releasing the last session
+  allows a fresh handshake on the same connection. A session over the
   configured bound is refused. In two worlds that differ only in whether the
   two sessions share a connection, every frame, row, and outcome sent to any
   other principal is equal bytes.

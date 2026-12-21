@@ -7,6 +7,7 @@ import {
   type Challenge,
   type CoreSupport,
   encodeControl,
+  encodeSpaceMessage,
   genesisSigningBytes,
   type Open,
   type ReviewedVerb,
@@ -19,6 +20,7 @@ import {
   interactionFeatures,
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
+import type { EngineSession } from "../../../client/src/driver/engine.ts";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
@@ -43,6 +45,9 @@ import {
 } from "../../../client/src/trusted/review.ts";
 import { confirmInShell, reviewedAction } from "./confirmation.ts";
 import { signingKeyFromSeed } from "./recovery-phrase.ts";
+
+/** Default lifetime of browser device and profile read grants. */
+export const browserGrantLifetimeMs = 30n * 86_400_000n;
 
 /** Converts an authenticated space or principal DID to its wire digest. */
 export function spaceDigest(did: string) {
@@ -215,6 +220,7 @@ export class DeviceIdentity {
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
   #statement: Bytes;
+  #home?: (homeRoot?: string) => Bytes;
   #scope: Scope;
   #expires: bigint;
   #readsForExpires?: bigint;
@@ -400,7 +406,7 @@ export class DeviceIdentity {
   async issueReadsFor(
     delegate: string,
     prompt: RootPrompt,
-    lifetimeMs = 86_400_000n,
+    lifetimeMs = browserGrantLifetimeMs,
   ) {
     if (!parseDid(delegate) || delegate === this.#principal) {
       throw new Error("Invalid persona delegate");
@@ -423,8 +429,14 @@ export class DeviceIdentity {
   }
 
   /** Binds an authenticated socket without exposing the device signing key. */
-  driver(socket: WebSocket, did: string) {
-    return RowDriver.directory(socket, spaceDigest(did), this.#key);
+  driver(socket: WebSocket, did: string, engine?: EngineSession) {
+    return RowDriver.directory(
+      socket,
+      spaceDigest(did),
+      this.#key,
+      engine,
+      this.principal,
+    );
   }
 
   /** Issues a signed open and checks the reply against its client nonce. */
@@ -434,6 +446,7 @@ export class DeviceIdentity {
     challenge: Challenge,
     core?: CoreSupport,
     understands: readonly string[] = ["base"],
+    homeRoot?: string,
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
@@ -450,13 +463,14 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures(understands),
+      ...interactionFeatures([...understands, "release-session"]),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.did,
       signature: this.#key.sign(
         challengeBytes("open", challenge.nonce, identity + server.host),
       ),
       chain,
+      ...(this.#home && { home: this.#home(homeRoot) }),
       ...(this.#persona?.readsFor
         ? { readsFor: this.#persona.readsFor.slice() }
         : {}),
@@ -483,7 +497,7 @@ export class DeviceIdentity {
         );
         const binding = checkedWelcome(
           encodeControl(welcome),
-          0,
+          welcome.session ?? 0,
           anchor,
           welcome.offers,
         );
@@ -697,23 +711,33 @@ export class DeviceIdentity {
     };
   }
 
-  /** Stores the device's private seed and one public, signed link. */
+  /**
+   * Stores the device seed and signed link after optional server enrollment.
+   * Only the enrollment handshake carries the issuer's signed personal genesis.
+   */
   static async link(
     storage: StoragePort,
     prompt: RootPrompt,
-    expires: bigint,
+    expiration: bigint | { lifetimeMs: bigint },
     record: RecordStatement,
     now = () => BigInt(Date.now()),
+    enrollment?: {
+      open(device: DeviceIdentity): Promise<void>;
+    },
   ) {
     const seed = crypto.getRandomValues(new Uint8Array(32));
     try {
       const key = new SigningKey(seed);
-      const link = issueDelegation(await prompt(), {
+      const root = await prompt();
+      const notBefore = now();
+      const link = issueDelegation(root, {
         delegate: key.did,
         kind: "represents",
         scope: fullScope,
-        notBefore: now(),
-        expires,
+        notBefore,
+        expires: typeof expiration === "bigint"
+          ? expiration
+          : notBefore + expiration.lifetimeMs,
       });
       const statement = encodeDelegation(link);
       const device = new DeviceIdentity(
@@ -723,6 +747,21 @@ export class DeviceIdentity {
         now,
         storage,
       );
+      if (enrollment) {
+        // Discovery can refresh while the channel opens. Its signed
+        // description determines which lineage the issuer signs.
+        device.#home = (homeRoot) =>
+          encodeSpaceMessage({
+            kind: "create",
+            requestId: 1,
+            genesis: signGenesis(root, root.did, homeRoot),
+          });
+        try {
+          await enrollment.open(device);
+        } finally {
+          device.#home = undefined;
+        }
+      }
       await record("record-delegation", statement.slice());
       await binaryRecords(storage).write(storageKey, {
         principal: link.issuer,

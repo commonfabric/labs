@@ -145,7 +145,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/shell/src/row/",
       "base/pattern-language/src/",
       "base/pattern-language/survey/",
-      "base/pattern-compiler/src/",
+      "base/pattern-language/test/",
     ],
   },
   {
@@ -181,7 +181,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/core/exec/",
       "runtime/core/abi/",
       "runtime/client/src/",
-      "base/pattern-compiler/src/",
+      "base/pattern-language/test/",
       "tasks/cfc-spec-header.ts",
       "tasks/cfc-spec-snapshot.ts",
       "tasks/check-cfc-correspondence.ts",

@@ -1,43 +1,24 @@
 /**
- * Exercises two signed Chrome sessions on the generic row host. Pass
- * --snapshot FILE and --limit N to choose the board export and prefix.
- * Use --out DIR to retain the install and database for inspection.
+ * Exercises two signed Chrome sessions on synthetic Topics discussions.
+ * Pass `--snapshot FILE` for a public board export and `--limit N` to set
+ * the thread count. Use `--out DIR` to keep the local installation.
  */
 
-import { searchText } from "@commonfabric/pattern-language";
 import { parseArgs } from "@std/cli/parse-args";
 import { expect } from "@std/expect";
-import { resolve } from "@std/path";
 
 import { chromium, type Page } from "playwright-core";
 
+import { searchText } from "@commonfabric/pattern-language";
+
+import { bindFixture } from "../integration/browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { generateTopics } from "./bench-fixtures.ts";
 import {
   importTopics,
   readTopics,
   type SnapshotTopic,
 } from "./import-topics-snapshot.ts";
-
-/** Supplies deterministic threads for machines without a local snapshot. */
-function synthetic(count: number): SnapshotTopic[] {
-  const author = { name: "Taylor" };
-  return Array.from({ length: count }, (_, i) => ({
-    numericId: i + 1,
-    id: "top/" + (i + 1),
-    confidentiality: "public",
-    author,
-    title: (i % 2 ? "Topics" : "Notes") + " meeting " + (i + 1),
-    body: "Agenda for meeting " + (i + 1),
-    comments: [{ author, body: "Reply " + (i + 1) }],
-    links: [{
-      addedBy: author,
-      url: "https://example.org/" + i,
-      kind: "doc",
-      label: "Agenda",
-    }],
-    mentions: i ? ["top/" + i] : [],
-  }));
-}
 
 const cards = (page: Page) => page.locator("aside li button");
 const button = (page: Page, name: string) =>
@@ -116,14 +97,21 @@ async function discussion(page: Page, topics: SnapshotTopic[]) {
     target.body,
   );
   expect(await article.locator("ol li p").allTextContents()).toEqual(
-    target.comments.filter((c) => !c.removedAt).map((c) => c.body.trim()),
+    target.comments.filter((c) => !c.removedAt).slice(0, 4096).map((c) =>
+      c.body.trim()
+    ),
   );
   expect(await article.locator("code").allTextContents()).toEqual(
-    target.links.filter((l) => !l.removedAt).map((l) => l.url.trim()),
+    target.links.filter((l) => !l.removedAt).slice(0, 4096).map((l) =>
+      l.url.trim()
+    ),
   );
   const sources = topics.filter((t) => t.mentions.includes(target.id));
-  expect(await article.locator("li button").allTextContents()).toEqual(
-    sources.map(title),
+  expect(
+    await article.locator("li button").filter({ hasText: /^#/ })
+      .allTextContents(),
+  ).toEqual(
+    sources.slice(0, 200).map(title),
   );
   await article.getByRole("button", { name: title(sources[0]), exact: true })
     .click();
@@ -132,7 +120,11 @@ async function discussion(page: Page, topics: SnapshotTopic[]) {
 }
 
 /** Checks session isolation and live convergence without a reload or reconnect. */
-async function exercise(origin: string, topics: SnapshotTopic[]) {
+async function exercise(
+  origin: string,
+  topics: SnapshotTopic[],
+  credentials: (viewer: number) => Promise<string>,
+) {
   const browser = await chromium.launch({
     channel: "chrome",
     headless: true,
@@ -143,6 +135,7 @@ async function exercise(origin: string, topics: SnapshotTopic[]) {
     const pages = await Promise.all([browser.newPage(), browser.newPage()]);
     const loads = [0, 0], sockets = [0, 0];
     for (const [i, page] of pages.entries()) {
+      await bindFixture(page, origin, await credentials(i));
       page.setDefaultTimeout(15000);
       page.on("console", (m) => {
         if (m.type() === "error" || m.text() === "Action refused") {
@@ -208,7 +201,7 @@ async function exercise(origin: string, topics: SnapshotTopic[]) {
     }
     await button(alice, "Activity").click();
     await cards(alice).nth(49).waitFor();
-    await alice.locator("summary").click();
+    await alice.getByText("New Topic", { exact: true }).click();
     const subject = "Seed exchange " + crypto.randomUUID().replaceAll("-", "");
     const body = "Which seeds should we bring on Saturday?";
     await input(alice, "Display name").fill("Alex");
@@ -264,20 +257,17 @@ const count = Number(limit);
 if (!Number.isSafeInteger(count) || count < 100) {
   throw new Error("Choose at least 100 topics for the window test");
 }
-const path = snapshot ??
-  resolve(
-    Deno.env.get("HOME") ?? ".",
-    "cf-snapshots/topics-board-snapshot.json",
-  );
-const topics = await readTopics(path, count).catch((e) => {
-  if (snapshot || !(e instanceof Deno.errors.NotFound)) throw e;
-  console.log("Using synthetic threads");
-  return synthetic(count);
-});
-console.log(path, topics.length);
+const topics = snapshot
+  ? await readTopics(snapshot, count)
+  : generateTopics(count);
+console.log(snapshot ?? "Synthetic threads", topics.length);
 const dir = out ?? await Deno.makeTempDir();
 try {
-  await importTopics(dir, topics, (origin) => exercise(origin, topics));
+  await importTopics(
+    dir,
+    topics,
+    (origin, credentials) => exercise(origin, topics, credentials),
+  );
 } finally {
   if (!out) await Deno.remove(dir, { recursive: true });
 }

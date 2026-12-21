@@ -5,9 +5,9 @@ import { fromFileUrl, join } from "@std/path";
 import type { Page } from "playwright-core";
 
 import {
-  decodeExecutablePlan,
-  encodeExecutablePlan,
-} from "@commonfabric/pattern-compiler/plan";
+  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
+  encodeExecutablePlanForTestingOnly as encodeExecutablePlan,
+} from "@commonfabric/pattern-language/for-testing-only";
 
 import { build } from "../scripts/build-browser.ts";
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
