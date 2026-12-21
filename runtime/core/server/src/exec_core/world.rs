@@ -71,14 +71,17 @@ impl PageRows {
         snapshot: &binding::Snapshot,
         relation: RelationKey,
         id: &[u8; 32],
-    ) -> Option<image::Row> {
+    ) -> binding::Result<Option<image::Row>> {
         let key = (relation, *id);
         if let Some(row) = self.rows.get(&key) {
-            return Some(row.clone());
+            return Ok(Some(row.clone()));
         }
-        let row = image::Row::from(snapshot.get(relation, id).ok()??);
+        let Some(stored) = snapshot.get(relation, id)? else {
+            return Ok(None);
+        };
+        let row = image::Row::from(stored);
         self.remember(key, &row);
-        Some(row)
+        Ok(Some(row))
     }
 
     // A small record still allocates a tree node. Include that allowance
@@ -1397,8 +1400,7 @@ mod tests {
                 None,
             )?;
             projection.inspected.insert(fixture::REL, 1);
-            let (found, work) =
-                store.read_counted(|s| Ok(projection.pages.get(s, relation, &id)))?;
+            let (found, work) = store.read_counted(|s| projection.pages.get(s, relation, &id))?;
             Ok((found.map(|r| r.version), work.rows_decoded))
         };
         assert_eq!(read(&mut worlds, &store, 1)?, (Some(1), 1));
@@ -1411,6 +1413,21 @@ mod tests {
         for viewer in [1, 2] {
             assert_eq!(read(&mut worlds, &store, viewer)?, (Some(2), 1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn page_rows_distinguish_absent_ids_from_storage_errors() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let source = fixture::fixture();
+        store.install_plan(&source)?;
+        let mut pages = PageRows::default();
+        let absent = store.read(|s| pages.get(s, key(&source, fixture::REL), &[1; 32]))?;
+        assert!(absent.is_none());
+        let unknown = key(&source, RelationId(u32::MAX));
+        assert!(store.read(|s| pages.get(s, unknown, &[1; 32])).is_err());
+        assert!(pages.rows.is_empty());
         Ok(())
     }
 

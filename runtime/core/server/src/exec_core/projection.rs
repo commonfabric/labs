@@ -135,9 +135,9 @@ impl Read<'_> {
         missing: &BTreeSet<RelationId>,
         classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
         inspected: &BTreeMap<RelationId, usize>,
-    ) -> Option<(commonfabric_core_exec::World, usize)> {
+    ) -> binding::Result<Option<(commonfabric_core_exec::World, usize)>> {
         if reader.world.rows.len() > world::PageRows::LIMIT || !missing.contains(&source) {
-            return None;
+            return Ok(None);
         }
         let plan = reader.plan();
         let query = plan.views[&view].query;
@@ -145,19 +145,28 @@ impl Read<'_> {
         if target.is_some_and(|r| r == source || !missing.contains(&r))
             || missing.iter().any(|&r| r != source && Some(r) != target)
         {
-            return None;
+            return Ok(None);
         }
-        let ids = reader.instance_window_ids(view, display, params, labels, 16_777_216)?;
-        let mut bound = reader.world.rows.len();
-        for r in missing {
-            bound = bound.checked_add(*inspected.get(r)?)?;
-        }
+        let Some(ids) = reader.instance_window_ids(view, display, params, labels, 16_777_216)
+        else {
+            return Ok(None);
+        };
+        let Some(bound) = missing
+            .iter()
+            .try_fold(reader.world.rows.len(), |bound, r| {
+                bound.checked_add(*inspected.get(r)?)
+            })
+        else {
+            return Ok(None);
+        };
         let scope = self.host.reader(self.actor.principal, self.policy.instance);
         let mut rows = Vec::new();
         let mut references = BTreeMap::new();
         let mut targets = BTreeSet::new();
         for id in ids {
-            let row = pages.get(snapshot, key(plan, source), id.as_bytes())?;
+            let Some(row) = pages.get(snapshot, key(plan, source), id.as_bytes())? else {
+                return Ok(None);
+            };
             if target.is_some() {
                 for field in row.fields.values() {
                     if let Stored::Ref(id) = field {
@@ -166,18 +175,20 @@ impl Read<'_> {
                 }
             }
             if !scope.visible(plan, source, &row) || references.insert(row.id, source).is_some() {
-                return None;
+                return Ok(None);
             }
             rows.push(confirmed_row(source, row));
         }
         if let Some(target) = target {
             for id in targets {
-                let row = pages.get(snapshot, key(plan, target), &id)?;
+                let Some(row) = pages.get(snapshot, key(plan, target), &id)? else {
+                    return Ok(None);
+                };
                 if !scope.visible(plan, target, &row)
                     || row.expiry.is_some_and(|t| t < self.policy.time as i64)
                     || references.insert(row.id, target).is_some()
                 {
-                    return None;
+                    return Ok(None);
                 }
                 if missing.contains(&target) {
                     rows.push(confirmed_row(target, row));
@@ -185,7 +196,7 @@ impl Read<'_> {
             }
         }
         let mut world = reader.world.clone();
-        client::update_rows(
+        Ok(client::update_rows(
             &mut world,
             self.policy,
             plan,
@@ -194,8 +205,8 @@ impl Read<'_> {
             &labels.public(),
             &references,
         )
-        .ok()?;
-        Some((world, bound))
+        .ok()
+        .map(|_| (world, bound)))
     }
 
     fn check_existence(&self) -> HostResult<()> {
@@ -558,6 +569,9 @@ impl Read<'_> {
                 }
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
+                // The template walk returns only evaluator refusals. Carry a
+                // storage failure back to the enclosing snapshot unchanged.
+                let mut page_error = None;
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
                     if !missing.is_empty() {
@@ -636,21 +650,28 @@ impl Read<'_> {
                         let page;
                         let bounded;
                         if !missing_inputs.is_empty() {
-                            let candidate = source.and_then(|relation| {
-                                self.page(
-                                    reader,
-                                    id,
-                                    &display,
-                                    &params,
-                                    dictionary,
-                                    snapshot,
-                                    &mut projection.pages,
-                                    relation,
-                                    &missing_inputs,
-                                    &projection.classes,
-                                    &projection.inspected,
-                                )
-                            });
+                            let candidate = source
+                                .map(|relation| {
+                                    self.page(
+                                        reader,
+                                        id,
+                                        &display,
+                                        &params,
+                                        dictionary,
+                                        snapshot,
+                                        &mut projection.pages,
+                                        relation,
+                                        &missing_inputs,
+                                        &projection.classes,
+                                        &projection.inspected,
+                                    )
+                                })
+                                .transpose()
+                                .map_err(|error| {
+                                    page_error = Some(error);
+                                    Refusal::InvalidInput
+                                })?
+                                .flatten();
                             let Some((rows, bound)) = candidate else {
                                 needed.extend(&missing_inputs);
                                 return Err(Refusal::Missing);
@@ -759,6 +780,11 @@ impl Read<'_> {
                         .ok_or(Refusal::Missing)?
                         .rows)
                 });
+                if let Some(error) = page_error {
+                    // Do not reuse the walk's placeholder refusal on retry.
+                    demand.cache.park();
+                    return Err(error);
+                }
                 if skipped.get() != 0 && !historical {
                     eprintln!(
                         "Row-set read skipped {} withheld contributors",
