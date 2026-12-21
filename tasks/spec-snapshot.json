@@ -1,5 +1,5 @@
 {
-  "specsCommit": "63510ac9a1eb61799d1c4ed858a3049771e68a60",
+  "specsCommit": "59fcaf839367f3051762ef2a195452a9782759a3",
   "sections": [
     "1",
     "1.1",
@@ -698,14 +698,14 @@
     {
       "file": "03-core-concepts.md",
       "section": "3.1.2",
-      "name": "joinConfidentiality",
-      "sha256": "88d90dc528a9b95a9af8fdeab46bdc0bfa1547050fe4ca5585388b8a8e14edd6"
+      "name": "join_confidentiality",
+      "sha256": "9f1a08e3809a5ce5d0735755af3a02527b724c856672dfe030295f2ba19d606b"
     },
     {
       "file": "03-core-concepts.md",
       "section": "3.1.4",
-      "name": "canAccess",
-      "sha256": "96b001253ef57fb1cef5ea183c83088a352a1bacfe2b6788ee464b354efb2a09"
+      "name": "can_access",
+      "sha256": "ec41067b793803fa1de0d62cfb7f37a4bc2803d3060a13808775796148718532"
     },
     {
       "file": "03-core-concepts.md",
@@ -1088,68 +1088,68 @@
     {
       "file": "08-07-transformation-rules.md",
       "section": "8.7.2",
-      "name": "metersToFeet",
-      "sha256": "9a88eb5a9e0b7e546b24b479eac87b267c36ad41fc76b329d92bb1c96322289f"
+      "name": "meters_to_feet",
+      "sha256": "b1908fa965e3559a3b20b2b4f286604908b1b473de900feddcf5b8fa0aa988c4"
     },
     {
       "file": "08-07-transformation-rules.md",
       "section": "8.7.2",
-      "name": "lookupEndorsedTransformer",
-      "sha256": "a4aa6826803f4fd409bc9280a8f841d71b7bef3f787ba89832a80084704a2da7"
+      "name": "lookup_endorsed_transformer",
+      "sha256": "44729ae3f12fe25ee3cd0d06f337620c7c2213af92a3ac19d7a2af91ee13da80"
     },
     {
       "file": "08-07-transformation-rules.md",
       "section": "8.7.2",
-      "name": "verifyEndorsedTransformation",
-      "sha256": "a4aa6826803f4fd409bc9280a8f841d71b7bef3f787ba89832a80084704a2da7"
+      "name": "verify_endorsed_transformation",
+      "sha256": "44729ae3f12fe25ee3cd0d06f337620c7c2213af92a3ac19d7a2af91ee13da80"
     },
     {
       "file": "08-07-transformation-rules.md",
       "section": "8.7.2",
       "name": "deriveTransformationLabel",
-      "sha256": "a4aa6826803f4fd409bc9280a8f841d71b7bef3f787ba89832a80084704a2da7"
+      "sha256": "33ce90f14934ca687151542392117c22a680a03c68500a57859f13a7abb8377f"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.1",
-      "name": "implementationIdentityAtom",
-      "sha256": "873010cef41b413967084116029edb12cd5ad572359aabce954e990d38aa83ee"
+      "name": "implementation_identity_atom",
+      "sha256": "ad5dd14a08819ac182a737bce9c0e8214cadf1e70fa1839901c157173f28724b"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.1",
-      "name": "deriveLabelWithTrustGate",
-      "sha256": "873010cef41b413967084116029edb12cd5ad572359aabce954e990d38aa83ee"
+      "name": "derive_label_with_trust_gate",
+      "sha256": "ad5dd14a08819ac182a737bce9c0e8214cadf1e70fa1839901c157173f28724b"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.2",
-      "name": "taintPc",
-      "sha256": "6708b1d0dcd814fda1c4b6b5c8190405788183f95164e6906424aaa90620499b"
+      "name": "taint_pc",
+      "sha256": "f0e7a33aa34d71d516b6a95650dc67c93886e676dfca028510dfabfada048b44"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.2",
-      "name": "propagateLabels",
-      "sha256": "6708b1d0dcd814fda1c4b6b5c8190405788183f95164e6906424aaa90620499b"
+      "name": "propagate_labels",
+      "sha256": "f0e7a33aa34d71d516b6a95650dc67c93886e676dfca028510dfabfada048b44"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.3",
-      "name": "deriveTransformedLabel",
-      "sha256": "da3a425e6bdf2177c224fe5ebfe2c8827e891f96d1bd9b9e4b7baecbdcb10edb"
+      "name": "derive_transformed_label",
+      "sha256": "d8706ce08c3b56a3ccccce20a330440f57da4cb8058e53fb003abb09f0ac985a"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.3",
-      "name": "concatClauses",
-      "sha256": "da3a425e6bdf2177c224fe5ebfe2c8827e891f96d1bd9b9e4b7baecbdcb10edb"
+      "name": "concat_clauses",
+      "sha256": "d8706ce08c3b56a3ccccce20a330440f57da4cb8058e53fb003abb09f0ac985a"
     },
     {
       "file": "08-09-runtime-label-propagation.md",
       "section": "8.9.3",
-      "name": "intersectAtoms",
-      "sha256": "da3a425e6bdf2177c224fe5ebfe2c8827e891f96d1bd9b9e4b7baecbdcb10edb"
+      "name": "intersect_atoms",
+      "sha256": "d8706ce08c3b56a3ccccce20a330440f57da4cb8058e53fb003abb09f0ac985a"
     },
     {
       "file": "08-10-validation-at-boundaries.md",
@@ -1292,56 +1292,56 @@
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.4",
-      "name": "canWrite",
-      "sha256": "d51ea854fe7d3c04a4b0da5db192df90d1ad77ea2c5d09d88bd038d956b395a1"
+      "name": "can_write",
+      "sha256": "deb0d02390fefcf5544529669fd9df614808058edaf04b80c529557c901c5db1"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.4",
-      "name": "readLabel",
-      "sha256": "53843b1f199f55bf3630f13eb2e1ebdedfccb18ea57fc2e8f5982260b9cb68cc"
+      "name": "read_label",
+      "sha256": "e18827d90def9c097bc71c7373b5dabf625a8e92e525b8e1972d534f1d1fd4fc"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.6",
-      "name": "onCellExpiration",
-      "sha256": "928ab29914a50b74989076397cede64699b5b59f1ed981bdc878fb571237e9ef"
+      "name": "on_cell_expiration",
+      "sha256": "4ecbfcafcdfa3b2d577961f9e8738b737a1aa1da3077d02888f2fe4b382a09e9"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.6",
-      "name": "propagateExpiration",
-      "sha256": "928ab29914a50b74989076397cede64699b5b59f1ed981bdc878fb571237e9ef"
+      "name": "propagate_expiration",
+      "sha256": "4ecbfcafcdfa3b2d577961f9e8738b737a1aa1da3077d02888f2fe4b382a09e9"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.7",
-      "name": "canReleaseStoredClause",
-      "sha256": "b201599470239d75b183402f5c3be0ac6973eab7b713462110415aa0912a9e90"
+      "name": "can_release_stored_clause",
+      "sha256": "f35b5b234e5d25ef8feb3812b13e8d54d0a3649d811e40a177f7bd001f1f9e98"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.7",
-      "name": "standsForActor",
-      "sha256": "b201599470239d75b183402f5c3be0ac6973eab7b713462110415aa0912a9e90"
+      "name": "stands_for_actor",
+      "sha256": "f35b5b234e5d25ef8feb3812b13e8d54d0a3649d811e40a177f7bd001f1f9e98"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.7",
-      "name": "ownerReleaseAt",
-      "sha256": "b201599470239d75b183402f5c3be0ac6973eab7b713462110415aa0912a9e90"
+      "name": "owner_release_at",
+      "sha256": "f35b5b234e5d25ef8feb3812b13e8d54d0a3649d811e40a177f7bd001f1f9e98"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.10",
-      "name": "restoredDeclared",
-      "sha256": "a91800f7f413acae2bfd118087def931c8702e0be4157d55cdd314ad61e0c00b"
+      "name": "restored_declared",
+      "sha256": "fd3bc838698ef4292f71de586865adbc40108315536ca21bd939504463a56a1c"
     },
     {
       "file": "08-12-store-label-monotonicity.md",
       "section": "8.12.10",
-      "name": "restoreAt",
-      "sha256": "a91800f7f413acae2bfd118087def931c8702e0be4157d55cdd314ad61e0c00b"
+      "name": "restore_at",
+      "sha256": "fd3bc838698ef4292f71de586865adbc40108315536ca21bd939504463a56a1c"
     },
     {
       "file": "08-13-opaque-inputs.md",
@@ -1370,14 +1370,14 @@
     {
       "file": "08-15-write-authority.md",
       "section": "8.15.6",
-      "name": "authorizeWrite",
-      "sha256": "bee59e86a2b81149ea1344cf023ec9d31895d5071e7956d99affb130799c2781"
+      "name": "authorize_write",
+      "sha256": "592d208880e12131e13956ae97d3b1da0913c0258f7d007f74b377aebf39d33c"
     },
     {
       "file": "08-15-write-authority.md",
       "section": "8.15.12",
-      "name": "reauthorizeWriters",
-      "sha256": "0592ef8c8047656051982741e604636db74dc912540604fc9865392b617bfd9d"
+      "name": "reauthorize_writers",
+      "sha256": "334702d8e645be52d92610d7ccaea3d0752d16a53d0ad682d49cf3104cba5a81"
     },
     {
       "file": "10-safety-invariants.md",

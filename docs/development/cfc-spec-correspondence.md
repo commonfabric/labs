@@ -69,8 +69,9 @@ The vocabulary:
   08-*, 10, 17 and 18 defines its chapter file, section, name and the SHA-256
   of the block. It holds no spec text. The generator reads TypeScript
   declarations in `ts` and `typescript` fences. In `rust` fences it reads
-  `fn` and `pub fn` declarations with the opening parenthesis on the same
-  line as the name. Each declaration shares the hash of its whole block.
+  `fn` and `pub fn` declarations with optional lifetime parameters. The
+  name, any lifetime parameters and the opening parenthesis stay on one
+  line. Each declaration shares the hash of its whole block.
 - **Ruling.** A specs pull request that settles a question the specification
   did not answer, in the form `cfc/13-11-decisions.md` uses: the question, why
   it is open, the options, the proposed text, who ruled, who reviewed.

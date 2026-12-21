@@ -6,7 +6,7 @@ use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
 use super::{IntegrityCheck, IntegrityPattern, Writer};
 
 /// Joins confidentiality by concatenating the two conjunctions.
-/// @spec 03-core-concepts.md §3.1.2 joinConfidentiality sha256:88d90dc528a9b95a9af8fdeab46bdc0bfa1547050fe4ca5585388b8a8e14edd6
+/// @spec 03-core-concepts.md §3.1.2 join_confidentiality sha256:9f1a08e3809a5ce5d0735755af3a02527b724c856672dfe030295f2ba19d606b
 pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
     let mut joined = Vec::with_capacity(a.len() + b.len());
     joined.extend_from_slice(a);
@@ -101,7 +101,7 @@ pub fn can_update_store_label(current: &Label, proposed: &Label) -> bool {
 }
 
 /// Checks the written confidentiality against the destination's declared policy.
-/// @spec 08-12-store-label-monotonicity.md §8.12.4 canWrite sha256:d51ea854fe7d3c04a4b0da5db192df90d1ad77ea2c5d09d88bd038d956b395a1
+/// @spec 08-12-store-label-monotonicity.md §8.12.4 can_write sha256:deb0d02390fefcf5544529669fd9df614808058edaf04b80c529557c901c5db1
 pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
     is_more_restrictive_cnf(&data_label.confidentiality, &store_label.confidentiality)
 }
@@ -137,7 +137,7 @@ pub fn verify_required_integrity_coherent(
 }
 
 /// Requires the exact implementation identity in the field's writer set.
-/// @spec 08-15-write-authority.md §8.15.6 authorizeWrite sha256:bee59e86a2b81149ea1344cf023ec9d31895d5071e7956d99affb130799c2781
+/// @spec 08-15-write-authority.md §8.15.6 authorize_write sha256:592d208880e12131e13956ae97d3b1da0913c0258f7d007f74b377aebf39d33c
 pub fn authorize_write(handler: &Writer, write_authorized_by: &[Writer]) -> bool {
     write_authorized_by.contains(handler)
 }
@@ -151,7 +151,7 @@ pub struct WriterRequirement {
 
 /// Tests the writer part of an upgrade. The host verifies admission at
 /// installation and checks the independent requirements on the target.
-/// @spec 08-15-write-authority.md §8.15.12 reauthorizeWriters sha256:0592ef8c8047656051982741e604636db74dc912540604fc9865392b617bfd9d
+/// @spec 08-15-write-authority.md §8.15.12 reauthorize_writers sha256:334702d8e645be52d92610d7ccaea3d0752d16a53d0ad682d49cf3104cba5a81
 pub fn reauthorize_writers(before: &[WriterRequirement], after: &[WriterRequirement]) -> bool {
     if before.is_empty() || after.is_empty() {
         return false;
