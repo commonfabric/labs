@@ -1,0 +1,453 @@
+/**
+ * The suites that need Cargo: the runtime's Rust tests in `runtime/core`, and
+ * the CI library's tests of its Rust support, which build and run a fixture
+ * workspace of their own.
+ *
+ * The runtime's tests are one suite over every package of the workspace, so
+ * that every batch builds each dependency with the features the whole
+ * workspace turns on, as `cargo test --workspace` does. Two more suites run
+ * what that one cannot: the tests marked `#[ignore]` that are meant to run in
+ * continuous integration, and the harness's fault tests, which need a
+ * feature turned on. The runtime's checks, its formatting, lints,
+ * WebAssembly builds and Python checks among them, are checks of suites of
+ * their own.
+ */
+
+import {
+  type CargoCrate,
+  cargoCrates,
+  cargoSuite,
+  type CargoTarget,
+  cargoTargets,
+  featuresOff,
+} from "@commonfabric/ci/cargo";
+import type { CoverageMember } from "@commonfabric/ci/repository";
+import {
+  type Check,
+  commandSuite,
+  fileSuite,
+  type MeasuredSet,
+  type Suite,
+} from "@commonfabric/ci/suite";
+import { existsSync } from "@std/fs/exists";
+import * as path from "@std/path";
+import { filesIn } from "./deno-task.ts";
+import { memberScope } from "./unit.ts";
+
+/** Where the CI library keeps its tests that drive Cargo. */
+const LIBRARY_TESTS = "base/ci/test/cargo";
+
+/** The runtime's Cargo workspace. */
+export const CORE = "runtime/core";
+
+/** A file of the runtime's workspace, repository-relative. */
+const core = (file: string) => `${CORE}/${file}`;
+
+/** The harness test that drives the Fabric provider through `cf`. */
+const FABRIC = core("harness/cf-harness/tests/fabric.rs");
+
+/** The harness test that builds a release of the harness. */
+const RELEASE = core("harness/cf-harness/tests/release.rs");
+
+/**
+ * The harness's targets that test something more where the feature
+ * `faults` builds it with defects: two that require it, and two that run
+ * without it too.
+ */
+const FAULTS = [
+  core("harness/cf-harness/src/lib.rs"),
+  core("harness/cf-harness/tests/clock.rs"),
+  core("harness/cf-harness/tests/faults.rs"),
+  core("harness/cf-harness/tests/providers.rs"),
+];
+
+/** The exec test that reads the Topics scale fixtures. */
+const TOPICS_SCALE = core("exec/tests/topics_scale.rs");
+
+/** What every suite of the runtime's tests shares. */
+const RUNTIME = {
+  needs: ["deno", "cargo"],
+  workspace: CORE,
+  records: { kind: "unit", scope: memberScope(CORE) },
+  cargoArgs: ["--locked"],
+} as const;
+
+/** The build of `cf`, which the Fabric test starts beside the harness. */
+const CF = {
+  args: ["-p", "commonfabric-core-cf", "--bin", "cf"],
+  for: [FABRIC],
+};
+
+/**
+ * The directory of the crate holding `unit`, repository-relative: the
+ * nearest directory above it holding a manifest.
+ */
+function crateOf(root: string, unit: string): string {
+  for (let dir = path.dirname(unit); dir !== "."; dir = path.dirname(dir)) {
+    if (existsSync(path.join(root, dir, "Cargo.toml"))) return dir;
+  }
+  throw new Error(`no crate holds ${unit}`);
+}
+
+/** The runtime's crates, each the directory holding one, and their targets. */
+async function crates(root: string): Promise<Map<string, CargoTarget[]>> {
+  const targets = await cargoTargets(root, CORE);
+  return Map.groupBy(targets, ({ unit }) => crateOf(root, unit));
+}
+
+/**
+ * The runtime's crates as coverage members, each over its own directory and
+ * recorded under the workspace's scope. A tree without the runtime's
+ * workspace has none.
+ */
+export async function crateMembers(root: string): Promise<CoverageMember[]> {
+  if (!existsSync(path.join(root, CORE, "Cargo.toml"))) return [];
+  return [...(await crates(root)).keys()].map((name) => ({
+    name,
+    scope: memberScope(CORE),
+    sources: [name],
+  }));
+}
+
+/** A check of the runtime's, run in its workspace. */
+function inCore(
+  name: string,
+  kind: string,
+  command: readonly string[],
+  reachedBy: readonly string[],
+  cwd = CORE,
+): Check {
+  return { name, kind, reachedBy, cwd, command: () => command };
+}
+
+/**
+ * The pattern language's Unicode data, outside the workspace, which the
+ * operation library's build script compiles in.
+ */
+const UNICODE_DATA = "base/pattern-language/src/unicode-data.json";
+
+/** The arguments of a `cargo clippy` that fails on any warning. */
+const clippy = (...args: string[]) => [
+  "cargo",
+  "clippy",
+  "--locked",
+  ...args,
+  "--",
+  "-D",
+  "warnings",
+];
+
+/** The arguments that run the Deno script `script` with every permission. */
+const denoRun = (script: string, ...args: string[]): [string, ...string[]] => [
+  Deno.execPath(),
+  "run",
+  "-A",
+  "--frozen",
+  script,
+  ...args,
+];
+
+/** The WebAssembly target the runtime's browser and sandbox builds use. */
+const WASM = ["--target", "wasm32-unknown-unknown"];
+
+/**
+ * The directories a change to which reaches a build of `packages`: each
+ * one's crate and every crate of the workspace it depends on, as the type
+ * check is reached through the modules its files import.
+ */
+type Built = (...packages: string[]) => string[];
+
+/**
+ * The runtime's checks that need Cargo. Its formatting and its lints,
+ * like Deno's, are reached by no path and chosen by their history; its
+ * builds, like the type check, by the crates they build. The size
+ * budget's and the two builds' bytes are a function of the lockfile and
+ * the toolchain as well as of the code, so those reach them too.
+ */
+function cargoChecks(built: Built): Check[] {
+  const bytes = [`${CORE}/Cargo.lock`, `${CORE}/rust-toolchain.toml`];
+  return [
+    inCore("cargo-fmt", "format", ["cargo", "fmt", "--all", "--check"], []),
+    inCore(
+      "cargo-clippy",
+      "lint",
+      clippy("--workspace", "--all-targets"),
+      [],
+    ),
+    inCore(
+      "cargo-clippy-wasm",
+      "lint",
+      clippy("--workspace", ...WASM, "--all-targets"),
+      [],
+    ),
+    inCore(
+      "cargo-clippy-abi-wasm",
+      "lint",
+      clippy(
+        "--package",
+        "commonfabric-core-abi",
+        "--no-default-features",
+        ...WASM,
+        "--all-targets",
+      ),
+      [],
+    ),
+    // The mutant build copies the Unicode data and the tokenizer beside it.
+    inCore("abi-two-builds", "gate", ["bash", "tests/two_builds/run.sh"], [
+      ...built(
+        "commonfabric-core-abi",
+        "commonfabric-core-workloads",
+        "commonfabric-core-wasm",
+      ),
+      ...bytes,
+      `${CORE}/tests/two_builds/`,
+      UNICODE_DATA,
+      "base/pattern-language/src/tokenizer.ts",
+    ]),
+    inCore(
+      "wasm-abi-tests",
+      "gate",
+      [
+        "cargo",
+        "test",
+        "--locked",
+        "--package",
+        "commonfabric-core-abi",
+        "--no-default-features",
+        ...WASM,
+        "--lib",
+      ],
+      [...built("commonfabric-core-abi"), `${CORE}/run-wasm-tests.mjs`],
+    ),
+    inCore(
+      "wasm-library-tests",
+      "gate",
+      ["cargo", "test", "--locked", "--workspace", ...WASM, "--lib"],
+      [...built(), `${CORE}/run-wasm-tests.mjs`, `${CORE}/.cargo/`],
+    ),
+    inCore(
+      "cargo-targets",
+      "gate",
+      denoRun("base/ci/src/cargo/metadata.ts", CORE),
+      [
+        `${CORE}/**/Cargo.toml`,
+        `${CORE}/**/tests/`,
+        `${CORE}/**/src/bin/`,
+        `${CORE}/**/examples/`,
+        `${CORE}/**/benches/`,
+        `${CORE}/**/src/lib.rs`,
+        `${CORE}/**/src/main.rs`,
+        "base/ci/src/cargo/manifest.ts",
+        "base/ci/src/cargo/metadata.ts",
+      ],
+      ".",
+    ),
+    inCore(
+      "check-row-patterns",
+      "gate",
+      [Deno.execPath(), "task", "check-row-patterns"],
+      [
+        ...built("commonfabric-core-compiler"),
+        "patterns/",
+        "tasks/check-row-patterns.ts",
+      ],
+      ".",
+    ),
+    inCore(
+      "native-compiler-agreement",
+      "gate",
+      denoRun("base/pattern-language/test/harness/agreement.ts"),
+      [...built("commonfabric-core-compiler"), "base/pattern-language/"],
+      ".",
+    ),
+    inCore("browser-startup-budget", "gate", [
+      "bash",
+      "wasm/check-browser-budget.sh",
+    ], [
+      ...built("commonfabric-core-wasm"),
+      ...bytes,
+      `${CORE}/wasm/`,
+      `${CORE}/check-wasm-size.sh`,
+      `${CORE}/wasm-size-ceiling.txt`,
+      UNICODE_DATA,
+      ".github/row-binaryen/",
+      // The test of collaborative editing it runs resolves its imports
+      // through the root's configuration and lockfile.
+      "deno.jsonc",
+      "deno.lock",
+    ]),
+  ];
+}
+
+/**
+ * Where a change reaches a build of some of the runtime's packages, given
+ * its crates, or of every crate where it names none.
+ */
+function builtFrom(crates: readonly CargoCrate[]): Built {
+  const byPackage = new Map(crates.map((crate) => [crate.package, crate]));
+  const byDirectory = new Map(crates.map((crate) => [crate.directory, crate]));
+  return (...packages) => {
+    const reached = new Set<string>();
+    const pending = (packages.length === 0 ? crates : packages.map((name) => {
+      const crate = byPackage.get(name);
+      if (crate === undefined) {
+        throw new Error(`the runtime's workspace has no package ${name}`);
+      }
+      return crate;
+    })).map(({ directory }) => directory);
+    for (let at = pending.pop(); at !== undefined; at = pending.pop()) {
+      if (reached.has(at)) continue;
+      reached.add(at);
+      for (const dependency of byDirectory.get(at)?.dependsOn ?? []) {
+        pending.push(dependency);
+      }
+    }
+    return [...reached].sort().map((directory) => `${directory}/`);
+  };
+}
+
+/**
+ * The runtime's checks written in Python, with binaryen's tools and
+ * `wasm-tools`, which `wasm/test_layout.py` reads modules with.
+ */
+const PYTHON_CHECKS: readonly Check[] = [
+  inCore("test-catalog", "gate", ["python3", "-B", "check-test-catalog.py"], [
+    `${CORE}/check-test-catalog.py`,
+    "docs/specs/compiled-row-runtime/",
+    `${CORE}/**/*.rs`,
+  ]),
+  inCore(
+    "core-python-tests",
+    "gate",
+    [
+      "python3",
+      "-B",
+      "-m",
+      "unittest",
+      "test_results.py",
+      "floors/test_check_test_catalog.py",
+      "wasm/test_layout.py",
+    ],
+    [`${CORE}/*.py`, `${CORE}/floors/`, `${CORE}/wasm/*.py`],
+  ),
+  inCore(
+    "document-control-record",
+    "gate",
+    ["python3", "-B", "-m", "unittest", "document_control.test_record"],
+    [`${CORE}/workloads/document_control/`],
+    `${CORE}/workloads`,
+  ),
+  inCore(
+    "harness-record-examples",
+    "gate",
+    ["python3", "-B", "harness/records/read_examples.py"],
+    [`${CORE}/harness/records/`],
+  ),
+];
+
+/**
+ * Every suite needing Cargo, read from the tree at `root`.
+ *
+ * @throws where the CI library's tests of its Rust support are missing,
+ * which would take them out of the topology without a word, or where a
+ * target a suite here names is missing from the workspace.
+ */
+export async function loadCargoSuites(root: string): Promise<Suite[]> {
+  const files = await filesIn(root, LIBRARY_TESTS);
+  if (files.length === 0) throw new Error(`${LIBRARY_TESTS} holds no tests`);
+  const byCrate = await crates(root);
+  const checks = cargoChecks(builtFrom(await cargoCrates(root, CORE)));
+  const isBudget = ({ name }: Check) => name === "browser-startup-budget";
+  const targets = [...byCrate.values()].flat();
+  const named = (units: readonly string[]): CargoTarget[] =>
+    units.map((unit) => {
+      const target = targets.find((candidate) => candidate.unit === unit);
+      if (target === undefined) {
+        throw new Error(`the runtime's workspace has no target ${unit}`);
+      }
+      return target;
+    });
+  // `cargo test` builds no target missing a feature it requires.
+  const builds = (target: CargoTarget) => featuresOff(target, []).length === 0;
+  const built = targets.filter(builds);
+  const server = built.filter(({ package: name }) =>
+    name === "commonfabric-core-server"
+  );
+  // Each crate's lines, measured by its own targets' tests.
+  const measured: MeasuredSet[] = [...byCrate].map(([crate, own]) => ({
+    member: crate,
+    reachedBy: [`${crate}/`],
+    units: own.filter(builds).map(({ unit }) => unit),
+  })).filter(({ units }) => units.length > 0);
+  return [
+    fileSuite({
+      id: "ci-cargo",
+      needs: ["deno", "cargo"],
+      parts: [{
+        packageDir: "base/ci",
+        flags: ["-A", "--frozen=true"],
+        records: { kind: "unit", scope: memberScope("base/ci") },
+        files,
+      }],
+    }),
+    cargoSuite({
+      id: "cargo",
+      ...RUNTIME,
+      targets: built,
+      measured,
+      builds: [
+        // The server's paired worker fixtures start the harness built
+        // beside them.
+        {
+          args: ["-p", "harness-binary", "--bin", "cf-harness"],
+          for: server.map(({ unit }) => unit),
+        },
+        CF,
+      ],
+      prepares: [{
+        command: denoRun(
+          "base/pattern-language/test/harness/topics-scale.ts",
+          "--prepare",
+        ),
+        for: [TOPICS_SCALE],
+      }],
+    }),
+    cargoSuite({
+      id: "cargo-ignored",
+      variant: "ignored",
+      ...RUNTIME,
+      targets: named([FABRIC, RELEASE]),
+      ignored: "only",
+      builds: [CF],
+    }),
+    commandSuite({
+      id: "cargo-checks",
+      needs: ["deno", "cargo"],
+      scope: memberScope(CORE),
+      checks: checks.filter((check) => !isBudget(check)),
+    }),
+    commandSuite({
+      id: "runtime-python",
+      needs: ["deno", "binaryen", "wasm-tools"],
+      scope: memberScope(CORE),
+      checks: PYTHON_CHECKS,
+    }),
+    {
+      ...commandSuite({
+        id: "browser-budget",
+        needs: ["deno", "cargo", "binaryen"],
+        scope: memberScope(CORE),
+        checks: checks.filter(isBudget),
+      }),
+      // The check runs the collaborative editing test over what it built.
+      sources: [`${CORE}/wasm/collaborative.test.mjs`],
+    },
+    cargoSuite({
+      id: "cargo-faults",
+      variant: "faults",
+      ...RUNTIME,
+      targets: named(FAULTS),
+      features: ["harness-binary/faults"],
+    }),
+  ];
+}

@@ -31,11 +31,9 @@ import { hasExecutableCode } from "./executable-source.ts";
 import { ALL_PACKAGES, integrationRerun } from "./integration.ts";
 import { repositoryFiles } from "./repository-files.ts";
 import { CI_WORKFLOW, LABS_RECORDS } from "./test-records-config.ts";
-import { loadTopology } from "./test-topology.ts";
-import { compiledRowTest } from "./test-topology/compiled-row.ts";
+import { allCoverageMembers, loadTopology } from "./test-topology.ts";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import {
-  coverageMembers,
   EXCLUDED_FROM_COVERAGE_GATE,
   FROZEN_CELL_PACKAGES,
 } from "./test-topology/unit.ts";
@@ -155,10 +153,8 @@ export const LABS_DIALS: ChosenDials = {
  */
 export async function candidateSurfaces(root: string): Promise<string[]> {
   return (await repositoryFiles(root)).filter((file) =>
-    !compiledRowTest(file) && (
-      DENO_TEST_FILE.test(file) ||
-      (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
-    )
+    DENO_TEST_FILE.test(file) ||
+    (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
   );
 }
 
@@ -322,12 +318,13 @@ export const LABS = {
   topology: loadTopology,
   capabilities: CAPABILITIES,
   coverage: {
-    members: coverageMembers,
+    members: allCoverageMembers,
     excluded: EXCLUDED_FROM_COVERAGE_GATE,
     // A file with no record in a report owes nothing where it opts out of
     // Deno's coverage, which leaves it out of every report, or where it
     // compiles to no executable code; the compile happens only for files a
-    // report leaves out.
+    // report leaves out. A Rust file no measured binary compiled owes every
+    // line, since its tests did not reach it.
     sources: {
       roots: COVERAGE_ROOTS,
       skippedDirectories: EXCLUDED_DIRECTORIES,
@@ -335,8 +332,9 @@ export const LABS = {
       group: coverageGroup,
       instrumented: isPatternCoverageTestName,
       owes: (content, absolutePath) =>
-        !isCoverageIgnoredFile(content) &&
-        hasExecutableCode(content, absolutePath),
+        absolutePath.endsWith(".rs") ||
+        (!isCoverageIgnoredFile(content) &&
+          hasExecutableCode(content, absolutePath)),
     },
   },
   candidateSurfaces,

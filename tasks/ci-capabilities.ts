@@ -11,6 +11,7 @@ import {
   platform,
   succeeds,
 } from "@commonfabric/ci/capabilities";
+import { cargoCapability } from "@commonfabric/ci/cargo";
 import {
   darwinLibfusePaths,
   LINUX_LIBFUSE_PATHS,
@@ -83,6 +84,160 @@ const fuse: LabsCapability = {
   },
 };
 
+/** Where `.github/row-binaryen` installs binaryen's tools. */
+const BINARYEN = ".github/row-binaryen";
+
+/**
+ * binaryen's tools, installed at the version `.github/row-binaryen` pins and
+ * put on the path, where `wasm/build-browser.sh` looks for `wasm-opt`.
+ */
+const binaryen: LabsCapability = {
+  id: "binaryen",
+  description: "binaryen's tools, at the version the repository pins",
+  preparesRunner: true,
+  async missing(context) {
+    const tool = path.join(
+      context.root,
+      BINARYEN,
+      "node_modules/.bin/wasm-opt",
+    );
+    return await succeeds(execOf(context), ["test", "-x", tool])
+      ? undefined
+      : `binaryen is not installed: run \`npm ci --prefix ${BINARYEN}\``;
+  },
+  async open(context) {
+    if (!context.dryRun) {
+      await execOf(context)("npm", [
+        "ci",
+        "--ignore-scripts",
+        "--prefix",
+        path.join(context.root, BINARYEN),
+      ]);
+    }
+    const bin = path.join(context.root, BINARYEN, "node_modules/.bin");
+    return exported({
+      PATH: `${bin}${path.DELIMITER}${Deno.env.get("PATH") ?? ""}`,
+    });
+  },
+};
+
+/**
+ * The Playwright WebKit the shell's host tests drive, at the version of
+ * Playwright the client pins, with the system libraries it needs.
+ */
+const webkit: LabsCapability = {
+  id: "webkit",
+  description: "Playwright's WebKit, at the version the client pins",
+  preparesRunner: true,
+  async missing(context, os = Deno.build.os) {
+    // Playwright keeps its browsers here unless told otherwise.
+    const home = os === "darwin"
+      ? "$HOME/Library/Caches/ms-playwright"
+      : "$HOME/.cache/ms-playwright";
+    return await succeeds(execOf(context), [
+        "sh",
+        "-c",
+        `ls -d "\${PLAYWRIGHT_BROWSERS_PATH:-${home}}"/webkit-*`,
+      ])
+      ? undefined
+      : "Playwright's WebKit is not installed";
+  },
+  async open(context) {
+    if (!context.dryRun) {
+      const client = path.join(context.root, "runtime/client");
+      const pinned = (await Deno.readTextFile(
+        path.join(client, "deno.jsonc"),
+      )).match(/playwright-core@[0-9.]+/)?.[0];
+      if (pinned === undefined) {
+        throw new Error("runtime/client/deno.jsonc pins no playwright-core");
+      }
+      // Deno's Node layer stops while Playwright unpacks WebKit, so Node
+      // installs it.
+      await execOf(context)("npx", [
+        "-y",
+        pinned,
+        "install",
+        "--with-deps",
+        "webkit",
+      ], { cwd: client });
+    }
+    return exported({});
+  },
+};
+
+/** The Rust toolchain the CI library provides, at what each workspace pins. */
+const toolchain = cargoCapability([".", "runtime/core"]);
+
+/**
+ * That toolchain, with the Cargo builds of every batch needing it pointed at
+ * one target directory and one profile, so that builds share what they can:
+ * without
+ * debug information, which makes the binaries several times the size and
+ * slower to link for nothing a run reads, and without incremental
+ * compilation, whose files a run never reuses. Some of the runtime's tests
+ * build with `--offline`, so it fetches every dependency the lockfile names.
+ */
+const cargo: LabsCapability = {
+  ...toolchain,
+  description: `${toolchain.description}, with the runtime's dependencies ` +
+    "fetched and one target directory and profile for every build",
+  async open(context) {
+    const opened = await toolchain.open(context);
+    const core = path.join(context.root, "runtime/core");
+    if (!context.dryRun) {
+      await execOf(context)("cargo", ["fetch", "--locked"], { cwd: core });
+    }
+    return {
+      ...opened,
+      env: {
+        ...opened.env,
+        CARGO_TARGET_DIR: path.join(core, "target"),
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_INCREMENTAL: "0",
+      },
+    };
+  },
+};
+
+/** The release of `wasm-tools` the runtime's layout tests read modules with. */
+const WASM_TOOLS_VERSION = "1.264.0";
+
+/** `wasm-tools`, at that release, installed for the lane and on the path. */
+const wasmTools: LabsCapability = {
+  id: "wasm-tools",
+  description: `wasm-tools ${WASM_TOOLS_VERSION}, which reads WebAssembly`,
+  needs: ["cargo"],
+  preparesRunner: true,
+  async missing(context) {
+    return await succeeds(execOf(context), [
+        "sh",
+        "-c",
+        "wasm-tools --version | grep -qE " +
+        `'^wasm-tools ${WASM_TOOLS_VERSION.replaceAll(".", "\\.")}( |$)'`,
+      ])
+      ? undefined
+      : `wasm-tools ${WASM_TOOLS_VERSION} is not on the path: run ` +
+        `\`cargo install --locked wasm-tools@${WASM_TOOLS_VERSION}\``;
+  },
+  async open(context) {
+    const root = path.join(context.workDir, "wasm-tools");
+    if (!context.dryRun) {
+      await execOf(context)("cargo", [
+        "install",
+        "--locked",
+        "--root",
+        root,
+        `wasm-tools@${WASM_TOOLS_VERSION}`,
+      ]);
+    }
+    return exported({
+      PATH: `${path.join(root, "bin")}${path.DELIMITER}${
+        Deno.env.get("PATH") ?? ""
+      }`,
+    });
+  },
+};
+
 /** The compiled `cf` command line on PATH, built on demand from this checkout. */
 const cf: LabsCapability = {
   id: "cf",
@@ -111,7 +266,14 @@ export const CAPABILITIES: ReadonlyMap<string, LabsCapability> = new Map(
   [
     ...COMMON_CAPABILITIES,
     platform(LINUX, "a Linux runner", "every-push"),
+    // The runtime builds with the toolchain its workspace pins, and the CI
+    // library's tests of its Rust support with the one a machine uses where
+    // nothing pins one.
+    cargo,
+    binaryen,
     fuse,
+    webkit,
+    wasmTools,
     cf,
   ].map((capability) => [capability.id, capability]),
 );

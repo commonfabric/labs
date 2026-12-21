@@ -238,6 +238,20 @@ jobs:
           # shellcheck disable=SC2086
           deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run
 
+      # A lane running the runtime's Rust tests builds them, and the
+      # dependencies' builds come from the cache the `rust-cache` job saves
+      # on the default branch. The workspace's own crates are always built
+      # in the lane.
+      - name: ♻️ Restore the runtime's Rust dependencies
+        if: contains(fromJSON(steps.plan.outputs.capabilities), 'cargo')
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          # The cache job below saves what the lanes restore.
+          save-if: "false"
+
       - name: 🧪 Run the lane
         id: run-lane
         timeout-minutes: *lane-work-timeout
@@ -547,6 +561,38 @@ jobs:
           name: binary-cf
           path: ./dist/cf
           if-no-files-found: error
+
+  # The lanes restore the runtime's dependency builds from the cache this
+  # job saves, built as a lane builds them. Saved from one job that builds
+  # every target of the workspace, rather than from whichever lane holding
+  # Rust finishes first, the cache holds the same builds on every run.
+  rust-cache:
+    name: "Cache the Runtime's Rust Builds"
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: *runner
+    timeout-minutes: *job-timeout
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🔧 Install the workspace toolchain
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+
+      - name: 🏗️ Build every target of the workspace as a lane does
+        timeout-minutes: *work-timeout
+        working-directory: runtime/core
+        run: cargo test --locked --workspace --no-run
 
   attest-binaries:
     name: "Attest and Upload Binaries"

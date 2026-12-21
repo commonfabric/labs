@@ -524,6 +524,16 @@ the file's own group as it is. A pytest producer names each test by a
 one-element list holding the node id after its file and `::`, and writes no
 group but the file's own.
 
+**A harness that writes none of this.** A runner whose own harness writes no
+results file is driven by a producer that does, which starts the runner once
+for each test. Rust's test harness is one, and its driver is `cargoSuite()`'s
+in `@commonfabric/ci/cargo`. The driver names each test by a one-element list
+holding the test's path in its crate, such as `["tests::adds"]`, and names the
+file as the root source file of the test's target, with names qualified by file.
+It registers every test a test binary lists. A binary that is not Rust's test
+harness cannot be asked for one test, so the driver runs it whole as one test
+named for its target.
+
 **Coverage.** A runner that measures coverage itself writes an LCOV report into
 the directory `measuringInto()` (`@commonfabric/ci/suite`) names for each
 coverage member it measures, a file of its own per invocation whose name ends

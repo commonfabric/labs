@@ -256,6 +256,29 @@ describe("ci capabilities", () => {
     }
   });
 
+  it("gives a suite every directory the capabilities it needs add to the path", async () => {
+    const inherited = Deno.env.get("PATH") ?? "";
+    const registry = new Map([
+      ["tools", stub("tools", { PATH: `/tools/bin:${inherited}` })],
+      ["more", stub("more", { PATH: `/more/bin:${inherited}`, MORE: "1" })],
+    ]);
+    const opened = await openCapabilities(
+      ["tools", "more"],
+      { root: Deno.cwd(), dryRun: true, workDir: "/nonexistent" },
+      registry,
+    );
+    try {
+      const both = opened.envFor(["tools", "more"]);
+      expect(both.MORE).toBe("1");
+      const [first, second, ...rest] = both.PATH!.split(":");
+      expect([first, second].sort()).toEqual(["/more/bin", "/tools/bin"]);
+      expect(rest.join(":")).toBe(inherited);
+      expect(opened.envFor(["more"]).PATH).toBe(`/more/bin:${inherited}`);
+    } finally {
+      await opened.close();
+    }
+  });
+
   it("gives a suite what the capabilities under its own export too", async () => {
     // A suite names one capability, and the batch runs with what
     // everything under that one exports as well.

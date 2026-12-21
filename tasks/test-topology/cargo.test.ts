@@ -1,0 +1,84 @@
+import { removeDirectory } from "@commonfabric/test-support/remove-directory";
+import { describe, it } from "@commonfabric/test-support/test";
+import { expect } from "@std/expect";
+import { crateMembers, loadCargoSuites } from "./cargo.ts";
+
+describe("cargo", () => {
+  describe("loadCargoSuites()", () => {
+    it("returns a suite over the CI library's tests of its Rust support", async () => {
+      const [suite] = await loadCargoSuites(Deno.cwd());
+      expect(suite?.id).toBe("ci-cargo");
+      expect(suite?.needs).toEqual(["deno", "cargo"]);
+      expect(suite?.units).toEqual(["base/ci/test/cargo/cargo-suite.test.ts"]);
+    });
+
+    it("returns the runtime's suites, each crate measured by its own targets", async () => {
+      const suites = await loadCargoSuites(Deno.cwd());
+      expect(suites.map(({ id, needs }) => [id, needs])).toEqual([
+        ["ci-cargo", ["deno", "cargo"]],
+        ["cargo", ["deno", "cargo"]],
+        ["cargo-ignored", ["deno", "cargo"]],
+        ["cargo-checks", ["deno", "cargo"]],
+        ["runtime-python", ["deno", "binaryen", "wasm-tools"]],
+        ["browser-budget", ["deno", "cargo", "binaryen"]],
+        ["cargo-faults", ["deno", "cargo"]],
+      ]);
+      const byId = new Map(suites.map((suite) => [suite.id, suite]));
+      const harness = "runtime/core/harness/cf-harness/tests";
+      expect(byId.get("cargo")?.units).toContain(
+        "runtime/core/exec/tests/topics_scale.rs",
+      );
+      expect(byId.get("cargo-ignored")?.units).toEqual([
+        `${harness}/fabric.rs`,
+        `${harness}/release.rs`,
+      ]);
+      expect(byId.get("cargo-faults")?.units).toEqual([
+        "runtime/core/harness/cf-harness/src/lib.rs",
+        `${harness}/clock.rs`,
+        `${harness}/faults.rs`,
+        `${harness}/providers.rs`,
+      ]);
+      expect(byId.get("cargo")?.units).toContain(`${harness}/providers.rs`);
+      expect(byId.get("cargo")?.units).not.toContain(`${harness}/clock.rs`);
+      const crates = new Set(
+        (await crateMembers(Deno.cwd())).map(({ name }) => name),
+      );
+      const measured = byId.get("cargo")?.measured ?? [];
+      expect(measured.length).toBeGreaterThan(0);
+      for (const { member, units } of measured) {
+        expect([member, crates.has(member)]).toEqual([member, true]);
+        expect(units.every((unit) => unit.startsWith(`${member}/`))).toBe(true);
+      }
+    });
+
+    it("reaches a build through the crates it builds and a lint through nothing", async () => {
+      const suites = await loadCargoSuites(Deno.cwd());
+      const reached = (id: string, file: string) =>
+        suites.find((suite) => suite.id === id)!.unitsForChange!(
+          new Set([file]),
+        );
+      // The browser module is built from the operation library, and not
+      // from the server.
+      expect(reached("browser-budget", "runtime/core/oplib/src/lib.rs"))
+        .toEqual(["browser-startup-budget"]);
+      expect(reached("browser-budget", "runtime/core/server/src/lib.rs"))
+        .toEqual([]);
+      const checks = reached("cargo-checks", "runtime/core/kernel/src/lib.rs");
+      expect(checks).toContain("wasm-library-tests");
+      expect(checks).toContain("native-compiler-agreement");
+      expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
+        .toEqual([]);
+    });
+
+    it("throws for a tree without those tests", async () => {
+      const root = await Deno.makeTempDir();
+      try {
+        await expect(loadCargoSuites(root)).rejects.toThrow(
+          "base/ci/test/cargo holds no tests",
+        );
+      } finally {
+        await removeDirectory(root);
+      }
+    });
+  });
+});

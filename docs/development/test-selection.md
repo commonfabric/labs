@@ -67,10 +67,26 @@ such as `deno task ci lane` and `deno task ci coverage-gate`, are entries of
 The lane topology reads the active workspace members. The frozen Cell
 packages listed in `FROZEN_CELL_PACKAGES` remain importable for the Deno
 harness. They contribute neither unit tests nor coverage members. The
-workspace type check still runs. Tests listed in
-`tasks/test-topology/compiled-row.ts` run with their native prerequisites
-in `compiled-row-core.yml`. A member whose tests all run there has no
-Deno units to measure, independently of the coverage exclusion list.
+workspace type check still runs.
+
+The runtime's tests are suites like the rest. `tasks/test-topology/cargo.ts`
+holds its Rust tests, one unit per test target, and its checks: formatting,
+lints, the WebAssembly builds and the Python scripts.
+`tasks/test-topology/native.ts` holds the Deno tests that start the runtime's
+binaries or its browser build, and the pattern tests `cf test` runs, one unit
+per file. Each of these builds what it needs from the checkout, in Cargo's
+debug profile, unless `CF_TEST_BIN_DIR` names prebuilt binaries. A lane
+therefore needs the `cargo` capability for them, `binaryen` where they build
+the browser module, so that it is optimized as the shipped one is, and
+`browser` or `webkit` for the tests that drive one. In a lane, the `cargo`
+capability fetches the runtime's dependencies, which some of its tests build
+without the network, and points the Cargo builds of every suite that needs it
+at one target directory with one profile, so that their builds share what
+they can. A change reaches a Rust unit through the files
+under its target's directory, and a check through the paths it names; every
+other runtime test is chosen by its history, like any other test. A package's own unit suite leaves out the files
+`native.ts` claims, so a member whose tests all run there has no Deno units
+to measure, independently of the coverage exclusion list.
 
 ## The modes
 
@@ -536,8 +552,9 @@ failed, and not in a run that was cancelled. It reads what every lane uploaded:
 A run the next day's test-order workflow calls runs no `Status`, since the
 commit's own run already covers it.
 
-The [compiled row workflow](../../.github/workflows/compiled-row-core.yml)
-runs native and browser checks separately. See [deployment](deploying.md).
+The [compiled row publish workflow](../../.github/workflows/compiled-row-publish.yml)
+builds the release binaries, checks what it built, and publishes it. See
+[deployment](deploying.md).
 
 ## Running locally what a pull request leaves out
 

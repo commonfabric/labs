@@ -14,7 +14,22 @@ import { PACKAGE_ROOTS, packageDirOf } from "./package-layout.ts";
 /** The directories every counted file lies under. */
 export const COVERAGE_ROOTS: readonly string[] = [...PACKAGE_ROOTS, "tasks"];
 
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".rs"]);
+
+/** The Cargo workspace whose crates coverage measures. */
+const RUST_WORKSPACE = "runtime/core";
+
+/**
+ * The names of the directories, and of the files, nothing in which a Rust
+ * crate counts: what Cargo builds, examples and benchmarks, and the build
+ * script, none of which is the crate's code that its tests measure.
+ */
+const RUST_EXCLUDED: ReadonlySet<string> = new Set([
+  "target",
+  "examples",
+  "benches",
+  "build.rs",
+]);
 
 /**
  * The names of the directories nothing below which is counted, wherever they
@@ -53,8 +68,8 @@ const EXCLUDED_FILE_SUFFIXES = [
 
 /**
  * Whether the figures charge for `relativePath`, a path relative to the
- * repository root: TypeScript or JavaScript source under a root, outside
- * tests, fixtures, and generated trees.
+ * repository root: TypeScript, JavaScript or Rust source under a root,
+ * outside tests, fixtures, and generated trees.
  */
 export function isTrackedSourcePath(relativePath: string): boolean {
   if (!COVERAGE_ROOTS.some((root) => relativePath.startsWith(`${root}/`))) {
@@ -75,6 +90,17 @@ export function isTrackedSourcePath(relativePath: string): boolean {
 
   const parts = relativePath.split("/");
 
+  // Only the runtime's workspace builds Rust that coverage measures, so a
+  // Rust file anywhere else, such as a fixture a test compiles, is not
+  // counted.
+  if (
+    path.extname(relativePath) === ".rs" &&
+    (!relativePath.startsWith(`${RUST_WORKSPACE}/`) ||
+      parts.some((part) => RUST_EXCLUDED.has(part)))
+  ) {
+    return false;
+  }
+
   // An iframe pattern's guest bundle, a `guest.js` below a directory under
   // `patterns` whose name starts `iframe-`, is generated from the guest's
   // source, which is what the figures count.
@@ -90,8 +116,8 @@ export function isTrackedSourcePath(relativePath: string): boolean {
 
 /**
  * The source group whose figure a change to `relativePath` moves: the
- * package or `tasks` holding a JavaScript or TypeScript file, test files
- * included, since a change to a test moves what its package's figure
+ * package or `tasks` holding a JavaScript, TypeScript or Rust file, test
+ * files included, since a change to a test moves what its package's figure
  * measures. A counted file's lines are charged to the same group.
  */
 export function coverageGroup(relativePath: string): string | undefined {

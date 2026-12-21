@@ -226,6 +226,11 @@ tests. A pull request measures the sets its plan selects. A full run supplies
 the coverage baselines and the repository-wide trend.
 
 The frozen Cell members listed in `tasks/test-topology/unit.ts` contribute no
-tests or measured sets. Native tests, including `cf test patterns/`, run in
-`compiled-row-core.yml` outside the Deno coverage lanes. The repository gates
-and binary build collect no coverage.
+tests or measured sets. The runtime's Rust tests are measured per crate: each
+crate of `runtime/core` is a coverage member whose measured set is the targets
+of that crate, which the `cargo` suite's driver builds with
+`-C instrument-coverage` and reports as LCOV (`base/ci/README.md`, "Rust
+suites"). Only Rust files inside `runtime/core` are counted. The `cargo`
+suite is the only one that measures them: the ignored and fault tests, the
+runtime's checks, the suites of `tasks/test-topology/native.ts`, the
+repository gates and the binary build collect no coverage.

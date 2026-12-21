@@ -250,6 +250,28 @@ export function exported(env: Record<string, string>): OpenCapability {
   return { env, close: NOTHING };
 }
 
+/**
+ * The search path that several capabilities' exported `PATH`s make
+ * together: each one's own directories, those not on this process's
+ * path, in the order the capabilities resolve, then this process's path.
+ * Each capability adds to the path rather than replacing it, so a suite
+ * needing two of them finds both one's tools and the other's.
+ */
+function mergedPath(
+  paths: readonly string[],
+  inherited = Deno.env.get("PATH") ?? "",
+): string {
+  const delimiter = Deno.build.os === "windows" ? ";" : ":";
+  const process = inherited.split(delimiter).filter((one) => one !== "");
+  const own = new Set<string>();
+  for (const exportedPath of paths) {
+    for (const one of exportedPath.split(delimiter)) {
+      if (one !== "" && !process.includes(one)) own.add(one);
+    }
+  }
+  return [...own, ...process].join(delimiter);
+}
+
 /** Runs a command on this machine, as an `Exec` does. */
 export const run: Exec = async (command, args, options = {}) => {
   if (options.inheritOutput) {
@@ -774,9 +796,13 @@ export async function openCapabilities(
       const env: Record<string, string> = {};
       // Resolved rather than taken as given, so that a suite naming a
       // capability gets what the capabilities under it export too.
-      for (const id of resolveCapabilities(requested, registry)) {
-        Object.assign(env, exported.get(id) ?? {});
-      }
+      const ids = resolveCapabilities(requested, registry);
+      for (const id of ids) Object.assign(env, exported.get(id) ?? {});
+      const paths = ids.flatMap((id) => {
+        const exportedPath = exported.get(id)?.PATH;
+        return exportedPath === undefined ? [] : [exportedPath];
+      });
+      if (paths.length > 0) env.PATH = mergedPath(paths);
       return env;
     },
     timings,
