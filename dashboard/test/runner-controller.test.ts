@@ -419,7 +419,7 @@ describe("runner-controller", () => {
           });
         });
 
-        it("says a VM may have been in its list before a pass when the pass before it listed it there but gave no time", async () => {
+        it("says each VM may have been in its list before a pass when the pass before it gave no time", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
           await fake.write(encodeReport({ idleVms: ["a"], bootingVms: [], otherVms: [] }));
@@ -429,7 +429,7 @@ describe("runner-controller", () => {
 
           expect(fake.controller.state?.pass?.entered).toEqual({
             a: { at: NOW, earlier: true },
-            b: { at: NOW, earlier: false },
+            b: { at: NOW, earlier: true },
           });
         });
 

@@ -329,7 +329,7 @@ export class RunnerController {
       new Map(lists(of).flatMap((names, list) => (names ?? []).map((name) => [name, list])));
     const [now, before] = [listOf(report), listOf(held)];
     const seenAll = held !== null && (following || at === held.at);
-    const known = seenAll && lists(held).every((names) => names !== null);
+    const known = seenAll && held.at !== null && lists(held).every((names) => names !== null);
     const entered = Object.fromEntries([...now].map(([name, list]) => {
       const stayed = seenAll && before.get(name) === list;
       return [name, (stayed ? held.entered[name] : undefined) ?? { at, earlier: stayed || !known }];

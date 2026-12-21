@@ -288,8 +288,9 @@ export class JobTracker {
     if (news.status === "completed") {
       // A job that ran is of a kind that ran lately, whether or not it was
       // held, as the first news of its end says.
-      const noted = !this.#outcomes.has(news.id) && Boolean(news.runnerGroup);
-      this.#ended(news.id, outcomeOf(news.conclusion));
+      const first = !this.#outcomes.has(news.id);
+      const noted = first && Boolean(news.runnerGroup);
+      this.#ended(news.id, outcomeOf(news.conclusion), first ? news.runner : null);
       if (noted) this.#note(news);
       return held !== undefined || noted;
     }
@@ -348,18 +349,20 @@ export class JobTracker {
 
   /**
    * Helper for the take methods, which notes that job `id` ended `outcome`,
-   * now, freeing the runner it was held running on.
+   * now, freeing the runner it was held running on, or else `runner`, the
+   * runner that news of its end names.
    */
-  #ended(id: number, outcome: Outcome): void {
+  #ended(id: number, outcome: Outcome, runner: string | null = null): void {
     const job = this.#jobs.get(id);
     if (job) this.#leave(job);
-    if (job?.runner) {
-      this.#freed.delete(job.runner);
-      this.#freed.set(job.runner, this.#now());
+    const freed = job?.runner || runner;
+    if (freed) {
+      this.#freed.delete(freed);
+      this.#freed.set(freed, this.#now());
       // The runners freed longest ago are forgotten first.
-      for (const runner of this.#freed.keys()) {
+      for (const oldest of this.#freed.keys()) {
         if (this.#freed.size <= JobTracker.remembered) break;
-        this.#freed.delete(runner);
+        this.#freed.delete(oldest);
       }
     }
     this.#outcomes.set(id, outcome);

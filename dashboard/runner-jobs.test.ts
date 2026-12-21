@@ -121,6 +121,18 @@ describe("runner-jobs", () => {
           expect(tracker.freed("ci-mac-01-2")).toBe(3_000);
         });
 
+        it("says when a runner was freed by news of a job it does not hold, but not again for news of the same end", () => {
+          let now = 1_000;
+          const tracker = new JobTracker(() => now);
+          const ended = runningNews(1, { runner: "vm-1", status: "completed", conclusion: "success" });
+
+          tracker.take(ended);
+          expect(tracker.freed("vm-1")).toBe(1_000);
+          now = 2_000;
+          tracker.take(ended);
+          expect(tracker.freed("vm-1")).toBe(1_000);
+        });
+
         it("takes when each runner was freed from a snapshot, by how long ago, replacing what it held", () => {
           let now = 10_000;
           const server = new JobTracker(() => now);
