@@ -7,6 +7,7 @@ import {
 } from "../host/transport.ts";
 import {
   type Bytes,
+  type Described,
   encodeMessage,
   type EventOutcome,
   type FirstMessage,
@@ -37,6 +38,16 @@ function rejection(
   };
 }
 
+interface OpeningView {
+  address?: string;
+  target?: { space: string; instance: string };
+  describing?: boolean;
+  ui?: number;
+  view: EngineView;
+  screen: Promise<FirstMessage>;
+  callbacks: { settle?: (outcome: EventOutcome) => void };
+}
+
 /** Routes the ordered wire stream before a view or directory consumes it. */
 export class EngineSession {
   readonly #socket: WebSocket;
@@ -45,6 +56,7 @@ export class EngineSession {
   #subscription = firstMount;
   #seq = 0n;
   #request = 0;
+  #opening?: OpeningView;
 
   constructor(socket: WebSocket) {
     this.#socket = socket;
@@ -53,6 +65,94 @@ export class EngineSession {
       for (const view of this.#views.values()) view.close();
       this.#detached.clear();
     }, { once: true });
+  }
+
+  /** Reserve the three requests in Open before any Home work can use this lease. */
+  prepareFirstView(address: string) {
+    if (this.#request || this.#subscription !== firstMount) {
+      throw new Error("Engine session already in use");
+    }
+    this.#request = 3;
+    const callbacks: OpeningView["callbacks"] = {};
+    const view = this.mount(
+      undefined,
+      (outcome) => callbacks.settle?.(outcome),
+    );
+    const screen = view.expectFirst(3);
+    // Enrollment can still be persisting the device when a refusal arrives.
+    screen.catch(() => {});
+    this.#opening = { address, view, screen, callbacks };
+  }
+
+  /** Home can start recording a new grant as soon as the baseline arrives. */
+  get firstScreen() {
+    return this.#opening?.screen;
+  }
+
+  /** Claim the directory replies only for the navigation that requested them. */
+  resolveFirst(address: string) {
+    const opening = this.#opening;
+    if (!opening || opening.address !== address) return false;
+    opening.address = undefined;
+    return true;
+  }
+
+  /** A missing address has no pending description or subscription. */
+  resolvedFirst(target?: { space: string; instance: string }) {
+    if (!this.#opening) return;
+    if (target) this.#opening.target = target;
+    else this.abandonFirst();
+  }
+
+  /** Only the first description of the resolved instance was sent by Open. */
+  describeFirst(space: string, instance: string) {
+    const opening = this.#opening;
+    if (!opening || opening.describing) return false;
+    const target = opening.target;
+    if (!target || target.space !== space || target.instance !== instance) {
+      return false;
+    }
+    opening.describing = true;
+    return true;
+  }
+
+  /** Limit adoption to the UI advertised by this description. */
+  describedFirst(reply: Described) {
+    const opening = this.#opening;
+    if (!opening) return;
+    opening.ui = reply.exports.find((e) =>
+      e.kind !== "verb" && e.name === "[UI]"
+    )?.id;
+    if (opening.ui === undefined) this.abandonFirst();
+  }
+
+  /** Release the reserved slot when address resolution cannot lead to a UI. */
+  abandonFirst() {
+    const opening = this.#opening;
+    this.#opening = undefined;
+    opening?.view.cancelOpening();
+  }
+
+  /** Adopt the buffered stream on the first main mount only. */
+  takeFirst(
+    sub: Omit<
+      SubscribeMessage,
+      "kind" | "requestId" | "heldPlanHashes" | "positions"
+    >,
+    settle: (outcome: EventOutcome) => void,
+  ) {
+    const opening = this.#opening;
+    if (
+      !opening || opening.ui !== sub.view ||
+      opening.target?.space !== sub.space ||
+      opening.target.instance !== sub.instance || sub.branch !== undefined ||
+      sub.parameters.length || sub.window.cursor.length ||
+      sub.window.count !== 65536 ||
+      sub.includeChanges
+    ) return;
+    this.#opening = undefined;
+    opening.callbacks.settle = settle;
+    return { view: opening.view, screen: opening.screen };
   }
 
   /** A renewed lease must advance the retained worker's last request. */
@@ -199,25 +299,31 @@ export class EngineView {
     return this.#id;
   }
 
-  /** Starts loading a baseline before the host knows its session ID. */
-  open(sub: Omit<SubscribeMessage, "kind" | "requestId" | "heldPlanHashes">) {
+  /** Buffers ordered deliveries until the worker takes ownership of the baseline. */
+  expectFirst(requestId: number) {
     if (
       this.#closed || this.#early || this.#socket.readyState !== WebSocket.OPEN
     ) {
       throw new Error("Engine connection closed");
     }
-    this.#initial = this.nextRequest();
+    this.#initial = requestId;
     this.#early = [];
-    const ready = Promise.withResolvers<FirstMessage>();
-    this.#opening = ready;
+    this.#opening = Promise.withResolvers<FirstMessage>();
+    return this.#opening.promise;
+  }
+
+  /** Starts loading a baseline before the host knows its session ID. */
+  open(sub: Omit<SubscribeMessage, "kind" | "requestId" | "heldPlanHashes">) {
+    const requestId = this.nextRequest();
+    const ready = this.expectFirst(requestId);
     this.#socket.send(encodeMessage({
       ...sub,
       kind: "subscribe",
       subId: this.#id,
-      requestId: this.#initial,
+      requestId,
       heldPlanHashes: [],
     }));
-    return ready.promise;
+    return ready;
   }
 
   /** Reserves a session-wide request ID for this host. */
@@ -345,6 +451,14 @@ export class EngineView {
       if (this.#early.length >= 256) throw new Error("Too many early frames");
       this.#early.push(bytes);
     } else this.#listener?.(bytes);
+  }
+
+  /** Resolution stopped before the server created a subscription. */
+  cancelOpening() {
+    this.#closed = true;
+    this.#release(this.#events);
+    this.#early = undefined;
+    this.#opening?.reject(new Error("No opening view"));
   }
 
   /** Releases only this view. The identity owns the connection. */

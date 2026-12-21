@@ -65,6 +65,9 @@ pub(super) struct Projection {
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
     pub(super) loaded: BTreeSet<RelationId>,
+    // Complete for this reader only. No partial window belongs in this set.
+    pub(super) activated: BTreeSet<RelationId>,
+    pub(super) inspected: BTreeMap<RelationId, usize>,
     references: BTreeMap<[u8; 32], RelationId>,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
@@ -171,8 +174,32 @@ pub(super) fn promote_with(
         1
     };
     let pending = relations.into_iter().collect::<Vec<_>>();
-    let mut hydration =
-        hydration.filter(|h| h.worlds.touched.is_empty() && (width == 1 || pending.len() <= width));
+    // A separate projection reads the installed image. Only those rows need
+    // their decoded blobs again. A fused projection consumes each batch here.
+    let (mut hydration, follow_up) = match hydration {
+        Some(h) => {
+            let query = h.query;
+            let reader = query
+                .host
+                .reader(query.actor.principal, query.policy.instance);
+            if !columns::private(plan)
+                && !reader.selection.scoped()
+                && h.worlds.touched.is_empty()
+                && (width == 1 || pending.len() <= width)
+            {
+                (Some(h), None)
+            } else {
+                (None, Some((reader, query.policy.time)))
+            }
+        }
+        None => (None, None),
+    };
+    let reuse = |r, row: &image::Row| {
+        follow_up.as_ref().is_some_and(|(reader, time)| {
+            row.expiry.is_none_or(|end| end >= 0 && end as u64 >= *time)
+                && reader.visible(plan, r, row)
+        })
+    };
     let principal = hydration.as_ref().map(|h| h.query.actor.principal);
     let batch_size = if width == 1 && hydration.is_some() {
         pending.len()
@@ -197,22 +224,32 @@ pub(super) fn promote_with(
                 let decoders = DECODER_THREADS.with(Arc::clone);
                 let mut accepted = Ok(());
                 let (loaded, work) = store.read_counted(|s| {
-                    s.load_inline(&arena, relation, &columns, |batch| {
-                        #[cfg(test)]
-                        observe_decoder(&decoders, loader, &batch);
-                        collect_targets(&refs, &batch);
-                        #[cfg(test)]
-                        if matches!(batch, binding::ScanBatch::Rows(_)) {
-                            EXPIRED_PER_BATCH.with_borrow_mut(|counts| counts.push(0));
-                        }
-                        if let Some(scan) = &mut scan
-                            && accepted.is_ok()
-                        {
-                            let p = scan.query.actor.principal;
-                            accepted =
-                                scan.accept(Batch::visible(r, plan.relations[&r].scope, p, batch));
-                        }
-                    })
+                    s.load_inline(
+                        &arena,
+                        relation,
+                        &columns,
+                        |row| reuse(r, row),
+                        |batch| {
+                            #[cfg(test)]
+                            observe_decoder(&decoders, loader, &batch);
+                            collect_targets(&refs, &batch);
+                            #[cfg(test)]
+                            if matches!(batch, binding::ScanBatch::Rows(_)) {
+                                EXPIRED_PER_BATCH.with_borrow_mut(|counts| counts.push(0));
+                            }
+                            if let Some(scan) = &mut scan
+                                && accepted.is_ok()
+                            {
+                                let p = scan.query.actor.principal;
+                                accepted = scan.accept(Batch::visible(
+                                    r,
+                                    plan.relations[&r].scope,
+                                    p,
+                                    batch,
+                                ));
+                            }
+                        },
+                    )
                 })?;
                 accepted?;
                 relations.push((
@@ -245,15 +282,21 @@ pub(super) fn promote_with(
                         let refs = std::sync::Mutex::new(Vec::new());
                         #[cfg(test)]
                         let loader = std::thread::current().id();
-                        let loaded = reader.load_relation(arena, relation, &columns, |batch| {
-                            #[cfg(test)]
-                            observe_decoder(&decoders, loader, &batch);
-                            collect_targets(&refs, &batch);
-                            if let Some(p) = principal {
-                                let message = Batch::visible(r, visibility, p, batch);
-                                let _ = tx.send(message);
-                            }
-                        })?;
+                        let loaded = reader.load_relation(
+                            arena,
+                            relation,
+                            &columns,
+                            |row| reuse(r, row),
+                            |batch| {
+                                #[cfg(test)]
+                                observe_decoder(&decoders, loader, &batch);
+                                collect_targets(&refs, &batch);
+                                if let Some(p) = principal {
+                                    let message = Batch::visible(r, visibility, p, batch);
+                                    let _ = tx.send(message);
+                                }
+                            },
+                        )?;
                         Ok::<_, binding::Error>((
                             relation,
                             loaded,
@@ -521,6 +564,153 @@ impl Projected<'_> {
         (projection.world, projection.dictionary)
     }
 
+    /// Account for omitted scan work and every label needed for admission,
+    /// including labels on rows outside the selected window or branch.
+    pub(super) fn inspect(
+        &mut self,
+        query: &projection::Read,
+        mut relations: BTreeSet<RelationId>,
+    ) -> HostResult<()> {
+        relations.retain(|r| !self.inspected.contains_key(r));
+        if relations.is_empty() {
+            return Ok(());
+        }
+        let directory = query.host.installations[&query.policy.instance]
+            .selection
+            .directory
+            .as_ref()
+            .ok_or("Missing directory")?;
+        let classes = std::cell::RefCell::new(BTreeSet::new());
+        let mut counts = BTreeMap::new();
+        let mut fallback = BTreeSet::new();
+        query.store.read_accounted(|s| {
+            for r in relations {
+                let k = key(self.plan, r);
+                let owner = directory.collection_instance(r);
+                if !s.uses_derived_labels(k, &owner)? {
+                    fallback.insert(r);
+                    continue;
+                }
+                s.projection_admitted(k, &owner, |id| {
+                    classes.borrow_mut().insert(id);
+                    true
+                })?;
+                counts.insert(r, s.collection_len(k, &owner)?);
+                // A candidate-only page can hide a dangling reference on a
+                // rejected row. Check every required link before narrowing.
+                for (&id, field) in &self.plan.relations[&r].fields {
+                    let mut targets = BTreeSet::new();
+                    if demand::include_type_targets(self.plan, vec![field.ty.ty], &mut targets)
+                        .is_none()
+                    {
+                        fallback.insert(r);
+                        break;
+                    }
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let target = *targets.first().expect("nonempty targets");
+                    if targets.len() != 1
+                        || r == target
+                        || !matches!(
+                            self.plan.types[field.ty.ty.0 as usize],
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        )
+                        || !s.collection_references(
+                            k,
+                            &owner,
+                            id.0,
+                            key(self.plan, target),
+                            &directory.collection_instance(target),
+                        )?
+                    {
+                        fallback.insert(r);
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let projection = self.projection.as_deref_mut().expect("live projection");
+        for id in classes.into_inner() {
+            if let std::collections::btree_map::Entry::Vacant(e) = projection.classes.entry(id) {
+                e.insert(
+                    projection
+                        .dictionary
+                        .intern(portable_class(query.labels, id)?)?,
+                );
+            }
+        }
+        projection.inspected.extend(counts);
+        if !fallback.is_empty() {
+            demand::include_targets(self.plan, &mut fallback);
+            fallback
+                .retain(|r| !projection.loaded.contains(r) && !projection.activated.contains(r));
+            self.activate(query, fallback)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the selected arm into the bounded viewer cache. The sequencer
+    /// still promotes the complete relation before a writer can mutate it.
+    pub(super) fn activate(
+        &mut self,
+        query: &projection::Read,
+        relations: BTreeSet<RelationId>,
+    ) -> HostResult<()> {
+        let policy = query.policy;
+        let reader = query.host.reader(query.actor.principal, policy.instance);
+        let directory = reader
+            .selection
+            .directory
+            .as_ref()
+            .ok_or("Missing directory")?;
+        let plan = self.plan;
+        // All headers must be registered before any references are decoded.
+        // On failure the guard must discard even the successful updates.
+        let mut projection = self.projection.take().expect("live projection");
+        let mut failure = None;
+        let result = query.store.read_accounted(|s| {
+            for &r in &relations {
+                let owner = directory.collection_instance(r);
+                for id in s.collection_ids(key(plan, r), &owner)? {
+                    if projection.references.insert(id, r).is_some() {
+                        return Err(binding::Error::Format("Duplicate row identity"));
+                    }
+                }
+            }
+            for &r in &relations {
+                let owner = directory.collection_instance(r);
+                s.scan_selected(key(plan, r), Some(&owner), |batch| {
+                    let mut rows = Vec::with_capacity(batch.len());
+                    for row in batch {
+                        let row = image::Row::from(row);
+                        if !reader.visible(plan, r, &row) {
+                            return Err(binding::Error::Format("Unexpected collection owner"));
+                        }
+                        rows.push(confirmed_row(r, row));
+                    }
+                    projection
+                        .update(plan, policy, query.labels, rows, true)
+                        .map_err(|error| {
+                            failure = Some(error);
+                            binding::Error::Format("Invalid collection")
+                        })
+                })?;
+            }
+            Ok(())
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        result?;
+        projection.activated.extend(relations);
+        self.projection = Some(projection);
+        Ok(())
+    }
+
     pub(super) fn split(&mut self) -> (&mut Projection, &mut Worlds) {
         (
             self.projection.as_deref_mut().expect("live projection"),
@@ -741,6 +931,9 @@ impl Worlds {
         entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
             || entry.loaded != loaded
+            || entry.dirty.iter().any(|(k, _)| {
+                entry.activated.contains(&k.relation) || entry.inspected.contains_key(&k.relation)
+            })
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
             || entry.inputs != *policy

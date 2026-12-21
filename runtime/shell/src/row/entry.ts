@@ -18,6 +18,7 @@ import {
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
@@ -199,24 +200,35 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
+  const personaKey = "cf.row.persona." + server.identity;
+  const requestedPersona = sessionStorage.getItem(personaKey);
+  // Resolve the direct navigation on the identity that will render it.
+  // A separate root session can still be needed to select a persona.
+  function firstView(active: { principal: string }) {
+    if (!route || route === "personal" || route.panel) return;
+    const did = localSpace(route.address);
+    if (did === active.principal) return;
+    return parseAddressStrict(route.address).entity
+      ? route.address
+      : `cf://${location.host}/${did}/~root`;
+  }
   const { device: rootDevice, connection: enrolled } = await login.authenticate(
     server,
     async (_verb, bytes) => {
       await statements.write(statementKey, bytes);
     },
     end,
+    requestedPersona ? undefined : firstView,
   );
-  const personaKey = "cf.row.persona." + server.identity;
   let initial = enrolled;
-  const connectRoot = (did: string) => {
+  const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
     return linked?.socket.readyState === WebSocket.OPEN
       ? Promise.resolve(linked)
-      : connectDevice(server, rootDevice, did, end);
+      : connectDevice(server, rootDevice, did, end, address);
   };
   let device = rootDevice;
-  const requestedPersona = sessionStorage.getItem(personaKey);
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
     let conn: DeviceConnection | undefined;
     try {
@@ -368,8 +380,8 @@ async function browserRuntime(
   const { connect, retire } = identityConnections(
     (did) =>
       device === rootDevice
-        ? connectRoot(did)
-        : connectDevice(server, device, did, end),
+        ? connectRoot(did, firstView(device))
+        : connectDevice(server, device, did, end, firstView(device)),
     () => stopped || ending,
   );
 
@@ -405,7 +417,8 @@ async function browserRuntime(
   }
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
-  let registration: ReturnType<typeof registrationStatus> | undefined;
+  const registerPending = () =>
+    registrationStatus(statements.read(statementKey).then(register));
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
@@ -452,11 +465,8 @@ async function browserRuntime(
     },
     peer: {
       async connect() {
-        registration = registrationStatus(
-          register(await statements.read(statementKey)),
-        );
         if (!current) {
-          const status = await registration;
+          const status = await registerPending();
           if (!status.ready) throw new Error(status.notice);
           if (status.notice) report(new Error(status.notice));
         }
@@ -476,9 +486,11 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
-        const recording = registration ??
-          registrationStatus(register(await statements.read(statementKey)));
-        registration = undefined;
+        let registration: ReturnType<typeof registrationStatus> | undefined;
+        const recording = () => registration ??= registerPending();
+        const screen = primary.engine.firstScreen;
+        if (screen) screen.then(recording, recording);
+        else recording();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
           await Promise.all(
@@ -511,7 +523,7 @@ async function browserRuntime(
             openExternalUrl(url, globalThis);
           },
         });
-        if (rootDevice !== device) await recording;
+
         unmount = await displayPanels(
           current,
           device,
@@ -571,7 +583,7 @@ async function browserRuntime(
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {
-              if (!(await recording).ready) return [];
+              if (!(await recording()).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
                 : await connectRoot(rootDevice.principal);

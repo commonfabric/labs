@@ -40,6 +40,9 @@ export type Open = Session & {
   /** A signed personal-space creation request for this device's issuer. */
   home?: Bytes;
 
+  /** Canonical UI address requested with an engine proof. */
+  firstView?: string;
+
   client?: { name: string; build: string };
 } & ({ clientKind: "row" } | { clientKind: "engine"; core: CoreSupport });
 
@@ -180,6 +183,16 @@ export function encodeControl(m: Control): Bytes {
       }
       if (m.readsFor) put(11, m.readsFor);
       if (m.home) put(12, m.home);
+      if (m.firstView !== undefined) {
+        const address = encoder.encode(m.firstView);
+        if (
+          m.clientKind !== "engine" || !address.length ||
+          address.length > 2048 || !m.firstView.isWellFormed()
+        ) {
+          throw new TypeError("Invalid first view");
+        }
+        put(15, address);
+      }
       break;
     case "welcome":
       put(1, encoder.encode(m.principal));
@@ -253,7 +266,11 @@ export function decodeControl(bytes: Bytes): Control {
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    if (tag < 1 || (tag > lastTag && !(kind === 15 && tag === 14))) return;
+    if (
+      tag < 1 ||
+      (tag > lastTag && !(kind === 15 && tag === 14) &&
+        !(kind === 14 && tag === 15))
+    ) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
   });
@@ -311,6 +328,10 @@ export function decodeControl(bytes: Bytes): Control {
         throw new TypeError("Empty read delegation");
       }
       const type = field(1, 1)[0];
+      const address = fields.get(15);
+      if (address && (type !== 1 || !address.length || address.length > 2048)) {
+        throw new TypeError("Invalid first view");
+      }
       if (type > 1 || fields.has(9) !== (type === 1)) {
         throw new TypeError("Invalid client kind");
       }
@@ -326,6 +347,7 @@ export function decodeControl(bytes: Bytes): Control {
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
         ...(fields.has(12) && { home: field(12) }),
+        ...(address && { firstView: decoder.decode(address) }),
         ...(type === 0 ? { clientKind: "row" as const } : {
           clientKind: "engine" as const,
           core: read(

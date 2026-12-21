@@ -44,6 +44,7 @@ export async function connectDevice(
   device: DeviceIdentity,
   did: string,
   end: (message: EndSession) => Promise<void>,
+  firstView?: string,
 ) {
   const { identity, base } = deployment;
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
@@ -79,13 +80,15 @@ export async function connectDevice(
         return;
       }
       if (message.kind === "challenge" && !proof) {
+        if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
         started = performance.now();
         proof = device.open(base, identity, message, browserSupport, [
           "base",
           "presence",
+          ...(firstView ? ["first-view"] : []),
         ], homeRoot);
-        socket.send(encodeControl(proof.message));
+        socket.send(encodeControl({ ...proof.message, firstView }));
         return;
       }
       if (message.kind === "welcome" && proof && !active) {
@@ -115,6 +118,9 @@ export async function connectDevice(
   });
   const welcome = await ready.promise;
   const engine = new EngineSession(socket);
+  if (firstView && welcome.offers?.includes("first-view")) {
+    engine.prepareFirstView(firstView);
+  }
   const driver = device.driver(socket, did, engine);
   // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;

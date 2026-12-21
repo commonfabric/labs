@@ -334,8 +334,10 @@ export class RowDriver {
 
   /** Resolves a canonical address on main or in a private branch. */
   async resolve(address: string, { branch }: { branch?: bigint } = {}) {
-    const requestId = this.#nextRequest();
-    const reply = await this.#exchange(
+    const engine = this.#connection.engine;
+    const opening = branch === undefined && engine?.resolveFirst(address);
+    const requestId = opening ? 1 : this.#nextRequest();
+    const reply = await this.#request(
       {
         kind: "resolve",
         requestId,
@@ -344,8 +346,21 @@ export class RowDriver {
         coordinates: !this.#spaceKey,
       },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
+      false,
+      opening,
     );
     const { result } = reply;
+    if (opening) {
+      engine?.resolvedFirst(
+        result.kind === "found"
+          ? {
+            space: result.space,
+            instance: result.target.kind === "row" && result.target.instance ||
+              result.entity,
+          }
+          : undefined,
+      );
+    }
     if (
       reply.spaceKey && result.kind === "found" && result.space === this.#space
     ) {
@@ -379,12 +394,17 @@ export class RowDriver {
     { branch, space = this.#space }: { branch?: bigint; space?: string } = {},
   ) {
     instance ??= this.#rootFor(space).instanceId;
-    const requestId = this.#nextRequest();
-    const description = await this.#exchange(
+    const opening = branch === undefined &&
+      this.#connection.engine?.describeFirst(space, instance);
+    const requestId = opening ? 2 : this.#nextRequest();
+    const description = await this.#request(
       { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
+      false,
+      opening,
     );
+    if (opening) this.#connection.engine?.describedFirst(description);
     // A read in another space leaves this driver's signing target unchanged.
     if (space === this.#space && description.spaceKey) {
       this.bindSpaceKey(description.spaceKey);
@@ -1048,11 +1068,12 @@ export class RowDriver {
     }
   }
 
-  /** Each caller scans only deliveries received after its own send. */
+  /** Opening replies can arrive before enrollment hands the socket to the shell. */
   async #request<T>(
     request: Request,
     select: (message: Delivery) => T | undefined,
     reviewedSpace: boolean,
+    opening = false,
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
       const redeem = request.kind === "event" &&
@@ -1072,8 +1093,8 @@ export class RowDriver {
         request = { ...request, planHash };
       }
     }
-    let index = this.#transcript.messages.length;
-    this.#send(request, reviewedSpace);
+    let index = opening ? 0 : this.#transcript.messages.length;
+    if (!opening) this.#send(request, reviewedSpace);
     while (true) {
       const message = await this.receive(index++);
       if (
@@ -1081,6 +1102,7 @@ export class RowDriver {
         message.kind === "refusal" && message.requestId === request.requestId &&
         message.subId === 0
       ) {
+        if (opening) this.#connection.engine?.abandonFirst();
         if (message.reason === "busy") throw new Error("Directory busy");
         throw new RowUnavailable("Request refused");
       }

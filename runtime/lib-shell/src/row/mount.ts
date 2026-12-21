@@ -91,14 +91,23 @@ export async function mountPattern(
     session.settle(outcome).catch(report);
   };
   const { socket, engine } = connection;
-  let view = engine.mount(undefined, settleDetached);
+  const first = engine.takeFirst(sub, settleDetached);
+  let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
   const live = new WebSocketRowTransport();
   let current = connection;
   let closed = false;
+  const startWorker = () =>
+    openWorkerCore(
+      new URL(assets.wasm, location.origin),
+      new URL(assets.worker, location.origin),
+    );
   let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
-    const screen = await view.open(sub);
+    // Compile the deployment's core during the opening read. Only a checked
+    // baseline can start the pattern or attach the worker to the transport.
+    if (first) worker = startWorker();
+    const screen = await (first?.screen ?? view.open(sub));
     const identifiers = new FrameReader(screen.identifiers, "payload");
     const sessionId = identifiers.identifier();
     if (
@@ -109,15 +118,13 @@ export async function mountPattern(
       throw new Error("Unexpected pattern subscription target");
     }
     if (!root.isConnected || !await session.receive(sub.space, screen)) {
+      worker?.close();
       view.close();
       return;
     }
     registerComponents();
     live.connect(socket, view);
-    worker = openWorkerCore(
-      new URL(assets.wasm, location.origin),
-      new URL(assets.worker, location.origin),
-    );
+    worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
     const currentFiles = (instance: string): FileSession => {
       const files = () =>
@@ -322,7 +329,8 @@ export function interfaceView(
     e.name === "[UI]" && e.kind !== "verb" &&
     (designation.kind === "instance" ||
       designation.kind === "row" && !!designation.instance ||
-      designation.kind === "export" && designation.export === e.id)
+      designation.kind === "export" && designation.what === e.kind &&
+        designation.export === e.id)
   );
   if (!ui) return;
   return {

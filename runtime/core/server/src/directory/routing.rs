@@ -1676,6 +1676,22 @@ impl Shared {
         let busy = std::mem::take(live.application.busy_sources.get_mut());
         let id = live.core.space_id();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
+        let candidates: Vec<_> = changes
+            .iter()
+            .filter_map(|(target, acquired)| match target {
+                Target::Handle(handle) if *acquired => {
+                    Some(commonfabric_core_ir::identity::Id::from_bytes(*handle))
+                }
+                _ => None,
+            })
+            .collect();
+        let external = if candidates.is_empty() {
+            BTreeMap::new()
+        } else {
+            live.reader
+                .get_mut()
+                .read(|s| s.external_instances(&candidates))?
+        };
         let leases = &mut live.application.leases;
         for (target, acquired) in changes {
             if !acquired {
@@ -1684,12 +1700,8 @@ impl Shared {
             }
             let source = match &target {
                 Target::Wish { space, .. } => Some(*space),
-                Target::Handle(handle) => live
-                    .reader
-                    .get_mut()
-                    .read(|s| {
-                        s.external_instance(commonfabric_core_ir::identity::Id::from_bytes(*handle))
-                    })?
+                Target::Handle(handle) => external
+                    .get(&commonfabric_core_ir::identity::Id::from_bytes(*handle))
                     .map(|a| a.space),
             };
             if let Some(source) = source.filter(|source| *source != id) {

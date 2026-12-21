@@ -1644,9 +1644,39 @@ impl BrowserBindings {
         let store = read.sequencer.store();
         let labels = &*read.labels;
         let mut required = BTreeSet::new();
+        let defer = self.installations[&policy.instance]
+            .selection
+            .directory
+            .is_some()
+            && demand.projected_only
+            && demand.prediction.is_empty()
+            && !demand.project_children
+            && demand.member_interfaces.is_empty()
+            && demand.wishes.is_empty()
+            // A demand rule can join a viewer-specific response before
+            // the template selects its visible lists.
+            && !plan.rules.values().any(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
+            && !self.has_instances(policy.instance)
+            && !collaborative::enabled(plan)
+            && plan.interface.field_scopes.is_empty();
         for &view in &demand.mounted {
             let def = &plan.views[&view];
             let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if defer && !relations.is_empty() {
+                demand::include_targets(plan, &mut relations);
+                relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
+                if !relations.is_empty()
+                    && relations.iter().all(|r| {
+                        let relation = &plan.relations[r];
+                        relation.scope == Scope::PerSpace
+                            && !policy.inputs.values().any(|f| f.relation == *r)
+                            && demand::carries_instances(plan, relation) == Some(false)
+                    })
+                {
+                    demand.deferred.insert(view, relations);
+                    continue;
+                }
+            }
             if let Some(QueryNode {
                 operator: Operator::Scan { relation },
                 ..
@@ -1702,10 +1732,7 @@ impl BrowserBindings {
             store,
             plan,
             required,
-            (!demand.remote.is_empty()
-                && !columns::private(plan)
-                && !self.installations[&policy.instance].selection.scoped())
-            .then_some(world::Hydration {
+            (!demand.remote.is_empty()).then_some(world::Hydration {
                 worlds: read.worlds,
                 query: &query,
                 verified: &verified,
