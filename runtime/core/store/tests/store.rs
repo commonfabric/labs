@@ -1356,6 +1356,91 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
 }
 
 #[test]
+fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
+    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number, PolicyId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column-default");
+    let mut store = Store::open(&path).unwrap();
+    let mut p = plan();
+    store.install_plan(&p).unwrap();
+    let mut first = row(1, GRANTED);
+    first.labels.derived = WITHHELD;
+    first.labels.integrity = GRANTED;
+    first.version = 17;
+    let second = row(2, GRANTED);
+    store
+        .write(|tx| {
+            tx.upsert(RELATION, &first)?;
+            tx.upsert(RELATION, &second)
+        })
+        .unwrap();
+
+    let mut column = field(0, StorageClass::Column);
+    column.ty.optional = false;
+    column.default = Some(ConstantId(0));
+    p.constants.push(Constant::Value {
+        ty: TypeId(0),
+        value: Literal::Number {
+            value: Number::new(-0.0),
+        },
+    });
+    let fields = &mut p.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(80), column);
+    let mut missing = p.clone();
+    missing.constants.clear();
+    assert!(store.read(|r| r.needs_column_migration(&missing)).unwrap());
+    assert!(store.install_plan(&missing).is_err());
+    let mut protected = p.clone();
+    protected
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(80))
+        .unwrap()
+        .floor = Some(PolicyId(1));
+    assert!(matches!(
+        store.install_plan(&protected),
+        Err(Error::Format(
+            "Adding a required field to a populated relation requires a lifecycle migration"
+        ))
+    ));
+    store.install_plan(&p).unwrap();
+    assert!(matches!(
+        store.write(|tx| tx.upsert(RELATION, &first)),
+        Err(Error::Format("Row is missing a required top-level field"))
+    ));
+    store.park().unwrap();
+    let copy = dir.path().join("copy");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut store = Store::open(&copy).unwrap();
+    // Removing the index rebuilds the table and materializes its defaults.
+    p.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .remove(&SearchIndexId(17));
+    store.install_plan(&p).unwrap();
+    for mut expected in [first, second] {
+        expected.visibility.remove(&ORDERED);
+        expected.fields.insert(80, Value::number(-0.0));
+        expected.field_labels.insert(80, 0);
+        let read = |store: &Store| {
+            store
+                .read(|r| r.get(RELATION, &expected.id))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(read(&store), expected);
+        expected.fields.insert(80, Value::number(7.0));
+        expected.field_labels.insert(80, GRANTED);
+        store.write(|tx| tx.upsert(RELATION, &expected)).unwrap();
+        assert_eq!(read(&store), expected);
+    }
+}
+
+#[test]
 fn adding_a_required_field_needs_an_empty_relation() {
     let dir = tempfile::tempdir().unwrap();
     let initial = plan();

@@ -122,6 +122,7 @@ pub(super) fn restore(
                     overlay.deletes.push((relation, live.id));
                 }
             }
+            let later = snapshot.later_columns(relation, target)?;
             for (id, mut row) in rows {
                 if expired(&row) {
                     report.expired.push(Location {
@@ -131,6 +132,7 @@ pub(super) fn restore(
                     });
                     continue;
                 }
+                later.supply(&mut row);
                 if let Some((policy, input)) = &mut owner {
                     let live = snapshot.get(relation, &id)?;
                     policy.prepare(
@@ -138,7 +140,7 @@ pub(super) fn restore(
                         &mut row,
                         live.as_ref(),
                         None,
-                        Action::Restore(*input),
+                        Action::Restore(*input, &later),
                     )?;
                 }
                 overlay.upserts.push((relation, row));

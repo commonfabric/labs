@@ -103,10 +103,10 @@ fn tighten(key: PolicyKey, current: &PolicyDef, proposed: &PolicyDef) -> Result<
 
 /// Only a restore replaces the carried evidence. Rehearsed writes come
 /// from the trusted branch executor and still require writer-fit.
-pub(super) enum Action {
+pub(super) enum Action<'a> {
     Inspect,
     Branch(PrincipalId),
-    Restore(Input),
+    Restore(Input, &'a binding::LaterColumns),
 }
 
 /// One preflight over a stable main line. New class IDs are provisional
@@ -396,7 +396,7 @@ impl Policy {
         row: &mut Row,
         live: Option<&Row>,
         partial: Option<(&Row, &BTreeSet<u32>)>,
-        action: Action,
+        action: Action<'_>,
     ) -> Result<()> {
         let location = Location {
             relation,
@@ -406,7 +406,7 @@ impl Policy {
         let (actor, fresh) = match action {
             Action::Inspect => (None, None),
             Action::Branch(actor) => (Some(actor), None),
-            Action::Restore(input) => (Some(input.actor), Some(author(input))),
+            Action::Restore(input, _) => (Some(input.actor), Some(author(input))),
         };
         // DATA-57. Reinstating a statement is a write by its issuer.
         if let Some(actor) = actor
@@ -471,7 +471,13 @@ impl Policy {
                 Some(&class) => self.class(class)?,
                 None => source.clone(),
             };
-            let integrity = fresh.as_deref().unwrap_or(label.integrity());
+            // LIFE-6. A literal for a column added after the restored
+            // version still faces the current floor without writer evidence.
+            let integrity = if matches!(action, Action::Restore(_, later) if later.contains(id)) {
+                &[][..]
+            } else {
+                fresh.as_deref().unwrap_or(label.integrity())
+            };
             let data = combine(&label, &source, integrity)?;
             let rule = self.check(
                 Location {

@@ -343,6 +343,7 @@ fn lock_with_field(lineage: LineageId, amount: Option<&'static str>) -> LockSnap
             (1, LockScope::Relation, Some("rows")),
             (2, LockScope::Fields(R), amount),
             (3, LockScope::Fields(R), Some("ready")),
+            (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
         ],
         BTreeMap::new(),
@@ -601,6 +602,171 @@ fn retry_after_lost_response_reopens_the_original_receipt_even_after_another_edi
     );
     assert_eq!(s.history(OWNER).unwrap().len(), 2);
     assert_eq!(s.lineages(OWNER).unwrap()[0].revision, 2);
+}
+
+fn with_note(note: &str) -> ExecutablePlan {
+    let mut p = plan();
+    let text = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::String);
+    stored(&mut p, &[(F, field(INT)), (FieldId(3), field(text))]);
+    p.constants.push(Constant::Value {
+        ty: text,
+        value: Literal::String {
+            value: Text::from(note),
+        },
+    });
+    p.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(3))
+        .unwrap()
+        .default = Some(ConstantId(0));
+    p
+}
+
+#[test]
+fn source_save_supplies_the_introduced_default_on_populated_rows_after_reopen() {
+    let f = Fixture::new("add-default");
+    let mut s = populated(&f);
+    let req = SaveRequest {
+        check: true,
+        ..request(&[2; 16], SaveCondition::Revision(1))
+    };
+    let p = with_note("writer's note");
+    let before = f.bytes();
+    let SaveResult::Checked(result) = save(&mut s, session(OWNER), req, &p, "note").unwrap() else {
+        panic!()
+    };
+    assert_eq!(result.refusal, None);
+    assert_eq!(f.bytes(), before);
+    let saved = install(&mut s, 2, &p, "note");
+    assert_eq!(saved.revision, 2);
+    drop(s);
+    let mut s = f.open();
+    let read = |s: &SpaceInstance| s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    let row = read(&s);
+    assert_eq!(row.fields[&F.0], Value::Int(20));
+    assert_eq!(row.fields[&3], Value::text(&Text::from("writer's note")));
+    assert_eq!(row.field_labels[&3], 0);
+    install(&mut s, 3, &with_note("changed"), "revision");
+    assert_eq!(read(&s), row);
+}
+
+#[test]
+fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() {
+    let f = Fixture::new("undo-added-column");
+    let mut s = populated(&f);
+    install(&mut s, 2, &with_note("first"), "note");
+    let mut p = with_note("changed");
+    let mut extra = p.relations[&R].fields[&FieldId(3)].clone();
+    extra.default = Some(ConstantId(1));
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(6), extra.ty.clone());
+    p.constants.push(Constant::Value {
+        ty: extra.ty.ty,
+        value: Literal::String {
+            value: Text::from("extra"),
+        },
+    });
+    p.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .insert(FieldId(6), extra);
+    install(&mut s, 3, &p, "extra");
+    let at = |position| {
+        s.store()
+            .read(|snapshot| {
+                commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, position, &[REL])
+            })
+            .unwrap()
+    };
+    let before = &at(6)[&REL][&[10; 32]];
+    assert!(!before.fields.contains_key(&3));
+    assert!(!before.field_labels.contains_key(&3));
+    let first = &at(7)[&REL][&[10; 32]];
+    assert_eq!(first.field_labels[&3], 0);
+    assert!(!first.fields.contains_key(&6));
+    assert_eq!(
+        at(8)[&REL][&[10; 32]].fields[&6],
+        Value::text(&Text::from("extra"))
+    );
+    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(report.restored[0].field, Some(F.0));
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    assert_eq!(row.fields[&F.0], Value::Int(10));
+    assert_eq!(row.fields[&3], Value::text(&Text::from("first")));
+    assert_eq!(row.fields[&6], Value::text(&Text::from("extra")));
+    assert_eq!(row.field_labels[&3], 0);
+    assert_eq!(row.field_labels[&6], 0);
+}
+
+#[test]
+fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
+    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+        let f = Fixture::new(restore);
+        let mut s = populated_with(&f, |n| {
+            let mut change = edit(n);
+            if n == 20 {
+                change.deletes.push((REL, [10; 32]));
+                if keep {
+                    change.upserts[0].1.id = [30; 32];
+                } else {
+                    change.upserts.clear();
+                }
+            }
+            change
+        });
+        install(&mut s, 2, &with_note("first"), "note");
+        install(&mut s, 3, &with_note("second"), "revision");
+        drop(s);
+        let mut s = f.open();
+        if restore == "undo" {
+            s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+        } else {
+            let proof = signed(
+                review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
+                OWNER,
+            );
+            s.recover(&Crypto, session(OWNER), 5, Some(&proof), 110)
+                .unwrap();
+        }
+        let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(10));
+        assert_eq!(row.fields[&3], Value::text(&Text::from("first")));
+        assert_eq!(row.field_labels[&3], 0);
+    }
+}
+
+#[test]
+fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
+    let f = Fixture::new("blob-default");
+    let mut s = populated(&f);
+    let p = with_note(&"x".repeat(1024));
+    let req = request(&[2; 16], SaveCondition::Revision(1));
+    let before = f.bytes();
+    let check = SaveRequest { check: true, ..req };
+    assert!(matches!(
+        save(&mut s, session(OWNER), check, &p, "blob"),
+        Ok(SaveResult::Checked(SaveCheck {
+            refusal: Some(SaveRefusal::MigrationRequired),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        save(&mut s, session(OWNER), req, &p, "blob"),
+        Err(AdminError::Save(SaveRefusal::MigrationRequired))
+    ));
+    assert_eq!(f.bytes(), before);
+
+    let empty = Fixture::new("empty-blob");
+    let mut s = empty.create();
+    install(&mut s, 1, &plan(), "base");
+    assert_eq!(install(&mut s, 2, &p, "blob").revision, 2);
 }
 
 #[test]
@@ -951,6 +1117,10 @@ fn edit(n: i64) -> EventOverlay {
 }
 
 fn populated(f: &Fixture) -> SpaceInstance {
+    populated_with(f, edit)
+}
+
+fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInstance {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
     grant(&mut s, READER, Role::Reader);

@@ -349,6 +349,51 @@ fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
 }
 
 #[test]
+fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    assert!(
+        submit(
+            &mut s,
+            1,
+            sender(writes(vec![row(1, 1)], &[]), SenderLimits::default())
+        )
+        .applied()
+    );
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    let mut added = fields[&FieldId(2)].clone();
+    added.ty.optional = false;
+    added.default = Some(plan::ConstantId(0));
+    fields.insert(FieldId(4), added);
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    s.install_plan(&p).unwrap();
+
+    // Each row has a 96-byte header, one visibility class, two integer
+    // slots with field IDs and one explicit field label.
+    let send = |bytes_per_principal| {
+        let mut second = row(2, 1);
+        second.fields.insert(4, Value::Int(42));
+        second.field_labels.insert(4, 0);
+        sender(
+            writes(vec![second], &[]),
+            SenderLimits {
+                bytes_per_principal,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        submit(&mut s, 2, send(255)),
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
+    );
+    assert!(submit(&mut s, 3, send(256)).applied());
+}
+
+#[test]
 fn t_share_10_recovery_and_undo_restore_the_original_sender_charge() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test");
