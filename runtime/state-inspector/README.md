@@ -14,6 +14,15 @@ statements, follows, standing follows and upgrade records. It checks the
 publisher chain, checks follow history and recomputes reach differences from the
 retained plans.
 
+For a directory space, each active entry in `revisions` gives the `lineage`,
+root `hash`, revision and an `execution` check. Filter for
+`execution.executable == false` to find plans rejected by the current verifier.
+The `plan` and `reason` in that check identify the failing root or imported
+executable. A null result means a required plan was unavailable. A true result
+covers the root and its executable imports. Live bindings, permissions and
+provider availability are checked at use. Historical entries without an
+execution check carry no admission claim.
+
 For directory spaces, `writerUpdates` lists changes to the authorized handlers
 and trusted controls on retained fields and collections. An update from a
 configured plan includes that predecessor. Configuration alone supplies no owner

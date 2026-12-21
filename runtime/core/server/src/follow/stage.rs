@@ -243,11 +243,14 @@ struct Prior {
 
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
-        Ok(commonfabric_core_verify::PlanSchema::stored_bundle(
-            &self.plan,
-            self.hash,
-            &self.imports,
-        )?)
+        commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
+            .map_err(|e| {
+                format!(
+                    "Invalid predecessor schema for {} ({e})",
+                    crate::auth::hex(&self.hash.0)
+                )
+                .into()
+            })
     }
 }
 
@@ -255,16 +258,6 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let Some(saved) = core.running(lineage) else {
         return Ok(None);
     };
-    let mut imports = Vec::new();
-    for hash in core.lineage_imports(saved)? {
-        let bytes = core
-            .executable_bytes(PlanHash(hash))?
-            .ok_or("Missing prior import")?;
-        imports.push((
-            PlanHash(hash),
-            commonfabric_core_ir::plan::decode_executable(&bytes)?,
-        ));
-    }
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
@@ -273,9 +266,14 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
+        imports: core.schema_imports(saved, &plan).map_err(|e| {
+            format!(
+                "Could not load predecessor imports for {} ({e})",
+                crate::auth::hex(&saved.plan_hash.0)
+            )
+        })?,
         plan,
         hash: saved.plan_hash,
-        imports,
     }))
 }
 

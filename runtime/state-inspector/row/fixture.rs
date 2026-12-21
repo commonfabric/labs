@@ -43,8 +43,22 @@ impl SessionCrypto for Crypto {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
-    if std::env::args().nth(2).as_deref() == Some("--follow") {
-        return follow_fixture::create(&file);
+    match std::env::args().nth(2).as_deref() {
+        Some("--follow") => return follow_fixture::create(&file, None),
+        Some("--standalone-import") => {
+            use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
+            let child = fixture::fixture();
+            let hash = executable_hash(&child)?;
+            let bytes = commonfabric_core_ir::plan::encode_executable(&child)?;
+            let mut imports = [(
+                hash,
+                InstalledPlan::install_with_imports(&bytes, hash, &[])?,
+            )]
+            .into_iter()
+            .collect();
+            return with_plan_imports(&mut imports, || follow_fixture::create(&file, Some(hash)));
+        }
+        _ => {}
     }
     let owner = PrincipalId([1; 32]);
     let space = [9; 32];
@@ -59,7 +73,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?
     .into_store()?;
-    let plan = fixture::fixture();
+    let mut plan = fixture::fixture();
+    if let Some(mode @ ("--rejected-child" | "--missing-child")) =
+        std::env::args().nth(2).as_deref()
+    {
+        use commonfabric_core_ir::plan::{
+            Prediction, SiteId, SubPlanMode, SubPlanTarget, SubPlanUse, SubPlanUseId, TemplateNode,
+            encode_executable,
+        };
+        let mut child = fixture::fixture();
+        let TemplateNode::Element { events, .. } =
+            &mut child.templates.values_mut().next().unwrap().root
+        else {
+            unreachable!()
+        };
+        events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
+        let hash = executable_hash(&child)?;
+        if mode == "--rejected-child" {
+            commonfabric_core_exec::space_instance::following::retain_imports(
+                &mut store,
+                vec![(hash, encode_executable(&child)?)],
+            )?;
+        }
+        plan.sub_plans.insert(
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SiteId([4; 32]),
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+        commonfabric_core_verify::PlanSchema::stored_bundle(
+            &plan,
+            executable_hash(&plan)?,
+            &[(hash, child)],
+        )?;
+    }
     let lineage = plan.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),

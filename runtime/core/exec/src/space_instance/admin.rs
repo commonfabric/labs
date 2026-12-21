@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{
         ExecutablePlan, InputDef, InputId, InputKind, LineageId, PlanHash, RefKind, SiteId,
-        TypeDef, decode_executable, encode_executable, executable_hash,
+        SubPlanTarget, TypeDef, decode_executable, encode_executable, executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
@@ -914,6 +914,64 @@ impl SpaceInstance {
         })?)
     }
 
+    /// Loads a managed installation's exact dependency list for comparison.
+    /// Configured roots may have only the hashes in their subplan declarations.
+    pub fn schema_imports(
+        &self,
+        saved: Saved,
+        root: &ExecutablePlan,
+    ) -> binding::Result<Vec<(PlanHash, ExecutablePlan)>> {
+        let hashes = self.lineage_imports(saved)?;
+        if hashes.is_empty() {
+            return self.referenced_imports(root, &[]);
+        }
+        hashes
+            .into_iter()
+            .map(|hash| {
+                let hash = PlanHash(hash);
+                Ok((hash, self.plan(hash)?))
+            })
+            .collect()
+    }
+
+    // A root-only rehearsal can reuse some dependencies from the candidate
+    // and others from retained storage. Resolve each by its own identity.
+    fn referenced_imports(
+        &self,
+        root: &ExecutablePlan,
+        candidates: &[SourcePlan<'_>],
+    ) -> binding::Result<Vec<(PlanHash, ExecutablePlan)>> {
+        let mut available = BTreeMap::new();
+        for source in candidates {
+            available.insert(executable_hash(source.plan)?, source.plan);
+        }
+        let mut ordered = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![];
+        let push = |stack: &mut Vec<_>, plan: &ExecutablePlan| {
+            for sub in plan.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    stack.push((hash, None));
+                }
+            }
+        };
+        push(&mut stack, root);
+        while let Some((hash, pending)) = stack.pop() {
+            if let Some(plan) = pending {
+                ordered.push((hash, plan));
+            } else if seen.insert(hash) {
+                let plan = match available.get(&hash) {
+                    Some(plan) => (*plan).clone(),
+                    None => self.plan(hash)?,
+                };
+                let index = stack.len();
+                push(&mut stack, &plan);
+                stack.insert(index, (hash, Some(plan)));
+            }
+        }
+        Ok(ordered)
+    }
+
     pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
@@ -1154,10 +1212,14 @@ impl SpaceInstance {
             .as_ref()
             .zip(previous)
             .map(|(plan, saved)| {
-                if let Some((_, private)) = peers.get(&lineage)
-                    && !private.imports.is_empty()
-                {
-                    let imports = private
+                // Read the closure at the chosen revision, including a branch's
+                // frozen base. A stored schema grants no execution authority.
+                let dependencies = match peers.get(&lineage) {
+                    None => self.schema_imports(saved, plan)?,
+                    Some((_, private)) if private.imports.is_empty() => {
+                        self.referenced_imports(plan, imports)?
+                    }
+                    Some((_, private)) => private
                         .imports
                         .iter()
                         .map(|arg| {
@@ -1166,11 +1228,9 @@ impl SpaceInstance {
                                 decode_executable(&arg.value)?,
                             ))
                         })
-                        .collect::<binding::Result<Vec<_>>>()?;
-                    return PlanSchema::stored_bundle(plan, saved.plan_hash, &imports)
-                        .map_err(|_| INVALID);
-                }
-                PlanSchema::stored(plan, saved.plan_hash).map_err(|_| INVALID)
+                        .collect::<binding::Result<Vec<_>>>()?,
+                };
+                PlanSchema::stored_bundle(plan, saved.plan_hash, &dependencies).map_err(|_| INVALID)
             })
             .transpose()?;
         let verified = prior.as_ref().unwrap_or(&candidate);
@@ -1347,7 +1407,7 @@ impl SpaceInstance {
                 SaveCondition::Absent => vec![0],
                 SaveCondition::Revision(n) => n.to_le_bytes().to_vec(),
             };
-            let args = [
+            let mut args: Vec<_> = [
                 encode_executable(root.plan).map_err(Error::from)?,
                 bundle.encode().map_err(Error::from)?,
                 condition,
@@ -1356,6 +1416,12 @@ impl SpaceInstance {
             .into_iter()
             .map(|value| LoggedArgument { value, label: 0 })
             .collect();
+            for import in imports {
+                args.push(LoggedArgument {
+                    value: encode_executable(import.plan).map_err(Error::from)?,
+                    label: 0,
+                });
+            }
             let mut event = admission.queue(plan_hash.0, args, None, request.now_ms, [0; 32]);
             event.target = REHEARSAL.to_vec();
             let mut receipt = revision.to_le_bytes().to_vec();
@@ -1516,7 +1582,7 @@ pub fn decode_branch_installation(
             saved: receipt.saved,
             executable: PrivatePlan {
                 root: &event.arguments[0].value,
-                imports: &[],
+                imports: &event.arguments[4..],
             },
             plan,
             lock: receipt.lock,
@@ -1567,7 +1633,7 @@ fn rehearsal_details(
     event: &BranchEvent,
     index: usize,
 ) -> binding::Result<(Installation, ExecutablePlan)> {
-    let [plan, bundle, _, _] = event.arguments.as_slice() else {
+    let [plan, bundle, _, _, dependencies @ ..] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
     let EventOutcome::Accepted(bytes) = &event.logged.outcome else {
@@ -1577,7 +1643,13 @@ fn rehearsal_details(
     let bundle = SourceBundle::decode(&bundle.value)?;
     let (revision, imports) = bytes.split_first_chunk::<8>().ok_or(INVALID)?;
     let (imports, rest) = imports.as_chunks::<32>();
-    if !rest.is_empty() {
+    if !rest.is_empty()
+        || (!dependencies.is_empty()
+            && !dependencies
+                .iter()
+                .map(|arg| content_hash(&arg.value))
+                .eq(imports.iter().copied()))
+    {
         return Err(INVALID);
     }
     let saved = Saved {
@@ -2502,7 +2574,7 @@ impl SpaceInstance {
             return Ok(EventOutcome::Accepted(vec![]));
         }
         let replay = if event.target == REHEARSAL {
-            let [_, bundle, guard, key] = event.arguments.as_slice() else {
+            let [_, bundle, guard, key, ..] = event.arguments.as_slice() else {
                 return Err(INVALID.into());
             };
             let condition = match guard.value.as_slice() {

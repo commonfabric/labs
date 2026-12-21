@@ -31,7 +31,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{VerifiedPlan, upgrade::*, verify_plan};
 
 use crate::{Datum, Refusal, space_instance::role};
-pub use cutover::UpgradeSpace;
+pub use cutover::{PublishedGeneration, UpgradeSpace};
 pub use succession::{UpgradeEngine, can_upgrade_plan};
 
 pub use bindings::rehearsal_bindings_fit;

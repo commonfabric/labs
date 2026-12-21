@@ -148,8 +148,11 @@ pub struct WriterRequirement {
     pub gesture: bool,
 }
 
-/// Tests the writer part of an upgrade. The host verifies admission at
-/// installation and checks the independent requirements on the target.
+/// Checks the nonempty replacement and both gesture conditions for one
+/// retained writer set. The upgrade verifier classifies the writer clause,
+/// matches owned targets and checks independent policies. Source save,
+/// follow cutover and standalone succession check authority at commit and
+/// record installation (see the runtime conformance statement).
 /// @spec 08-15-write-authority.md §8.15.12 reauthorizeWriters sha256:0592ef8c8047656051982741e604636db74dc912540604fc9865392b617bfd9d
 pub fn reauthorize_writers(before: &[WriterRequirement], after: &[WriterRequirement]) -> bool {
     if before.is_empty() || after.is_empty() {
