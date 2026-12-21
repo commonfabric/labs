@@ -66,6 +66,16 @@ describe("pending", () => {
     expect(target.textContent).toBe("second");
   });
 
+  it("marks an explicitly empty value as pending", () => {
+    const { target, pending, capture, edit } = setup();
+    edit("");
+    pending.start(capture(), "clear");
+    expect(target.textContent).toBe("");
+    expect(target.getAttribute("aria-busy")).toBe("true");
+    pending.clear();
+    expect(target.getAttribute("aria-busy")).toBeNull();
+  });
+
   it("removes a captured value when the core withdraws its source", () => {
     const { target, pending, capture, renderer } = setup();
     pending.start(capture(), "post");

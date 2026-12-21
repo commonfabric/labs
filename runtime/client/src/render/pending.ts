@@ -84,7 +84,7 @@ export class PendingDisplays {
     if (!source || !this.#ordinary(element)) return;
     const group = source.read("data-pending-group");
     const text = source.read("data-pending-text");
-    if (!group || !text) return;
+    if (!group || text === undefined) return;
     const scope = source.scope();
     const outputs = [...this.#outputs].filter((o) =>
       o.scope() === scope &&
