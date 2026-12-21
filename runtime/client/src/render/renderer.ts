@@ -1,6 +1,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { bindLink } from "./links.ts";
 import {
@@ -198,22 +199,7 @@ function preventRepeatedSubmit(event: Event) {
 function ownsClick(element: DomElement, event: Event) {
   if (boundClicks.has(event)) return false;
   boundClicks.add(event);
-  if (typeof Element === "undefined" || !(event.target instanceof Element)) {
-    return true;
-  }
-  const shadow = element instanceof Element ? element.shadowRoot : null;
-  for (const at of event.composedPath()) {
-    if (Object.is(at, element)) break;
-    // An internal button belongs to its own host. A different shadow
-    // tree can contain a nested control hidden by event retargeting.
-    if (!(at instanceof Element) || at.getRootNode() === shadow) continue;
-    if (
-      at.matches(
-        "button, a[href], input, select, textarea, label, summary, [contenteditable], [role=button], [role=link], [role=checkbox], [role=switch], [role=textbox]",
-      )
-    ) return false;
-  }
-  return true;
+  return ownsActivationPath(element, event);
 }
 
 /** Returns a local mount check only for an original browser activation. */
@@ -284,6 +270,11 @@ export interface RendererOptions {
     plan: string,
   ) => Promise<void>;
 
+  /** Captures the confirmed disclosure while a browser control is pressed. */
+  readonly onReviewPress?: (
+    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+  ) => (() => boolean) | undefined;
+
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
@@ -338,8 +329,21 @@ export interface RendererOptions {
   ) => (() => void) | undefined;
 }
 
+/** Local refusal before a component consumes the gesture or its draft. */
+export const changedReview = {
+  class: "guard",
+  detail: "The action changed. Review it and try again.",
+} as const;
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
+  readonly #presses?: ReviewPresses;
+
+  /** Several confirmed deliveries can share the next paint. */
+  validateReviewPresses() {
+    this.#presses?.validate();
+  }
+
   readonly #pendingDisplays: PendingDisplays;
   readonly #document: DomHost;
   readonly #root: DomContainer;
@@ -367,6 +371,15 @@ export class Renderer {
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
+    if (options.onReviewPress && document === globalThis.document) {
+      this.#presses = new ReviewPresses(root, () => {
+        options.onRefused?.({
+          kind: "Refused",
+          event: undefined,
+          reason: changedReview,
+        });
+      });
+    }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
     };
@@ -419,6 +432,7 @@ export class Renderer {
     } finally {
       this.#applying = false;
       this.#pendingDisplays.resume();
+      this.#presses?.validate();
     }
     return issues;
   }
@@ -430,6 +444,7 @@ export class Renderer {
       throw new Error("Cannot dispose the renderer during a batch");
     }
     this.#disposed = true;
+    this.#presses?.dispose();
     this.#composing = null;
     this.#deferredWrites.clear();
     for (const root of this.#roots) this.#unmount(root);
@@ -798,8 +813,8 @@ export class Renderer {
       }
       const editor = this.#bindEditor(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const focus = (focusEvent?: Event) => {
-        if (!review || challenge || this.#disposed || this.#applying) return;
+      const target = (onFocus: boolean) => {
+        if (!review || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
@@ -810,9 +825,9 @@ export class Renderer {
           if (value === undefined) return;
           disclosed[id] = value;
         }
-        challenge = this.#options.onReview?.({
+        return {
           ...review,
-          onFocus: !!focusEvent,
+          onFocus,
           form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
@@ -820,9 +835,31 @@ export class Renderer {
           disclosed,
           view,
           columns,
-        });
+        };
+      };
+      const focus = (focusEvent?: Event) => {
+        if (challenge) return;
+        const current = target(!!focusEvent);
+        if (current) challenge = this.#options.onReview?.(current);
       };
       if (review) {
+        if (this.#presses && element instanceof Element) {
+          cleanups.push(this.#presses.bind(element, eventType, () => {
+            const start = target(false);
+            if (!start) return () => false;
+            const sameDelivery = this.#options.onReviewPress?.(start);
+            if (!sameDelivery) return;
+            return () => {
+              const now = target(false);
+              return !!now && now.owningRow === start.owningRow &&
+                now.windowId === start.windowId &&
+                review.discloses.every((id) =>
+                  now.disclosed[id] === start.disclosed[id]
+                ) &&
+                sameDelivery();
+            };
+          }));
+        }
         if (eventType === "click") reviewedClicks.add(element);
         element.addEventListener("keydown", preventRepeatedEnter, true);
         cleanups.push(() => {
@@ -833,7 +870,6 @@ export class Renderer {
         cleanups.push(() => element.removeEventListener("focusin", focus));
       }
       const listener: EventListener = (event) => {
-        if (review) focus();
         this.#dispatch(
           instance,
           element,
@@ -845,6 +881,9 @@ export class Renderer {
           !!review,
           review
             ? (event) => {
+              // A nested click that fails dispatch cannot pin a review
+              // for the next activation of its ancestor.
+              focus();
               const send = challenge;
               challenge = undefined;
               send?.(event);
@@ -1301,6 +1340,7 @@ export class Renderer {
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
+      if (reviewed) this.#presses?.activated();
       const origin = this.#instance(instance);
       if (origin) {
         activations.set(

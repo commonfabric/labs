@@ -104,17 +104,17 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 console.error(m.text());
               }
             });
-            await page.route(
+            await page.context().route(
               origin + "/review.js",
               (route) =>
                 route.fulfill({ contentType: "text/javascript", body: bundle }),
             );
-            await page.route(
+            await page.context().route(
               origin + "/review.wasm",
               (route) =>
                 route.fulfill({ contentType: "application/wasm", path: wasm }),
             );
-            await page.route(
+            await page.context().route(
               origin + "/room.json",
               (route) =>
                 route.fulfill({
@@ -123,10 +123,13 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 }),
             );
             // Establish the directory's loopback origin before loading the test bundle.
-            await page.goto(origin + "/.well-known/cf-server");
-            await page.setContent(
-              '<!doctype html><main></main><script type="module" src="/review.js"></script>',
-            );
+            const mount = async (tab: Page) => {
+              await tab.goto(origin + "/.well-known/cf-server");
+              await tab.setContent(
+                '<!doctype html><main></main><script type="module" src="/review.js"></script>',
+              );
+            };
+            await mount(page);
             const input = page.locator("cf-submit-input input");
             const main = page.locator("main");
             for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
@@ -159,6 +162,32 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
               });
               expect(await main.getAttribute("data-request")).toBeNull();
             }
+            // A remote edit while the button is held cancels just this
+            // activation, including the component's draft-clearing default.
+            const peer = await page.context().newPage();
+            await mount(peer);
+            const rename = peer.getByRole("button", { name: "Rename room" });
+            const title = page.locator("main strong");
+            await input.fill("Held draft");
+            await page.locator("cf-submit-input button").hover();
+            await page.mouse.down();
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await rename.click();
+            await title.filter({ hasText: "Garden room" }).waitFor();
+            await page.mouse.up();
+            expect(await main.getAttribute("data-refusals")).toBe("1");
+            expect(await input.inputValue()).toBe("Held draft");
+            expect(signed).toHaveLength(2);
+            await input.fill("");
+            await page.getByRole("button", { name: "Water herbs" }).focus();
+            await page.keyboard.down("Space");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await page.keyboard.up("Space");
+            expect(await main.getAttribute("data-refusals")).toBe("2");
+            expect(signed).toHaveLength(2);
+
             await page.getByLabel("Native input").focus();
             await page.keyboard.down("Enter");
             await page.keyboard.down("Enter");
@@ -170,19 +199,118 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             expect(signed).toHaveLength(3);
             // The inner button has no reviewed binding. Neither its
             // keyboard nor its pointer click can activate the outer action.
-            const inner = page.locator("cf-message-input cf-button");
+            const inner = page.locator("cf-message-input cf-button").last();
+            await inner.hover();
+            await page.mouse.down();
+            await rename.click();
+            await title.filter({ hasText: "Garden room" }).waitFor();
+            await page.mouse.up();
             await inner.press("Enter");
-            await inner.click();
+            expect(await main.getAttribute("data-refusals")).toBe("2");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
             expect(await main.getAttribute("data-events")).toBe("3");
             expect(signed).toHaveLength(3);
-            await page.locator("span", { hasText: "Pick mint" }).click();
+            // An unrelated delivery leaves the reviewed title unchanged.
+            await page.locator("span", { hasText: "Pick mint" }).hover();
+            await page.mouse.down();
+            await peer.locator("cf-submit-input input").fill("Add compost");
+            await peer.locator("cf-submit-input input").press("Enter");
+            await page.locator("main p", { hasText: "Add compost" }).waitFor();
+            await page.mouse.up();
             await page.locator("main p", { hasText: "Pick mint" }).waitFor();
+            const message = page.locator("cf-message-input").first();
+            await message.locator("input").fill("Keep this draft");
+            await message.locator("cf-button").hover();
+            await page.mouse.down();
+            await rename.click();
+            await title.filter({ hasText: "Garden room" }).waitFor();
+            await page.mouse.up();
+            expect(await main.getAttribute("data-refusals")).toBe("3");
+            expect(await message.locator("input").inputValue()).toBe(
+              "Keep this draft",
+            );
             expect(signed).toHaveLength(4);
+            await message.locator("cf-button").click();
+            await page.locator("main p", { hasText: "Keep this draft" })
+              .waitFor();
+            expect(signed).toHaveLength(5);
+            // Make the ARIA host focusable as a custom element would.
+            const custom = page.getByRole("button", { name: "Water lilies" });
+            await custom.evaluate((element) =>
+              element.setAttribute("tabindex", "0")
+            );
+            await custom.focus();
+            await page.keyboard.down("Space");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await page.keyboard.up("Space");
+            expect(await main.getAttribute("data-refusals")).toBe("4");
+            expect(signed).toHaveLength(5);
+            // A nested radio owns Space, even while the disclosure
+            // of its enclosing reviewed control is changing.
+            const radio = page.getByRole("radio", { name: "Weekly" });
+            await radio.evaluate((element) =>
+              element.setAttribute("tabindex", "0")
+            );
+            await radio.focus();
+            await page.keyboard.down("Space");
+            await rename.click();
+            await title.filter({ hasText: "Garden room" }).waitFor();
+            await page.keyboard.up("Space");
+            await radio.click();
+            expect(await main.getAttribute("data-refusals")).toBe("4");
+            expect(signed).toHaveLength(5);
+
+            // A new socket can be ready before the worker has reset.
+            // A press in that interval must leave the draft for retry.
+            await message.locator("input").fill("Save seeds");
+            await main.dispatchEvent("reconnect");
+            await page.locator("main[data-reset=pending]").waitFor();
+            await message.locator("cf-button").click();
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            expect(await main.getAttribute("data-refusals")).toBe("5");
+            await message.locator("input").press("Enter");
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            await message.locator("cf-button").press("Space");
+            expect(await message.locator("input").inputValue()).toBe(
+              "Save seeds",
+            );
+            await input.fill("Wait for the room");
+            await input.press("Enter");
+            expect(await input.inputValue()).toBe("Wait for the room");
+            expect(await main.getAttribute("data-refusals")).toBe("8");
+            const area = page.locator("cf-textarea textarea");
+            await area.fill("Keep editing");
+            await area.press("Enter");
+            expect(await area.inputValue()).toBe("Keep editing\n");
+            expect(await main.getAttribute("data-refusals")).toBe("8");
+            await area.press("Control+Enter");
+            await area.press("Meta+Enter");
+            await page.locator('cf-input[aria-label="Quick note"] input').press(
+              "Enter",
+            );
+            expect(await main.getAttribute("data-refusals")).toBe("11");
+            expect(signed).toHaveLength(5);
+            await main.dispatchEvent("release-reset");
+            await rename.click();
+            await title.filter({ hasText: "Mint room" }).waitFor();
+            await message.locator("cf-button").click();
+            await page.locator("main p", { hasText: "Save seeds" }).waitFor();
+            expect(signed).toHaveLength(6);
+            await peer.close();
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([
+                "Add compost",
+                "Keep this draft",
                 "Pick mint",
                 "Plant roses",
+                "Save seeds",
                 "Sow peas",
                 "Water herbs",
               ]);

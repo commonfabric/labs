@@ -912,7 +912,7 @@ export function checkedWelcome(
 
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, readonly Bytes[]>;
+  columns: Map<number, { labels: readonly Bytes[]; scalar?: string | Bytes }>;
 }
 
 interface ReviewWindow {
@@ -944,10 +944,21 @@ export class ReviewLabels {
         if (edit.label) row.label = edit.label.slice();
         for (const [column, field] of edit.fields) {
           if (field) {
-            row.columns.set(
-              column,
-              field.labels.map((label) => label.slice()),
-            );
+            // Match disclosure_text in exec/src/cfc/review.rs. A delivery
+            // can replace a scalar without changing any of its labels.
+            const value = field.value;
+            const scalar = value?.kind === "text" || value?.kind === "int" ||
+                value?.kind === "number" || value?.kind === "bool"
+              ? String(value.value)
+              // A principal carries the DID as an opaque UTF-8 index key.
+              // Compare its bytes without a lossy text conversion.
+              : value?.kind === "opaque"
+              ? value.value.slice()
+              : undefined;
+            row.columns.set(column, {
+              labels: field.labels.map((label) => label.slice()),
+              scalar,
+            });
           } else row.columns.delete(column);
         }
         window.rows.set(edit.id, row);
@@ -965,6 +976,7 @@ export class ReviewLabels {
       disclosed: Record<string, string>;
       planHash: string;
     },
+    source: "shown" | "confirmed" = "shown",
   ): Binding[] | undefined {
     if (!target.columns.size) return [];
     const window = this.#windows.get(target.view + "/" + target.template);
@@ -976,12 +988,21 @@ export class ReviewLabels {
     if (!row?.label) return;
     const result: Binding[] = [];
     for (const [name, column] of target.columns) {
-      const labels = row.columns.get(column);
-      if (!labels) return;
-      const records = [window.label, row.label, ...labels];
+      const field = row.columns.get(column);
+      if (!field) return;
+      const shown = target.disclosed[name];
+      if (shown === undefined) return;
+      const value = text.encode(shown);
+      if (source === "confirmed") {
+        const matches = field.scalar instanceof Uint8Array
+          ? same(field.scalar, value)
+          : field.scalar === shown;
+        if (!matches) return;
+      }
+      const records = [window.label, row.label, ...field.labels];
       result.push({
         name: text.encode(name),
-        value: text.encode(target.disclosed[name]),
+        value,
         threshold: Uint8Array.fromHex(target.planHash),
         label: payload((w) => {
           for (const record of records) w.blob(record);
