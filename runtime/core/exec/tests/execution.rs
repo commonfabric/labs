@@ -1314,6 +1314,79 @@ fn review_policy(kind: u32) -> PolicyDef {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn review_disclosures_match_browser_scalar_strings() {
+    use commonfabric_core_exec::cfc::disclosure_text;
+    let public = LabelDictionary::new().public();
+    let datum = |v| Datum::new(v, public.clone());
+    for (value, text) in [
+        (Value::Int(42), "42"),
+        (Value::Number(Number::new(-0.0)), "0"),
+        (Value::Number(Number::new(1e-7)), "1e-7"),
+        (Value::Number(Number::new(1e21)), "1e+21"),
+        (Value::Bool(false), "false"),
+    ] {
+        let present = datum(Value::Some(datum(value)));
+        assert_eq!(disclosure_text(&present).as_deref(), Some(text));
+    }
+    assert_eq!(disclosure_text(&datum(Value::Undefined)), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reference_reviews_bind_the_event_occurrence_even_when_an_input_names_a_different_row() {
+    use commonfabric_core_exec::{Reference, cfc::ReviewTarget};
+    let mut plan = fixture();
+    let policy = PolicyId(0);
+    plan.policies
+        .insert(policy, review_policy(atom_kind::UI_ACTION));
+    plan.interface.trusted_actions.insert(HANDLER, policy);
+    let arguments = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(REF))].into(),
+        },
+    );
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = arguments;
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let labels = LabelDictionary::new();
+    let mut world = world(&labels);
+    let resolve = |world: &World| ReviewTarget::resolve_row(&plan, HANDLER, world);
+    let input = key(&identity, 1);
+    let target = key(&identity, 2);
+    let row = Row {
+        existence: labels.public(),
+        fields: Default::default(),
+    };
+    world.rows.insert(input.clone(), row.clone());
+    world.inputs.insert(InputId(0), (input.clone(), KEY));
+    assert!(resolve(&world).is_err());
+
+    let datum = |v| Datum::new(v, labels.public());
+    let occurrence = datum(Value::Reference(Reference::Row(target.clone())));
+    let event = |destination| {
+        datum(Value::Record(
+            [(0, occurrence.clone()), (1, destination)].into(),
+        ))
+    };
+    let binding = (HANDLER, policy);
+    world.reviewed_events.insert(
+        binding,
+        event(datum(Value::Reference(Reference::Handle(input.id)))),
+    );
+    assert!(resolve(&world).is_err());
+    world.rows.insert(target.clone(), row);
+    assert_eq!(resolve(&world).unwrap().unwrap().0, target);
+    world.inputs.clear();
+    assert_eq!(resolve(&world).unwrap().unwrap().0, target);
+    world
+        .reviewed_events
+        .insert(binding, event(occurrence.clone()));
+    assert!(resolve(&world).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_fixed_reviewed_write_requires_one_admitted_row_when_no_input_names_it() {
     use commonfabric_core_exec::cfc::ReviewTarget;

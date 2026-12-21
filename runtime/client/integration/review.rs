@@ -27,6 +27,10 @@ export default pattern((s:PatternState<Room>)=>{
     <input aria-label="Native input" />
     <button type="submit" data-ui-action="AddNote" onClick={()=>submit({text:"Water herbs"})}>Water herbs</button>
   </form>
+  <div data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="AddNote" onClick={()=>submit({text:"Pick mint"})}>
+    <span>Pick mint</span>
+    <cf-message-input />
+  </div>
   {s.notes.map(note=><p>{note.text}</p>)}
 </div>};
 });

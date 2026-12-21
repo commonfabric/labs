@@ -40,23 +40,8 @@ impl Frame {
         if d.plan.hash() != self.hash || !d.plan.interface.trusted_actions.contains_key(&handler) {
             return Err("Not a trusted action".into());
         }
-        let Value::Record(fields) = &*event.value else {
-            return Err("Invalid event".into());
-        };
-        let mut owner = None;
-        let mut target = None;
-        for value in fields.values() {
-            match &*value.value {
-                Value::Reference(Reference::Row(row))
-                    if row.relation == relation && owner.is_none() =>
-                {
-                    owner = Some(row)
-                }
-                Value::Reference(Reference::Handle(id)) if target.is_none() => target = Some(id),
-                _ => return Err("Ambiguous gesture".into()),
-            }
-        }
-        let row = owner.ok_or("No owning row")?.clone();
+        let (row, target) = ReviewTarget::reference_binding(relation, &event)
+            .map_err(|_| "Invalid reference review")?;
         let displayed = self
             .world
             .rows
@@ -80,11 +65,7 @@ impl Frame {
                 ("ingress".into(), challenge.ingress),
             ]
             .into(),
-            disclosed_bindings: [(
-                "destination".into(),
-                hex(target.ok_or("Missing destination")?.as_bytes()),
-            )]
-            .into(),
+            disclosed_bindings: [("destination".into(), hex(target.as_bytes()))].into(),
         };
         Ok(Confirmation {
             record,

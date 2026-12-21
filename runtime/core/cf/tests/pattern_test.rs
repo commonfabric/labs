@@ -954,15 +954,15 @@ fn a_press_submits_the_paired_input_and_its_current_text() {
 #[test]
 fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
     let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
-    type State={also:TrustedActionWrite<Default<string,"">, typeof save,"Save","Review">,
+    type State={amount:Default<number,1.25>,also:TrustedActionWrite<Default<string,"">, typeof save,"Save","Review">,
         title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
     const save=handler<{},State>((_,s)=>{s.title="saved";s.also="copied";});
     export default pattern((s:PatternState<State>)=>({title:s.title,also:s.also,[UI]:<div data-ui-pattern="Review" data-ui-event-integrity="Review">
         <cf-button onClick={save(s)}>Plain</cf-button>
         <cf-button disabled data-ui-action="Save" onClick={save(s)}>Disabled</cf-button>
         <cf-button data-ui-action="Save" onClick={save(s)}>Other</cf-button>
-        <p>{s.title}</p>
-        <cf-button data-ui-action="Save" discloses={[s.title]} onClick={save(s)}>Reviewed</cf-button>
+        <p>{s.title} {s.amount}</p>
+        <cf-button data-ui-action="Save" discloses={[s.title,s.amount]} onClick={save(s)}>Reviewed</cf-button>
     </div>}));"#;
     let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
     import App from "./main.tsx";

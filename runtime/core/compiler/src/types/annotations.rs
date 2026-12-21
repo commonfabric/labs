@@ -893,22 +893,31 @@ impl<'a> Checker<'a, '_> {
                     ));
                     t.clone()
                 }
-                // The declaration carries a symbolic writer. Each use must
-                // supply a handler before it can produce a reviewed writer.
-                ("TrustedActionWrite", [t, writer @ T::Parameter(..)]) => {
-                    self.attributes
-                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
-                    t.clone()
-                }
                 ("WritePolicyAnyOf", [t, writers @ T::Tuple(_)]) => {
                     self.attributes
                         .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
                     t.clone()
                 }
-                ("TrustedActionWrite", [t, writer @ T::Writer(_), action, surface])
+                // Generic aliases are checked with an open writer parameter.
+                // Lowering each use still requires the concrete handler.
+                (
+                    "TrustedActionWrite",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                    ],
+                )
                 | (
                     "TrustedActionWriteWithIntegrity",
-                    [t, writer @ T::Writer(_), action, surface, _],
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                        _,
+                    ],
                 ) => {
                     let evidence = args
                         .get(4)

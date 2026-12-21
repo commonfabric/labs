@@ -193,18 +193,19 @@ function preventRepeatedSubmit(event: Event) {
   }
 }
 
-/** A control owns clicks on its text and icons. A nested control owns its own click. */
+/** Even an ordinary binding owns its click. Bubbling cannot authorize an ancestor. */
 function ownsClick(element: DomElement, event: Event) {
   if (boundClicks.has(event)) return false;
   boundClicks.add(event);
   if (typeof Element === "undefined" || !(event.target instanceof Element)) {
     return true;
   }
-  for (
-    let at: Element | null = event.target;
-    at && !Object.is(at, element);
-    at = at.parentElement
-  ) {
+  const shadow = element instanceof Element ? element.shadowRoot : null;
+  for (const at of event.composedPath()) {
+    if (Object.is(at, element)) break;
+    // An internal button belongs to its own host. A different shadow
+    // tree can contain a nested control hidden by event retargeting.
+    if (!(at instanceof Element) || at.getRootNode() === shadow) continue;
     if (
       at.matches(
         "button, a[href], input, select, textarea, label, summary, [contenteditable], [role=button], [role=link], [role=checkbox], [role=switch], [role=textbox]",

@@ -167,9 +167,20 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             });
             expect(await main.getAttribute("data-events")).toBe("3");
             expect(signed).toHaveLength(3);
+            // The inner button has no reviewed binding. Neither its
+            // keyboard nor its pointer click can activate the outer action.
+            const inner = page.locator("cf-message-input cf-button");
+            await inner.press("Enter");
+            await inner.click();
+            expect(await main.getAttribute("data-events")).toBe("3");
+            expect(signed).toHaveLength(3);
+            await page.locator("span", { hasText: "Pick mint" }).click();
+            await page.locator("main p", { hasText: "Pick mint" }).waitFor();
+            expect(signed).toHaveLength(4);
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([
+                "Pick mint",
                 "Plant roses",
                 "Sow peas",
                 "Water herbs",

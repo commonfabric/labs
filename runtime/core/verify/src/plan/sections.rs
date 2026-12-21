@@ -1772,6 +1772,14 @@ impl Schema<'_> {
         let handler = match &event.target {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. } => {
+                if source == EventSource::Guest {
+                    require(
+                        !self.plan.interface.trusted_actions.contains_key(handler)
+                            && !self.plan.interface.reviewed_writers.contains(handler)
+                            && self.plan.field_actions(*handler).next().is_none(),
+                        InvalidEventBinding,
+                    )?;
+                }
                 // RULING-PENDING(LANG-122) Check the arguments independently of the compiler.
                 if let EventBindingTarget::Reviewed {
                     node, discloses, ..

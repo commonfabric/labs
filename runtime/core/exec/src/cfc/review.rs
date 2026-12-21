@@ -1,8 +1,9 @@
 //! Binds a verified shell gesture to one invocation and its exact write target.
 
 use super::{Session, ir};
-use crate::RowKey;
+use crate::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
 
 /// Host snapshot for the reviewed action. The template commits to the
@@ -38,7 +39,55 @@ pub fn hex(bytes: &[u8]) -> String {
     result
 }
 
+/// The browser signs the ECMAScript string of each displayed scalar.
+/// An absent value or an object cannot stand in for a displayed string.
+pub fn disclosure_text(mut value: &Datum) -> Option<String> {
+    use commonfabric_core_oplib::{Fuel, numeric};
+    while let Value::Some(inner) = &*value.value {
+        value = inner;
+    }
+    match &*value.value {
+        Value::Text(v) | Value::Principal(v) => String::from_utf16(&v.to_utf16()).ok(),
+        Value::Number(n) => {
+            let v = numeric::to_decimal(f64::from_bits(n.bits()), &mut Fuel::new(8)).ok()?;
+            String::from_utf16(&v.to_utf16()).ok()
+        }
+        Value::Int(v) => Some(v.to_string()),
+        Value::Bool(v) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
 impl ReviewTarget {
+    /// A reference review names one occurrence and one disclosed destination.
+    pub fn reference_binding(
+        relation: ir::RelationId,
+        event: &Datum,
+    ) -> Result<(RowKey, Id), Refusal> {
+        let Value::Record(fields) = &*event.value else {
+            return Err(Refusal::Binding);
+        };
+        let mut owner = None;
+        let mut destination = None;
+        for value in fields.values() {
+            match &*value.value {
+                Value::Reference(Reference::Row(row))
+                    if row.relation == relation && owner.is_none() =>
+                {
+                    owner = Some(row.clone())
+                }
+                Value::Reference(Reference::Handle(id)) if destination.is_none() => {
+                    destination = Some(*id)
+                }
+                _ => return Err(Refusal::Binding),
+            }
+        }
+        Ok((
+            owner.ok_or(Refusal::Target)?,
+            destination.ok_or(Refusal::Binding)?,
+        ))
+    }
+
     /// Resolves direct writes and writable parameters against the installed
     /// input bindings. One review can cover several fields of one row.
     pub fn resolve(
@@ -121,6 +170,19 @@ impl ReviewTarget {
         else {
             return Ok(None);
         };
+        // Only a reviewed event supplies an occurrence and destination.
+        // A singleton input cannot substitute for the reference argument.
+        if let Some(&policy) = plan.interface.trusted_actions.get(&handler) {
+            let event = world
+                .reviewed_events
+                .get(&(handler, policy))
+                .ok_or(Refusal::Missing)?;
+            let (row, _) = Self::reference_binding(relation, event)?;
+            if !world.rows.contains_key(&row) {
+                return Err(Refusal::Target);
+            }
+            return Ok(Some((row, contract)));
+        }
         let mut keys = world
             .inputs
             .values()
@@ -133,10 +195,6 @@ impl ReviewTarget {
             row
         } else {
             // Fixed writes can name a relation without a captured input.
-            // A row-reference action needs its actual argument instead.
-            if plan.interface.trusted_actions.contains_key(&handler) {
-                return Err(Refusal::Target);
-            }
             let mut rows = world
                 .rows
                 .range(RowKey::start(relation)..)

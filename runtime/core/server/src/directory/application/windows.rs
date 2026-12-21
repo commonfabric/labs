@@ -8,7 +8,7 @@ use crate::{
     http::{PlanAssets, root_view},
 };
 use commonfabric_core_exec::{
-    Datum, Value,
+    Datum,
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
@@ -286,6 +286,10 @@ impl Live {
         // A named export can be reviewed before its first subscription.
         // Resolve the storage key without reading the user's other rows.
         let plan = &installed.plan;
+        // Reference actions need a review of the actual event and destination.
+        if plan.interface.trusted_actions.contains_key(&handler) {
+            return None;
+        }
         let actor = peer.session.principal;
         let ui = Ui::load(self.core.store(), plan, instance)?;
         let mut policy = BrowserPolicy {
@@ -534,14 +538,7 @@ impl Live {
             provenance.extend(row.id.as_bytes());
             provenance.extend(column.0.to_le_bytes());
             bindings.insert(hole.0.to_string(), (record.finish(), provenance));
-            let shown = match &*value.value {
-                Value::Text(text) | Value::Principal(text) => {
-                    String::from_utf16(&text.to_utf16()).ok()?
-                }
-                Value::Bool(v) => v.to_string(),
-                Value::Int(v) => v.to_string(),
-                _ => return None,
-            };
+            let shown = commonfabric_core_exec::cfc::disclosure_text(value)?;
             disclosed.insert(hole.0.to_string(), shown);
         }
         let TypeDef::Row { fields } = &plan.types[event.argument_row_type.0 as usize] else {

@@ -117,6 +117,31 @@ describe("forwardActivation()", () => {
     expect(seen).toEqual([true, false, false, true, false, false, false]);
   });
 
+  it("keeps a forwarded key on its host through a nested submit", () => {
+    const child = new EventTarget();
+    const form = new EventTarget();
+    const seen: boolean[] = [];
+    child.addEventListener(
+      "keydown",
+      (event) => forwardActivation(child, event, new Event("click")),
+    );
+    child.addEventListener("click", (click) => {
+      // Model the composed path and the current listener on the parent.
+      Object.defineProperty(click, "currentTarget", { value: form });
+      Object.defineProperty(click, "composedPath", {
+        value: () => [child, form],
+      });
+      seen.push(takeActivation(click));
+      forwardActivation(form, click, new Event("cf-send"));
+    });
+    form.addEventListener(
+      "cf-send",
+      (event) => seen.push(takeActivation(event)),
+    );
+    child.dispatchEvent(origin("keydown"));
+    expect(seen).toEqual([false, true]);
+  });
+
   it("declines a key when the listener cannot suppress the native click", () => {
     const host = new EventTarget();
     const key = origin("keydown");

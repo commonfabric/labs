@@ -3207,6 +3207,25 @@ fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
             "{response:?}"
         );
         let (_, plan) = accepted(&r);
+        if policy.starts_with("TrustedActionWrite") {
+            let alias = src.replace(
+                "type State=",
+                &format!(
+                    "type Protected<W> = {}; type State=",
+                    policy.replace("typeof save", "W")
+                ),
+            );
+            assert_eq!(
+                accepted(&request(&alias.replace("POLICY", "Protected<typeof save>")))
+                    .1
+                    .policies,
+                plan.policies,
+            );
+            assert!(matches!(
+                parity(&request(&alias.replace("POLICY", "Protected<string>"))),
+                CompileResponse::Rejected(_)
+            ));
+        }
         let id = plan
             .relations
             .values()

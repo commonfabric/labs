@@ -456,14 +456,19 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.page.locator("article").getByText(next, exact).waitFor();
           expect(await alice.page.getByRole("dialog").count()).toBe(0);
           expect(await bob.page.locator("article").count()).toBe(2);
-          const last = alice.page.getByRole("button", {
-            name: "Obliterate",
-            exact: true,
-          }).last();
-          await alice.commit(() => last.click());
+          const last = (name: string) =>
+            alice.page.getByRole("button", { name, exact: true }).last();
+          await alice.commit(() => last("Delete").click());
           await alice.click("Confirm removal");
           const removed = bob.page.locator("article").last();
           await removed.getByText("Message deleted", exact).waitFor();
+          expect(await removed.locator("strong").innerText()).toBe("Member 1");
+          await alice.commit(() => last("Obliterate").click());
+          await alice.page.getByText("Remove “Message deleted” from").waitFor();
+          await alice.click("Confirm removal");
+          await removed.locator("strong").filter({ hasText: /^$/ }).waitFor({
+            state: "attached",
+          });
           expect(await removed.locator("strong").innerText()).toBe("");
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);

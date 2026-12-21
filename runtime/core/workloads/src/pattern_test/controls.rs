@@ -520,13 +520,7 @@ impl<'a> Tree<'a> {
 }
 
 fn display(value: &Datum) -> String {
-    match &*value.value {
-        Value::Some(v) => display(v),
-        Value::Text(s) | Value::Principal(s) => text(s),
-        Value::Number(n) => f64::from_bits(n.bits()).to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => String::new(),
-    }
+    commonfabric_core_exec::cfc::disclosure_text(value).unwrap_or_default()
 }
 
 /// Reads author-supplied declarations. No stylesheet or layout participates.
@@ -788,11 +782,8 @@ impl Runner<'_> {
                 let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
                 for hole in discloses {
                     let value = tree.hole(row, *template, *hole)?;
-                    let shown = match &*value.value {
-                        Value::Text(v) | Value::Principal(v) => text(v),
-                        Value::Int(v) => v.to_string(),
-                        Value::Bool(v) => v.to_string(),
-                        _ => return Ok(Some(execution::refused(ReasonClass::Evidence))),
+                    let Some(shown) = commonfabric_core_exec::cfc::disclosure_text(value) else {
+                        return Ok(Some(execution::refused(ReasonClass::Evidence)));
                     };
                     disclosed.insert(hole.0.to_string(), shown);
                 }

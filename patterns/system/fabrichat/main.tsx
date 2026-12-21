@@ -440,7 +440,9 @@ export const FabriChat = pattern(
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
               {all.filter((m) => m === pending).map((m) => {
-                const body = m.body?.text ?? "Message deleted";
+                const body = m.status === "live"
+                  ? m.body?.text ?? ""
+                  : "Message deleted";
                 return (
                   <div>
                     {s.strip

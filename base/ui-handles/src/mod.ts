@@ -17,7 +17,7 @@ export interface ValueHandle<T> {
 
 // A custom event has no browser trust bit of its own. Keep its origin
 // only during the component's synchronous dispatch to the renderer.
-const forwarded = new WeakMap<Event, Event>();
+const forwarded = new WeakMap<Event, { origin: Event; host: EventTarget }>();
 const consumed = new WeakSet<Event>();
 
 /** Forwards one activation from a control's own click or keyboard listener. */
@@ -26,7 +26,7 @@ export function forwardActivation(
   source: Event,
   event: Event,
 ) {
-  const original = forwarded.get(source) ?? source;
+  const original = forwarded.get(source)?.origin ?? source;
   if (
     original.isTrusted && original.eventPhase !== Event.NONE &&
     source.composedPath().includes(host) &&
@@ -36,7 +36,7 @@ export function forwardActivation(
         ["Enter", " ", "Spacebar"].includes(String(original.key)) &&
         "repeat" in original && !original.repeat &&
         "isComposing" in original && !original.isComposing))
-  ) forwarded.set(event, original);
+  ) forwarded.set(event, { origin: original, host });
   try {
     host.dispatchEvent(event);
   } finally {
@@ -46,7 +46,11 @@ export function forwardActivation(
 
 /** A click can bubble through several bindings but approves only one action. */
 export function takeActivation(event: Event) {
-  const origin = forwarded.get(event) ??
+  const activation = forwarded.get(event);
+  // A component can emit its own semantic event. Its bubbling click
+  // cannot also identify a different control as the one activated.
+  if (activation && activation.host !== event.currentTarget) return false;
+  const origin = activation?.origin ??
     (event.type === "click" && event.isTrusted ? event : undefined);
   if (!origin || origin.eventPhase === Event.NONE || consumed.has(origin)) {
     return false;
