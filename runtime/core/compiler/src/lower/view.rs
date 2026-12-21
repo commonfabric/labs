@@ -1026,8 +1026,12 @@ impl<'a> Lower<'a, '_> {
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        let ty = match self.plan.types[value.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => value.ty,
+        };
         matches!(
-            self.plan.types[value.ty.0 as usize],
+            self.plan.types[ty.0 as usize],
             TypeDef::String | TypeDef::Bool | TypeDef::Int | TypeDef::Number | TypeDef::Enum { .. }
         ) && value.trace.iter().any(|read| {
             (read.policy.is_some() || read.dynamic)

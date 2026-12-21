@@ -1525,6 +1525,7 @@ type State = {
   staff: Principal[];
   status: Default<string, "Open">;
   note: Confidential<Default<string, "Draft">, Staff>;
+  reviewer?: Confidential<string, Staff>;
   rank: Confidential<Default<number, 7>, Staff>;
 };
 export default pattern((s: PatternState<State>) => {
@@ -1534,6 +1535,7 @@ export default pattern((s: PatternState<State>) => {
     <div role="group" aria-label="Status">{s.status}</div>
     {editor && <section>
       <input aria-label="Note" value={s.note}/>
+      <p role="group" aria-label="Reviewer">{s.reviewer}</p>
       {s.status === "Open" && <p role="group" aria-label="Preview">{note}</p>}
     </section>}
     {!editor ? <p>Welcome</p> : <p role="group" aria-label="Rank">{s.rank}</p>}
@@ -1545,19 +1547,27 @@ export const status = test("staff editor", t => {
   const owner = t.owner("Founder");
   const sam = t.writer("Sam");
   const lin = t.reader("Lin");
-  const board = Board({staff: [sam]});
+  const board = Board({staff: [sam], reviewer: "Jules"});
   return [
     lin.sees(control("group", "Status").textContent, "Open"),
     lin.lacks(field("Note")),
+    lin.lacks(control("group", "Reviewer")),
     lin.lacks(control("group", "Rank")),
     owner.sees(control("group", "Status").textContent, "Open"),
     owner.lacks(field("Note")),
     sam.sees(field("Note").value, "Draft"),
+    sam.sees(control("group", "Reviewer").textContent, "Jules"),
     sam.sees(control("group", "Preview").textContent, "Draft"),
     sam.sees(control("group", "Rank").textContent, "7"),
   ];
 });"#;
     let dir = scenario(main, test);
+    run(dir.path(), &["main.test.ts"], 0);
+
+    let absent = test
+        .replace(r#", reviewer: "Jules""#, "")
+        .replace("Jules", "");
+    let dir = scenario(main, &absent);
     run(dir.path(), &["main.test.ts"], 0);
 
     // An active private column and a private selector each require clearance.
