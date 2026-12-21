@@ -150,12 +150,14 @@ pub(super) enum Observer<'a> {
 
 impl super::Reader {
     /// Builds an image and exposes the scan to a concurrent consumer.
+    /// The cache can reuse decoded payloads for rows the caller will read again.
     /// Observations are provisional until the load and installation succeed.
     pub fn load_relation(
         &mut self,
         arena: &crate::image::MemoryAccounting,
         relation: RelationKey,
         columns: &crate::image::RelationColumnSpec,
+        cache_blobs: impl Fn(&crate::image::Row) -> bool,
         observe: impl Fn(ScanBatch<'_>) + Sync,
     ) -> Result<(
         crate::image::Positions,
@@ -168,7 +170,7 @@ impl super::Reader {
                 combined: s.combined,
                 observe: Some(Observer::Parallel(&observe)),
             };
-            arena.load_relation_from_snapshot(&snapshot, relation, columns)
+            arena.load_relation_from_snapshot(&snapshot, relation, columns, &cache_blobs)
         })
     }
 }
@@ -188,11 +190,13 @@ impl Snapshot<'_> {
     }
 
     /// Hydrates on the caller's snapshot without parallel reader or decoder tasks.
+    /// The cache can reuse decoded payloads for rows the caller will read again.
     pub fn load_inline(
         &self,
         arena: &crate::image::MemoryAccounting,
         relation: RelationKey,
         columns: &crate::image::RelationColumnSpec,
+        cache_blobs: impl Fn(&crate::image::Row) -> bool,
         observe: impl FnMut(ScanBatch<'_>),
     ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
         let observe = std::cell::RefCell::new(observe);
@@ -200,7 +204,7 @@ impl Snapshot<'_> {
             observe: Some(Observer::Inline(&|batch| observe.borrow_mut()(batch))),
             ..*self
         };
-        arena.load_relation_from_snapshot(&snapshot, relation, columns)
+        arena.load_relation_from_snapshot(&snapshot, relation, columns, &cache_blobs)
     }
 
     /// Returns one row by primary identifier if present.
@@ -297,17 +301,122 @@ impl Snapshot<'_> {
     pub(crate) fn scan_batches(
         &self,
         relation: RelationKey,
+        consume: impl FnMut(Vec<Row>) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_selected(relation, None, consume)
+    }
+
+    /// Admission normally includes every distinct derived label. Hydration
+    /// includes it only when a field uses it. If the headers cannot prove
+    /// that a field uses it, let the materializer inspect the payload.
+    pub fn uses_derived_labels(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        // An owner seek can fetch every payload to compare the two labels.
+        // The partial index contains only rows where they differ.
+        let mut sql = format!(
+            "SELECT 1 FROM {table} INDEXED BY {table}_admit_deriv
+            WHERE owner=? AND part=0 AND deriv<>exist"
+        );
+        // A subset of the required columns is sufficient to establish use.
+        for (&id, _) in schema
+            .fields
+            .iter()
+            .filter(|(_, f)| f.requires_top_level_value())
+            .take(32)
+        {
+            sql.push_str(&format!(" AND l_{id} IS NOT NULL AND l_{id}<>deriv"));
+        }
+        sql.push_str(" LIMIT 1");
+        Ok(self.db.query(&sql, params![owner], |_| Ok(()))?.is_empty())
+    }
+
+    /// Every reference must resolve in the selected target collection, even
+    /// on rows skipped by an inverse seek. Time-dependent targets require
+    /// the ordinary materializer, which also checks expired headers.
+    pub fn collection_references(
+        &self,
+        source: RelationKey,
+        owner: &[u8; 32],
+        field: u32,
+        target: RelationKey,
+        supplier: &[u8; 32],
+    ) -> Result<bool> {
+        let schema = self.catalog.schema(source)?;
+        if !schema
+            .fields
+            .get(&field)
+            .is_some_and(|f| f.column && f.reference)
+        {
+            return Ok(false);
+        }
+        let rows = schema.table(source);
+        let targets = self.catalog.schema(target)?.table(target);
+        let inverse = index_name(Index::Inverse(field));
+        if !schema.indexes.contains_key(&inverse) {
+            return Ok(false);
+        }
+        let expiry = format!(
+            "SELECT 1 FROM {targets} INDEXED BY {targets}_exp
+             WHERE expiry IS NOT NULL AND owner=? AND part=0 LIMIT 1"
+        );
+        if !self.db.query(&expiry, [supplier], |_| Ok(()))?.is_empty() {
+            return Ok(false);
+        }
+        // Both indexes contain the row ID. Read the supplied IDs once instead
+        // of fetching a target payload for every source reference.
+        let index = physical_index(&rows, &inverse, true);
+        let sql = format!(
+            "SELECT 1 FROM {rows} INDEXED BY {index}_scoped
+             WHERE owner=? AND part=0 AND (f_{field} IS NULL OR f_{field} NOT IN (
+                 SELECT id FROM {targets} INDEXED BY {targets}_admit_exist
+                 WHERE owner=? AND part=0))
+             LIMIT 1"
+        );
+        Ok(self
+            .db
+            .query(&sql, params![owner, supplier], |_| Ok(()))?
+            .is_empty())
+    }
+
+    /// An upper bound on the number of live rows for omitted scan work.
+    pub fn collection_len(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<usize> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!(
+            "SELECT count(*) FROM {table} INDEXED BY {table}_admit_exist WHERE part=0 AND owner=?"
+        );
+        Ok(self.db.query(&sql, params![owner], |r| r.get(0))?[0])
+    }
+
+    /// Register visible targets before decoding any reference fields.
+    pub fn collection_ids(&self, relation: RelationKey, owner: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!("SELECT id FROM {table} WHERE part=0 AND owner=?");
+        self.db.query(&sql, params![owner], |r| r.get(0))
+    }
+
+    /// Delivers complete batches, optionally scoped to one per-space owner.
+    /// An error invalidates all prior batches.
+    pub fn scan_selected(
+        &self,
+        relation: RelationKey,
+        owner: Option<&[u8; 32]>,
         mut consume: impl FnMut(Vec<Row>) -> Result<()>,
     ) -> Result<()> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        let selection = if owner.is_some() {
+            " WHERE part=0 AND owner=?"
+        } else {
+            ""
+        };
         let select = format!(
-            "SELECT {} FROM {table} ORDER BY id",
+            "SELECT {} FROM {table}{selection} ORDER BY id",
             schema.value_columns().join(", ")
         );
 
         let mut ranges = Vec::<Vec<RawRow>>::new();
-        self.db.scan(&select, [], |raw| {
+        self.db.scan(&select, params_from_iter(owner), |raw| {
             if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
                 ranges.push(Vec::new());
             }

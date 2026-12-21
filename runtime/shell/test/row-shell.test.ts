@@ -27,6 +27,7 @@ import {
 import {
   identityConnections,
   matchesDelegation,
+  openingAddress,
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
@@ -416,6 +417,57 @@ describe("startSession()", () => {
       expect(stops).toBe(1);
     });
   }
+});
+
+describe("openingAddress()", () => {
+  it("opens the root of a space and preserves an explicit export", () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const principal = new SigningKey().did;
+      const space = {
+        address: `cf://shell.invalid/${new SigningKey().did}`,
+        embed: false,
+      };
+      const root = space.address + "/~root";
+      expect(openingAddress(space, principal)).toBe(root);
+      const address = root + "/value";
+      expect(openingAddress({ address, embed: true }, principal)).toBe(address);
+      expect(() =>
+        openingAddress({
+          ...space,
+          address: address.replace("shell.invalid", "remote.invalid"),
+        }, principal)
+      ).toThrow("own deployment");
+    } finally {
+      restore();
+    }
+  });
+
+  it("leaves Home, invitation recovery and panel requests to the directory", () => {
+    const principal = new SigningKey().did;
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+    });
+    try {
+      const address = `cf://shell.invalid/${principal}/~root`;
+      expect(openingAddress(undefined, principal)).toBeUndefined();
+      expect(openingAddress("personal", principal)).toBeUndefined();
+      expect(openingAddress({ address, embed: false }, principal))
+        .toBeUndefined();
+      for (const panel of ["history", "members", "inspector"] as const) {
+        expect(
+          openingAddress(
+            { address, embed: false, panel },
+            new SigningKey().did,
+          ),
+        ).toBeUndefined();
+      }
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("identityConnections()", () => {

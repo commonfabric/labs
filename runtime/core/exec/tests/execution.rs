@@ -1143,12 +1143,84 @@ fn a_reply_encoding_failure_preserves_pending_and_rendered_state() {
 }
 
 fn click(instance: u32) -> Gesture {
+    click_on(InstanceRef::Explicit(instance))
+}
+
+fn click_on(instance: InstanceRef) -> Gesture {
     Gesture {
-        instance: InstanceRef::Explicit(instance),
+        instance,
         binding: 0,
         event_type: "click".into(),
         handles: Default::default(),
         payload: Default::default(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_tuple_regions_display_and_submit_the_value_for_each_item() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+
+    let source = r#"
+        import { handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+        const choose = handler<{ title: string }, {}>(() => {});
+        export const Cards = pattern((s: PatternState<{}>) => {
+            const pick = choose(s);
+            return { [UI]: <div>{["Red", "Blue"].map(color =>
+                color !== "" && <section>{[1, 2].map(n =>
+                    n > 0 ? <button onClick={() => pick({title: `${color}${n}`})}>
+                        {`${color}${n}`}
+                    </button> : <span>Hidden</span>
+                )}</section>
+            )}</div> };
+        });
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let mut first = baseline(&decode_executable(&compiled.plan_bytes).unwrap());
+    first.rows.clear();
+    first.subscription.view = ViewId(compiled.updated_lock.root_view_id().unwrap());
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let mounted = core.tick(1.).unwrap();
+    let buttons: Vec<_> = mounted
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::SetHole {
+                instance, value, ..
+            } if matches!(*value.value, Value::Text(_)) => {
+                Some((instance.clone(), value.value.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), 4);
+    for ((instance, shown), expected) in buttons.into_iter().zip(["Red1", "Red2", "Blue1", "Blue2"])
+    {
+        let title = Value::Text(expected.into());
+        assert_eq!(*shown, title);
+        let event = core
+            .submit_with(click_on(instance), 2., Ok)
+            .unwrap()
+            .event
+            .unwrap();
+        assert_eq!(*event.arguments[&0].value, title);
     }
 }
 

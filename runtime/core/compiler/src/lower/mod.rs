@@ -78,6 +78,7 @@ struct Lower<'a, 'b> {
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
     regions: Map<(String, u32), Vec<[String; 2]>>,
+    extra_arms: Option<view::ExtraArms>,
 }
 
 struct Slot {
@@ -345,6 +346,7 @@ pub(crate) fn build(
             sites,
             regions,
             lists,
+            extra_arms: None,
             projection: None,
             request_parameters: vec![],
             tools: Set::new(),

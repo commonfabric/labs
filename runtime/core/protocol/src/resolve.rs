@@ -106,6 +106,15 @@ fn address(bytes: &[u8]) -> Result<&str> {
 }
 
 impl Resolve {
+    /// Builds the first request for an address carried in an engine open.
+    pub fn first_view(bytes: &[u8]) -> Option<Vec<u8>> {
+        Self {
+            request_id: 1,
+            address: address(bytes).ok()?.into(),
+        }
+        .signing_coordinates()
+    }
+
     /// Requests the signing key and reserved plan with the resolution.
     pub fn signing_coordinates(&self) -> Option<Vec<u8>> {
         if self.request_id == 0 {

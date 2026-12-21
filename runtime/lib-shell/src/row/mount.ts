@@ -21,10 +21,11 @@ import {
   formatAddress,
   parseAddressStrict,
 } from "@commonfabric/client/address";
-import type {
-  Described,
-  EventOutcome,
-  ResolvedMessage,
+import {
+  type Described,
+  type EventOutcome,
+  interfaceExport,
+  type ResolvedMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -91,14 +92,23 @@ export async function mountPattern(
     session.settle(outcome).catch(report);
   };
   const { socket, engine } = connection;
-  let view = engine.mount(undefined, settleDetached);
+  const first = engine.takeFirst(sub, settleDetached);
+  let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
   const live = new WebSocketRowTransport();
   let current = connection;
   let closed = false;
+  const startWorker = () =>
+    openWorkerCore(
+      new URL(assets.wasm, location.origin),
+      new URL(assets.worker, location.origin),
+    );
   let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
-    const screen = await view.open(sub);
+    // Compile the deployment's core during the opening read. Only a checked
+    // baseline can start the pattern or attach the worker to the transport.
+    if (first) worker = startWorker();
+    const screen = await (first?.screen ?? view.open(sub));
     const identifiers = new FrameReader(screen.identifiers, "payload");
     const sessionId = identifiers.identifier();
     if (
@@ -109,15 +119,13 @@ export async function mountPattern(
       throw new Error("Unexpected pattern subscription target");
     }
     if (!root.isConnected || !await session.receive(sub.space, screen)) {
+      worker?.close();
       view.close();
       return;
     }
     registerComponents();
     live.connect(socket, view);
-    worker = openWorkerCore(
-      new URL(assets.wasm, location.origin),
-      new URL(assets.worker, location.origin),
-    );
+    worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
     const currentFiles = (instance: string): FileSession => {
       const files = () =>
@@ -320,21 +328,7 @@ export function interfaceView(
   target?: string,
 ): ViewSubscription | undefined {
   const designation = result.target;
-  const ui = description.exports.find((e) => {
-    if (designation.kind === "export") {
-      return !e.origin && designation.export === e.id &&
-        designation.what === e.kind &&
-        (e.name === "[UI]" && e.kind !== "verb" ||
-          e.kind === "view" && e.name.startsWith("[UI."));
-    }
-    if (
-      designation.kind !== "instance" &&
-      !(designation.kind === "row" && designation.instance)
-    ) return false;
-    return target === undefined
-      ? e.name === "[UI]" && e.kind !== "verb"
-      : e.name === `[UI.${target}]` && e.kind === "view";
-  });
+  const ui = interfaceExport(designation, description, target);
   if (!ui) return;
   return {
     space: result.space,

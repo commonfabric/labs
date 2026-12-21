@@ -94,6 +94,10 @@ else.
   subscription, or invocation and uses the same credentials, parameters,
   evidence, and label checks as a direct caller. Clients refresh a
   delegated description even when the wrapper plan has not changed.
+  For an inherited `[UI]`, the opening subscription
+  ([CONN-9](17-connection-and-compatibility.md#opening-a-session)) names
+  the provider, even when the wrapper assigns the same numeric identifier
+  to another view.
 
   When another pattern embeds the wrapper, its private member template
   mounts the provider under the wrapper. The parent retains the wrapper

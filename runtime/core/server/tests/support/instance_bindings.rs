@@ -1200,6 +1200,31 @@ export const Page = pattern(({page}:PatternState<State>)=>{
         .unwrap()
     };
     let at = |path: &str| address(app, path);
+    {
+        use commonfabric_core_abi::{resolve::first_target, session::FIRST_VIEW};
+        let address = at("").to_string();
+        let (mut tab, reply) = first_view::open(
+            server.addr,
+            app.1,
+            first_view::engine_kind(),
+            1,
+            &[address.as_bytes()],
+        )
+        .await;
+        assert!(
+            matches!(reply, Control::Welcome { offers, .. } if offers.iter().any(|name| name == FIRST_VIEW))
+        );
+        let resolved = ResolvedMessage::decode(&receive(&mut tab).await).unwrap();
+        assert!(matches!(resolved.result, Resolved::Found { entity, .. } if entity == app.1));
+        let described = Described::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(described.origin("[UI]").unwrap().instance, page.1);
+        let first = shows(
+            ServerMessage::decode(&receive(&mut tab).await).unwrap(),
+            "web page",
+        );
+        assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+        assert_eq!(first_target(&first.dictionaries.identifiers), Some(page));
+    }
     let before = client.describe_labeled(&at("")).await.unwrap();
     let origins = before.origins.as_ref().unwrap();
     for name in ["[UI]", "ranked", "byName", "title", "add"] {

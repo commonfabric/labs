@@ -2630,6 +2630,48 @@ fn conditional_event_keeps_the_handler_bound_without_exporting_it() {
 }
 
 #[test]
+fn repeated_conditional_actions_keep_distinct_arms_without_changing_the_lock() {
+    use commonfabric_core_ir::plan::{TemplateId, TemplateNode, ViewId};
+    let mut req = request(
+        r#"
+        import { handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+        const select = handler<{ item: string }, {}>(() => {});
+        export const Options = pattern((s: PatternState<{}>) => {
+            const choose = select(s);
+            const items = ["Red", "Blue"];
+            return { [UI]: <div>{items.map(item =>
+                <button onClick={item !== "" ? () => choose({item}) : undefined}>{item}</button>
+            )}</div> };
+        });
+        "#,
+    );
+    let mut lock = accepted(&req).0.updated_lock;
+    let view = ViewId(lock.root_view_id().unwrap());
+    *lock.templates.active.get_mut("entry#Options.[UI]").unwrap() = u32::MAX;
+    lock.templates.retired.push(u32::MAX - 1);
+    req.lock = Some(lock.clone());
+    req.lock_mode = LockMode::Check;
+    let (compiled, plan) = accepted(&req);
+    assert_eq!(compiled.updated_lock, lock);
+    assert_eq!(plan.views[&view].template, Some(TemplateId(u32::MAX)));
+    assert!(!plan.templates.contains_key(&TemplateId(u32::MAX - 1)));
+    let TemplateNode::Element { children, .. } = &plan.templates[&TemplateId(u32::MAX)].root else {
+        panic!("expected the options container")
+    };
+    let [TemplateNode::Fragment { children }] = children.as_slice() else {
+        panic!("expected the expanded tuple")
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for child in children {
+        let TemplateNode::Region { arms, .. } = child else {
+            panic!("expected one conditional event per item")
+        };
+        ids.extend(arms.values().copied());
+    }
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
 fn flattened_tagged_union_has_a_case_for_each_literal() {
     let (_, plan) = accepted(&request(v2::TAGS));
     assert!(

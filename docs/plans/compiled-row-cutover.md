@@ -283,14 +283,23 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       views live when one closes and route outstanding receipts to the
       journal. Independent embedded hosts own their own recovery journals
       and connections.
+- [x] Include the initial pattern address in the engine session proof when
+      the deployment offers `first-view`. Load Home and personas separately
+      from the first pattern. Keep the explicit directory requests for
+      sessions without an opening view.
 - [ ] Bound retained directory deliveries once all active readers have
       advanced past their replies. Exercise a reconnect with simultaneous
       pending actions in several inline views.
-- [ ] Reduce the work of the first subscription to a cold space. Measure
-      full-space hydration separately from projection and check for
-      repeated reads of external values. Keep the cache bounded and
-      preserve instance membership and visibility checks. Follow the
+- [x] Resolve external handles in batches within one snapshot. Reuse
+      verified external values from collection scans in the bounded image
+      cache. Evict cached values before refusing required allocations.
+- [x] Measure the first subscription to a cold space. Count rows hydrated
+      separately from SQLite results. Compare the opening view and the
+      first interaction after deferring inactive collections. Follow the
       [browser measurement procedure](../development/BENCHMARKS.md).
+- [ ] Reduce repeated row reads during window changes. Measure duplicate
+      fetches within a snapshot and across consecutive selections. Preserve
+      the authorization, expiry and reference checks for every use.
 - [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
       on Watershed at 215,000 and one million messages. At one million,
       improve bulk writes from 120 toward 400 rows/s and restart reads
