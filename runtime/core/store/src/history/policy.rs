@@ -388,8 +388,9 @@ impl Policy {
         Ok(())
     }
 
-    /// For a policy migration, verifies carried evidence on every row. A
-    /// restore checks only the slots it writes, using fresh evidence.
+    /// A policy migration verifies carried evidence on every row. A restore
+    /// checks only the slots it writes. It uses fresh evidence for restored
+    /// values and no writer evidence for defaults on later columns (LIFE-6).
     pub fn prepare(
         &mut self,
         relation: RelationKey,

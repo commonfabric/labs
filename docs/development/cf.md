@@ -217,9 +217,9 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a required public stored column such as
-  `note: Default<string, "">` to a populated record table. Existing rows get
-  the declared default without a rewrite or any evidence of a writer.
+- An update can add a public stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The store reads
+  that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
   columns to that table. A default needing a separate blob or a policy

@@ -89,9 +89,11 @@ fn prepare(
 }
 
 /// Stages the writes that return every installed relation to its rows at
-/// `target`, leaving out rows expired at `now_ms`. An owner's recovery
-/// checks each write and restores it as the owner's fresh write (LIFE-19);
-/// without an owner the rows return exactly as `target` recorded them.
+/// `target`, leaving out rows expired at `now_ms`. Every restore supplies
+/// the original defaults for columns added after `target`. An owner's
+/// recovery checks each write against current policy and attributes the
+/// restored values to the owner (LIFE-19). The defaults carry no writer
+/// evidence (LIFE-6).
 pub(super) fn restore(
     store: &Store,
     target: u64,
