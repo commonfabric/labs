@@ -103,9 +103,9 @@ external command, including the entire Chrome batch through shutdown. The
 temporary server has this limit on startup only. Its listening announcement
 signals readiness. A stuck command stops its process group and reports an
 infrastructure error. A stalled deployment command ends the current browser
-batch. The runner recovers completed per-item records and leaves unfinished
-items unscored. This limit cannot prove a pattern defect. A machine suspension
-can also trip it.
+batch. The runner recovers completed per-item records. It counts unfinished
+items as infrastructure failures (`infra`) in the summary. This limit cannot
+prove a pattern defect. A machine suspension can also trip it.
 
 The default `--builder-sandbox workspace-write` uses a custom profile with
 minimal system reads, read access to the binaries and write access to the active
