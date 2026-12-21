@@ -100,8 +100,11 @@ It uses the core's admission, handler, commit, and labeled read paths.
   handler signs the projected event for its template, action and row. This
   supports enabled buttons with an empty disclosure set. A direct `sends`
   supplies no gesture evidence. Layout, focus, styles, and host element behavior
-  are outside the test. Controls in nested list projections need separate
-  support.
+  are outside the test. When a template maps an array field to controls,
+  the runner reads the array for the acting principal at each step. Each
+  occurrence keeps its own event arguments, even for repeated values.
+  An empty array requires the same read access as a populated one.
+  Controls in nested list projections need separate support.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.

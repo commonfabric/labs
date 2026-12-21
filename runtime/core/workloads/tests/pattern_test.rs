@@ -102,3 +102,102 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
         [(key, interface, public), (value, interface, private)]
     );
 }
+
+fn list_test(source: &str, tests: &str) -> commonfabric_core_workloads::pattern_test::Report {
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.tsx".into(),
+        modules: [
+            ("main.test.tsx".into(), tests.into()),
+            ("main.tsx".into(), source.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    run_test_plan(&plan, 42, None)
+}
+
+#[test]
+fn array_inputs_render_in_order_and_the_pressed_item_supplies_its_argument() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { labels: Default<string[], []>; scores: number[]; chosen: Default<string, ""> };
+const choose = handler<{ label: string }, State>((e, s) => {
+  s.chosen = e.label;
+  s.labels = [e.label];
+});
+export default pattern((s: PatternState<State>) => {
+  const pick = choose(s);
+  return { chosen: s.chosen, [UI]: <main>
+    <div role="group" aria-label="Names">{s.labels.map(label =>
+      <button onClick={() => pick({ label })}>{label}</button>)}</div>
+    <div role="group" aria-label="Scores">{s.scores.map(score => <p>{score}</p>)}</div>
+  </main> };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const empty = test("empty", t => {
+  const ada = t.owner("Ada");
+  const list = List({ scores: [] });
+  return [
+    ada.sees(control("group", "Names").textContent, ""),
+    ada.sees(control("group", "Scores").textContent, ""),
+  ];
+});
+export const items = test("items", t => {
+  const ada = t.owner("Ada");
+  const list = List({ labels: ["Fig", "Pear", "Fig"], scores: [37, 42] });
+  return [
+    ada.sees(control("group", "Names").textContent, "FigPearFig"),
+    ada.sees(control("group", "Scores").textContent, "3742"),
+    ada.presses(button("Pear")),
+    ada.sees(list.chosen, "Pear"),
+    ada.sees(control("group", "Names").textContent, "Pear"),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn arrays_keep_their_membership_label_on_the_selected_branch_even_when_empty() {
+    let main = r#"import {type Confidential, type Default, myRole, pattern, type PatternState,
+  type Principal, type UserRole, UI} from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  names: Confidential<Default<string[], []>, readonly [UserRole<"staff">]>;
+};
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <div role="group" aria-label="Names">
+    {myRole() === "writer" && <section>{s.names.map(name => <p>{name}</p>)}</section>}
+  </div>
+</main> }));"#;
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const roles = test("roles", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const list = List({ staff: [sam], names: [] });
+  return [
+    lin.sees(control("group", "Names").textContent, ""),
+    sam.sees(control("group", "Names").textContent, ""),
+  ];
+});"#;
+    let populated = tests.replace("names: []", r#"names: ["Fig"]"#).replace(
+        r#"sam.sees(control("group", "Names").textContent, "")"#,
+        r#"sam.sees(control("group", "Names").textContent, "Fig")"#,
+    );
+    let active = main.replace(r#"myRole() === "writer""#, r#"myRole() === "reader""#);
+    for source in [tests, &populated] {
+        let report = list_test(main, source);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+        let report = list_test(&active, source);
+        assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+        let failure = report.tests[0].failure.as_ref().unwrap();
+        assert!(failure.step.starts_with("lin.sees"), "{report}");
+        assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+    }
+}
