@@ -11,6 +11,7 @@ import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
   type Bytes,
   decodeResolution,
+  type Described,
   encodeMessage,
   encodeResolution,
 } from "@commonfabric/client/protocol";
@@ -42,6 +43,7 @@ import {
   startSession,
 } from "../src/row/mod.ts";
 import { registrationStatus } from "../src/row/panels.ts";
+import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -357,6 +359,51 @@ describe("matchesDelegation()", () => {
     expect(matchesDelegation(pending, stored, { kind: "bool", value: true }))
       .toBe(false);
     expect(matchesDelegation(pending, stored, undefined)).toBe(false);
+  });
+});
+
+describe("previewExport()", () => {
+  const terminal = {
+    kind: "view",
+    name: "[UI.terminal]",
+    id: 1,
+    parameters: [],
+    effects: [],
+    requirements: [],
+    work: {
+      rowsReturned: true,
+      changesSinceRead: false,
+      relationsScanned: [],
+      referenceHops: 0,
+      otherSpaces: 0,
+      firstResultRoundTrips: 1,
+    },
+    rows: { kind: "record", fields: [] },
+  } as const;
+  const api: Described = {
+    kind: "described",
+    requestId: 1,
+    seq: 1n,
+    lineage: "page",
+    planHash: "hash",
+    exports: [terminal, { ...terminal, id: 2, name: "[UI.swiftUI]" }],
+  };
+
+  it("leaves the browser history preview empty for other targets", () => {
+    expect(previewExport(api)).toBeUndefined();
+  });
+
+  it("prefers a view to an output even when presentations come first", () => {
+    const data = {
+      ...terminal,
+      kind: "output",
+      name: "terminal",
+      id: 3,
+    } as const;
+    const list = { ...terminal, name: "entries", id: 4 };
+    const exports = [...api.exports, data];
+    expect(previewExport({ ...api, exports })).toBe(data);
+    expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
   });
 });
 
