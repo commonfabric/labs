@@ -20,59 +20,79 @@ count. A native replacement has to preserve the requested behavior.
    at both viewport sizes, with the intended viewer roles. Move proven
    techniques into the authoring guide and remove resolved gaps from this list.
 
-## What the native view can do
+## Try the native view first
 
-- Draw static vector geometry in JSX with `svg`, `g`, `path`, `circle`, `rect`
-  and `line`. Use literal geometry and paint. Put the graphic inside a labeled
-  native button when the whole icon is a target. The
-  [compiler](../../../runtime/core/compiler/src/table.rs) and
-  [renderer](../../../runtime/client/src/render/template.ts) must both support
-  a drawing. The renderer's [geometry checks](../../../runtime/client/src/render/svg.ts)
-  constrain paint, attributes and coordinates.
-- Use `cf-drag-source` and `cf-drop-zone` for
-  [moving a stored row](../../common/patterns/compiled.md#move-a-row-by-dragging-it).
-  Use presence for transient collaborator state. A free-position pinboard also
-  needs local motion between updates.
-- Show the pending, result and error states of `generateText` natively.
-  A guest timer that changes a message cannot cancel a request or establish
-  that the provider timed out.
-- Play an existing audio blob with a native audio element. Generating sound,
-  mixing loops and synchronizing animation with an audio clock require
-  additional capabilities.
+**Night sky.** Use [literal SVG](../../common/patterns/compiled.md#static-vector-graphics)
+for a fixed roofline. Put each star in a labeled native button. Change the
+button's `left` and `top` as the slider moves. The
+[CSS subset](../../../runtime/client/src/render/css.ts) supports finite
+transitions on these properties. Keep events and changing values outside the
+SVG. The [renderer](../../../runtime/client/src/render/template.ts) requires
+constant attributes and [checks geometry and paint](../../../runtime/client/src/render/svg.ts).
+
+For a pulse, nest two decorative spans inside the button. On each successful
+log of that star, swap their opacities between zero and one with equal linear
+transitions. The light is visible only while the fades overlap. Keep the
+button's label visible throughout. Check the start, midpoint and end in a
+browser at both viewport sizes. Also check rapid logs, focus and a motion-off
+setting. A position and opacity test alone does not verify the entire scene.
+
+**Recipe assistant.** Show the active request's
+[`pending`, `result` and `error`](../../../base/pattern-language/src/authoring.ts)
+in the native view. A timer that changes a message cannot cancel the request
+or prove a timeout. The [HTTP connector](../../../runtime/core/server/src/connectors/http.rs)
+bounds delivery and the [request tests](../../../runtime/core/exec/tests/derived_requests.rs)
+cover a reported timeout. For the full interaction, use a controlled provider.
+Check that a timeout settles, retry starts a distinct request and a late reply
+cannot replace the retry or another viewer's result.
 
 ## Candidates to evaluate
 
-These are proposals. The goal is to eliminate a frame where possible and to
-reduce the work inside any frame that remains.
+Prioritize changes that can remove an entire frame with a small, testable
+addition. Try the radar sweep and pointer capture first. Test short sounds
+before building a sequencer. Move a capability up when a browser test shows
+it is the last obstacle. Track independent needs separately, even when one
+guest handles several of them.
 
-| Capability | Exercise | Smallest useful change and completion check |
+| Capability and exercise | Keep native now | What would close the gap |
 | --- | --- | --- |
-| Packaged static artwork | Garden birds, night sky | Let a pattern refer to a bundled SVG as a passive local image. A bird portrait or roofline should survive save, deployment and reload without a frame, external fetch or executable markup. |
-| Simple motion | Battleship | Rotate a decorative radar beam above native board controls, respect reduced motion and leave clicks and keyboard focus on the board. This can remove a frame whose only job is a CSS animation. |
-| Data-driven vector graphics | Night sky, reward wheel | Bind validated coordinates and paint to state. Verify a slider moves the stars and changed weights resize the wedges. Preserve accessible selection and native labels. Spin physics and timed audio may still need a guest. |
-| Local timing | Sound pad, recipe assistant | Display time left from a deadline or elapsed time while pending. Verify two views agree after a tab sleeps, without a shared write on every tick. Keep cancellation and retry explicit. |
-| Short audio cues | Garden birds | Play a bounded local sound after a gesture. Verify the ear control plays one call without adding a sighting. Keep sequencer playback in a guest while it needs sample-accurate scheduling. |
-| Continuous drag previews | Cursor board | Expose pointer capture, board-relative coordinates and a local preview that can be canceled. Verify a drag outside the board ends correctly and commits once. Keep pin editing native. |
-| Audio clock and synchronized rendering | Rhythm pad, sound pad, band setlist | First isolate playback and the moving indicator. Verify tempo changes, mute and stop during playback. Move the grid, transport buttons, setlist and shared settings out of the frame wherever possible. |
+| Repeating motion · Battleship | Keep the fleet, radar grid, aim and hit markers in native controls. | Rotate the sweep without shared writes. With reduced motion, leave a still marker. Preserve pointer targeting and keyboard focus on the board. |
+| Free dragging · Cursor board | Use [`cf-drag-source` and `cf-drop-zone`](../../common/patterns/compiled.md#move-a-row-by-dragging-it) for named zones and presence for transient positions. [Pointer movement](../../../runtime/client/src/render/renderer.ts) reports viewport coordinates. | Capture the pointer and preview a pin in board coordinates after scrolling or resizing. Commit once on release, including outside the board. Cancel without a write on lost capture. |
+| Short sound cues · Garden birds | Put a fixed portrait in a button. A native [audio element](../../../base/pattern-language/src/jsx-runtime.ts) can play an existing `BlobRef`. | Play a synthesized call from a gesture without recording a sighting. Verify audible output, mute and stop. |
+| Local clocks · Sound pad, band setlist | Keep the round state, running order and settings in the pattern. Show request status directly when no countdown is required. | Display time left from a deadline without shared writes on each tick. Check agreement across tabs after one sleeps. |
+| Changing geometry · Reward wheel | Keep weights, counts, the pointer and the committed winner in the pattern. | Redraw wedges as weights change and stop at the committed winner. Preserve accessible labels. A static image cannot express changing weights. |
+| Scheduled sound and motion · Rhythm pad, sound pad, band setlist, reward wheel | Keep the step grid, presets, tempo and shared settings native. Keep playback activation and synchronized indicators together in the guest. | Schedule and mix sounds against one clock. Check audible beats against the playhead, meter or wedge crossings. Test tempo changes, peer edits, mute, stop and resuming a tab. |
+| [Packaged artwork](#local-svg-files) · Garden birds, night sky | Use literal paths for fixed artwork. | Save a passive local image with the pattern and display it after deployment and offline reload. Prioritize this when file loading alone would remove a frame. |
 
 ## Local SVG files
 
 The compiled pattern language does not export `dataFile()`, `dataFile.url()`
 or `dataFile.urls()`. The declarations in
-[`base/api`](../../../base/api/index.ts) describe a separate API.
-In that API, `dataFile()` reads SVG markup as text and `dataFile.url()`
-returns a data URL. The native compiled view rejects data URLs in image
-sources. A relative image URL resolves against the server. It does not attach
-an image to the program.
+[`base/api`](../../../base/api/index.ts) describe a separate API. There,
+`dataFile()` reads SVG markup as text, `dataFile.url()` returns a data URL
+and `dataFile.urls()` lists supported assets in a directory.
 
-For an existing guest, the guest declaration can bundle an assets directory.
-The [guest loader](../../../runtime/client/src/guest/document.ts) resolves
-`cf-asset:` references in the guest document, including SVG images. This
-does not provide a native image reference. For a simple drawing use
-[inline SVG](../../common/patterns/compiled.md#static-vector-graphics).
+Check these boundaries separately.
 
-Start with a packaged image reference. Resolve a literal relative path within
-the pattern at compile time, include the asset in the saved program and render
-it through the image path. Test missing files, offline reload and rejection of
-active content and external references. Evaluate a broader text or directory
-API separately if another exercise needs one.
+- **Native JSX.** Compile a literal path inside a button. Also try a
+  state-bound circle coordinate, an SVG transform and `animateTransform`.
+  The [compiler](../../../runtime/core/compiler/src/table.rs) accepts the
+  fixed drawing and rejects each of those three variations. Use an HTML
+  wrapper for motion and gestures.
+- **Native image.** The [URL check](../../../runtime/client/src/render/sinks.ts)
+  rejects data URLs. A relative `<img src="./sky.svg" alt="Sky" />` can compile.
+  Put the file beside the entry and deploy to a server with no matching
+  static route. Inspect the request and the image's natural width. A 404 and
+  zero width identify a missing server resource. The source file beside the
+  entry does not become an image attached to the saved pattern.
+- **Guest image.** An existing guest can declare an assets directory. The
+  [guest loader](../../../runtime/client/src/guest/document.ts) resolves
+  `cf-asset:` references in the guest document. The
+  [browser test](../../../runtime/client/src/guest/t-client-16.browser.test.ts)
+  verifies SVG decoding there. That check covers only the guest.
+
+For native packaging, resolve a literal path inside the source root at compile
+time. Validate the image content and save the bytes with the program. Test
+missing files, paths outside the root, scripts and external references. Verify
+the saved image decodes after the original file is gone. Evaluate text and
+directory APIs separately if a pattern needs them.
