@@ -283,13 +283,12 @@ export const parseNeed = (input: unknown): NeedParse => {
 
 /**
  * Reads `input`, JSON Schema as a stating agent wrote it, into the form code
- * validates against, or says why it cannot. Code requires two things of a
- * schema: an object names every property it admits (`additionalProperties:
- * false`) and a list gives the schema of its items, and every string states
- * a `maxLength`, unless it is a date (`format: "date"`) or one of an `enum`.
- * A keyword that code does not validate is refused by name, since a value
- * could then pass without meeting it. What the schema describes is refused
- * for nothing.
+ * validates against, or says why it cannot. An object names every property it
+ * admits (additionalProperties must be false). Property names cannot contain
+ * payment card numbers. A list gives the schema of its items. Each string
+ * states a maximum length unless it is a date or one of an enumeration.
+ * Code refuses keywords it cannot validate, since a value could otherwise
+ * pass without meeting the schema.
  */
 export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
   if (!isObjectNotArray(input)) {

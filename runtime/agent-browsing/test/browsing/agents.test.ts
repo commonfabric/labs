@@ -6,7 +6,9 @@ import {
   type BrowsingConsent,
   consentCheckerQuestion,
   consentVerdictSchema,
+  receiptQuestionOf,
 } from "../../src/browsing/agents.ts";
+import { releasedToSiteAtom } from "../../src/cfc-browsing.ts";
 
 /** Two requests, the second holding a card number, and a standing grant. */
 const CONSENT: BrowsingConsent = {
@@ -21,6 +23,25 @@ const CONSENT: BrowsingConsent = {
 const CARD_LINE = "enters a payment card number the person wrote";
 
 describe("agents", () => {
+  it("names the kinds of data a consent receipt omits without quoting them", () => {
+    const site = "https://shop.example";
+    const check = {
+      role: "consent-checker" as const,
+      question: "private question",
+      consent: CONSENT,
+      site,
+    };
+    expect(receiptQuestionOf(check)).toBe(
+      "This receipt omits private instructions.",
+    );
+    expect(receiptQuestionOf({
+      ...check,
+      shown: [releasedToSiteAtom("did:key:owner", site)],
+    })).toBe(
+      "This receipt omits private instructions and values released to a site.",
+    );
+  });
+
   describe("consentVerdictSchema()", () => {
     it("returns every consent's name and `none` when no consent is singled out", () => {
       expect(consentVerdictSchema(CONSENT)).toEqual({

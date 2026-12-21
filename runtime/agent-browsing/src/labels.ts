@@ -256,16 +256,27 @@ const parseConfidentialityClause = (
     return invalid(path, "an `anyOf` clause must contain no other properties");
   }
   const alternatives = arrayItems(anyOf[1], [...path, "anyOf"]);
-  return {
-    anyOf: alternatives.map((alternative, index) => {
-      const at = [...path, "anyOf", String(index)];
-      const atom = parseAtom(alternative, at);
-      if (isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Expires) {
-        return invalid(at, "an expiration must be a separate clause");
-      }
-      return atom;
-    }),
-  };
+  const atoms = alternatives.map((alternative, index) =>
+    parseAtom(alternative, [...path, "anyOf", String(index)])
+  );
+  // Observed labels can carry screening tiers together (CFC §10.1).
+  // No principal may discharge a caveat by identity (CFC §3.1.8).
+  const caveatsOnly = atoms.every((atom) =>
+    isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Caveat
+  );
+  if (
+    !caveatsOnly &&
+    atoms.some((atom) =>
+      isObjectNotArray(atom) && typeof atom.type === "string" &&
+      isForbiddenOrClauseAlternativeType(atom.type)
+    )
+  ) {
+    return invalid(
+      path,
+      "an expiration or a group of caveats must be a separate clause",
+    );
+  }
+  return { anyOf: atoms };
 };
 
 /**

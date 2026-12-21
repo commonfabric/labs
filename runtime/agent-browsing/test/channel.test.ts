@@ -227,6 +227,20 @@ describe("Browsing on private pipes", () => {
     }
   });
 
+  it("keeps observed caveats together but refuses a principal as an alternative", () => {
+    const caveats = browsingResultConfidentiality(
+      ["https://source.example"],
+      [],
+    );
+    const user = { type: CFC_ATOM_TYPE.User, subject: person };
+    const label = { confidentiality: [{ anyOf: caveats }] };
+    expect(parseIfcLabel(label)).toEqual(label);
+    for (const anyOf of [[user, ...caveats], [...caveats, user]]) {
+      expect(() => parseIfcLabel({ confidentiality: [{ anyOf }] }))
+        .toThrow("separate clause");
+    }
+  });
+
   it("requires an expiration to stand alone on the wire", () => {
     const atom = { type: CFC_ATOM_TYPE.Expires, at: 1 };
     expect(parseIfcLabel({ confidentiality: [atom] }).confidentiality)

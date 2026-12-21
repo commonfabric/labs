@@ -15,7 +15,7 @@ const DIGIT = "[0-9\\uff10-\\uff19]";
  * signs, with white space around any of the others.
  */
 const SEPARATOR =
-  "[\\s\\u200b-\\u200d\\u2060./\\u2010-\\u2015\\u2212\\uff0d\\uff0f-]+";
+  "[\\s\\u200b-\\u200d\\u2060./\\u2010-\\u2015\\u2212\\uff0d-\\uff0f-]+";
 
 /**
  * What may not stand just before or after a run: an ASCII letter or digit, or
@@ -120,10 +120,11 @@ const cardEndingAfter = (
  * one more space, or a non-breaking one, between two groups is still one.
  */
 const separatorKind = (separator: string): string => {
-  const mark = separator.replace(/\uff0f/g, "/").replace(
-    /[\s\u200b-\u200d\u2060]/g,
-    "",
-  );
+  const mark = separator.replace(/\uff0e/g, ".").replace(/\uff0f/g, "/")
+    .replace(
+      /[\s\u200b-\u200d\u2060]/g,
+      "",
+    );
   return separator === ""
     ? ""
     : mark === ""
