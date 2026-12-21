@@ -55,6 +55,27 @@ impl PolicyDef {
         .any(|kind| self.condition(kind).is_some())
     }
 
+    /// A scalar pair binds one mandatory plain handler. Alternatives and
+    /// conjunctions of different writer clauses have no such binding.
+    pub fn sole_handler(&self) -> Option<HandlerId> {
+        let mut writers = self
+            .authorized_writers
+            .as_ref()?
+            .clauses
+            .iter()
+            .filter(|c| {
+                c.alternatives
+                    .iter()
+                    .any(|a| matches!(a.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER))
+            });
+        let clause = writers.next()?;
+        if writers.next().is_some() || clause.alternatives.len() != 1 {
+            return None;
+        }
+        let (id, contract) = clause.alternatives.first()?.writer()?;
+        contract.is_none().then_some(id)
+    }
+
     /// Returns a mandatory write condition independently of handler alternatives.
     pub fn condition(&self, kind: u32) -> Option<&PolicyAtom> {
         self.authorized_writers
@@ -73,7 +94,23 @@ impl PolicyAtom {
         {
             return None;
         }
-        UiContract::decode(&self.parameters)
+        let parameters = if self.paired_handler().is_some() {
+            &self.parameters[..3]
+        } else {
+            self.parameters.as_slice()
+        };
+        UiContract::decode(parameters)
+    }
+
+    /// Scalar pairs name their writer after the contract. A three-parameter
+    /// condition is independent, including on a stored predecessor.
+    pub fn paired_handler(&self) -> Option<HandlerId> {
+        match self.parameters.as_slice() {
+            [_, _, _, AtomParameter::Int { value }] if self.kind == atom_kind::UI_ACTION => {
+                Some(HandlerId(u32::try_from(*value).ok()?))
+            }
+            _ => None,
+        }
     }
 
     /// Keeps the contract with its own writer in an alternative (LANG-121).
@@ -307,6 +344,7 @@ impl ExecutablePlan {
             direct
                 .chain(through)
                 .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
+                .filter(move |atom| atom.paired_handler().is_none_or(|id| id == handler))
         })
     }
 

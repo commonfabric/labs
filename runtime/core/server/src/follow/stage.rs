@@ -21,6 +21,25 @@ use commonfabric_core_store::schema::outcome::{Disposition, Outcome, ReasonClass
 use commonfabric_core_verify::upgrade::{LockUpgradeInput, UpgradeCheckInput, verify_upgrade};
 use exchange::Source;
 
+/// An explicit apply can outlive a delegation during compilation or
+/// migration. The session registry checks expiry and revocation at use.
+#[derive(Clone, Copy)]
+pub(super) struct OwnerApply<'a> {
+    pub event: Event<'a>,
+    pub peer: &'a crate::directory::Peer,
+}
+
+impl<'a> OwnerApply<'a> {
+    fn current(self) -> Event<'a> {
+        Event {
+            permitted: self.event.permitted
+                && self.peer.active()
+                && self.peer.permits_follow("apply", api::Verb::Apply),
+            ..self.event
+        }
+    }
+}
+
 struct Release {
     number: u64,
     time: u64,
@@ -369,7 +388,7 @@ impl Prepared<'_> {
         dir: &Shared,
         dest: &mut Destination<'_>,
         view: &mut Stage,
-        owner: Option<Event<'_>>,
+        owner: Option<OwnerApply<'_>>,
         branch: Option<(u64, &[u8])>,
     ) -> HostResult<Option<Outcome>> {
         let core = dest.core()?;
@@ -461,17 +480,21 @@ impl Prepared<'_> {
         };
         let (actor, offer) = match owner {
             None => (proof.actor(), UpgradeOffer::Follow(&proof)),
-            Some(event) => (
-                event.session.principal,
+            Some(owner) => (
+                owner.event.session.principal,
                 UpgradeOffer::Direct(Some(plan.hash())),
             ),
         };
         space
             .decide(actor, Some(lineage), offer)
             .map_err(|_| "policy: release refused")?;
-        if let (Some((id, arguments)), Some(e)) = (branch, owner) {
+        if let (Some((id, arguments)), Some(owner)) = (branch, owner) {
+            let event = owner.current();
+            if !event.permitted {
+                return Err("policy: release refused".into());
+            }
             return self
-                .rehearse(dest.live()?, id, e, arguments, &input)
+                .rehearse(dest.live()?, id, event, arguments, &input)
                 .map(Some);
         }
         let migration = dest.migrate(dir, f, current, &input, Some(self.source))?;
@@ -494,8 +517,10 @@ impl Prepared<'_> {
             restored_position: None,
         };
         replay::retain(dir, f, proof.digest(), &cutover.input)?;
-        let receipt =
-            core.cutover_release(cutover, owner.map(|e| (e, Apply::Release(number))), |tx| {
+        let receipt = core.cutover_release(
+            cutover,
+            owner.map(|o| (o.current(), o.peer.session.principal)),
+            |tx| {
                 let position = tx.positions.space_position;
                 let signed =
                     commonfabric_core_exec::follow_upgrade_statement!(&proof, key.did(), position)
@@ -506,7 +531,8 @@ impl Prepared<'_> {
                 signed
                     .digest()
                     .map_err(|_| api::Failure::Refused(ReasonClass::Guard))
-            })?;
+            },
+        )?;
         Ok(Some(receipt))
     }
 }
@@ -782,7 +808,7 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
 pub(super) fn apply(
     dir: &Shared,
     live: &mut Live,
-    event: Event<'_>,
+    owner: OwnerApply<'_>,
     lineage: LineageId,
     target: Apply,
     branch: Option<(u64, &[u8])>,
@@ -797,14 +823,14 @@ pub(super) fn apply(
             .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
         && let Some(s) = Source::open_for(dir, Key::from(&f), Some(live.core.space_id()))
         && let Some(h) = History::read(&s.records, Key::from(&f))
-        && let Ok(Some(out)) = replacement::install(dir, live, f, &s, &h, Some((event, digest)))
+        && let Ok(Some(out)) = replacement::install(dir, live, f, &s, &h, Some((owner, digest)))
     {
         return Ok(out);
     }
     apply_release(
         dir,
         &mut Destination::Held(live),
-        event,
+        owner,
         lineage,
         target,
         branch,
@@ -815,7 +841,7 @@ pub(super) fn apply(
 pub(super) fn apply_release(
     dir: &Shared,
     dest: &mut Destination<'_>,
-    event: Event<'_>,
+    owner: OwnerApply<'_>,
     lineage: LineageId,
     target: Apply,
     branch: Option<(u64, &[u8])>,
@@ -847,7 +873,7 @@ pub(super) fn apply_release(
                 revision,
             };
             if let Ok(Some(out)) =
-                p.install(dir, dest, &mut history.observation(f), Some(event), branch)
+                p.install(dir, dest, &mut history.observation(f), Some(owner), branch)
             {
                 if branch.is_none() && matches!(out.disposition, Disposition::Committed { .. }) {
                     // Publish the verified digest with the cutover. The next
@@ -864,6 +890,7 @@ pub(super) fn apply_release(
             }
         }
     }
+    let event = owner.current();
     if branch.is_some() {
         return Ok(Outcome {
             observation: None,

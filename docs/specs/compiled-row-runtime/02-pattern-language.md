@@ -443,6 +443,8 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  A named review needs a single target. Use `TrustedActionWrite` to
+  pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
   alternative. Even when two controls bind the same handler, evidence
   for one action cannot satisfy the other. An ordinary export call,

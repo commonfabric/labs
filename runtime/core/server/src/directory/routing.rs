@@ -303,6 +303,8 @@ impl Peer {
             && self.verified.live(crate::lifecycle::now()).is_ok()
     }
 
+    /// Registry lookup rechecks session expiry and the liveness of every
+    /// grant and delegation, including revocations while staging an update.
     pub(super) fn active(&self) -> bool {
         self.registry.principal(&self.token).is_some()
     }
@@ -321,6 +323,10 @@ impl Peer {
                 .role(self.session.principal)?
                 .min(self.verified.cap()),
         )
+    }
+
+    pub(super) fn permits_save(&self) -> bool {
+        !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
     }
 
     pub(super) fn permits_follow(
@@ -1728,8 +1734,7 @@ impl Shared {
         };
         let id = turn.id;
         if !peer.verified.covers(&id)
-            || peer.verified.bounded()
-            || !peer.verified.permits(views::LINEAGE.0, "save")
+            || !peer.permits_save()
             || peer.registry.principal(&peer.token).is_none()
         {
             return Ok(None);

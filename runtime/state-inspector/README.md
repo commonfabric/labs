@@ -14,6 +14,22 @@ statements, follows, standing follows and upgrade records. It checks the
 publisher chain, checks follow history and recomputes reach differences from the
 retained plans.
 
+For directory spaces, `writerUpdates` lists changes to the authorized handlers
+and trusted controls on retained fields and collections. An update from a
+configured plan includes that predecessor. Configuration alone supplies no owner
+admission and creates no entry. Each entry identifies the lineage, revision,
+installation batch, owner, predecessor and installed plan. A release links to
+its signed record. An explicit apply names the acting owner. A merge names the
+owner who authorized the merge. The signed event retains the rehearsal's origin.
+An automatic update names the issuer of the active lineage follow in the `owner`
+field, including when a standing follow created that follow. An installation
+whose release link lacks the admission mode reports `unknown` and leaves the
+owner unset. This includes an installation recovered from the signed follow
+record alone. If the store opens but a retained executable is missing or a
+release generation contains invalid plan bytes, the inspector reports the error
+on that update. Damage to the plan catalog itself can prevent the store from
+opening.
+
 Pass `--server-did <deployment DID>` to pin the expected upgrade signer and
 `--publication-source <source.sqlite>` to check remote release digests against a
 checkpointed publisher backup. The inspector copies both backups before

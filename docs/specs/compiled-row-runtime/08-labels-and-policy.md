@@ -664,9 +664,18 @@ none (D6).
   field (LABEL-47). It names a handler by the plan that holds the handler
   and by the handler's permanent identifier, which are the pair of
   §8.15.1, and it does not change from one write to the next (§8.15.3).
-  An upgrade's plan states the policy again over its own handlers, and
-  adding, dropping, or changing one is a change of declared policy that
-  LABEL-86 checks. A write under a trusted-action policy (LANG-121) is
+  For an existing field or collection membership, an admitted update
+  (LIFE-59) can replace the explicit set of handlers and their paired UI
+  contracts (§8.15.12). The verifier compares the locked symbols and
+  checks mandatory gestures both across the field and on retained
+  symbols. A field keeps an independent UI condition even if it has
+  just one handler. A scalar pair identifies that handler in the
+  condition. A condition without this binding remains independent when
+  the same field is compiled against its existing lock. Owner
+  requirements, authorship, represented principals, certification
+  conditions, reference contracts and LABEL-86 still apply. The new set
+  governs later writes to all rows. Each gesture still needs fresh
+  evidence. A write under a trusted-action policy (LANG-121) is
   subject to §8.15.9. The handler that writes must be authorized. The
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
@@ -709,7 +718,8 @@ none (D6).
   state passes the check of LABEL-53 against the current state of the main
   line and is admitted for an authenticated principal. This covers a merge,
   an undo, a recovery, a migration, and a plan upgrade. A restored value is
-  written as a fresh write.
+  written as a fresh write. The check on stored labels still applies when
+  an update replaces writers under LABEL-103.
 
 ### Timing
 
@@ -913,9 +923,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   reads before and after an expiry, a reopen, a revocation, and an edit to
   an approved document.
 - **T-LABEL-19. Attempts to widen.** A merge, an undo, a recovery, a
-  migration, and a plan upgrade each attempt to loosen a declared label, to
-  lower an integrity floor, to change a skip policy, and to add a writer.
-  Each is refused. An undo by a principal with no authority is refused.
+  migration and a plan upgrade each attempt to loosen a declared label,
+  lower an integrity floor or change a skip policy. Each attempt is
+  refused. Adding a writer without an admitted pattern update is also
+  refused. An admitted update that adds a writer under LABEL-103 keeps
+  the stored values and labels. The same update fails if it also
+  weakens an independent requirement or drops a required gesture.
+  An undo by a principal with no authority is refused.
 - **T-LABEL-20. Policy state after a reopen.** A grant, a revocation, a
   consumed claim, a retired field, and a declared policy each give the same
   decision after the database is closed and reopened.

@@ -5678,6 +5678,13 @@ fn reviewed_write_conditions_require_complete_mandatory_bindings() {
         .unwrap()
         .write_ceiling = Some(POLICY);
     for parameters in [
+        // A well-formed contract cannot name a handler the policy lacks.
+        vec![
+            text("Save"),
+            text("Surface"),
+            tuple.clone(),
+            AtomParameter::Int { value: 0 },
+        ],
         vec![text(""), text("Surface"), tuple.clone()],
         vec![text("Save"), text(""), tuple],
         vec![

@@ -130,6 +130,14 @@ source with the plan.
   space installs because an instance is made from a pattern reference
   (DATA-72) is not a save, and what admits it is the write that makes the
   instance.
+  The same admission covers the complete writer declaration on retained
+  local targets (LABEL-103, §8.15.12). The upgrade report names the
+  targets and both sets of bindings. A change to just these declarations
+  requires no row work. A check or a branch rehearsal can show this
+  report without installing it. A merge checks live authority for the
+  operation it replays. The ordered installation records and retained
+  plans let the inspector recover the authorizing principal, revision,
+  plan hashes and writer changes together.
 - **LIFE-60.** A _successor version_ of the plan a space runs is a later
   plan of the same lineage that the lineage's publisher has published as a
   release. [Releases and following](25-releases-and-following.md) says

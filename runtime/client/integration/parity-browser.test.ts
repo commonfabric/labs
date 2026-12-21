@@ -14,7 +14,14 @@ import { build } from "../scripts/build-browser.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";
 import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
-import { bindFixture, chrome, root, unitOnly, withShell } from "./browser.ts";
+import {
+  bindFixture,
+  chrome,
+  root,
+  run,
+  unitOnly,
+  withShell,
+} from "./browser.ts";
 
 const workspace = fromFileUrl(root);
 const exact = { exact: true };
@@ -351,6 +358,94 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           expect(errors).toEqual([]);
         })
       );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+
+  it("reauthorizes removal on an existing FabriChat message across a room upgrade", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const bin = testBinDir();
+      const system = join(workspace, "patterns/system");
+      const assets = await tools(dir, bin);
+      // The installed byline can only be written by submit. Keep all
+      // handlers and locked symbols, including the removal control.
+      const prior = join(dir, "prior");
+      await run("cp", ["-R", system, prior]);
+      const rows = join(prior, "fabrichat/rows.tsx");
+      const source = await Deno.readTextFile(rows);
+      const earlier = source.replace(
+        /type Posted<T> = AuthoredByCurrentUser<[\s\S]*?\n>;/,
+        'type Posted<T> = AuthoredByCurrentUser<TrustedActionWrite<T, typeof submit, "Post", "FabriChat">>;',
+      );
+      expect(earlier).not.toBe(source);
+      await Deno.writeTextFile(rows, earlier);
+      const room = (name: string, root: string) =>
+        compile(join(dir, name), bin, join(root, "fabrichat/main.tsx"), root);
+      const space = await install(
+        join(dir, "test"),
+        join(bin, "commonfabric-row-server"),
+        0,
+        assets,
+        await room("first", prior),
+        [],
+        2,
+        await compile(join(dir, "home"), bin, join(system, "home/main.tsx")),
+        await compile(
+          join(dir, "profile"),
+          bin,
+          join(system, "profile/main.tsx"),
+        ),
+      );
+      const text = "Keep the room and its history.";
+      const errors: string[] = [];
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const author = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
+          const draft = page.locator("footer cf-textarea textarea");
+          await author.commit(() => draft.fill(text));
+          await author.click("Send");
+          await page.locator("article").getByText(text, exact).waitFor();
+        })
+      );
+      await space.upgrade(await room("second", system), 1n);
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const reader = await page.context().browser()!.newPage();
+          const owner = await open(
+            page,
+            url + "/?viewer=0",
+            errors,
+            space.credentials(0),
+          );
+          const peer = await open(
+            reader,
+            url + "/?viewer=1",
+            errors,
+            space.credentials(1),
+          );
+          const article = reader.locator("article");
+          await article.getByText(text, exact).waitFor();
+          expect(await article.locator("strong").innerText()).toBe("Member 1");
+          expect(
+            await reader.getByRole("button", { name: "Obliterate" }).count(),
+          ).toBe(0);
+          await owner.click("Obliterate");
+          await owner.click("Confirm removal");
+          await article.getByText("Message deleted", exact).waitFor();
+          await peer.reload();
+          await article.getByText("Message deleted", exact).waitFor();
+          expect(await article.locator("strong").innerText()).toBe("");
+          await reader.close();
+        })
+      );
+      expect(errors).toEqual([]);
     } finally {
       await Deno.remove(dir, { recursive: true });
     }

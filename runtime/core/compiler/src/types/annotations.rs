@@ -1,6 +1,26 @@
 //! Written types, instantiation, and the boundary between decoded and stored data.
 use super::*;
 
+/// Combining two declarations of the same field keeps an independent
+/// gesture requirement from either declaration. All other details must match.
+fn merge_field(fields: &mut Fields, name: String, mut field: Field) -> bool {
+    if let Some(prior) = fields.get_mut(&name) {
+        if prior == &field {
+            return true;
+        }
+        for value in [&mut *prior, &mut field] {
+            for (role, _) in &mut value.attributes {
+                if role == "pairedContract" {
+                    *role = "uiContract".into();
+                }
+            }
+        }
+        return prior == &field;
+    }
+    fields.insert(name, field);
+    true
+}
+
 // LANG-9 orders the wrappers from the outside in. Policy types keep
 // their relative order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -182,13 +202,12 @@ impl<'a> Checker<'a, '_> {
                         };
                         c.charge_type(&t)?;
                         for (name, field) in fs.iter() {
-                            if fields.get(name).is_some_and(|old| old != field) {
+                            if !merge_field(&mut fields, name.clone(), field.clone()) {
                                 return Err(c.bad(
                                     operand.span(),
                                     &format!("incompatible intersection field {name}"),
                                 ));
                             }
-                            fields.insert(name.clone(), field.clone());
                         }
                     }
                     T::Record(fields.into())
@@ -266,7 +285,11 @@ impl<'a> Checker<'a, '_> {
                                         ),
                                     ] if name == "WriteAuthorizedBy" => writer.clone(),
                                     [(name, Some(T::Writer(key))), (role, Some(contract))]
-                                        if name == "WriteAuthorizedBy" && role == "uiContract" =>
+                                        if name == "WriteAuthorizedBy"
+                                            && matches!(
+                                                role.as_str(),
+                                                "pairedContract" | "uiContract"
+                                            ) =>
                                     {
                                         T::ReviewedWriter(key.clone(), contract.clone().into())
                                     }
@@ -557,7 +580,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 if attributes.iter().any(|(n, t)| {
                     n == "WriteAuthorizedBy"
-                        || n == "uiContract"
+                        || matches!(n.as_str(), "uiContract" | "pairedContract")
                         || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(..)))
                 }) {
                     return Err(Diagnostic::at(
@@ -579,11 +602,10 @@ impl<'a> Checker<'a, '_> {
                 readonly: p.readonly,
                 default,
             };
-            if fields.get(&name).is_some_and(|parent| parent != &field) {
+            if !merge_field(&mut fields, name.clone(), field) {
                 let message = format!("keep the inherited type and wrappers of `{name}` unchanged");
                 return Err(self.error(p.span, &message));
             }
-            fields.insert(name, field);
         }
         Ok(fields)
     }
@@ -958,9 +980,16 @@ impl<'a> Checker<'a, '_> {
                         .get(4)
                         .cloned()
                         .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
+                    let contract = Self::ui_requirement(action, surface, evidence);
+                    if !contract.ui_contract() {
+                        return Err(self.error(s, "expected literal action and surface names"));
+                    }
                     self.attributes
                         .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
-                    self.trusted_contract(action, surface, evidence, s)?;
+                    // Preserve the distinction between a writer's own pair
+                    // and an independently declared field condition.
+                    self.attributes
+                        .push(("pairedContract".into(), Some(contract)));
                     t.clone()
                 }
                 ("TrustedActionUiContract", [t, action, surface]) => {
@@ -1361,10 +1390,7 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(base.span, "expected record"))?
                     {
-                        if fs
-                            .insert(name.clone(), field.clone())
-                            .is_some_and(|old| old != *field)
-                        {
+                        if !merge_field(&mut fs, name.clone(), field.clone()) {
                             return Err(self.error(base.span, "incompatible inherited field"));
                         }
                     }

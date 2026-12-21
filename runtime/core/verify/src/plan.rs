@@ -4,6 +4,19 @@ use std::{error::Error, fmt};
 
 use commonfabric_core_ir::plan::*;
 
+/// A stored schema can describe a handler-only gesture for comparison.
+/// New plans must supply the complete UI contract.
+pub(crate) fn predecessor_writer(atom: &PolicyAtom) -> Option<HandlerId> {
+    if atom.kind == atom_kind::REVIEWED_HANDLER
+        && atom.guards.is_empty()
+        && atom.evidence.is_empty()
+        && let [AtomParameter::Int { value }] = atom.parameters.as_slice()
+    {
+        return Some(HandlerId(u32::try_from(*value).ok()?));
+    }
+    None
+}
+
 commonfabric_core_oplib::select_build! {
     browser {
         // Decoding and hash checks run outside section verification.

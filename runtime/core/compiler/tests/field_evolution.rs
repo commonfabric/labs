@@ -366,17 +366,19 @@ fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
                 },
             ))
         };
-        assert!(
-            matches!(check(&paired), Err(UpgradeRejection::LoosenedIntegrity(_))),
-            "{changed}"
-        );
-        if changed.contains("another") {
-            assert!(matches!(
-                check(&stored),
-                Err(UpgradeRejection::LoosenedIntegrity(_))
-            ));
-        } else {
-            check(&stored).unwrap();
+        for current in [&*paired, &stored] {
+            let report = check(current).unwrap();
+            assert_eq!(writer_changes(current, &next_plan), report.changes);
+            let [change] = report.changes.as_slice() else {
+                panic!("{changed}: {:?}", report.changes);
+            };
+            assert_eq!(change.row_work(), RowWork::NoRowRewrite);
+            let Change::ReauthorizedWriters { before, after } = &change.change else {
+                panic!("{changed}: {change:?}");
+            };
+            assert_eq!(before.len(), 1);
+            assert_eq!(after.len(), if changed.contains("another") { 2 } else { 1 });
+            assert!(after.iter().all(|w| matches!(w, WriterBinding::Paired(..))));
         }
     }
     let after = version(
@@ -413,7 +415,7 @@ fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
 }
 
 #[test]
-fn a_scalar_upgrade_requires_the_same_writer_and_a_mandatory_gesture() {
+fn a_scalar_upgrade_preserves_the_gesture_when_rebinding_a_writer() {
     let source = r#"import {pattern,handler,type PatternState,type WriteAuthorizedBy,type TrustedActionWrite} from "@commonfabric/pattern-language";
         const save=handler<void,{title:string}>((_,s)=>{s.title="saved";});
         type Input={title:WriteAuthorizedBy<string,typeof save>};
@@ -458,5 +460,129 @@ fn a_scalar_upgrade_requires_the_same_writer_and_a_mandatory_gesture() {
         LockMode::Update,
         Some(&before.lock),
     );
-    check(&after).unwrap();
+    let report = check(&after).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
+    let replacement = version(
+        &source.replace(
+            "WriteAuthorizedBy<string,typeof save>",
+            r#"TrustedActionWrite<string,typeof save,"Publish","Board">"#,
+        ),
+        LockMode::Update,
+        Some(&after.lock),
+    );
+    let report = upgrade(&after, &replacement);
+    let [
+        SchemaChange {
+            change: Change::ReauthorizedWriters { before, after },
+            ..
+        },
+    ] = report.changes.as_slice()
+    else {
+        panic!("{report:?}");
+    };
+    assert!(matches!(&before[..], [WriterBinding::Paired(_, ui)] if ui.action=="Save"));
+    assert!(matches!(&after[..], [WriterBinding::Paired(_, ui)] if ui.action=="Publish"));
+}
+
+#[test]
+fn changing_writers_preserves_independent_conditions_and_stored_floors() {
+    let source = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,
+        type WritePolicyAnyOf,type WriteAuthorizedBy,type TrustedActionUiContract,type TrustedActionWrite,
+        type AuthoredByCurrentUser,type RequiresIntegrity,type Confidential} from "@commonfabric/pattern-language";
+        const a=handler<void,{title:string}>((_,s)=>{s.title="a";});
+        const b=handler<void,{title:string}>((_,s)=>{s.title="b";});
+        type Input={title:POLICY};
+        export const App=pattern((s:PatternState<Input>)=>({a:a(s),b:b(s)}));"#;
+    let compare = |prior: &str, next: &str| {
+        let before = version(&source.replace("POLICY", prior), LockMode::Init, None);
+        let after = version(
+            &source.replace("POLICY", next),
+            LockMode::Update,
+            Some(&before.lock),
+        );
+        let old = verify_plan(&before.plan).unwrap();
+        let new = verify_plan(&after.plan).unwrap();
+        let locks = LockUpgradeInput {
+            current: &before.lock.upgrade_snapshot().unwrap(),
+            candidate: &after.lock.upgrade_snapshot().unwrap(),
+        };
+        verify_upgrade(&UpgradeCheckInput::new(&old, &new, locks))
+    };
+    let single = r#"TrustedActionUiContract<WriteAuthorizedBy<string,typeof a>,"Save","Editor">"#;
+    let pair = r#"TrustedActionUiContract<WritePolicyAnyOf<string,[WriteAuthorizedBy<unknown,typeof a>, WriteAuthorizedBy<unknown,typeof b>]>,"Save","Editor">"#;
+    let inline =
+        r#"WritePolicyAnyOf<string,[TrustedActionWrite<unknown,typeof a,"Save","Editor">]>"#;
+    let scalar = r#"TrustedActionWrite<string,typeof a,"Save","Editor">"#;
+    // With one paired writer, every write requires a gesture (§8.15.12).
+    assert!(matches!(
+        compare(scalar, "WriteAuthorizedBy<string,typeof a>"),
+        Err(UpgradeRejection::LoosenedIntegrity(_))
+    ));
+    for (a, b) in [(scalar, inline), (inline, scalar)] {
+        assert!(compare(a, b).unwrap().changes.is_empty());
+    }
+    // A lock with an unmarked UI condition keeps that condition when
+    // recompiled, even if the source uses the shorthand for a pair.
+    let locked = version(&source.replace("POLICY", single), LockMode::Init, None);
+    let recompiled = version(
+        &source.replace("POLICY", scalar),
+        LockMode::Check,
+        Some(&locked.lock),
+    );
+    assert_eq!(locked.plan.policies, recompiled.plan.policies);
+    assert!(upgrade(&locked, &recompiled).changes.is_empty());
+    let other = single.replace("typeof a", "typeof b");
+    for (a, b) in [(single, pair), (pair, single), (single, other.as_str())] {
+        let report = compare(a, b).unwrap();
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
+        let Change::ReauthorizedWriters { before, after } = &report.changes[0].change else {
+            panic!("{report:?}");
+        };
+        assert!(before.iter().chain(after).all(|binding| {
+            matches!(binding, WriterBinding::Paired(_, ui) if ui.action == "Save" && ui.trusted_pattern == "Editor")
+        }));
+    }
+    let post = r#"TrustedActionWrite<string,typeof a,"Post","Room">"#;
+    // A standalone condition remains independent even on a single writer.
+    for next in [
+        post.to_owned(),
+        // An intermediate update cannot convert the condition to a pair
+        // and thereby let a later update discard the condition.
+        inline.to_owned(),
+        single.replace("Save", "Publish"),
+        single.replace("Editor", "Room"),
+        single.replace(r#""Editor">"#, r#""Editor",["Other"]>"#),
+    ] {
+        assert!(
+            matches!(
+                compare(single, &next),
+                Err(UpgradeRejection::LoosenedIntegrity(_))
+            ),
+            "{next}"
+        );
+    }
+    let removal = r#"TrustedActionWrite<string,typeof b,"Remove","Room">"#;
+    let secret = format!(
+        "Confidential<{post},readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}]>"
+    );
+    assert!(matches!(
+        compare(&secret, removal),
+        Err(UpgradeRejection::LoosenedConfidentiality(_))
+    ));
+    for previous in [
+        format!("Cfc<{post},{{ownerPrincipal:CurrentPrincipal}}>"),
+        format!("AuthoredByCurrentUser<{post}>"),
+        format!(r#"RequiresIntegrity<{post},"Approval">"#),
+        r#"TrustedActionUiContract<string,"Save","Editor">"#.to_owned(),
+    ] {
+        assert!(
+            matches!(
+                compare(&previous, removal),
+                Err(UpgradeRejection::LoosenedIntegrity(_))
+            ),
+            "{previous}"
+        );
+    }
 }
