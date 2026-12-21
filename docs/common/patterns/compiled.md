@@ -190,7 +190,7 @@ A direct call lacks the required gesture evidence.
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
-computed in the view. Give one `span` or `article` the same group as its
+computed in the view. Give one `span` the same group as its
 `data-pending-output`. Use an empty element or a single text value. Keep the
 output and controls in ordinary layout elements in the same pattern instance.
 A component, link, control, or trusted surface cannot contain the output.

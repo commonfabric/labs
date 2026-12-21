@@ -485,10 +485,11 @@ export const FabriChat = pattern(
               ))}
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
-              <article
+              <span
+                role="status"
                 aria-label="Sending message"
                 data-pending-output={current}
-                style="color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
+                style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
               />
               {removing && (
                 <div>

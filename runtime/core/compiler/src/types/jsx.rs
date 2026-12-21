@@ -289,7 +289,7 @@ impl<'a> Checker<'a, '_> {
                     props.insert(key.into(), Field::new(T::String.optional()));
                 }
             }
-            if matches!(tag, "span" | "article") {
+            if tag == "span" {
                 props.insert(
                     "data-pending-output".into(),
                     Field::new(T::String.optional()),

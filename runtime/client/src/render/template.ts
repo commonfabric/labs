@@ -211,7 +211,7 @@ export function compileTemplate(
         if (
           !svg && attributes.has("data-pending-output") &&
           ordinary("data-pending-output") &&
-          !component && (lowerTag === "span" || lowerTag === "article") &&
+          !component && lowerTag === "span" &&
           !node.events.size && !attributes.has("aria-busy") &&
           node.children.length <= 1 &&
           node.children.every((child) =>

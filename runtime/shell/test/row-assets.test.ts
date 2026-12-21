@@ -2350,7 +2350,7 @@ describe("row-assets", () => {
         await open(chat);
         const composer = page.locator("footer cf-textarea textarea");
         const message = "See you at lunch";
-        const pending = page.locator('article[aria-busy="true"]').filter({
+        const pending = page.locator('footer span[aria-busy="true"]').filter({
           hasText: message,
         });
         const posted = page.locator("article cf-markdown").filter({
