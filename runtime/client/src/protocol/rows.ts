@@ -92,12 +92,62 @@ type ProjectionEdit =
     fields: Map<number, ProjectedColumn | undefined>;
   };
 
+// Browser deliveries can include storage rows for prediction. Only the
+// checked windows supply the labels and provenance of a reviewed control.
+function skipPredictionRow(r: FrameReader) {
+  r.u32(); // relation
+  r.bytes(32);
+  r.u64(); // version
+  r.u32(); // existence label
+  if (r.bool()) r.u64(); // occurrence
+  if (r.bool()) r.u64(); // expiry
+  r.list(() => {
+    r.u32(); // field
+    r.u32(); // label
+    if (r.bool()) readValue(r);
+  });
+}
+
 /** Resolves the packet-local label table shared by all delivered windows. */
-export function projectionEdits(bytes: Bytes, delta: boolean) {
+export function projectionEdits(
+  bytes: Bytes,
+  delta: boolean,
+  mode: "row" | "review" = "row",
+) {
   const r = new FrameReader(bytes, "payload");
-  if (delta ? r.u32() !== 1 || r.u8() !== 3 : r.u32() !== 0) {
+  if (!delta) {
+    r.list(() => skipPredictionRow(r), mode === "review" ? undefined : 0);
+    const rest = r.rest();
+    if (!rest.length && mode === "review") return [];
+    const views = new FrameReader(rest, "payload");
+    const windows = readWindows(views);
+    views.end();
+    return windows;
+  }
+  let windows: ReturnType<typeof readWindows> | undefined;
+  r.list(() => {
+    const tag = r.u8();
+    if (tag === 3 && !windows) windows = readWindows(r);
+    else if (mode === "review" && (tag === 0 || tag === 2)) {
+      skipPredictionRow(r);
+    } else if (mode === "review" && tag === 1) r.bytes(36);
+    else throw new TypeError("Expected a confirmed projection");
+  });
+  if (!windows && mode !== "review") {
     throw new TypeError("Expected a confirmed projection");
   }
+  // A window change appends the optional row cursor and requested count.
+  const trailer = r.rest();
+  if (trailer.length) {
+    const window = new FrameReader(trailer, "payload");
+    if (window.bool()) window.bytes(32);
+    window.u32();
+    window.end();
+  }
+  return windows ?? [];
+}
+
+function readWindows(r: FrameReader) {
   const classes: Bytes[] = [];
   const label = () => {
     const index = r.u32();
@@ -106,7 +156,7 @@ export function projectionEdits(bytes: Bytes, delta: boolean) {
     if (!bytes) throw new TypeError("Invalid label index");
     return bytes;
   };
-  const windows = r.list(() => {
+  return r.list(() => {
     const view = r.u32();
     const template = r.u32();
     const edits = r.list((): ProjectionEdit => {
@@ -133,18 +183,6 @@ export function projectionEdits(bytes: Bytes, delta: boolean) {
     });
     return { view, template, edits };
   });
-  if (delta) {
-    // A window change appends the optional row cursor and requested count.
-    const trailer = r.rest();
-    if (trailer.length) {
-      const window = new FrameReader(trailer, "payload");
-      if (window.bool()) window.bytes(32);
-      window.u32();
-      window.end();
-    }
-  }
-  r.end();
-  return windows;
 }
 
 function readEdits(

@@ -93,7 +93,7 @@ export const TrustedRecipientConfirmSurface = pattern((
             id="trusted-recipient-label"
             aria-label="Recipient"
             value={s.recipientLabel}
-            onChange={editRecipientLabel(s)}
+            onInput={editRecipientLabel(s)}
             placeholder="finance@example.com"
           />
         </label>
@@ -105,11 +105,17 @@ export const TrustedRecipientConfirmSurface = pattern((
             id="trusted-recipient-payload-preview"
             aria-label="Payload preview"
             value={s.payloadPreview}
-            onChange={editPayloadPreview(s)}
+            onInput={editPayloadPreview(s)}
             rows={3}
           />
         </label>
-        <cf-button onClick={confirmTrustedRecipientRelease(s)}>
+        <cf-button
+          data-ui-pattern="TrustedRecipientConfirmSurface"
+          data-ui-event-integrity="TrustedRecipientConfirmSurface"
+          data-ui-action="TrustedConfirmRecipientRelease"
+          discloses={[s.recipientLabel, s.payloadPreview]}
+          onClick={confirmTrustedRecipientRelease(s)}
+        >
           Confirm recipient release
         </cf-button>
         <cf-card>

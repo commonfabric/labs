@@ -1370,11 +1370,11 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await invitee.blur();
         await settled(ada);
         await button(ada, "Prepare direct chat").click();
-        await approve(ada);
+        await settled(ada);
         await button(ada, "Discard proposal").click();
         await settled(ada);
         await button(ada, "Prepare group").click();
-        await approve(ada, group);
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         await settled(ada);
         await ada.locator("cf-space-act button").click();
         await approve(ada, source, group, '"grants": []');
@@ -1414,8 +1414,8 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await ada.locator("footer cf-textarea textarea").fill(message);
         await settled(ada);
         await button(ada, "Send").click();
-        await approve(ada, group);
         await settled(ada);
+        expect(await ada.getByRole("dialog").count()).toBe(0);
         const posted = bea.locator("article").filter({ hasText: message });
         await posted.waitFor();
         expect(await posted.innerText()).toContain("Ada");
@@ -1440,7 +1440,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         expect(await button(bea, "Obliterate").count()).toBe(0);
         await peer.denied(room + "/obliterate", { confirm: true });
         await button(bea, "👍 0").click();
-        await approve(bea);
+        expect(await bea.getByRole("dialog").count()).toBe(0);
         await button(ada, "👍 1").waitFor();
         const draft = bea.locator("footer cf-textarea textarea");
         await draft.fill("Still drafting");
@@ -1449,8 +1449,8 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await bea.locator("main aside cf-textarea textarea").fill(reply);
         await settled(bea);
         await button(bea, "Reply in thread").click();
-        await approve(bea, group);
         await settled(bea);
+        expect(await bea.getByRole("dialog").count()).toBe(0);
         expect(
           await bea.locator("main aside cf-textarea textarea").inputValue(),
         ).toBe("");
@@ -2360,10 +2360,7 @@ describe("row-assets", () => {
         await beforeReceipt(async () => {
           await composer.fill(message);
           await page.getByRole("button", { name: "Send", exact: true }).click();
-          await page.getByRole("dialog").waitFor();
-          expect(await posted.count()).toBe(0);
-          expect(await pending.count()).toBe(0);
-          await approve(page);
+          expect(await page.getByRole("dialog").count()).toBe(0);
         }, async () => {
           await pending.waitFor();
           expect(await posted.count()).toBe(0);

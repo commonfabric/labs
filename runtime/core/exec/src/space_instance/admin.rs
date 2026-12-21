@@ -990,13 +990,18 @@ impl SpaceInstance {
                 if let Some((_, private)) = peers.get(&lineage)
                     && !private.imports.is_empty()
                 {
-                    let imports = private.checked_imports()?;
-                    return PlanSchema::stored_with_imports(
-                        plan,
-                        saved.plan_hash,
-                        &imports.iter().collect::<Vec<_>>(),
-                    )
-                    .map_err(|_| INVALID);
+                    let imports = private
+                        .imports
+                        .iter()
+                        .map(|arg| {
+                            Ok((
+                                PlanHash(content_hash(&arg.value)),
+                                decode_executable(&arg.value)?,
+                            ))
+                        })
+                        .collect::<binding::Result<Vec<_>>>()?;
+                    return PlanSchema::stored_bundle(plan, saved.plan_hash, &imports)
+                        .map_err(|_| INVALID);
                 }
                 PlanSchema::stored(plan, saved.plan_hash).map_err(|_| INVALID)
             })

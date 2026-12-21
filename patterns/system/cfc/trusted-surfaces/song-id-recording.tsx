@@ -69,7 +69,13 @@ export const TrustedSongIdRecordingSurface = pattern((
         </cf-card>
         <span>Mock classifier input</span>
         <span>{s.songHint}</span>
-        <cf-button onClick={recordTrustedSongId(s)}>
+        <cf-button
+          data-ui-pattern="TrustedSongIdRecordingSurface"
+          data-ui-event-integrity="TrustedSongIdRecordingSurface"
+          data-ui-action="TrustedRecordSongId"
+          discloses={[s.songHint]}
+          onClick={recordTrustedSongId(s)}
+        >
           Record song ID
         </cf-button>
         <cf-card>

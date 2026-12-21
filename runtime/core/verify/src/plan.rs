@@ -181,6 +181,7 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    DuplicateReviewedTemplate,
     InvalidBoundHandler(HandlerId),
     EventLookups,
     EventSessionReads,
@@ -338,6 +339,31 @@ impl<'a> PlanSchema<'a> {
         plan: &'a ExecutablePlan,
         expected: PlanHash,
         imports: &[&InstalledPlan],
+    ) -> Admission<Self> {
+        Self::stored_schema(plan, expected, installed_schemas(imports))
+    }
+
+    /// Checks the retained import closure in dependency order. No imported
+    /// predecessor becomes executable as a side effect of a schema check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stored_bundle(
+        plan: &'a ExecutablePlan,
+        expected: PlanHash,
+        dependencies: &[(PlanHash, ExecutablePlan)],
+    ) -> Admission<Self> {
+        let mut checked = Vec::with_capacity(dependencies.len());
+        for (hash, import) in dependencies {
+            let schema = PlanSchema::stored_schema(import, *hash, checked.clone())?;
+            checked.push((schema.hash, schema.plan));
+        }
+        Self::stored_schema(plan, expected, checked)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stored_schema(
+        plan: &'a ExecutablePlan,
+        expected: PlanHash,
+        imports: Vec<(PlanHash, &ExecutablePlan)>,
     ) -> Admission<Self> {
         let hash = executable_hash(plan)?;
         if hash != expected {
@@ -645,13 +671,18 @@ pub fn verify_plan_with_imports<'a>(
 
 fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
     let budget = schema::Budget::default();
-    check_sections(plan, imports, &budget, false).map_err(|failure| budget.rejection(failure))
+    check_sections(plan, installed_schemas(imports), &budget, false)
+        .map_err(|failure| budget.rejection(failure))
+}
+
+fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a ExecutablePlan)> {
+    imports.iter().map(|p| (p.hash, &p.plan)).collect()
 }
 
 /// Checks the schema and its dependent sections against one shared work budget.
 fn check_sections(
     plan: &ExecutablePlan,
-    imports: &[&InstalledPlan],
+    imports: Vec<(PlanHash, &ExecutablePlan)>,
     budget: &schema::Budget,
     predecessor: bool,
 ) -> Check<Artifacts> {

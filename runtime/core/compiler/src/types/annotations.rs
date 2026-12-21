@@ -40,6 +40,17 @@ fn wrapper(name: &str) -> Option<Wrapper> {
     })
 }
 
+// Cfc fields arrive in key order and nested wrappers in declaration
+// order. Compare each adjacent writer and UI contract in the same order
+// as TrustedActionWrite after expanding all aliases.
+fn order_writer_contract(attributes: &mut [(String, Option<Ty>)]) {
+    for i in 1..attributes.len() {
+        if attributes[i - 1].0 == "uiContract" && attributes[i].0 == "WriteAuthorizedBy" {
+            attributes.swap(i - 1, i);
+        }
+    }
+}
+
 impl Ty {
     pub(crate) fn policy_fields(&self) -> Option<&Fields> {
         let (T::Record(fields) | T::Row(_, fields)) = self else {
@@ -241,17 +252,27 @@ impl<'a> Checker<'a, '_> {
                                     item.as_ts_type()
                                         .ok_or_else(|| c.bad(s, "expected a write policy"))?,
                                 )?;
-                                let [(name, Some(writer @ (T::Writer(_) | T::ReviewedWriter(_))))] =
-                                    &c.attributes[start..]
-                                else {
-                                    return Err(
-                                        c.error(s, "expected a single writer policy over unknown")
-                                    );
-                                };
-                                if ty != T::Opaque || name != "WriteAuthorizedBy" {
-                                    return Err(c.error(s, "expected a writer policy over unknown"));
+                                order_writer_contract(&mut c.attributes[start..]);
+                                let invalid =
+                                    || c.error(s, "expected a single writer policy over unknown");
+                                if ty != T::Opaque {
+                                    return Err(invalid());
                                 }
-                                writers.push(writer.clone());
+                                let writer = match &c.attributes[start..] {
+                                    [
+                                        (
+                                            name,
+                                            Some(writer @ (T::Writer(_) | T::ReviewedWriter(..))),
+                                        ),
+                                    ] if name == "WriteAuthorizedBy" => writer.clone(),
+                                    [(name, Some(T::Writer(key))), (role, Some(contract))]
+                                        if name == "WriteAuthorizedBy" && role == "uiContract" =>
+                                    {
+                                        T::ReviewedWriter(key.clone(), contract.clone().into())
+                                    }
+                                    _ => return Err(invalid()),
+                                };
+                                writers.push(writer);
                                 c.attributes.truncate(start);
                             }
                             if writers.is_empty() {
@@ -498,6 +519,7 @@ impl<'a> Checker<'a, '_> {
             let mut attributes = std::mem::replace(&mut self.attributes, outer);
             self.check_wrapper_order(written, &attributes)?;
             attributes.retain(|(n, _)| n != "Writable");
+            order_writer_contract(&mut attributes);
             let default = attributes.iter().any(|(n, _)| n == "Default");
             if attributes.iter().any(|(n, _)| n == "Presence") {
                 let mut pending = vec![&ty];
@@ -536,7 +558,7 @@ impl<'a> Checker<'a, '_> {
                 if attributes.iter().any(|(n, t)| {
                     n == "WriteAuthorizedBy"
                         || n == "uiContract"
-                        || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(_)))
+                        || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(..)))
                 }) {
                     return Err(Diagnostic::at(
                         &self.file,
@@ -716,6 +738,15 @@ impl<'a> Checker<'a, '_> {
             _ => return Err(self.bad(s, &format!("unsupported type {n}; write a concrete type"))),
         })
     }
+    fn ui_requirement(action: &Ty, surface: &Ty, evidence: Ty) -> Ty {
+        T::record([
+            ("helper", T::Literal("UiAction".into())),
+            ("action", action.clone()),
+            ("trustedPattern", surface.clone()),
+            ("requiredEventIntegrity", evidence),
+        ])
+    }
+
     fn trusted_contract(
         &mut self,
         action: &Ty,
@@ -723,12 +754,7 @@ impl<'a> Checker<'a, '_> {
         evidence: Ty,
         span: Span,
     ) -> Result<()> {
-        let contract = T::record([
-            ("helper", T::Literal("UiAction".into())),
-            ("action", action.clone()),
-            ("trustedPattern", surface.clone()),
-            ("requiredEventIntegrity", evidence),
-        ]);
+        let contract = Self::ui_requirement(action, surface, evidence);
         self.policy_metadata(&T::record([("uiContract", contract)]), span)
     }
 
@@ -878,18 +904,28 @@ impl<'a> Checker<'a, '_> {
                     self.policy_metadata(&T::record([("addIntegrity", claims.clone())]), s)?;
                     t.clone()
                 }
-                ("TrustedActionWrite", [t, T::Writer(key)]) => {
+                (
+                    "TrustedActionWrite",
+                    [t @ T::Array(element, _), T::Writer(key), action, surface],
+                )
+                | (
+                    "TrustedActionWriteWithIntegrity",
+                    [t @ T::Array(element, _), T::Writer(key), action, surface, _],
+                ) if !matches!(element.as_ref(), T::Instance(_)) && element.fields().is_some() => {
+                    // Collection membership is checked at each write. It has no
+                    // singleton column on which to install a field condition.
+                    let evidence = args
+                        .get(4)
+                        .cloned()
+                        .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
+                    let contract = Self::ui_requirement(action, surface, evidence);
+                    if !contract.ui_contract() {
+                        return Err(self.error(s, "expected literal action and surface names"));
+                    }
                     self.attributes.push((
                         "WriteAuthorizedBy".into(),
-                        Some(T::ReviewedWriter(key.clone())),
+                        Some(T::ReviewedWriter(key.clone(), contract.into())),
                     ));
-                    t.clone()
-                }
-                // The declaration carries a symbolic writer. Each use must
-                // supply a handler before it can produce a reviewed writer.
-                ("TrustedActionWrite", [t, writer @ T::Parameter(..)]) => {
-                    self.attributes
-                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
                     t.clone()
                 }
                 ("WritePolicyAnyOf", [t, writers @ T::Tuple(_)]) => {
@@ -897,13 +933,33 @@ impl<'a> Checker<'a, '_> {
                         .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
                     t.clone()
                 }
-                ("TrustedActionWriteWithIntegrity", [t, writer, action, surface, _]) => {
-                    self.attributes
-                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                // Generic aliases are checked with an open writer parameter.
+                // Lowering each use still requires the concrete handler.
+                (
+                    "TrustedActionWrite",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                    ],
+                )
+                | (
+                    "TrustedActionWriteWithIntegrity",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                        _,
+                    ],
+                ) => {
                     let evidence = args
                         .get(4)
                         .cloned()
                         .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
                     self.trusted_contract(action, surface, evidence, s)?;
                     t.clone()
                 }

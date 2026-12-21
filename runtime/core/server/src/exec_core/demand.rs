@@ -450,7 +450,10 @@ impl Demand {
                     || !child.interface.opened_handlers.is_empty()
                     || checked_destinations(&child)
             });
-        let projected_only = project_children
+        // A reviewed control needs confirmed view labels and provenance
+        // for its disclosure set, even on a locally editable root.
+        let projected_only = !plan.interface.reviewed_writers.is_empty()
+            || project_children
             || directory
             || columns::private(plan)
             || checked_destinations(plan)

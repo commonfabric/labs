@@ -1,4 +1,5 @@
 import { parseDid } from "@commonfabric/identity/peer";
+import { takeActivation } from "@commonfabric/ui-handles";
 
 import { PendingDisplays } from "./pending.ts";
 import { bindLink } from "./links.ts";
@@ -161,6 +162,59 @@ interface Editor {
 }
 
 const activations = new WeakMap<RenderEvent, () => boolean>();
+const boundClicks = new WeakSet<Event>();
+const reviewedClicks = new WeakSet<DomElement>();
+
+function repeatedEnter(event: Event) {
+  return typeof KeyboardEvent !== "undefined" &&
+    event instanceof KeyboardEvent &&
+    event.key === "Enter" && event.repeat;
+}
+
+/** Holding Enter must not generate another click on a reviewed control. */
+function preventRepeatedEnter(event: Event) {
+  if (repeatedEnter(event)) event.preventDefault();
+}
+
+/** Enter in an input can click its form's first submitter, a sibling. */
+function preventRepeatedSubmit(event: Event) {
+  if (
+    !repeatedEnter(event) || !(event.target instanceof HTMLInputElement) ||
+    !event.target.form
+  ) return;
+  for (const control of event.target.form.elements) {
+    if (
+      (control instanceof HTMLButtonElement ||
+        control instanceof HTMLInputElement) &&
+      control.type === "submit"
+    ) {
+      if (reviewedClicks.has(control)) event.preventDefault();
+      return;
+    }
+  }
+}
+
+/** Even an ordinary binding owns its click. Bubbling cannot authorize an ancestor. */
+function ownsClick(element: DomElement, event: Event) {
+  if (boundClicks.has(event)) return false;
+  boundClicks.add(event);
+  if (typeof Element === "undefined" || !(event.target instanceof Element)) {
+    return true;
+  }
+  const shadow = element instanceof Element ? element.shadowRoot : null;
+  for (const at of event.composedPath()) {
+    if (Object.is(at, element)) break;
+    // An internal button belongs to its own host. A different shadow
+    // tree can contain a nested control hidden by event retargeting.
+    if (!(at instanceof Element) || at.getRootNode() === shadow) continue;
+    if (
+      at.matches(
+        "button, a[href], input, select, textarea, label, summary, [contenteditable], [role=button], [role=link], [role=checkbox], [role=switch], [role=textbox]",
+      )
+    ) return false;
+  }
+  return true;
+}
 
 /** Returns a local mount check only for an original browser activation. */
 export function activation(event: RenderEvent) {
@@ -239,10 +293,26 @@ export interface RendererOptions {
 
     handler: number;
     node: number;
+
+    /** Surface name from the signed template's constants. */
+    pattern: string;
+
+    /** Action name on this control. */
+    action: string;
+
+    /** Evidence names declared on the surface, in order. */
+    integrity: readonly string[];
+
     owningRow?: string;
     disclosed: Record<string, string>;
     view: number;
     columns: ReadonlyMap<string, number>;
+
+    /** A challenge protocol can prepare the binding before activation. */
+    onFocus: boolean;
+
+    /** Native submit events can originate outside the submitter. */
+    form: boolean;
   }) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
@@ -728,7 +798,7 @@ export class Renderer {
       }
       const editor = this.#bindEditor(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const focus = () => {
+      const focus = (focusEvent?: Event) => {
         if (!review || challenge || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
@@ -742,6 +812,8 @@ export class Renderer {
         }
         challenge = this.#options.onReview?.({
           ...review,
+          onFocus: !!focusEvent,
+          form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
@@ -751,6 +823,12 @@ export class Renderer {
         });
       };
       if (review) {
+        if (eventType === "click") reviewedClicks.add(element);
+        element.addEventListener("keydown", preventRepeatedEnter, true);
+        cleanups.push(() => {
+          reviewedClicks.delete(element);
+          element.removeEventListener("keydown", preventRepeatedEnter, true);
+        });
         element.addEventListener("focusin", focus);
         cleanups.push(() => element.removeEventListener("focusin", focus));
       }
@@ -764,6 +842,7 @@ export class Renderer {
           handles,
           payload,
           editor,
+          !!review,
           review
             ? (event) => {
               const send = challenge;
@@ -780,7 +859,11 @@ export class Renderer {
       const form = atPath(fragment, path) as DomElement;
       const preventSubmit: EventListener = (event) => event.preventDefault();
       form.addEventListener("submit", preventSubmit);
-      cleanups.push(() => form.removeEventListener("submit", preventSubmit));
+      form.addEventListener("keydown", preventRepeatedSubmit, true);
+      cleanups.push(() => {
+        form.removeEventListener("submit", preventSubmit);
+        form.removeEventListener("keydown", preventRepeatedSubmit, true);
+      });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
       const { write, dispose } = proposed(atPath(fragment, path), name) ??
@@ -1148,10 +1231,15 @@ export class Renderer {
     handleNames: readonly string[],
     payloadNames: readonly string[],
     editor: Editor | undefined,
+    reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
+    }
+    if (event.type === "click") {
+      const owns = ownsClick(element, event);
+      if (reviewed && (!owns || element.localName === "label")) return;
     }
     // A nested control owns its edits. Ordinary clicks can still activate
     // a button through a child such as an icon.
@@ -1210,8 +1298,8 @@ export class Renderer {
       }
     }
     if (
-      event.isTrusted &&
-      ["click", "keydown", "keyup", "submit"].includes(event.type)
+      reviewed ? takeActivation(event) : event.isTrusted &&
+        ["click", "keydown", "keyup", "submit"].includes(event.type)
     ) {
       const origin = this.#instance(instance);
       if (origin) {

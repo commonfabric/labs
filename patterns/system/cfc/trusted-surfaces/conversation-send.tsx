@@ -106,7 +106,7 @@ export const TrustedConversationSendSurface = pattern((
             id="trusted-conversation-title"
             aria-label="Conversation title"
             value={s.conversationTitle}
-            onChange={editConversationTitle(s)}
+            onInput={editConversationTitle(s)}
             placeholder="Project sync"
           />
         </label>
@@ -118,7 +118,7 @@ export const TrustedConversationSendSurface = pattern((
             id="trusted-conversation-audience"
             aria-label="Audience within conversation"
             value={s.audienceInput}
-            onChange={editAudienceInput(s)}
+            onInput={editAudienceInput(s)}
             placeholder="team thread"
           />
         </label>
@@ -128,11 +128,17 @@ export const TrustedConversationSendSurface = pattern((
             id="trusted-conversation-message"
             aria-label="Message"
             value={s.messageDraft}
-            onChange={editMessageDraft(s)}
+            onInput={editMessageDraft(s)}
             rows={3}
           />
         </label>
-        <cf-button onClick={commitTrustedConversationSend(s)}>
+        <cf-button
+          data-ui-pattern="TrustedConversationSendSurface"
+          data-ui-event-integrity="TrustedConversationSendSurface"
+          data-ui-action="TrustedConversationSend"
+          discloses={[s.conversationTitle, s.audienceInput, s.messageDraft]}
+          onClick={commitTrustedConversationSend(s)}
+        >
           Send in conversation
         </cf-button>
         <cf-card>

@@ -219,15 +219,15 @@ fn lock(bytes: &[u8]) -> HostResult<PlanLock> {
 struct Prior {
     plan: ExecutablePlan,
     hash: PlanHash,
-    imports: Vec<InstalledPlan>,
+    imports: Vec<(PlanHash, ExecutablePlan)>,
 }
 
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
-        Ok(commonfabric_core_verify::PlanSchema::stored_with_imports(
+        Ok(commonfabric_core_verify::PlanSchema::stored_bundle(
             &self.plan,
             self.hash,
-            &self.imports.iter().collect::<Vec<_>>(),
+            &self.imports,
         )?)
     }
 }
@@ -241,14 +241,10 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
         let bytes = core
             .executable_bytes(PlanHash(hash))?
             .ok_or("Missing prior import")?;
-        imports.push(
-            InstalledPlan::install_with_imports(
-                &bytes,
-                PlanHash(hash),
-                &imports.iter().collect::<Vec<_>>(),
-            )
-            .map_err(|_| "Invalid prior import")?,
-        );
+        imports.push((
+            PlanHash(hash),
+            commonfabric_core_ir::plan::decode_executable(&bytes)?,
+        ));
     }
     let bytes = core
         .executable_bytes(saved.plan_hash)?

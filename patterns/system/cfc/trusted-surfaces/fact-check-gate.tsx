@@ -76,7 +76,13 @@ export const TrustedFactCheckGateSurface = pattern((
           {TRUSTED_FACT_CHECK_DISCLAIMER_EVIDENCE}
         </span>
         <span>{s.factCheckClaim}</span>
-        <cf-button onClick={commitTrustedFactCheckGate(s)}>
+        <cf-button
+          data-ui-pattern="TrustedFactCheckGateSurface"
+          data-ui-event-integrity="TrustedFactCheckGateSurface TrustedFactCheckDisclaimerEvidence"
+          data-ui-action="TrustedApproveFactCheckGate"
+          discloses={[s.factCheckClaim]}
+          onClick={commitTrustedFactCheckGate(s)}
+        >
           Release after fact-check
         </cf-button>
         <cf-card>

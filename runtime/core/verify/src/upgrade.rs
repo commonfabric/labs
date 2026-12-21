@@ -712,10 +712,51 @@ fn requires(proposed: Option<&PolicyDef>, required: Option<&PolicyDef>) -> bool 
             .represented_principal
             .as_ref()
             .is_none_or(|a| proposed.and_then(|p| p.represented_principal.as_ref()) == Some(a))
-        && restricts(
-            required.authorized_writers.as_ref(),
-            proposed.and_then(|p| p.authorized_writers.as_ref()),
-        )
+        && requires_writers(proposed, required.authorized_writers.as_ref())
+}
+
+// A predecessor's handler-only gesture is implied by a named gesture for
+// that handler. Project only for the old comparison. Once a pair is stored,
+// changing either name, the writer or any certification requires a migration.
+fn requires_writers(proposed: Option<&PolicyDef>, required: Option<&Confidentiality>) -> bool {
+    let writers = proposed.and_then(|p| p.authorized_writers.as_ref());
+    let Some(required) = required else {
+        return true;
+    };
+    let old = required
+        .clauses
+        .iter()
+        .flat_map(|c| &c.alternatives)
+        .filter(|a| a.kind == atom_kind::REVIEWED_HANDLER && a.parameters.len() == 1)
+        .collect::<BTreeSet<_>>();
+    if old.is_empty() {
+        return restricts(Some(required), writers);
+    }
+    let Some(writers) = writers else { return false };
+    let field = proposed.is_some_and(|p| p.condition(atom_kind::UI_ACTION).is_some());
+    let mut implied = writers.clone();
+    for clause in &writers.clauses {
+        let alternatives = clause
+            .alternatives
+            .iter()
+            .map(|atom| {
+                let mut general = atom.clone();
+                if atom
+                    .writer()
+                    .is_some_and(|(_, pair)| pair.is_some() || field)
+                {
+                    general.kind = atom_kind::REVIEWED_HANDLER;
+                    general.parameters.truncate(1);
+                    if old.contains(&general) {
+                        return general;
+                    }
+                }
+                atom.clone()
+            })
+            .collect();
+        implied.clauses.insert(PolicyClause { alternatives });
+    }
+    restricts(Some(required), Some(&implied))
 }
 
 fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {

@@ -160,6 +160,17 @@ describe("cf-message-input", () => {
       expect(enter.defaultPrevented).toBe(true);
     });
 
+    it("suppresses a held Enter and lets the input method finish composing", async () => {
+      const { element, input, sent } = await messageInputWith();
+      await type(element, input, "draft");
+      expect(press(input, { key: "Enter", repeat: true }).defaultPrevented)
+        .toBe(true);
+      expect(press(input, { key: "Enter", isComposing: true }).defaultPrevented)
+        .toBe(false);
+      expect(sent).toEqual([]);
+      expect(element.value).toBe("draft");
+    });
+
     it("sends nothing on Shift+Enter or on another key", async () => {
       const { element, input, sent } = await messageInputWith();
       await type(element, input, "hello");

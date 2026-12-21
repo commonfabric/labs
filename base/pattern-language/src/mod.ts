@@ -1,11 +1,7 @@
 /** The authoring imports for the compiled row language. */
 
-import type { WriteAuthorizedBy } from "@commonfabric/api/cfc-authoring";
-
 export type * from "@commonfabric/api/cfc-authoring";
 
-/** Requires a reviewed event binding of the named handler. */
-export type TrustedActionWrite<T, Handler> = WriteAuthorizedBy<T, Handler>;
 export {
   cfcAtom,
   cfcPattern,

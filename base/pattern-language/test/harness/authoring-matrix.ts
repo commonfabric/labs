@@ -535,7 +535,7 @@ export const excludedAuthoringExports = new Map<string, string>([
   ),
   ...excluded(
     "TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
-    "CFC trusted-action contracts for the cell-based authoring API",
+    "CFC writer contracts checked by authoring-types.tsx and the native compiler",
   ),
 ]);
 

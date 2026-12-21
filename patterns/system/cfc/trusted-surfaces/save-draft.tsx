@@ -121,7 +121,7 @@ export const TrustedSaveDraftSurface = pattern((
             id="trusted-save-draft-title-input"
             aria-label="Draft title"
             value={s.draftTitle}
-            onChange={editDraftTitle(s)}
+            onInput={editDraftTitle(s)}
             placeholder="Draft title"
           />
         </label>
@@ -131,11 +131,17 @@ export const TrustedSaveDraftSurface = pattern((
             id="trusted-save-draft-body-input"
             aria-label="Draft body"
             value={s.draftBody}
-            onChange={editDraftBody(s)}
+            onInput={editDraftBody(s)}
             placeholder="Draft body"
           />
         </label>
-        <cf-button onClick={saveTrustedDraftSnapshot(s)}>
+        <cf-button
+          data-ui-pattern="TrustedSaveDraftSurface"
+          data-ui-event-integrity="TrustedSaveDraftSurface"
+          data-ui-action="TrustedSaveDraft"
+          discloses={[s.draftTitle, s.draftBody]}
+          onClick={saveTrustedDraftSnapshot(s)}
+        >
           Save draft
         </cf-button>
       </cf-vstack>

@@ -5,26 +5,24 @@
 
 import {
   type BlobRef,
-  type Default,
   handler,
-  type Members,
   myRole,
   pattern,
   type PatternState,
-  type PerUser,
   type Principal,
   type RequiresOwner,
   UI,
 } from "@commonfabric/pattern-language";
 
 import { FilePreview } from "../fabrifile/main.tsx";
+import { removeMember, revokeAccess } from "./membership.ts";
 
-import type { Attachment } from "./pieces.tsx";
 import {
   bubble,
   type Card,
   type Change,
   type Chat,
+  type Conversation,
   joinAsViewer,
   memberName,
   type Message,
@@ -36,21 +34,10 @@ import {
   retitle,
   retitleThread,
   saveEdit,
+  select,
   submit,
   viewDisplayName,
 } from "./rows.tsx";
-
-interface Invitation {
-  role: string;
-  subject: Principal;
-}
-
-interface Conversation extends Chat {
-  attachments: Members<Attachment>;
-  invitations: Default<Invitation[], []>;
-  departed: PerUser<Default<boolean, false>>;
-  deleted: Default<boolean, false>;
-}
 
 const granted = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
@@ -68,22 +55,14 @@ const revoked = handler<
   RequiresOwner<{ role: string; subject: Principal }>,
   Pick<Conversation, "invitations" | "members" | "current">
 >((event, s) => {
-  const old = s.invitations.find((r) => r.subject === event.subject);
-  if (old !== undefined) s.invitations.remove(old);
-  const participant = s.members.find((p) =>
-    p.room === s.current && p.actor === event.subject
-  );
-  if (participant !== undefined) s.members.remove(participant);
+  revokeAccess(s, event.subject);
 });
 
 const left = handler<
   void,
   Pick<Conversation, "departed" | "members" | "current">
 >((_, s, { issuer }) => {
-  const participant = s.members.find((p) =>
-    p.room === s.current && p.actor === issuer
-  );
-  if (participant !== undefined) s.members.remove(participant);
+  removeMember(s, issuer);
   s.departed = true;
 });
 const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
@@ -145,48 +124,6 @@ const focus = handler<
   s.thread = target;
 });
 
-const select = handler<
-  { target: Message; mode: string },
-  Pick<
-    Chat,
-    | "current"
-    | "messages"
-    | "pending"
-    | "strip"
-    | "editing"
-    | "picked"
-    | "quote"
-  >
->(
-  ({ target, mode }, s, { issuer }) => {
-    if (!s.messages.includes(target) || target.room !== s.current) {
-      throw new Error("Message unavailable.");
-    }
-    if (mode === "delete" || mode === "strip") {
-      s.editing = undefined;
-      s.quote = undefined;
-      s.pending = target;
-      s.strip = mode === "strip";
-      return;
-    }
-    s.pending = undefined;
-    if (target.status !== "live") {
-      throw new Error("Message deleted.");
-    }
-    if (mode === "edit") {
-      if (target.body === undefined || target.body.author !== issuer) {
-        throw new Error("Only the author can edit.");
-      }
-      s.editing = target;
-      s.picked = undefined;
-      s.quote = undefined;
-    } else {
-      s.quote = target;
-      s.editing = undefined;
-    }
-  },
-);
-
 const togglePiece = handler<
   { message: Message },
   Pick<Chat, "messages" | "current">
@@ -237,7 +174,8 @@ export const FabriChat = pattern(
   (s: PatternState<Conversation>, { viewer }) => {
     const name = viewDisplayName(s.profile, viewer);
     const unavailable = name === "";
-    const removing = s.pending !== undefined;
+    const pending = s.pending;
+    const removing = pending !== undefined;
     const editedMessage = s.editing;
     const editing = editedMessage !== undefined;
     const current = s.current;
@@ -270,6 +208,7 @@ export const FabriChat = pattern(
     const discard = drop(s);
     const visible = main.slice(-s.count);
     const root = s.thread;
+    const thread = all.filter((m) => m === root);
     const quote = s.quote;
     const picked = s.picked;
 
@@ -372,6 +311,9 @@ export const FabriChat = pattern(
                 Rename {title}{" "}
                 <cf-input
                   aria-label="Rename group"
+                  data-ui-pattern="FabriChat"
+                  data-ui-event-integrity="FabriChat"
+                  data-ui-action="RenameRoom"
                   discloses={[title]}
                   oncf-submit={retitle(s)}
                 />
@@ -412,12 +354,16 @@ export const FabriChat = pattern(
                   )}
                   <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
                     {m.status === "live" && (
-                      <div>
+                      <div
+                        data-ui-pattern="FabriChat"
+                        data-ui-event-integrity="FabriChat"
+                      >
                         <small>{m.stamp}</small>
                         <button
                           type="button"
                           style={mine.get(m) ? selected : unselected}
                           disabled={unavailable}
+                          data-ui-action="React"
                           discloses={[m.stamp]}
                           onClick={() => toggle({ message: m, emoji: "👍" })}
                         >
@@ -428,6 +374,7 @@ export const FabriChat = pattern(
                           type="button"
                           style={loved.get(m) ? selected : unselected}
                           disabled={unavailable}
+                          data-ui-action="React"
                           discloses={[m.stamp]}
                           onClick={() => toggle({ message: m, emoji: "❤️" })}
                         >
@@ -491,33 +438,50 @@ export const FabriChat = pattern(
                 data-pending-output={current}
                 style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
               />
-              {removing && (
-                <div>
-                  Remove from {title}?
-                  {s.strip
-                    ? (
-                      <button
-                        type="button"
-                        discloses={[title]}
-                        onClick={() => remove({ confirm: true })}
-                      >
-                        Confirm removal · {title}
-                      </button>
-                    )
-                    : (
-                      <button
-                        type="button"
-                        discloses={[title]}
-                        onClick={() => post({ erase: true, inThread: false })}
-                      >
-                        Confirm removal · {title}
-                      </button>
-                    )}
-                  <button type="button" onClick={cancel(s)}>
-                    Keep message
-                  </button>
-                </div>
-              )}
+              {all.filter((m) => m === pending).map((m) => {
+                const body = m.status === "live"
+                  ? m.body?.text ?? ""
+                  : "Message deleted";
+                return (
+                  <div>
+                    {s.strip
+                      ? (
+                        <div>
+                          Remove “{body}” from {title} · {m.stamp}?
+                          <button
+                            type="button"
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                            data-ui-action="Obliterate"
+                            discloses={[title, m.stamp, body]}
+                            onClick={() => remove({ confirm: true })}
+                          >
+                            Confirm removal
+                          </button>
+                        </div>
+                      )
+                      : (
+                        <div>
+                          Remove “{body}” from {title} · {m.stamp}?
+                          <button
+                            type="button"
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                            data-ui-action="Delete"
+                            discloses={[title, m.stamp, body]}
+                            onClick={() =>
+                              post({ erase: true, inThread: false })}
+                          >
+                            Confirm removal
+                          </button>
+                        </div>
+                      )}
+                    <button type="button" onClick={cancel(s)}>
+                      Keep message
+                    </button>
+                  </div>
+                );
+              })}
               {quote !== undefined && (
                 <div>
                   Replying to {quote.body?.text ?? "Message deleted"}{" "}
@@ -560,12 +524,16 @@ export const FabriChat = pattern(
               ))}
               {editing &&
                 all.filter((m) => m === editedMessage).map((m) => (
-                  <div>
+                  <div
+                    data-ui-pattern="FabriChat"
+                    data-ui-event-integrity="FabriChat"
+                  >
                     <p>Save changes in {title} · {m.stamp}</p>
                     <cf-textarea
                       aria-label="Message"
                       value={s.draft}
                       oncf-input={input(s)}
+                      data-ui-action="Edit"
                       discloses={[title, m.stamp]}
                       oncf-submit={() => save({ message: m })}
                     />
@@ -573,6 +541,7 @@ export const FabriChat = pattern(
                       type="button"
                       style={actionStyle}
                       disabled={unavailable || removing}
+                      data-ui-action="Edit"
                       discloses={[title, m.stamp]}
                       onClick={() => save({ message: m })}
                     >
@@ -588,6 +557,9 @@ export const FabriChat = pattern(
                     placeholder="Write a message…"
                     value={s.draft}
                     oncf-input={input(s)}
+                    data-ui-pattern="FabriChat"
+                    data-ui-event-integrity="FabriChat"
+                    data-ui-action="Post"
                     discloses={[title]}
                     data-pending-group={current}
                     data-pending-text={s.draft}
@@ -630,6 +602,9 @@ export const FabriChat = pattern(
                       type="button"
                       style="padding:9px 18px;background-color:#315cc8;cursor:pointer;color:white;border-radius:18px;border-width:0"
                       disabled={unavailable || removing}
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
+                      data-ui-action="Post"
                       discloses={[title]}
                       data-pending-group={current}
                       data-pending-text={s.draft}
@@ -650,22 +625,34 @@ export const FabriChat = pattern(
               >
                 Close thread
               </button>
-              <h3>{root.threadTitle ?? "Thread"} · {title}</h3>
-              <cf-input
-                aria-label="Rename thread"
-                discloses={[title]}
-                oncf-submit={retitleThread(s)}
-              />
+              {thread.map((target) => (
+                <div
+                  data-ui-pattern="FabriChat"
+                  data-ui-event-integrity="FabriChat"
+                >
+                  <h3>{target.threadTitle ?? "Thread"} · {title}</h3>
+                  <cf-input
+                    aria-label="Rename thread"
+                    data-ui-action="RenameThread"
+                    discloses={[title]}
+                    oncf-submit={retitleThread(s)}
+                  />
+                </div>
+              ))}
               {all.filter((m) => m === root).concat(
                 all.filter((m) => m.root === root).slice(-100),
               ).map((m) => (
                 <div>
                   <MessageRow content={bubble(m, viewer)} />
                   {m.root !== undefined && m.status === "live" && (
-                    <div>
+                    <div
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
+                    >
                       {m.stamp}
                       <button
                         type="button"
+                        data-ui-action="React"
                         discloses={[m.stamp]}
                         onClick={() => toggle({ message: m, emoji: "👍" })}
                       >
@@ -673,6 +660,7 @@ export const FabriChat = pattern(
                       </button>
                       <button
                         type="button"
+                        data-ui-action="React"
                         discloses={[m.stamp]}
                         onClick={() => toggle({ message: m, emoji: "❤️" })}
                       >
@@ -716,22 +704,32 @@ export const FabriChat = pattern(
                   )}
                 </div>
               ))}
-              <cf-textarea
-                aria-label="Thread reply"
-                value={s.replyDraft}
-                oncf-input={keepReply(s)}
-                discloses={[title]}
-                oncf-submit={() => post({ erase: false, inThread: true })}
-              />
-              <button
-                type="button"
-                disabled={unavailable || editing ||
-                  removing}
-                discloses={[title]}
-                onClick={() => post({ erase: false, inThread: true })}
-              >
-                Reply in thread
-              </button>
+              {thread.map((target) => (
+                <div
+                  data-ui-pattern="FabriChat"
+                  data-ui-event-integrity="FabriChat"
+                >
+                  Reply to {target.body?.text ?? "Message deleted"} · {title}
+                  <cf-textarea
+                    aria-label="Thread reply"
+                    value={s.replyDraft}
+                    oncf-input={keepReply(s)}
+                    data-ui-action="Post"
+                    discloses={[title]}
+                    oncf-submit={() => post({ erase: false, inThread: true })}
+                  />
+                  <button
+                    type="button"
+                    disabled={unavailable || editing ||
+                      removing}
+                    data-ui-action="Post"
+                    discloses={[title]}
+                    onClick={() => post({ erase: false, inThread: true })}
+                  >
+                    Reply in thread
+                  </button>
+                </div>
+              ))}
             </aside>
           )}
         </div>

@@ -1547,9 +1547,17 @@ impl BrowserCore {
                 handler: destination,
                 target: routed,
                 created_at: now_ms,
-                // A synthetic query result has a render identity but owns no state.
+                // A root review signs the instance, encoded by omitting
+                // owning_row. An item review signs its rendered row even
+                // when the projection omits the row from local storage.
+                // The server checks the write destination separately.
                 owning_row: row
                     .filter(|r| {
+                        if root_event
+                            && matches!(binding.target, EventBindingTarget::Reviewed { .. })
+                        {
+                            return verified.templates[&template].view != request.view;
+                        }
                         causes.contains_key(&r.id)
                             || fields.values().any(|value| names_row(value, r.id))
                             || world.rows.keys().any(|key| key.id == r.id)
