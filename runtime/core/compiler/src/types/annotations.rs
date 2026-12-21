@@ -466,11 +466,15 @@ impl<'a> Checker<'a, '_> {
         mut fields: Fields,
         policy_metadata: bool,
     ) -> Result<Fields> {
+        let mut declared = Set::new();
         for prop in props {
             let TSSignature::TSPropertySignature(p) = prop else {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if !declared.insert(name.clone()) {
+                return Err(self.error(p.span, &format!("duplicate field `{name}`")));
+            }
             if name == "[TITLE]" {
                 return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
             }
@@ -504,6 +508,7 @@ impl<'a> Checker<'a, '_> {
                         | T::String
                         | T::Bool
                         | T::Int
+                        | T::IntLiteral(_)
                         | T::Principal
                         | T::Bytes
                         | T::Literal(_)
@@ -858,6 +863,13 @@ impl<'a> Checker<'a, '_> {
                     ));
                     t.clone()
                 }
+                // The declaration carries a symbolic writer. Each use must
+                // supply a handler before it can produce a reviewed writer.
+                ("TrustedActionWrite", [t, writer @ T::Parameter(..)]) => {
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
+                    t.clone()
+                }
                 ("WritePolicyAnyOf", [t, writers @ T::Tuple(_)]) => {
                     self.attributes
                         .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
@@ -1171,6 +1183,17 @@ impl<'a> Checker<'a, '_> {
             Ok(())
         })
     }
+    pub(super) fn open_parameters(
+        &self,
+        params: Option<&TSTypeParameterDeclaration>,
+    ) -> Result<Vec<Ty>> {
+        params
+            .into_iter()
+            .flat_map(|ps| &ps.params)
+            .map(|p| self.key(&p.name).map(|key| T::Parameter(key, None)))
+            .collect()
+    }
+
     pub(super) fn substitute(
         &mut self,
         params: Option<&'a TSTypeParameterDeclaration<'a>>,
@@ -1181,12 +1204,31 @@ impl<'a> Checker<'a, '_> {
         if ps.len() != args.len() {
             return Err(self.bad(s, "write the type arguments"));
         }
+        let mut saw_default = false;
         for (p, t) in ps.iter().zip(args) {
+            let key = self.key(&p.name)?;
+            // Neither the constraint nor the default decorates the use.
+            let start = self.attributes.len();
+            let default = p.default.as_ref().map(|d| self.annotation(d)).transpose()?;
+            self.attributes.truncate(start);
+            if default.is_none() && saw_default {
+                return Err(self.error(p.span, "a required type parameter follows a default"));
+            }
+            saw_default = default.is_some();
+            let mut value = t.clone();
             if let Some(a) = &p.constraint {
                 let constraint = self.annotation(a)?;
-                self.require(t, &constraint, s)?
+                self.attributes.truncate(start);
+                if let Some(d) = &default {
+                    self.require(d, &constraint, p.span)?;
+                }
+                if matches!(t, T::Parameter(k, None) if *k == key) {
+                    value = T::Parameter(key.clone(), Some(constraint.into()));
+                } else {
+                    self.require(t, &constraint, s)?
+                }
             }
-            self.params.insert(self.key(&p.name)?, t.clone());
+            self.params.insert(key, value);
         }
         Ok(())
     }

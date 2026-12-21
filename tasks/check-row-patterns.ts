@@ -1,18 +1,17 @@
 /**
- * Checks compiled-row authoring types and category boundaries, then compiles
- * each entry with the native compiler. Its emission path checks flows and
- * verifies every plan with its imports before publishing the manifest.
+ * Checks category boundaries and compiles entries and scenarios with Rust.
+ * The compiler checks flows and verifies every plan with its imports
+ * before publishing the manifest.
  */
 
 import { exists } from "@std/fs/exists";
-import { dirname, join } from "@std/path";
+import { join, resolve } from "@std/path";
 import * as posix from "@std/path/posix";
 
 import ts from "typescript";
 
 import { PATTERN_CATEGORIES, ROW_PATTERNS_DIR } from "./package-layout.ts";
-import { collectRowPatternFiles, REPO_ROOT } from "./pattern-files.ts";
-import { checkRowTypes } from "./typecheck.ts";
+import { collectRowFiles, REPO_ROOT } from "./pattern-files.ts";
 
 /** Returns the position of a repository-relative row source in the layout. */
 function category(file: string): number {
@@ -24,7 +23,7 @@ function category(file: string): number {
   return index;
 }
 
-/** Reads static imports and re-exports, including type-only dependencies. */
+/** Reads static imports and re-exports without type-checking the module. */
 export function rowImports(file: string, text: string) {
   const from = category(file);
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
@@ -38,6 +37,10 @@ export function rowImports(file: string, text: string) {
     const spec = statement.moduleSpecifier;
     if (!spec || !ts.isStringLiteral(spec)) continue;
     if (spec.text === "@commonfabric/pattern-language") continue;
+    if (
+      /\.test\.tsx?$/.test(file) &&
+      spec.text === "@commonfabric/pattern-language/test"
+    ) continue;
     if (!spec.text.startsWith("./") && !spec.text.startsWith("../")) {
       throw new Error(`${file} imports an external module ${spec.text}`);
     }
@@ -45,47 +48,38 @@ export function rowImports(file: string, text: string) {
     if (category(target) > from) {
       throw new Error(`${file} imports a later category through ${spec.text}`);
     }
-    imports.push({ target, start: spec.getStart(source), end: spec.end });
+    imports.push(target);
   }
   return imports;
 }
 
-/** Compiles a root and its linked plans with the core's pinned toolchain. */
-async function compile(
-  file: string,
-  entry: string,
-  out: string,
-  lock: string,
-): Promise<number> {
+/** Uses the native workflow's compiler or builds it with the pinned toolchain. */
+async function compilerPath(): Promise<string> {
   const bin = Deno.env.get("CF_TEST_BIN_DIR");
-  const args = [
-    ...bin ? [] : [
-      "run",
+  if (bin) return join(bin, "commonfabric-compiler");
+  const cwd = join(REPO_ROOT, "runtime/core");
+  const target = Deno.env.get("CARGO_TARGET_DIR") ??
+    join(REPO_ROOT, ".ci-cache/build/row-patterns");
+  const result = await new Deno.Command("cargo", {
+    cwd,
+    env: { CARGO_TARGET_DIR: target },
+    args: [
+      "build",
       "--quiet",
       "--locked",
       "-p",
       "commonfabric-core-compiler",
       "--bin",
       "commonfabric-compiler",
-      "--",
     ],
-    "--compile",
-    entry,
-    "--out-dir",
-    out,
-  ];
-  if (await exists(lock)) args.push("--check-lock", lock);
-  const result = await new Deno.Command(
-    bin ? join(bin, "commonfabric-compiler") : "cargo",
-    {
-      cwd: join(REPO_ROOT, "runtime/core"),
-      env: {
-        CARGO_TARGET_DIR: Deno.env.get("CARGO_TARGET_DIR") ??
-          join(REPO_ROOT, ".ci-cache/build/row-patterns"),
-      },
-      args,
-    },
-  ).output();
+  }).output();
+  if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
+  return join(resolve(cwd, target), "debug", "commonfabric-compiler");
+}
+
+/** Reports native diagnostics with the repository path of the entry. */
+async function compile(compiler: string, file: string, args: string[]) {
+  const result = await new Deno.Command(compiler, { args }).output();
   if (!result.success) {
     throw new Error(
       `Compilation failed for ${file}\n${
@@ -93,42 +87,7 @@ async function compile(
       }`,
     );
   }
-  const manifest: { links: unknown[] } = JSON.parse(
-    await Deno.readTextFile(join(out, "manifest.json")),
-  );
-  return manifest.links.length + 1;
-}
-
-/** Gives the native CLI one directory containing the complete import graph. */
-async function bundleEntry(
-  root: string,
-  file: string,
-  bundle: Set<string>,
-  imports: ReturnType<typeof rowImports>,
-  temp: string,
-) {
-  const dir = posix.dirname(file);
-  const original = join(root, file);
-  if (Array.from(bundle).every((path) => path.startsWith(dir + "/"))) {
-    return original;
-  }
-  // The CLI bounds imports at the entry's directory. For a shared
-  // dependency, place the entry at the bundle root and rebase just its
-  // import literals. The imported modules retain their relative paths.
-  const stage = await Deno.makeTempDir({ dir: temp });
-  for (const path of bundle) {
-    const dest = join(stage, path);
-    await Deno.mkdir(dirname(dest), { recursive: true });
-    await Deno.copyFile(join(root, path), dest);
-  }
-  let text = await Deno.readTextFile(original);
-  for (const { target, start, end } of imports.toReversed()) {
-    text = text.slice(0, start) + JSON.stringify("./" + target) +
-      text.slice(end);
-  }
-  const entry = join(stage, posix.basename(file));
-  await Deno.writeTextFile(entry, text);
-  return entry;
+  return new TextDecoder().decode(result.stdout).trim();
 }
 
 /**
@@ -136,59 +95,62 @@ async function bundleEntry(
  * remains an entry even when another pattern also imports it.
  */
 export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
-  const files = await collectRowPatternFiles(root);
+  const { sources: files, tests } = await collectRowFiles(root);
   if (!files.length) throw new Error("No compiled-row sources found");
-  const modules = new Map<string, ReturnType<typeof rowImports>>();
+  const modules = new Map<string, string[]>();
   const sources = new Set(files);
   const roots = new Set(files);
-  for (const file of files) {
+  for (const file of [...files, ...tests]) {
     const imports = rowImports(
       file,
       await Deno.readTextFile(join(root, file)),
     );
-    modules.set(file, imports);
-    for (const { target } of imports) {
+    const source = sources.has(file);
+    if (source) modules.set(file, imports);
+    for (const target of imports) {
       if (!sources.has(target)) {
         throw new Error(`${file} imports missing source ${target}`);
       }
-      if (!/\/main\.tsx?$/.test(target)) roots.delete(target);
+      // A test importing an entry must not remove its plan and lock checks.
+      if (source && !/\/main\.tsx?$/.test(target)) roots.delete(target);
     }
   }
-  const checked = await checkRowTypes(REPO_ROOT, [
-    join(root, ROW_PATTERNS_DIR),
-  ]);
-  if (!checked.success) {
-    throw new Error(new TextDecoder().decode(checked.stderr));
-  }
 
+  const compiler = await compilerPath();
   const temp = await Deno.makeTempDir({ prefix: "row-patterns-" });
   const covered = new Set<string>();
   try {
     for (const file of roots) {
       const bundle = new Set([file]);
+      const dir = posix.dirname(file);
+      let shared = false;
       for (const path of bundle) {
         covered.add(path);
-        for (const { target } of modules.get(path)!) bundle.add(target);
+        if (!path.startsWith(dir + "/")) shared = true;
+        for (const target of modules.get(path)!) bundle.add(target);
       }
-      const entry = await bundleEntry(
-        root,
-        file,
-        bundle,
-        modules.get(file)!,
-        temp,
+      const out = join(temp, file);
+      const lock = join(root, dir, "root.lock");
+      const args = ["--compile", join(root, file), "--out-dir", out];
+      // Preserve standalone source identities. A shared import needs a
+      // common source root so Rust sees the original paths and entry text.
+      if (shared) args.push("--root", join(root, ROW_PATTERNS_DIR));
+      if (await exists(lock)) args.push("--check-lock", lock);
+      await compile(compiler, file, args);
+      const manifest: { links: unknown[] } = JSON.parse(
+        await Deno.readTextFile(join(out, "manifest.json")),
       );
-      const plans = await compile(
-        file,
-        entry,
-        join(temp, file),
-        join(root, posix.dirname(file), "root.lock"),
-      );
+      const plans = manifest.links.length + 1;
       console.log(
         `Verified ${file} (${plans} ${plans === 1 ? "plan" : "plans"})`,
       );
     }
     for (const file of files) {
       if (!covered.has(file)) throw new Error(`No entry reaches ${file}`);
+    }
+    if (tests.length) {
+      const args = ["--check-tests", ...tests.map((file) => join(root, file))];
+      console.log(await compile(compiler, "pattern tests", args));
     }
     return [...roots];
   } finally {

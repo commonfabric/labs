@@ -9,12 +9,13 @@ use std::{
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock,
-    collect_modules, compile_in_process,
+    collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
 
 const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR [--root DIR]
     [--lock FILE | --init-lock FILE | --check-lock FILE]
+       commonfabric-compiler --check-tests FILE.test.ts[x] ...
 
   --root DIR         Resolve the entry and its imports inside this source root
   --lock FILE        Update an existing lock
@@ -135,6 +136,22 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|s| s == "--help") {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if args.peek().is_some_and(|s| s == "--check-tests") {
+        args.next();
+        if args.peek().is_none() {
+            return Err(USAGE.into());
+        }
+        let mut count = 0;
+        for file in args.map(PathBuf::from) {
+            let plan = compile_test_file(&file).map_err(|errors| {
+                let report = errors.iter().map(diagnostic).collect::<Vec<_>>().join("\n");
+                format!("{}\n{report}", file.display())
+            })?;
+            count += plan.tests.len();
+        }
+        println!("Compiled {count} pattern tests.");
         return Ok(());
     }
     let Options {

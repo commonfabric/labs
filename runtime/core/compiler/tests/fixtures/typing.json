@@ -259,6 +259,180 @@
       "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';pattern<{n:number},{}>((s)=>{s.n=2;return {}})"
     ]
   ],
+  "declaration_checks": [
+    [
+      "Type error",
+      "function count(){const total=delta+1; const delta=2; return total}"
+    ],
+    [
+      "Type error",
+      "const price=1; function cost(){if(true){return price} let price=2;return price}"
+    ],
+    [
+      "ok",
+      "const cost=()=>price; const price=2; const total=cost()"
+    ],
+    [
+      "ok",
+      "export {price, price as cost}; const price=2"
+    ],
+    [
+      "Type error",
+      "type Box={weight:number; 'weight':number}"
+    ],
+    [
+      "Type error",
+      "interface Box {weight:number;weight:number}"
+    ],
+    [
+      "ok",
+      "interface Box {weight:number} interface Crate extends Box {weight:number}"
+    ],
+    [
+      "Type error",
+      "function measure(){const box={weight:1,weight:2};return 0}"
+    ],
+    [
+      "Type error",
+      "const box={weight:1,'weight':2} as const"
+    ],
+    [
+      "ok",
+      "const box={weight:1}; const crate={...box,weight:2}"
+    ],
+    [
+      "Type error",
+      "const box={weight:1}; const crate={weight:2,...box}"
+    ],
+    [
+      "Type error",
+      "const mode='add'; const remove=mode==='remove'"
+    ],
+    [
+      "Type error",
+      "const step:1=1; const skip=step!==2"
+    ],
+    [
+      "Type error",
+      "const step=-1; const skip=step===1"
+    ],
+    [
+      "Type error",
+      "const step=1n; const skip=step!==2n"
+    ],
+    [
+      "ok",
+      "function check(step:bigint){return step===-2n} const same=-0===0"
+    ],
+    [
+      "Type error",
+      "const mode:'add'|'remove'='add'; const remove=mode==='remove'"
+    ],
+    [
+      "Type error",
+      "let mode:'add'|'remove'='add'; const remove=mode==='remove'"
+    ],
+    [
+      "ok",
+      "function change(){let mode:'add'|'remove'='add'; mode='remove'; return mode==='remove'}"
+    ],
+    [
+      "Type error",
+      "const yes=true; const no=false; const same=yes===no"
+    ],
+    [
+      "ok",
+      "function check(mode:'add'|'remove'){return mode==='add'}"
+    ],
+    [
+      "Unresolved type",
+      "type Box<T> = {value:Missing<T>}"
+    ],
+    [
+      "Unresolved type",
+      "interface Box<T> {value:Missing<T>}"
+    ],
+    [
+      "ok",
+      "type Box<T>={value:T}; interface Crate<T> {box:Box<T>}"
+    ],
+    [
+      "ok",
+      "interface Note<T extends string = string> {label:T} type Title=Note<string>"
+    ],
+    [
+      "Type error",
+      "interface Note<T extends string = number> {label:T} type Title=Note<string>"
+    ],
+    [
+      "Unresolved type",
+      "type Box<T = Missing> = {value:T}"
+    ],
+    [
+      "ok",
+      "import type {Presence} from '@commonfabric/pattern-language'; type Box<T=Presence<string>>=T; type State={x:Box<number>}; function read(v:State):number{return v.x}"
+    ],
+    [
+      "Type error",
+      "type Box<T extends string>={value:T}; type Label<T>=Box<T>; type Name=Label<'cake'>"
+    ],
+    [
+      "ok",
+      "type Box<T extends string>={value:T}; type Label<T extends string>=Box<T>; type Name=Label<'cake'>"
+    ],
+    [
+      "Unresolved type",
+      "type Label<T>=T['name']; type Example=Label<{name:string}>"
+    ],
+    [
+      "Type error",
+      "function label<T>(value:T):string{return value}"
+    ],
+    [
+      "Type error",
+      "function label<T>(value:T):string{return value} const name=label('cake')"
+    ],
+    [
+      "Type error",
+      "function first<A,B>(a:A,b:B):A{return b} const count=first(1,2)"
+    ],
+    [
+      "Unresolved type",
+      "function label<T>(value:T){return value.name} const name=label({name:'cake'})"
+    ],
+    [
+      "ok",
+      "function label<T extends {name:string}>(value:T):string{return value.name} const name=label({name:'cake'})"
+    ],
+    [
+      "Type error",
+      "function size<T extends number>(value:T):T{return 1} const count=size(1)"
+    ],
+    [
+      "ok",
+      "function maybe<T extends string>(x:T):T|undefined{return x} const name=maybe('cake')"
+    ],
+    [
+      "ok",
+      "function maybe<T extends string>(x:T):T|null|undefined{return x}"
+    ],
+    [
+      "ok",
+      "function maybe<T extends string|undefined>(x:T):string|undefined{return x}"
+    ],
+    [
+      "Type error",
+      "function maybe<T extends string>(x:string):T|undefined{return x}"
+    ],
+    [
+      "ok",
+      "function first<T>(values:T[]):T{return values[0]} const count=first([1,2]); const name=first(['cake'])"
+    ],
+    [
+      "ok",
+      "const weights=[{n:1},{n:2}].filter(({n})=>n>0).map(function (item){return item.n})"
+    ]
+  ],
   "substitutions_and_guards": [
     [
       "ok",

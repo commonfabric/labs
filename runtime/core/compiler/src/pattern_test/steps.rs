@@ -16,8 +16,18 @@ impl Module<'_> {
             )
         };
         let body = match args[1] {
-            Expression::ArrowFunctionExpression(a) if !a.r#async => Body::arrow(a),
-            Expression::FunctionExpression(f) if !f.r#async && !f.generator => {
+            Expression::ArrowFunctionExpression(a)
+                if !a.r#async && a.type_parameters.is_none() && a.return_type.is_none() =>
+            {
+                Body::arrow(a)
+            }
+            Expression::FunctionExpression(f)
+                if !f.r#async
+                    && !f.generator
+                    && f.type_parameters.is_none()
+                    && f.this_param.is_none()
+                    && f.return_type.is_none() =>
+            {
                 Body::function(f).ok_or_else(fail)?
             }
             _ => return Err(fail()),
@@ -25,6 +35,9 @@ impl Module<'_> {
         let [p] = body.params.items.as_slice() else {
             return Err(fail());
         };
+        if p.type_annotation.is_some() || p.optional {
+            return Err(self.error(p.span, "write the test parameter without a type or `?`"));
+        }
         let t = p
             .pattern
             .get_binding_identifier()
@@ -47,7 +60,7 @@ impl Module<'_> {
         };
 
         let Expression::ArrayExpression(steps) =
-            body.returned().ok_or_else(fail)?.get_inner_expression()
+            body.returned().ok_or_else(fail)?.without_parentheses()
         else {
             return Err(fail());
         };
@@ -65,6 +78,11 @@ impl Module<'_> {
                 return Err(bad());
             }
             for d in &v.declarations {
+                if let Some(annotation) = &d.type_annotation {
+                    return Err(
+                        self.error(annotation.span, "omit the test binding's type annotation")
+                    );
+                }
                 let name =
                     d.id.get_binding_identifier()
                         .ok_or_else(bad)?
@@ -205,11 +223,16 @@ impl Context<'_> {
             };
             let mut total = 0.;
             if let Expression::ObjectExpression(o) = arg {
+                let mut units = std::collections::BTreeSet::new();
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(fail());
                     };
-                    let scale = match p.key.static_name().as_deref() {
+                    let unit = p.key.static_name();
+                    if !units.insert(unit.clone()) {
+                        return Err(m.error(p.span, "duplicate duration unit"));
+                    }
+                    let scale = match unit.as_deref() {
                         Some("ms") => 1.,
                         Some("seconds") => 1000.,
                         Some("minutes") => 60000.,
@@ -264,7 +287,7 @@ impl Context<'_> {
                 let count = if press { 1 } else { 2 };
                 let args = m.args(c, count + if reviewed { 3 } else { 0 })?;
                 let review = if reviewed {
-                    let Expression::ArrayExpression(tags) = args[count + 2].get_inner_expression()
+                    let Expression::ArrayExpression(tags) = args[count + 2].without_parentheses()
                     else {
                         return Err(bad());
                     };
@@ -419,17 +442,17 @@ impl Context<'_> {
         e: &Expression,
         expected: &Expression,
     ) -> Result<Option<Action>> {
-        let mut base = e.get_inner_expression();
+        let mut base = e.without_parentheses();
         let mut path = vec![];
         loop {
             match base {
                 Expression::StaticMemberExpression(m) => {
                     path.push(m.property.name.to_string());
-                    base = m.object.get_inner_expression();
+                    base = m.object.without_parentheses();
                 }
                 Expression::ComputedMemberExpression(m) => {
                     path.push(self.module.string(&m.expression)?);
-                    base = m.object.get_inner_expression();
+                    base = m.object.without_parentheses();
                 }
                 _ => break,
             }
@@ -452,6 +475,11 @@ impl Context<'_> {
             }
         };
         let shape = match property.as_str() {
+            "authorshipState" => Shape::Union(vec![
+                Shape::Literal("verified".into()),
+                Shape::Literal("unverified".into()),
+                Shape::Literal("unknown".into()),
+            ]),
             "requiredTextIntegrity" => Shape::Record(Map::from([
                 ("kind".into(), Shape::Literal("authored-by".into())),
                 (

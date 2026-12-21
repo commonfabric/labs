@@ -1331,14 +1331,17 @@ excludes session rows from rules.
 
 ### Types and inference
 
-The compiler does not run the TypeScript compiler. It types a module with
-a checker of its own, by the rules of this section.
+The Rust compiler decides whether a pattern compiles. It types the source
+by the rules of this section, lowers it and verifies every emitted plan.
+Editors and the compiler's agreement tests (T-LANG-20) use the TypeScript
+declarations. Compiling a pattern requires no TypeScript type check.
 
 - **LANG-99.** The compiler types a module by these rules and by no other.
   The rules accept a subset of what the TypeScript compiler accepts under
   its `strict` setting. A module the compiler accepts is one TypeScript
   accepts, and each declaration has the type TypeScript gives it, as the
-  table of LANG-100 relates the two. Where TypeScript accepts an expression
+  table of LANG-100 relates the two. T-LANG-20 tests this compatibility
+  requirement during compiler development. Where TypeScript accepts an expression
   and these rules give it no type, the compiler reports "Unresolved type"
   at the expression, with the written type that would give it one. It
   never substitutes a wider type. An expression whose type is not
@@ -1388,7 +1391,10 @@ a checker of its own, by the rules of this section.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
   the fields of both, and declares a field of the other again only with
-  the same type. A union that names another union has the members
+  the same type. A field name occurs at most once in the same declaration
+  or as an explicit key in the same object literal. An explicit key may
+  override a spread. A later spread cannot supply a required field that
+  overwrites an explicit key. A union that names another union has the members
   of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
@@ -1424,7 +1430,11 @@ a checker of its own, by the rules of this section.
   `return` statements is the one type every part is assignable to, or the
   union of the parts' types where that union is a type of LANG-100. A
   `const` has its initializer's type. A `let` has its written type, or
-  its initializer's type with a literal type widened to its base.
+  its initializer's type with a literal type widened to its base. A value
+  use of a local variable in the same function or module must follow its
+  declaration. A nested function can capture a later binding and a named
+  export can precede its declaration. A literal initializer narrows a
+  declared string union until an assignment invalidates that fact.
 - **LANG-104.** A type is assignable to itself. A literal type is
   assignable to its base type and to a union that lists it, `T` to
   `T | undefined`, and a member of a tagged union to the union. A record
@@ -1444,17 +1454,23 @@ a checker of its own, by the rules of this section.
   expression is assignable to the asserted type, and `as const` gives a
   literal its literal type (LANG-69). No assignment converts a value: a
   number is not a string, and `undefined` is not `false`.
-- **LANG-105.** A generic function or type alias of a pattern's own
-  modules is checked once for each distinct list of type arguments it is
-  used with, with the arguments substituted. The type arguments are
-  written at the call, or found by matching each argument's type against
+- **LANG-105.** A generic function, type alias or interface must type-check
+  at its declaration, including when unused. Each type parameter stands
+  for a distinct type. A constraint permits reads of fields its bound
+  declares and assignment to the bound. A value of the bound alone cannot
+  stand for the parameter.
+  A generic function is a named module-level declaration. Each use also
+  checks the body or expands the type with the actual arguments substituted.
+  The compiler checks a declared default against its constraint. Supply
+  every argument explicitly for a generic type. Function type arguments
+  are written at the call or found by matching each argument's type against
   the parameter's written type where the type parameter stands alone, as
   an array's element, as a record's field, or as a callback's parameter or
   result. A call whose matching leaves a type parameter with no type, or
   with two, is an error that asks for written type arguments. A constraint
-  `T extends X` holds when the argument is assignable to `X`. A generic
-  function is in the language when each of its uses is (LANG-69), and no
-  plan holds a generic function.
+  `T extends X` holds when the argument is assignable to `X`. Callback
+  parameters receive their expected types from the other arguments before
+  the compiler infers the callback's result. No plan holds a generic function.
 - **LANG-106.** A type is narrowed, from a test to the end of the branch
   the test guards, by these forms and no others: a comparison with
   `undefined` or `null` by `===` or `!==`; a comparison by `===` or `!==`
@@ -1469,7 +1485,8 @@ a checker of its own, by the rules of this section.
   binding or to the field ends its narrowing. The narrowing of a field
   read through a row also ends at the next write, and at the next call of
   a function that writes (LANG-73), because the field may then hold
-  another value.
+  another value. Comparing distinct literal types by `===` or `!==` is
+  a type error even where both widen to the same base type.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
   that type (PLAN-5). Of a tagged union that has not been narrowed, an
@@ -1521,7 +1538,8 @@ a checker of its own, by the rules of this section.
   assertion, and a type assertion that the checker cannot prove are compile
   errors. `unknown` is permitted only as the type of an opaque value.
   Interfaces, object literals, discriminated unions, `satisfies`, and
-  generics whose uses resolve to concrete types are in the language.
+  generics whose declarations satisfy LANG-105 and whose uses resolve to
+  concrete types are in the language.
 - **LANG-70.** The call graph of a pattern is closed. Every call resolves at
   compile time to a method of the standard library table, to a function of
   the authoring types, or to a function in the pattern's own modules. A

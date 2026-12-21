@@ -54,6 +54,26 @@ fn written_types_and_inference() {
     fixtures("written_types_and_inference");
 }
 #[test]
+fn declaration_checks() {
+    fixtures("declaration_checks");
+}
+#[test]
+fn generic_locals_are_scoped_to_each_instantiation() {
+    // The two uses of Local have different concrete shapes at the same
+    // source offset. Check both results instead of comparing one shape.
+    let source = "function copy<T>(x:T):T{type Local=T; const y:Local=x; return y}
+        const a:number=copy(1); const b:string=copy('cake')";
+    let result = check(source);
+    assert!(
+        matches!(result, CompileResponse::Analyzed { .. }),
+        "{result:?}"
+    );
+    assert!(matches!(
+        check("function outer<T>(x:T){function inner<U>(y:U):T{return x} return inner(1)}"),
+        CompileResponse::Rejected(ds) if ds[0].message.contains("module scope")
+    ));
+}
+#[test]
 fn rows_references_handlers_and_templates() {
     fixtures("rows_references_handlers_and_templates");
 }

@@ -412,11 +412,24 @@ pub(crate) fn parse<'a>(
                 }
             }
             AstKind::IdentifierReference(id) => {
-                if let Some(symbol) = id
-                    .reference_id
-                    .get()
-                    .and_then(|r| scopes.get_reference(r).symbol_id())
+                if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
+                    && let Some(symbol) = reference.symbol_id()
                 {
+                    // A function can capture a later binding. A read in the
+                    // declaration's own execution context must wait for it.
+                    if reference.is_value()
+                        && scopes.symbol_flags(symbol).is_variable()
+                        && id.span.start < scopes.symbol_span(symbol).start
+                        && !matches!(nodes.parent_kind(node.id()), AstKind::ExportSpecifier(_))
+                    {
+                        let owner = scopes.symbol_scope_id(symbol);
+                        if scopes.scope_ancestors(node.scope_id()).find(|&scope| {
+                            scope == owner || scopes.scope_flags(scope).is_function()
+                        }) == Some(owner)
+                        {
+                            source.early_read.get_or_insert(id);
+                        }
+                    }
                     module.uses.push((
                         id.span.start,
                         id.span.end,

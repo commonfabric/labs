@@ -69,7 +69,12 @@ impl Context<'_> {
                 .first()
                 .and_then(|p| p.pattern.get_binding_identifier())
         {
-            let body = self.body(a)?;
+            let (body, result) = self.body(a)?;
+            if result.is_some_and(|ty| ty != S::Bool) {
+                return Err(self
+                    .module
+                    .error(a.span, "a predicate must return a boolean"));
+            }
             let mut env = Env {
                 slots: vec![(name.name.to_string(), want.clone())],
                 read: None,
@@ -81,19 +86,37 @@ impl Context<'_> {
         Ok(Expect::Value(self.checked(e, want, true, true)?))
     }
 
-    fn body<'a>(&self, a: &'a ArrowFunctionExpression<'a>) -> Result<&'a Expression<'a>> {
+    fn body<'a>(
+        &self,
+        a: &'a ArrowFunctionExpression<'a>,
+    ) -> Result<(&'a Expression<'a>, Option<Shape>)> {
         if !a.r#async
+            && a.type_parameters.is_none()
             && a.params.items.len() == 1
             && a.params.items[0].initializer.is_none()
+            && a.params.items[0].type_annotation.is_none()
+            && !a.params.items[0].optional
             && a.params.rest.is_none()
             && a.body.statements.len() == 1
             && let Some(e) = Body::arrow(a).returned()
         {
-            return Ok(e.get_inner_expression());
+            let result = match a.return_type.as_ref().map(|t| &t.type_annotation) {
+                None => None,
+                Some(TSType::TSStringKeyword(_)) => Some(S::String),
+                Some(TSType::TSNumberKeyword(_)) => Some(S::Number),
+                Some(TSType::TSBooleanKeyword(_)) => Some(S::Bool),
+                Some(t) => {
+                    return Err(self.module.error(
+                        t.span(),
+                        "omit the result type or write `string`, `number`, or `boolean`",
+                    ));
+                }
+            };
+            return Ok((e.without_parentheses(), result));
         }
         Err(self.module.error(
             a.span,
-            "expected a pure function with one parameter and one result",
+            "expected a pure function with one unannotated parameter and one result",
         ))
     }
 
@@ -110,14 +133,14 @@ impl Context<'_> {
 
     pub(super) fn checked<'a>(
         &self,
-        mut e: &'a Expression<'a>,
+        e: &'a Expression<'a>,
         want: &Shape,
         partial: bool,
         read: bool,
     ) -> Result<Expr> {
         let mut env = Env::default();
         if read && let Expression::ArrowFunctionExpression(a) = e {
-            e = self.body(a)?;
+            let (body, result) = self.body(a)?;
             let bad = || self.module.error(a.span, "expected ({ read }) => value");
             let BindingPattern::ObjectPattern(p) = &a.params.items[0].pattern else {
                 return Err(bad());
@@ -135,6 +158,15 @@ impl Context<'_> {
                     .name
                     .to_string(),
             );
+            if let Some(ty) = &result
+                && !compatible(ty, want, partial)
+            {
+                return Err(self
+                    .module
+                    .error(a.span, format!("expected {want:?}, received {ty:?}")));
+            }
+            env.event = !partial;
+            return self.check(body, result.as_ref().unwrap_or(want), partial, &mut env);
         }
         env.event = read && !partial;
         self.check(e, want, partial, &mut env)
@@ -153,7 +185,7 @@ impl Context<'_> {
 
     fn check(&self, e: &Expression, want: &Shape, partial: bool, env: &mut Env) -> Result<Expr> {
         let m = self.module;
-        let e = e.get_inner_expression();
+        let e = e.without_parentheses();
         if let S::Optional(t) = want
             && id(e) != Some("undefined")
         {
@@ -234,7 +266,7 @@ impl Context<'_> {
         use Expression as E;
         let m = self.module;
         let bad = || m.error(e.span(), "unsupported or ill-typed pure test expression");
-        let result = match e.get_inner_expression() {
+        let result = match e.without_parentheses() {
             E::StringLiteral(s) => (
                 Expr::String(s.value.to_string()),
                 S::Literal(s.value.to_string()),
@@ -309,7 +341,7 @@ impl Context<'_> {
                 let E::ArrowFunctionExpression(a) = m.args(c, 1)?[0] else {
                     return Err(bad());
                 };
-                let body = self.body(a)?;
+                let (body, result) = self.body(a)?;
                 let key = a.params.items[0]
                     .pattern
                     .get_binding_identifier()
@@ -317,6 +349,15 @@ impl Context<'_> {
                 env.slots.push((key.name.to_string(), (*item).clone()));
                 let (expr, ty) = self.expr(body, env)?;
                 env.slots.pop();
+                if let Some(declared) = &result
+                    && !compatible(&ty, declared, false)
+                {
+                    return Err(m.error(
+                        body.span(),
+                        format!("expected {declared:?}, received {ty:?}"),
+                    ));
+                }
+                let ty = result.unwrap_or(ty);
                 let result = match op.as_str() {
                     "map" => S::Array(Box::new(ty)),
                     "some" | "every" if ty == S::Bool => S::Bool,
@@ -331,10 +372,12 @@ impl Context<'_> {
                 let op = b.operator.as_str();
                 let ty = match op {
                     "===" | "!=="
-                        if compatible(&t, &u, false)
-                            || compatible(&u, &t, false)
-                            || matches!((&t, &u), (S::Literal(_), S::Literal(_))) =>
+                        if matches!((&x, &y), (Expr::Number(l), Expr::Number(r)) if l != r)
+                            || matches!((&x, &y), (Expr::Bool(l), Expr::Bool(r)) if l != r) =>
                     {
+                        return Err(m.error(b.span, "compared literals have no overlap"));
+                    }
+                    "===" | "!==" if compatible(&t, &u, false) || compatible(&u, &t, false) => {
                         S::Bool
                     }
                     "<" | "<=" | ">" | ">=" if t == S::Number && u == S::Number => S::Bool,

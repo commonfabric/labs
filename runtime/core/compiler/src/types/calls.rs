@@ -1386,21 +1386,38 @@ impl<'a> Checker<'a, '_> {
                 )
             }
         }
+        self.instantiate(&k, f, params, types, s)
+    }
+
+    pub(super) fn instantiate(
+        &mut self,
+        k: &Key,
+        f: &'a Function<'a>,
+        params: &'a TSTypeParameterDeclaration<'a>,
+        types: Vec<Ty>,
+        s: Span,
+    ) -> Result<Ty> {
         self.at(&k.0, |c| {
-            if let Some(uses) = c.instantiations.get(&k) {
+            if let Some(uses) = c.instantiations.get(k) {
                 c.budget.charge(&c.file, uses.len())?;
                 if let Some((_, t)) = uses.iter().find(|(a, _)| a == &types) {
                     return Ok(t.clone());
                 }
             }
-            c.budget.charge(&c.file, c.values.len() + c.params.len())?;
+            c.budget
+                .charge(&c.file, c.values.len() + c.params.len() + c.aliases.len())?;
             let prior = c.params.clone();
             let values = c.values.clone();
+            // A local alias can name a parameter of this instantiation.
+            let aliases = c.aliases.clone();
+            let attributes = c.alias_attributes.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
             let ty = c.function(f)?;
             c.params = prior;
             c.values = values;
+            c.aliases = aliases;
+            c.alias_attributes = attributes;
             c.instantiations
                 .entry(k.clone())
                 .or_default()
@@ -1464,7 +1481,7 @@ fn json_value(t: &Ty) -> bool {
         T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
             json_value(t)
         }
-        _ => t.printable() && !matches!(t, T::Int | T::Text),
+        _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
     }
 }
 

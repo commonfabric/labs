@@ -157,6 +157,7 @@ impl<'a> Checker<'a, '_> {
                 return Ok(f.ty.clone());
             }
             let owner = match &obj {
+                T::Parameter(_, Some(bound)) => return c.member((**bound).clone(), name, s),
                 T::Author(n) if n == "cfcAtom" && name == "user" => {
                     return Ok(T::Function(
                         vec![T::String].into(),
@@ -378,6 +379,9 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let fields = want.as_ref().and_then(T::fields);
+        // Explicit fields can override a spread. Two explicit fields collide
+        // even when a spread separates them.
+        let mut declared = Set::new();
         for prop in &o.properties {
             match prop {
                 ObjectPropertyKind::SpreadProperty(sp) => {
@@ -386,6 +390,13 @@ impl<'a> Checker<'a, '_> {
                         .fields()
                         .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
                     self.budget.charge(&self.file, items.len())?;
+                    for (key, field) in items {
+                        if declared.contains(key) && !matches!(field.ty, T::Optional(_)) {
+                            return Err(
+                                self.error(sp.span, &format!("spread overwrites field `{key}`"))
+                            );
+                        }
+                    }
                     fs.extend(items.clone());
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
@@ -393,6 +404,9 @@ impl<'a> Checker<'a, '_> {
                         return Err(self.bad(p.span, "write a data field"));
                     }
                     let k = self.property_key(&p.key)?;
+                    if !declared.insert(k.clone()) {
+                        return Err(self.error(p.span, &format!("duplicate field `{k}`")));
+                    }
                     let field = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
                         let mut field = f.clone();
                         let actual = self.checked(&p.value, &f.ty)?;
@@ -495,9 +509,17 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         match op {
-            "===" | "!==" if self.assignable(&l, &r)? || self.assignable(&r, &l)? || a == b => {
+            "===" | "!=="
+                if self.assignable(&l, &r)?
+                    || self.assignable(&r, &l)?
+                    || matches!(
+                        (&l, &r),
+                        (T::Literal(_), T::Text) | (T::Text, T::Literal(_))
+                    ) =>
+            {
                 Ok(T::Bool)
             }
+            "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -550,13 +572,12 @@ impl<'a> Checker<'a, '_> {
             BooleanLiteral(x) => T::Boolean(x.value),
             NumericLiteral(x) => T::Numeric(x.value.to_string()),
             StringLiteral(x) => T::Literal(literal(x)),
-            BigIntLiteral(n) => {
+            BigIntLiteral(n) => T::IntLiteral(
                 n.value
                     .as_str()
                     .parse::<i64>()
-                    .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?;
-                T::Int
-            }
+                    .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?,
+            ),
             NullLiteral(_) => T::Null,
             RegExpLiteral(_) => T::Regex,
             Identifier(id) => c.identifier(id)?,
@@ -626,13 +647,19 @@ impl<'a> Checker<'a, '_> {
                 if u.operator.as_str() == "-"
                     && matches!(u.argument.get_inner_expression(),BigIntLiteral(n) if n.value.as_str()=="9223372036854775808") =>
             {
-                T::Int
+                T::IntLiteral(i64::MIN)
             }
             UnaryExpression(u) => {
-                let t = c.expr(&u.argument, None)?.wide();
+                let argument = c.expr(&u.argument, None)?;
+                let t = argument.wide();
                 match u.operator.as_str() {
                     "!" => T::Bool,
-                    "-" if matches!(t, T::Number | T::Int) => t,
+                    "-" => match (u.argument.without_parentheses(), argument) {
+                        (NumericLiteral(n), _) => T::Numeric((0.0 - n.value).to_string()),
+                        (BigIntLiteral(_), T::IntLiteral(n)) => T::IntLiteral(-n),
+                        _ if matches!(t, T::Number | T::Int) => t,
+                        _ => return Err(c.error(s, "invalid unary operator")),
+                    },
                     "+" if t == T::Number => t,
                     "void" => T::Undefined,
                     _ => return Err(c.error(s, "invalid unary operator")),
@@ -792,7 +819,10 @@ impl<'a> Checker<'a, '_> {
                     };
                     let mut f = Field::new(c.constant(&p.value)?);
                     f.readonly = true;
-                    fs.insert(c.property_key(&p.key)?, f);
+                    let key = c.property_key(&p.key)?;
+                    if fs.insert(key.clone(), f).is_some() {
+                        return Err(c.error(p.span, &format!("duplicate field `{key}`")));
+                    }
                 }
                 Ok(T::Record(fs.into()))
             }

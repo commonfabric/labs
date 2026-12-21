@@ -61,6 +61,7 @@ pub(crate) enum Ty {
     Text,
     Literal(commonfabric_core_ir::plan::Text),
     Numeric(String),
+    IntLiteral(i64),
     Boolean(bool),
     Undefined,
     Null,
@@ -88,6 +89,8 @@ pub(crate) enum Ty {
     Vector(Rc<Ty>),
     Function(Rc<Vec<Ty>>, Rc<Ty>, bool),
     Generic(Key),
+    // Distinct, rigid types when checking a generic declaration (LANG-105).
+    Parameter(Key, Option<Rc<Ty>>),
     Verb(Rc<Ty>),
     // Alias expansion preserves admission until the handler consumes it.
     AdmitsSender(Rc<Ty>),
@@ -221,6 +224,7 @@ impl Ty {
         match self {
             Self::Literal(_) | Self::Text => Self::String,
             Self::Numeric(_) => Self::Number,
+            Self::IntLiteral(_) => Self::Int,
             Self::Boolean(_) => Self::Bool,
             _ => self.clone(),
         }
@@ -311,7 +315,7 @@ impl Ty {
         match self {
             Self::Bool | Self::Boolean(_) => "Bool",
             Self::Number | Self::Numeric(_) => "Number",
-            Self::Int => "Int",
+            Self::Int | Self::IntLiteral(_) => "Int",
             Self::Literal(_) | Self::String => "String",
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
@@ -344,6 +348,7 @@ impl Ty {
             Self::Available(_) => "Available",
             Self::Regex => "RegExp",
             Self::Function(..) | Self::Generic(_) => "Function",
+            Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
         }
     }
@@ -357,6 +362,7 @@ pub(crate) struct Source<'a> {
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
     pub constant: Set<SymbolId>,
+    pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
@@ -372,6 +378,7 @@ impl<'a> Source<'a> {
             type_only: Set::new(),
             value_exports: Map::new(),
             constant: Set::new(),
+            early_read: None,
             stable: Set::new(),
             forbidden: vec![],
             calls: Map::new(),
@@ -573,6 +580,11 @@ pub(crate) fn check<'a>(
     }
     for (&file, s) in sources {
         c.file = file.into();
+        if let Some(id) = s.early_read {
+            return Err(vec![
+                c.error(id.span, &format!("declare `{}` before using it", id.name)),
+            ]);
+        }
         c.flow = Flow::default();
         for st in &s.program.body {
             c.statement(st, None, &mut vec![])?;
@@ -703,6 +715,7 @@ impl<'a> Checker<'a, '_> {
                     c.charge_type(y)?;
                 }
                 T::Array(x, _)
+                | T::Parameter(_, Some(x))
                 | T::Optional(x)
                 | T::Nullable(x)
                 | T::Writable(x)
@@ -748,7 +761,17 @@ impl<'a> Checker<'a, '_> {
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)
+                | (T::IntLiteral(_), T::Int)
                 | (T::Boolean(_), T::Bool) => true,
+                (T::Parameter(_, Some(bound)), _) => {
+                    // Preserve T's identity in T | undefined and similar
+                    // wrappers before checking what its bound guarantees.
+                    let mut target = b;
+                    while let T::Optional(t) | T::Nullable(t) | T::Available(t) = target {
+                        target = t;
+                    }
+                    a == target || c.assignable(bound, b)?
+                }
                 (T::Available(x), T::Available(y))
                 | (T::Optional(x), T::Optional(y))
                 | (T::Nullable(x), T::Nullable(y)) => c.assignable(x, y)?,

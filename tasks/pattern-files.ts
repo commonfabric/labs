@@ -226,24 +226,39 @@ export async function collectAllPatternFiles(
     .sort();
 }
 
-/** Returns the compiled-row entries and their modules relative to `repoRoot`. */
-export async function collectRowPatternFiles(
-  repoRoot: string,
-): Promise<string[]> {
-  const files: string[] = [];
+/**
+ * Separates native sources and scenarios from browser files and other assets.
+ * A guest's contract belongs to both compilers. Paths are repository-relative.
+ */
+export async function collectRowFiles(repoRoot: string) {
+  const sources: string[] = [];
+  const tests: string[] = [];
+  const assets: string[] = [];
   for await (
     const entry of walk(join(repoRoot, ROW_PATTERNS_DIR), {
       includeDirs: false,
-      exts: [".ts", ".tsx"],
     })
   ) {
-    if (!entry.isFile || /\.test\.tsx?$/.test(entry.name)) continue;
-    // The browser bundle has its own compiler. Keep its contract in the plan.
-    if (
-      IFRAME_GUEST_BASENAMES.has(entry.name) &&
-      await exists(join(dirname(entry.path), "guest.js"))
-    ) continue;
-    files.push(normalizePatternPath(relative(repoRoot, entry.path)));
+    if (!entry.isFile) continue;
+    const file = normalizePatternPath(relative(repoRoot, entry.path));
+    if (!/\.tsx?$/.test(file) || file.endsWith(".d.ts")) {
+      assets.push(file);
+    } else if (/\.test\.tsx?$/.test(file)) {
+      tests.push(file);
+    } else {
+      if (
+        NON_PATTERN_BASENAMES.has(entry.name) &&
+        await exists(join(dirname(entry.path), "guest.js"), { isFile: true })
+      ) {
+        assets.push(file);
+        if (IFRAME_GUEST_BASENAMES.has(entry.name)) continue;
+      }
+      sources.push(file);
+    }
   }
-  return files.sort();
+  return {
+    sources: sources.sort(),
+    tests: tests.sort(),
+    assets: assets.sort(),
+  };
 }
