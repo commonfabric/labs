@@ -250,6 +250,12 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
         let value = constant(value, &label)?;
         output_value(write, &value.value, 0)?;
     }
+    super::count(write, registration.cases.len())?;
+    for (hole, tag, name) in &registration.cases {
+        write.u32(hole.0)?;
+        write.u32(*tag)?;
+        write.text(&name.to_utf16())?;
+    }
     Ok(())
 }
 

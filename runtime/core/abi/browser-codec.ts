@@ -557,6 +557,13 @@ function batch(read: FrameReader): RenderBatch {
     const root = node(read);
     const holes = entries(read, () => read.u32(), () => hole(read));
     const constants = entries(read, () => read.u32(), () => value(read));
+    for (let left = read.u32(); left > 0; left--) {
+      const id = read.u32();
+      const hole = holes.get(id);
+      if (!hole) throw new TypeError("Unknown hole");
+      const cases = new Map(hole.cases).set(read.u32(), read.text());
+      holes.set(id, { ...hole, cases });
+    }
     return { key, definition: { view, root, holes }, constants };
   });
   return { templates, changes: read.list(() => change(read)) };

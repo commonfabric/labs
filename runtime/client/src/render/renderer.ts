@@ -303,6 +303,9 @@ export interface RendererOptions {
     view: number;
     columns: ReadonlyMap<string, number>;
 
+    /** Names of the disclosed string literal unions, by hole and tag. */
+    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
+
     /** A challenge protocol can prepare the binding before activation. */
     onFocus: boolean;
 
@@ -823,8 +826,11 @@ export class Renderer {
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
         const columns = new Map<string, number>();
+        const cases = new Map<string, ReadonlyMap<number, string>>();
         for (const id of review.discloses) {
-          columns.set(String(id), definition.holes.get(id)!.field);
+          const hole = definition.holes.get(id)!;
+          columns.set(String(id), hole.field);
+          if (hole.cases) cases.set(String(id), hole.cases);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
           disclosed[id] = value;
@@ -839,6 +845,7 @@ export class Renderer {
           disclosed,
           view,
           columns,
+          cases,
         };
       };
       const focus = (focusEvent?: Event) => {

@@ -26,6 +26,7 @@ import type {
   OutcomeQuery,
   SavePattern,
 } from "../protocol/messages.ts";
+import type { ResultValue } from "../protocol/outcome.ts";
 import { projectionEdits } from "../protocol/rows.ts";
 import { decodeControl } from "../protocol/session.ts";
 
@@ -924,9 +925,36 @@ export function checkedWelcome(
   return binding;
 }
 
+/** A literal keeps the tag that the hole's case names resolve. */
+interface ConfirmedColumn {
+  readonly labels: readonly Bytes[];
+  readonly scalar?: string | Bytes | { readonly literal: number };
+}
+
+/** Matches `disclosure_text()` in `exec/src/cfc/review.rs`. */
+function confirmedScalar(
+  value: ResultValue | undefined,
+): ConfirmedColumn["scalar"] {
+  switch (value?.kind) {
+    case "text":
+    case "int":
+    case "number":
+    case "bool":
+      return String(value.value);
+    case "opaque":
+      // A principal carries the DID as an opaque UTF-8 index key.
+      // Compare its bytes without a lossy text conversion.
+      return value.value.slice();
+    case "enum":
+      return { literal: value.value };
+    case "union":
+      return confirmedScalar(value.value);
+  }
+}
+
 interface ReviewRow {
   label?: Bytes;
-  columns: Map<number, { labels: readonly Bytes[]; scalar?: string | Bytes }>;
+  columns: Map<number, ConfirmedColumn>;
 }
 
 interface ReviewWindow {
@@ -958,20 +986,11 @@ export class ReviewLabels {
         if (edit.label) row.label = edit.label.slice();
         for (const [column, field] of edit.fields) {
           if (field) {
-            // Match disclosure_text in exec/src/cfc/review.rs. A delivery
-            // can replace a scalar without changing any of its labels.
-            const value = field.value;
-            const scalar = value?.kind === "text" || value?.kind === "int" ||
-                value?.kind === "number" || value?.kind === "bool"
-              ? String(value.value)
-              // A principal carries the DID as an opaque UTF-8 index key.
-              // Compare its bytes without a lossy text conversion.
-              : value?.kind === "opaque"
-              ? value.value.slice()
-              : undefined;
+            // A delivery can replace a scalar without changing any of its
+            // labels, so keep both.
             row.columns.set(column, {
               labels: field.labels.map((label) => label.slice()),
-              scalar,
+              scalar: confirmedScalar(field.value),
             });
           } else row.columns.delete(column);
         }
@@ -987,6 +1006,7 @@ export class ReviewLabels {
       template: number;
       owningRow?: string;
       columns: ReadonlyMap<string, number>;
+      cases?: ReadonlyMap<string, ReadonlyMap<number, string>>;
       disclosed: Record<string, string>;
       planHash: string;
     },
@@ -1008,9 +1028,12 @@ export class ReviewLabels {
       if (shown === undefined) return;
       const value = text.encode(shown);
       if (source === "confirmed") {
-        const matches = field.scalar instanceof Uint8Array
-          ? same(field.scalar, value)
-          : field.scalar === shown;
+        const { scalar } = field;
+        const matches = scalar instanceof Uint8Array
+          ? same(scalar, value)
+          : (typeof scalar === "object"
+            ? target.cases?.get(name)?.get(scalar.literal)
+            : scalar) === shown;
         if (!matches) return;
       }
       const records = [window.label, row.label, ...field.labels];
