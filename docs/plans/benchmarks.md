@@ -109,12 +109,41 @@ timings.
 ### When a check fails
 
 - **Work limit:** the author sees a failed check on the pull request.
-- **Nightly comparison:** the comparison is a workflow of its own, so a failed run
-  turns the dashboard's `ci` tile red without a change to the dashboard. The session of the
-  benchmarks area waits for the end of each nightly run. When one fails, it
-  repeats the run once, finds the commit that caused the slowdown by running the
-  same comparison on commits in between, and files a Topic that names the
-  action, the numbers, the commit and its author.
+- **Nightly comparison:** CI finds the cause and tells the team. The comparison is
+  a workflow of its own, so a failed run also turns the dashboard's `ci` tile red.
+
+After a failed comparison, the workflow does these steps:
+
+1. It repeats the comparison once for the actions that failed. If they pass, the
+   run passes and its summary says that it was repeated.
+2. It finds the cause. It compares published programs from between the last
+   passing night and tonight, and halves the range each time. Not every commit has
+   a published program, so the result is one commit or a short range.
+3. It files a Topic on the team board. The Topic names the action, the timings
+   before and after, the commits with their authors, and the run.
+
+The Topic's title names the action and the accepted version. The workflow searches
+for that title first, so a slowdown that lasts for several nights has one Topic.
+It adds a comment only when the action has become slower again by more than its
+limit.
+
+### How CI writes to the team board
+
+The board is on the team's private network, which GitHub's machines cannot reach
+by default. A separate job posts the Topic and needs two things:
+
+- **Network access.** The job joins the private network with a login that GitHub
+  issues for that run, as the workflow that deploys Watershed does in
+  `commonfabric/infra`. No network key is stored. The network accepts the login
+  only from this workflow on `main`, and lets it reach only the Watershed server.
+- **A signing key.** Each write to the board is signed. CI has a key of its own,
+  stored as a secret in a GitHub environment that only `main` can use. The key
+  belongs to no person, and its posts carry the name `labs-benchmarks`. The board
+  lets everyone write, so the key needs no special permission.
+
+The job that posts does not run the measured programs. It reads their results as
+data. If it cannot post, it fails and prints the text of the Topic in the run's
+summary, so the red run still holds the finding.
 
 ## What to build
 
@@ -155,6 +184,8 @@ Each step is one item. Steps on one line can be built at the same time.
 
 1. Make the scheduled Rust job keep a build cache, and write its timings into the
    charted report.
+   In parallel, let CI file a Topic: the network login in `commonfabric/infra`, the
+   signing key, and the job that posts. A test post to a test board proves it.
 2. Work limits for the four apps (1). Nightly server timings (3). Compile and
    install timings (6).
 3. Nightly page timings (2), after the Topics check lands. Information-flow
