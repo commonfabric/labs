@@ -91,7 +91,12 @@ against that work before integration. Keep Topics unmodified.
 - [x] Share identical confirmed inputs, projections and decoded records
   across overlapping native engine mounts. Test independent order,
   divergence, reconvergence, rollback and releasing the last reference.
-- [ ] Implement incremental catch-up for changed positions.
+- [x] Transfer matching row updates by reference at changed positions for
+  named exports. Verify the complete result with current labels, recover
+  from an invalid transfer and exercise withdrawal after reopening.
+- [ ] Extend catch-up to input holds and mounted engine snapshots. Measure
+  the upload cost on unchanged views and the work of computing a new
+  release on the server.
 - [x] Package the matching browser renderer and components into each
   application. Mount the original UI by address in WKWebView and Android
   WebView. Scope commands and template registration to each mount. Send one
@@ -211,7 +216,10 @@ The implemented output path uses a bounded worker, encrypted SQLite images
 and an independent queue of explicitly prepared scalar calls. The store
 partitions by deployment and delegated reader. A matching complete first
 window can resume at its positions unless a restore gap requires a new
-baseline. A changed view gets a new baseline. Bounded one-shot preloads
+baseline. A changed view gets a new baseline that can reuse updates from
+the retained projection where the values and labels are unchanged. In the
+100-row loopback test after one write, the request grew from 122 to 3,418
+bytes and the reply fell from 10,994 to 4,834 bytes. The server still evaluates the whole view. Bounded one-shot preloads
 allow local slicing within the retained extent. The queue preserves retry
 deadlines and dependency IDs. The sender checks prerequisite receipts in
 the confirmed generation before replay.

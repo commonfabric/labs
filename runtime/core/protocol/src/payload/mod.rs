@@ -5,7 +5,7 @@ use crate::{
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::schema;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, ops::Range};
 pub mod evidence;
 pub mod outcome;
 pub mod server;
@@ -256,11 +256,26 @@ pub use schema::projection::Edit;
 pub use schema::projection::Field;
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
-    let mut classes = Vec::<Label>::new();
+    read_edits_with(input, None, |_, _| Ok(()))
+}
+
+/// Decodes edits, defining each label at its first use. With `defined` the
+/// input holds only indexes into that list. Calls `part` with the range of
+/// each label and its class, and of each complete update with no class.
+/// Ranges start at the first byte of the edit list.
+pub(crate) fn read_edits_with<F: From<Field>>(
+    input: &mut Reader,
+    defined: Option<&[Label]>,
+    part: impl FnMut(Range<usize>, Option<usize>) -> Result<()>,
+) -> Result<Changes<F>> {
+    let len = input.remaining().len();
+    let part = RefCell::new(part);
+    let mut classes = Cow::Borrowed(defined.unwrap_or_default());
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
+        let start = len - input.remaining().len();
         let index = input.u32()? as usize;
-        if index == classes.len() {
+        if index == classes.len() && defined.is_none() {
             if index >= MAX_ITEMS {
                 return Err(Error::Limit);
             }
@@ -268,13 +283,16 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
             if !seen.insert(value.clone()) {
                 return Err(Error::Encoding);
             }
-            classes.push(value);
+            classes.to_mut().push(value);
         }
-        classes.get(index).cloned().ok_or(Error::Encoding)
+        let value = classes.get(index).cloned().ok_or(Error::Encoding)?;
+        part.borrow_mut()(start..len - input.remaining().len(), Some(index))?;
+        Ok(value)
     };
     table(input, 12, |input| {
         let view = (ViewId(input.u32()?), input.u32()?);
         let edits = list(input, |r| {
+            let start = len - r.remaining().len();
             let tag = r.byte()?;
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
@@ -318,6 +336,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                         })?;
                         Ok((key, value))
                     })?;
+                    part.borrow_mut()(start..len - r.remaining().len(), None)?;
                     Edit::Update {
                         support,
                         id,

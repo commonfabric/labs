@@ -666,13 +666,16 @@ impl Hold {
                 return None;
             }
             Some(crate::read::Retained {
+                offered_updates: false,
                 generation: state["generation"].as_u64()?,
                 positions: commonfabric_core_protocol::protocol::Positions {
                     space: state["position"].as_u64()?,
                     user: state["userPosition"].as_u64(),
                 },
                 projection: hex::decode(state["projection"].as_str()?).ok()?,
-                plan: state["plan"].as_str()?.into(),
+                plan: commonfabric_core_ir::plan::PlanHash(
+                    hex::decode(state["plan"].as_str()?).ok()?.try_into().ok()?,
+                ),
                 address: state["address"].as_str()?.into(),
             })
         })
@@ -707,6 +710,20 @@ impl Hold {
         if error.is_not_found() || error.is_refused() {
             self.remove();
         }
+    }
+
+    // Drain the failed transfer and any queued removal before claiming
+    // the original retirement token. A replacement needs a checkpoint
+    // that includes that withdrawal, even when the writer queue is full.
+    pub(crate) async fn recover(&mut self) -> Result<()> {
+        let replica = self.replica.clone();
+        self.checkpoint = tokio::task::spawn_blocking(move || -> Result<u64> {
+            replica.flush()?;
+            replica.database()?.checkpoint()
+        })
+        .await??;
+        self.restart();
+        Ok(())
     }
 
     // Busy replaces a subscription. A delayed host callback keeps its

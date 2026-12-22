@@ -355,8 +355,19 @@ Only public output and output limited by absolute expiry are eligible. A stored
 window preserves the labeled baseline and its order. Controls and review
 receipts require a live delivery. A named export can resume an unchanged first
 window by position, generation and projection digest. The server checks the
-current release and sends fresh label and binding dictionaries. After a delta,
-or for a presentation with an encoded cursor, reconnect requests a full window.
+current release and sends fresh label and binding dictionaries.
+
+When positions advance, the same named export can offer up to 1,024 row update
+digests. The server can reference matching updates in its new baseline. This
+saves download bytes when enough rows match and costs extra upload bytes even on
+a miss. The client drops these hints if the request would exceed the session
+limit. It verifies the entire reconstructed projection before decoding labels.
+On a mismatch it waits for storage to withdraw the old copy before retrying
+without hints. If that wait times out, the read fails. After a live delta or for
+a presentation with an encoded cursor, reconnect requests a full window. See
+[READ-12](../../docs/specs/compiled-row-runtime/19-interface-and-reads.md#reading)
+for the wire format.
+
 A Rust host can request one bounded extent through `Client::preload_export` and
 read part of it with `Replica::load_window`. The preload leaves no open
 subscription and cannot evict a mounted window. Retained views track the
@@ -426,8 +437,8 @@ The store does not persist private input relations. A web view can reopen a
 text when its verified template has no controls and its one complete labeled row
 contains only public strings. The host regenerates that text from the record,
 clears it on expiry or withdrawal and requires a live mount for interaction.
-Topics needs a live web mount. Incremental catch-up across changed positions,
-weak holds and offline prediction over held inputs belong to
+Topics needs a live web mount. Incremental transfer for mounted engine
+snapshots, weak holds and offline prediction over held inputs belong to
 [module 30](../../docs/specs/compiled-row-runtime/30-client-replica.md).
 
 ## One reviewed action

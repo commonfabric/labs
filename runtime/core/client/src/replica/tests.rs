@@ -647,3 +647,48 @@ fn offline_discovery_requires_the_signed_origin_pin_and_original_deadline() -> R
     assert!(offline.server_description(endpoint)?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn recovery_orders_the_checkpoint_after_removal_even_with_a_full_writer_queue() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let replica = Replica::open(dir.path(), &credentials(1, 2), None, [3; 32], 65536)?;
+    let address = address()?;
+    let mut active = hold(&replica, &address)?;
+    let stale = active.clone();
+    let recovery = {
+        let _lock = replica.database()?;
+        // The confirmation holds the writer ahead of the withdrawal.
+        active.record(&image());
+        active.remove();
+        while replica
+            .writer
+            .try_send(Work::Flush(mpsc::channel().0))
+            .is_ok()
+        {}
+        let mut recovery = Box::pin(active.recover());
+        let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(recovery.as_mut().poll(&mut cx).is_pending());
+        assert!(!stale.ended.0.load(std::sync::atomic::Ordering::Relaxed));
+        recovery
+    };
+    recovery.await?;
+    assert!(active.checkpoint > stale.checkpoint);
+    assert!(
+        replica
+            .load(&address, &json!({}), &Read::default())?
+            .is_none()
+    );
+    // A withdrawal also fences the old positions.
+    let mut replacement = image();
+    replacement["position"] = json!(7);
+    active.record(&replacement);
+    stale.remove();
+    replica.flush()?;
+    assert!(
+        replica
+            .load(&address, &json!({}), &Read::default())?
+            .is_some()
+    );
+    Ok(())
+}

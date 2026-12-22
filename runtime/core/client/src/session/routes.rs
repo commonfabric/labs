@@ -7,7 +7,7 @@ mod engine;
 use commonfabric_core_protocol::{
     describe::{DESCRIBED, Described},
     outcome_query::{SETTLED, Settled},
-    protocol::{ClientMessage, FrameMessage, UnsubscribeMessage},
+    protocol::{ClientMessage, FrameMessage, ReadOptions, SubscribeMessage, UnsubscribeMessage},
     resolve::{RESOLVED, ResolvedMessage},
     space::{CREATED, Created, NONCE, Nonce},
     wire::Reader,
@@ -335,6 +335,37 @@ impl Client {
             return Err(usage("Request exceeds deployment limit").into());
         }
         Ok(Command::Send(self.session, bytes, None))
+    }
+
+    // Optional offers must fit after the session routing suffix is added.
+    pub(in crate::session) fn fits_routed(&self, bytes: &[u8]) -> bool {
+        self.command(bytes.to_vec()).is_ok()
+    }
+
+    pub(crate) fn encode_rows(
+        &self,
+        mut request: SubscribeMessage,
+        options: &mut ReadOptions,
+    ) -> Result<Vec<u8>> {
+        if options.row_offer.is_some() {
+            if let Ok(bytes) = request.encode_scoped(options, self.branch)
+                && self.fits_routed(&bytes)
+            {
+                return Ok(bytes);
+            }
+            options.row_offer = None;
+        }
+        if options.row_image.is_some() {
+            if let Ok(bytes) = request.encode_scoped(options, self.branch)
+                && self.fits_routed(&bytes)
+            {
+                return Ok(bytes);
+            }
+            options.row_image = None;
+            options.generation = None;
+            request.positions = None;
+        }
+        Ok(request.encode_scoped(options, self.branch)?)
     }
 
     pub(crate) async fn start_request(

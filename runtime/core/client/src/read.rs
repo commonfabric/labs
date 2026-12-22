@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use commonfabric_core_address::parse_strict;
 use commonfabric_core_protocol::payload::{Changes, Edit, Field, RowBinding, decode_projection};
 use commonfabric_core_protocol::protocol::{
-    Dictionaries, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
+    Dictionaries, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow, catch_up,
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
@@ -32,18 +32,23 @@ pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
 #[derive(Default)]
 struct Storage {
-    retained: Option<Arc<Retained>>,
+    retained: Option<Retained>,
     #[cfg(feature = "replica")]
     hold: Option<crate::replica::Hold>,
     #[cfg(feature = "replica")]
     output: Option<(Arc<crate::replica::Tracking>, crate::replica::LiveOutput)>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid retained row transfer")]
+struct RetryBaseline;
+
 pub(crate) struct Retained {
+    pub offered_updates: bool,
     pub positions: commonfabric_core_protocol::protocol::Positions,
     pub generation: u64,
     pub projection: Vec<u8>,
-    pub plan: String,
+    pub plan: PlanHash,
     pub address: String,
 }
 
@@ -384,12 +389,12 @@ impl Client {
             return Err(ClientError::Usage("Supply named arguments only".into()));
         }
         #[cfg(feature = "replica")]
-        let hold = crate::replica::Hold::new(self, address, args, &options)
+        let mut hold = crate::replica::Hold::new(self, address, args, &options)
             .await
             .map_err(ClientError::classify)?;
         #[cfg(feature = "replica")]
         let retained = match &hold {
-            Some(h) if !once && self.config.engine => h.resume().await.map(Arc::new),
+            Some(h) if !once && self.config.engine => h.resume().await,
             _ => None,
         };
         #[cfg(not(feature = "replica"))]
@@ -418,6 +423,17 @@ impl Client {
                     },
                 )
                 .await;
+            #[cfg(feature = "replica")]
+            if result.as_ref().is_err_and(|e| e.is::<RetryBaseline>())
+                && let Some(hold) = &mut hold
+            {
+                timeout(self.config.request_timeout, hold.recover())
+                    .await
+                    .map_err(|_| ClientError::Timeout)?
+                    .map_err(ClientError::classify)?;
+                continue;
+            }
+            let result = result.map_err(ClientError::classify);
             let Err(error) = &result else { break result };
             if !error.is_busy() || !outage.wait(error.retry_after_ms().unwrap_or(0)).await {
                 #[cfg(feature = "replica")]
@@ -480,19 +496,12 @@ impl Client {
         mut options: Read,
         once: bool,
         storage: Storage,
-    ) -> ClientResult<FollowHandle> {
-        let target = self
-            .target(address, false)
-            .await
-            .map_err(ClientError::classify)?;
+    ) -> Result<FollowHandle> {
+        let target = self.target(address, false).await?;
         options.parameters = self
             .parameters(&target.address, &target.export, args)
-            .await
-            .map_err(ClientError::classify)?;
-        let mut handle = self
-            .open_target(target, options, once, storage)
-            .await
-            .map_err(ClientError::classify)?;
+            .await?;
+        let mut handle = self.open_target(target, options, once, storage).await?;
         handle.require_binding = true;
         Ok(handle)
     }
@@ -611,9 +620,8 @@ impl Client {
     ) -> Result<FollowHandle> {
         let mut storage = storage;
         let (id, inbox, first) = self
-            .start_read(address, instance, view, &read, once, &storage)
+            .start_read(address, instance, view, &read, once, &mut storage)
             .await?;
-        storage.retained = None;
         Ok(FollowHandle {
             #[cfg(feature = "replica")]
             hold: if once { storage.hold.take() } else { None },
@@ -646,9 +654,9 @@ impl Client {
         view: u32,
         read: &Read,
         once: bool,
-        storage: &Storage,
+        storage: &mut Storage,
     ) -> Result<(u32, Inbox, hyper::body::Bytes)> {
-        let retained = &storage.retained;
+        let retained = storage.retained.take();
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
@@ -669,18 +677,27 @@ impl Client {
             positions: retained.as_ref().map(|r| r.positions),
             include_changes: false,
         };
-        let bytes = request.encode_scoped(
-            &ReadOptions {
-                once,
-                rows: self.config.engine,
-                projection: read.projection.clone(),
-                generation: retained.as_ref().map(|r| r.generation),
-                row_image: retained
-                    .as_ref()
-                    .map(|r| commonfabric_core_identity::sha256(&r.projection)),
-            },
-            self.branch,
-        )?;
+        let mut options = ReadOptions {
+            once,
+            rows: self.config.engine,
+            projection: read.projection.clone(),
+            generation: retained.as_ref().map(|r| r.generation),
+            row_image: retained
+                .as_ref()
+                .map(|r| commonfabric_core_identity::sha256(&r.projection)),
+            row_offer: retained
+                .as_ref()
+                .filter(|_| self.branch.is_none())
+                .and_then(|r| catch_up::RowOffer::new(r.plan, &r.projection)),
+        };
+        let bytes = self.encode_rows(request, &mut options)?;
+        // Both consumers may use only the hints that fit the routed request.
+        let retained = retained
+            .filter(|_| options.row_image.is_some())
+            .map(|mut held| {
+                held.offered_updates = options.row_offer.is_some();
+                Arc::new(held)
+            });
         let (inbox, first) = timeout(self.config.request_timeout, async {
             #[cfg(feature = "replica")]
             let mut inbox = if let Some((output, _)) = &storage.output {
@@ -730,8 +747,7 @@ impl Client {
             storage.output = Some(hold.tracking(&target)?);
         }
         storage.retained = storage.retained.filter(|r| {
-            r.address == target.address.to_string()
-                && r.plan == hex::encode(target.description.plan_hash.0)
+            r.address == target.address.to_string() && r.plan == target.description.plan_hash
         });
         let mut handle = self
             .open_window(
@@ -910,7 +926,7 @@ impl FollowHandle {
                 self.view,
                 &self.read,
                 self.once,
-                &self.storage,
+                &mut self.storage,
             )
             .await?;
         // The old inbox unsubscribes from a subscription already ended.
@@ -937,9 +953,10 @@ fn restore_first(
 ) -> Result<(hyper::body::Bytes, Option<u64>)> {
     let (mut incoming, generation) = ServerMessage::decode_positioned(&first)?;
     let first = if let Some(held) = retained
-        && matches!(incoming, ServerMessage::Frame(_))
+        && (matches!(incoming, ServerMessage::Frame(_))
+            || matches!(&incoming, ServerMessage::First(page) if catch_up::compressed(page)))
     {
-        restore_message(id, &mut incoming, generation, held)?;
+        restore_message(id, &mut incoming, generation, held, &first).map_err(|_| RetryBaseline)?;
         commonfabric_core_protocol::protocol::with_restore(incoming.encode()?, held.generation, 0)?
             .into()
     } else {
@@ -953,8 +970,29 @@ pub(crate) fn restore_message(
     message: &mut ServerMessage,
     generation: Option<u64>,
     held: &Retained,
+    wire: &[u8],
 ) -> Result<()> {
-    if let ServerMessage::Frame(frame) = message {
+    if let ServerMessage::First(page) = message
+        && catch_up::compressed(page)
+    {
+        if !held.offered_updates
+            || page.sub_id != id
+            || page.request_id != id
+            || generation != Some(held.generation)
+            || ServerMessage::decode_restore(wire)?
+                .1
+                .journal_gap_gen
+                .is_some()
+        {
+            return Err("Unexpected compressed window".into());
+        }
+        let rows = catch_up::expand(page, held.plan, held.positions, &held.projection)
+            .map_err(|_| RetryBaseline)?;
+        if wire.len() - page.rows.len() + rows.len() > commonfabric_core_protocol::MAX_FRAME_BYTES {
+            return Err(RetryBaseline.into());
+        }
+        page.rows = rows;
+    } else if let ServerMessage::Frame(frame) = message {
         let [part] = frame.deltas.as_slice() else {
             return Err("Invalid resumed window".into());
         };
