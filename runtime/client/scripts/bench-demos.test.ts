@@ -4,6 +4,7 @@ import { resolve } from "@std/path";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { didFromDigest } from "../src/identity/mod.ts";
 import {
   encodeMessage,
   type FrameMessage,
@@ -12,6 +13,7 @@ import {
 import { chatLayout, messages, roomRows } from "./bench-chat.ts";
 import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
 import { core, entries, generateTopics } from "./bench-fixtures.ts";
+import { checkEnvironment, installed } from "./bench-installed.ts";
 import {
   directorySizes,
   fixtureResources,
@@ -37,6 +39,80 @@ const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  describe("published shell inputs", () => {
+    const space = "cf://watershed.saga-castor.ts.net/" +
+      didFromDigest(new Uint8Array(32));
+    const address = space + "/cfrow1:" + "11".repeat(32);
+    const target = {
+      app: "board",
+      entry: "ui.tsx",
+      addressHash:
+        "1a8bf24e52842a21f9a068a139b0dba91103eba0d8653f2172bf0b749ee2eca5",
+    };
+    const plan_hash = "22".repeat(32);
+    const lineage = "33".repeat(32);
+    const description = { address, plan_hash, lineage, everyone: "writer" };
+    const source = {
+      address: space,
+      plan_hash,
+      status: "found",
+      entry: target.entry,
+      revision: 1,
+      modules: { "ui.tsx": "export {}" },
+      lock: JSON.stringify({ lineage }),
+    };
+    function capture(desc = description, src: unknown = source) {
+      const files: Record<string, string> = {
+        "board.addr": desc.address,
+        "board.desc": JSON.stringify(desc),
+        "board.source": JSON.stringify(src),
+      };
+      return installed(target, (name) => files[name]);
+    }
+    it("refuses inherited server settings, including new overrides", () => {
+      checkEnvironment(["HOME", "TOPICS_CF", "CHAT_CF"]);
+      for (
+        const variable of [
+          "CF_DATA_DIR",
+          "CF_LISTEN",
+          "CF_SIGNING_SEED_FILE",
+          "CF_NEW_SETTING",
+        ]
+      ) {
+        expect(() => checkEnvironment(["HOME", variable])).toThrow(variable);
+      }
+    });
+    it("accepts the named installation and its saved source", () => {
+      expect(capture().plan).toBe(plan_hash);
+    });
+    it("rejects a second instance of the same plan in the same space", () => {
+      expect(() =>
+        capture({
+          ...description,
+          address: space + "/cfrow1:" + "44".repeat(32),
+        })
+      ).toThrow();
+    });
+    it("rejects a different role, plan, entry, space or lineage", () => {
+      expect(() => capture({ ...description, everyone: "reader" })).toThrow();
+      for (
+        const change of [{ plan_hash: lineage }, { entry: "main.tsx" }, {
+          address: space + "/other",
+        }, { lock: JSON.stringify({ lineage: plan_hash }) }]
+      ) {
+        expect(() => capture(description, { ...source, ...change })).toThrow();
+      }
+    });
+    it("rejects missing entries and module paths outside the capture", () => {
+      expect(() => capture(description, { ...source, modules: {} })).toThrow();
+      expect(() =>
+        capture(description, {
+          ...source,
+          modules: { ...source.modules, "../outside.ts": "" },
+        })
+      ).toThrow();
+    });
+  });
   const pattern = "patterns/apps/topics/ui.tsx";
   describe("Topics discussions", () => {
     const author = { name: "Taylor" };

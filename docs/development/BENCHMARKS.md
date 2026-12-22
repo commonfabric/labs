@@ -6,6 +6,11 @@ work.
 
 ## First verify the pattern users open
 
+For Watershed, use the [published shell procedure](watershed-benchmarks.md)
+to verify the onboarding links, installed plans, access and binary on the
+host. Keep the [recorded measurements](../history/development/performance/2026-12-22-watershed/README.md)
+separate by client, data and network.
+
 Before timing a user interaction, follow the user-facing link to its installed
 instance. Identify the deployed revision, pattern entry point and plan hash.
 Trace the benchmark build to the same source and compare the installed plan
@@ -39,7 +44,7 @@ reader and writer counters in `CF_WORK_LOG`. SQLite result rows include
 metadata queries, so use `hydration_rows` for collection hydration. Check
 the first selection after startup for work moved off the opening path.
 
-Run a local browser and wire smoke test with
+Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and
 record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
@@ -95,7 +100,9 @@ dropping one it cannot parse, rather than the run's color: a red run's
 measurements are charted like any other run's. This applies to
 module-scope code as well as bench bodies. Write diagnostics to stderr.
 Use stable benchmark names so the dashboard can join runs.
-For end-to-end browser measurements use `deno task bench-row-demos`.
+Use `deno task bench-row-demos` for diagnostic fixtures. It loads the demo
+client with a test identity. For the shipped shell, use the
+[Watershed procedure](watershed-benchmarks.md).
 See [the reference machine](compiled-row-reference-machine.md) and
 [measurement targets](../specs/compiled-row-runtime/01-targets-and-measurement.md)
 before comparing runs.
