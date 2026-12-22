@@ -1917,3 +1917,242 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
     shows(open(&server, 1, app, &viewer).await, "new here");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn query_results_follow_arguments_and_sources_across_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    detail:(q:{prefix:string})=>({ignored:"unused",title:q.prefix+s.title})
+}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card = {detail:(q:{prefix:string})=>{title:string}};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string}>)=>({
+    [UI]: <p>{s.card.detail({prefix:s.title}).title}</p>
+}));
+"#;
+    let board = pattern(&mut owner, other, source, 1).await;
+    let remote = instance(&mut owner, other, &board, 2, &[("title", text("A"))]).await;
+    let wrong = pattern(
+        &mut owner,
+        target,
+        &source
+            .replace("prefix:string", "prefix:number")
+            .replace("q.prefix+", "String(q.prefix)+"),
+        3,
+    )
+    .await;
+    let local = instance(&mut owner, target, &wrong, 4, &[("title", text("wrong"))]).await;
+    let page = pattern(&mut owner, target, consumer, 5).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&remote.0),
+        hex::encode(remote.1)
+    ));
+    let app = instance(
+        &mut owner,
+        target,
+        &page,
+        6,
+        &[("card", address.clone()), ("title", text("one "))],
+    )
+    .await;
+    let (renamed, _) = save(
+        &mut owner,
+        target,
+        &consumer.replace("prefix", "suffix"),
+        Some(page.to_json().unwrap().into_bytes()),
+        options(15, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(
+        !matches!(renamed, SaveResult::Accepted { .. }),
+        "{renamed:?}"
+    );
+    let guarded = consumer
+        .replace("import {pattern", "import {myRole,pattern")
+        .replace(
+            "{s.card.detail",
+            r#"{myRole(s.card)==="sender"?"private":s.card.detail"#,
+        );
+    let gate = pattern(&mut owner, target, &guarded, 16).await;
+    let optional = instance(
+        &mut owner,
+        target,
+        &gate,
+        17,
+        &[("card", address), ("title", text("one "))],
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        21,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        other,
+        22,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut second = watch(&server, 2, app, &page, "one A").await;
+    let mut watcher = watch(&server, 2, optional, &gate, "one A").await;
+    commit(
+        &mut owner,
+        other,
+        23,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut second).await).unwrap();
+    assert_value(&direct_delta(&mut watcher).await, text("private"));
+    shows(open(&server, 2, optional, &gate).await, "private");
+    assert!(frame.deltas.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].sub_id, 1);
+    assert!(matches!(
+        open(&server, 2, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+    commit(
+        &mut owner,
+        other,
+        24,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    assert_value(&direct_delta(&mut watcher).await, text("one A"));
+    shows(open(&server, 2, app, &page).await, "one A");
+    commit(&mut owner, other, 25, SpaceVerb::Revoke(person(2))).await;
+    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut watcher).await).unwrap();
+    assert!(frame.deltas.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].sub_id, 1);
+    assert!(matches!(
+        open(&server, 2, optional, &gate).await,
+        ServerMessage::Refusal(_)
+    ));
+    let mut reader = watch(&server, 1, app, &page, "one A").await;
+    bind_title(&mut owner, target, app.1, &page, 7, text("two ")).await;
+    assert_value(&direct_delta(&mut reader).await, text("two A"));
+    let input = page.exports.active["input:entry#Page.card"];
+    let args = arguments(
+        &[
+            (1, Value::Bytes(app.1.to_vec())),
+            (2, Value::Int(input.into())),
+            (3, Value::Ref(local.1)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(&mut owner, event(target, 8, SpaceVerbId::Bind, args, None)).await;
+    assert!(matches!(
+        frame.replies[0].kind,
+        Outcome::Rejected { .. } | Outcome::Refused { .. }
+    ));
+    bind_title(&mut owner, other, remote.1, &board, 9, text("B")).await;
+    assert_value(&direct_delta(&mut reader).await, text("two B"));
+    let replacement = pattern(&mut owner, target, source, 10).await;
+    let next = instance(
+        &mut owner,
+        target,
+        &replacement,
+        11,
+        &[("title", text("C"))],
+    )
+    .await;
+    bind_input(&mut owner, target, app.1, input, 12, Value::Ref(next.1)).await;
+    assert_value(&direct_delta(&mut reader).await, text("two C"));
+    bind_title(&mut owner, other, remote.1, &board, 13, text("stale")).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        &source.replace("q.prefix+s.title", r#"q.prefix+s.title+"!""#),
+        Some(replacement.to_json().unwrap().into_bytes()),
+        options(14, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    assert_value(&direct_delta(&mut reader).await, text("two C!"));
+    shows(open(&server, 1, app, &page).await, "two C!");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_results_follow_both_declarations_through_a_spread() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    detail:(q:{prefix:string})=>q.prefix+s.title
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card={detail:(q:{prefix:string})=>string};
+export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
+    ...page,
+    local:(q:{prefix:string})=>q.prefix+" here"
+}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card = {detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
+    [UI]: <p>{s.card.detail({prefix:"first "})+s.card.local({prefix:" second"})}</p>
+}));
+"#;
+    let board = pattern(&mut owner, other, source, 1).await;
+    let leaf = instance(&mut owner, other, &board, 2, &[("title", text("A"))]).await;
+    let middle = pattern(&mut owner, other, wrapper, 3).await;
+    let page = instance(
+        &mut owner,
+        other,
+        &middle,
+        4,
+        &[("page", Value::Ref(leaf.1))],
+    )
+    .await;
+    let remote = pattern(&mut owner, target, consumer, 5).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&other.0),
+        hex::encode(page.1)
+    ));
+    let app = instance(&mut owner, target, &remote, 6, &[("card", address)]).await;
+    let local = pattern(&mut owner, other, consumer, 7).await;
+    let same = instance(
+        &mut owner,
+        other,
+        &local,
+        8,
+        &[("card", Value::Ref(page.1))],
+    )
+    .await;
+    let mut reader = watch(&server, 1, app, &remote, "first A second here").await;
+    let mut neighbor = watch(&server, 1, same, &local, "first A second here").await;
+    bind_title(&mut owner, other, leaf.1, &board, 9, text("B")).await;
+    assert_value(
+        &direct_delta(&mut reader).await,
+        text("first B second here"),
+    );
+    assert_value(
+        &direct_delta(&mut neighbor).await,
+        text("first B second here"),
+    );
+    server.stop().await;
+}

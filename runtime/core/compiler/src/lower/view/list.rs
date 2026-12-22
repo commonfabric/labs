@@ -860,8 +860,8 @@ impl<'a> Lower<'a, '_> {
         Ok(Some((edge, spec)))
     }
 
-    /// Keep a mapped search in the query pipeline so a caller can supply
-    /// the search text without materializing the collection as an array.
+    /// Keep a mapped search or equality in the query pipeline. The source
+    /// can seek the caller's key before projecting or sorting the matches.
     pub(super) fn caller_collection(
         &mut self,
         f: &Frame,
@@ -878,11 +878,26 @@ impl<'a> Lower<'a, '_> {
             return Ok(false);
         };
         let source = member.object();
-        if !self
-            .collection_rows(f, source)?
-            .is_some_and(|rows| rows.search)
-        {
+        let Some(rows) = self.collection_rows(f, source)? else {
             return Ok(false);
+        };
+        if !rows.search {
+            if !rows.equality || !Self::takes_one_row(map) {
+                return Ok(false);
+            }
+            let mut stage = source;
+            while let Expression::CallExpression(call) = stage.get_inner_expression() {
+                if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,name) if name=="filter" || name=="map")
+                    && !Self::takes_one_row(call)
+                {
+                    return Ok(false);
+                }
+                let Some(member) = call.callee.as_member_expression() else {
+                    return Ok(false);
+                };
+                stage = member.object();
+            }
+            return Ok(true);
         }
         // Computed search text and indexed callbacks require the scalar evaluator.
         let mut stage = map.as_ref();

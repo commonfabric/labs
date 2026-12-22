@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame},
+    exec_core::composition::{Declaration, Frame, MemberSelection},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -220,6 +220,35 @@ pub(crate) struct Program {
     name: String,
 }
 
+struct QueryPlan {
+    assets: Arc<PlanAssets>,
+    hash: PlanHash,
+    identity: Option<Arc<SpaceIdentity>>,
+}
+
+impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        self.assets.entries[&self.hash].installed.verified()
+    }
+
+    fn identity(&self) -> Option<&SpaceIdentity> {
+        self.identity.as_deref()
+    }
+}
+
+impl Program {
+    fn query_plan(
+        &self,
+        identity: Option<&Arc<SpaceIdentity>>,
+    ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
+        std::rc::Rc::new(QueryPlan {
+            assets: self.assets.clone(),
+            hash: self.hash,
+            identity: identity.cloned(),
+        })
+    }
+}
+
 fn root_prefix(path: &str) -> Option<&str> {
     if let Some(hash) = path.find('#') {
         let tail = &path[hash + 1..];
@@ -317,6 +346,7 @@ impl Program {
             &reader.plan,
             site,
             &provider.declaration(),
+            || provider.query_plan(None),
             identity,
             labels,
             source.map(|d| (d, mark)),
@@ -546,6 +576,7 @@ impl Live {
                             reader,
                             site,
                             &source.program.declaration(),
+                            || source.program.query_plan(Some(&source.identity)),
                             &source.identity,
                             labels,
                             Some((&mut dictionary, audience.clone())),
@@ -605,7 +636,26 @@ impl Live {
         labels: &mut LabelDictionary,
     ) -> Option<ProviderExpiry> {
         let contract = reader.interface.requires.get(&site.interface)?;
+        world.member_queries.remove(&(site.handle, site.interface));
         let mut owners = BTreeMap::new();
+        for (&query, required) in &contract.queries {
+            if matches!(
+                reader.types[required.row_type.0 as usize],
+                TypeDef::Row { .. }
+            ) {
+                continue;
+            }
+            let (owner, installed) = self.member_owner(peer, instance, &required.name).ok()??;
+            if installed.existence != Default::default() {
+                return None;
+            }
+            owners
+                .entry(owner)
+                .or_insert_with(|| (installed, MemberSelection::default()))
+                .1
+                .queries
+                .insert(query);
+        }
         for (&field, required) in &contract.outputs {
             let Some((owner, installed)) =
                 self.member_owner(peer, instance, &required.name).ok()?
@@ -623,8 +673,9 @@ impl Live {
             }
             owners
                 .entry(owner)
-                .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                .or_insert_with(|| (installed, MemberSelection::default()))
                 .1
+                .fields
                 .insert(field);
         }
         let mut expiry = ProviderExpiry(None);
@@ -652,6 +703,7 @@ impl Live {
                         label: site.label.clone(),
                     },
                     &program.declaration(),
+                    || program.query_plan(Some(&self.application.identity)),
                     &self.application.identity,
                     labels,
                     Some((source, site.audience.clone())),
@@ -748,6 +800,7 @@ impl Live {
                     reader,
                     site,
                     &pd,
+                    || provider.query_plan(Some(&self.application.identity)),
                     &self.application.identity,
                     labels,
                     Some((&mut nested.labels, audience.clone())),
@@ -886,8 +939,12 @@ impl Live {
             None
         };
         let identity = live.application.identity.clone();
-        let spread = external.is_some() && target.plan.interface.delegate.is_some();
+        let spread = target.plan.interface.delegate.is_some();
+        let queried = reader.interface.requires[&interface].has_member_queries();
         let prepared = external.is_some() && (spread || nested.provider_rows.is_none());
+        // Prepared values cannot answer a later query with different
+        // arguments. Keep the upstream observations for invalidation.
+        exports.dependencies_only = prepared && queried;
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
             handle,
@@ -897,7 +954,18 @@ impl Live {
             role,
         };
         let mut cacheable = true;
-        if spread {
+        if spread && external.is_none() {
+            nested.provider_expiry.include(live.project_inherited(
+                peer,
+                reader,
+                *id.as_bytes(),
+                (&frame, &mut nested.labels),
+                site(),
+                &mut host.world,
+                &host.session,
+                labels,
+            )?);
+        } else if spread {
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
             let result = {
@@ -926,7 +994,7 @@ impl Live {
             }
             exports.record_sources(&self.application, live.core.space_id())?;
             nested.provider_expiry.include(result?);
-        } else if prepared {
+        } else if prepared && !queried {
             let mut counters = Default::default();
             Frame::project_exports(
                 reader,
@@ -998,12 +1066,13 @@ impl Live {
                 cached,
             );
         }
-        if !prepared {
+        if !spread && (!prepared || queried) {
             frame
                 .project_reference(
                     reader,
                     site(),
                     &pd,
+                    || provider.query_plan(Some(&identity)),
                     &identity,
                     labels,
                     Some((&mut nested.labels, audience)),
@@ -1056,6 +1125,7 @@ pub(crate) fn unavailable_instance(
     interface: InterfaceId,
     mark: commonfabric_core_kernel::TimedLabel,
 ) {
+    world.member_queries.remove(&(id, interface));
     for export in std::iter::once(None).chain(
         plan.interface.requires[&interface]
             .outputs
@@ -1265,7 +1335,7 @@ impl Live {
                     .interface
                     .requires
                     .get(interface)
-                    .is_none_or(|c| c.outputs.is_empty())
+                    .is_none_or(|c| c.outputs.is_empty() && !c.has_member_queries())
             }) {
                 continue;
             }
@@ -1295,7 +1365,27 @@ impl Live {
                 if target.plan.interface.delegate.is_some() {
                     // Every occurrence keeps its original identity. Group fields
                     // by owner before evaluating any of their queries.
+                    host.world.member_queries.remove(&(id, interface));
                     let mut groups = BTreeMap::new();
+                    for (&query, required) in &contract.queries {
+                        if matches!(
+                            d.plan.types[required.row_type.0 as usize],
+                            TypeDef::Row { .. }
+                        ) {
+                            continue;
+                        }
+                        if let Some((owner, installed)) = self
+                            .member_owner(peer, *id.as_bytes(), &required.name)
+                            .ok()?
+                        {
+                            groups
+                                .entry(owner)
+                                .or_insert_with(|| (installed, MemberSelection::default()))
+                                .1
+                                .queries
+                                .insert(query);
+                        }
+                    }
                     for (&export, required) in &contract.outputs {
                         let Some((owner, installed)) = self
                             .member_owner(peer, *id.as_bytes(), &required.name)
@@ -1311,8 +1401,9 @@ impl Live {
                         };
                         groups
                             .entry(owner)
-                            .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                            .or_insert_with(|| (installed, MemberSelection::default()))
                             .1
+                            .fields
                             .insert(export);
                     }
                     let view = ExportName {
@@ -1349,7 +1440,7 @@ impl Live {
                             &extra
                         };
                         if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
-                            for &export in &fields {
+                            for &export in &fields.fields {
                                 let name = &contract.outputs[&export].name;
                                 let Some(output) = declaration
                                     .plan
@@ -1386,6 +1477,7 @@ impl Live {
                                     role: peer.access(self)?,
                                 },
                                 &declaration,
+                                || selected.query_plan(None),
                                 &self.application.identity,
                                 &mut current.labels,
                                 None,
@@ -1409,10 +1501,12 @@ impl Live {
                     continue;
                 }
                 // Nested occurrences have no column of their own to bind.
-                if !matches!(
-                    *host.world.rows[&row].fields[&field].value,
-                    Value::Reference(Reference::Handle(_))
-                ) {
+                if (input.is_none() && contract.has_member_queries())
+                    || !matches!(
+                        *host.world.rows[&row].fields[&field].value,
+                        Value::Reference(Reference::Handle(_))
+                    )
+                {
                     let site = crate::exec_core::composition::ReferenceSite {
                         selected: None,
                         handle: id,
@@ -1426,6 +1520,7 @@ impl Live {
                             &d.plan,
                             site,
                             &pd,
+                            || provider.query_plan(None),
                             &self.application.identity,
                             &mut current.labels,
                             None,

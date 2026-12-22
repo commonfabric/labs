@@ -65,6 +65,29 @@ the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
 `rows.remove(row)`. Never reassign the collection field.
 
+## Read another instance's query
+
+Declare the part of the provider you use. For example, a board that takes
+a page and returns a revision can have the type
+`InstanceRef<{ detail: (page: { number: number; start: number }) => { revision: number } }>`.
+In a derived value, use
+`state.board.detail({ number: state.selected, start: 0 }).revision`.
+The page is a single argument. Match its fields by name and type. The board
+can return additional fields. Call a query from a view or derived value.
+Use a verb to request a change.
+
+Bind the board's instance address when you
+[create or rebind the reader](../../development/cf.md). A reader follows
+changes to both the page and the board. Each viewer reads with their own
+access to the board. To display a fallback to a sender, check
+`myRole(state.board) === "sender"` before reading from it. A viewer with
+no role cannot read the role or the query.
+
+Prefer filtering at the provider. A leading equality on a stored field can
+use an index built for that reader's snapshot. Building the index visits the
+source rows. Different labels, a large key set or an unsupported predicate
+can require a scan. Check the server's query cost message at binding time.
+
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |

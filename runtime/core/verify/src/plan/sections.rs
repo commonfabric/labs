@@ -559,6 +559,23 @@ impl Schema<'_> {
 
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
+        for (&ty, names) in &interface.record_names {
+            let TypeDef::Record { fields } = self.ty(ty)? else {
+                return Err(InvalidBinding);
+            };
+            require(
+                fields.keys().copied().eq(0..names.len() as u32)
+                    && names
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == names.len(),
+                InvalidBinding,
+            )?;
+        }
+        for view in &interface.sequences {
+            require(interface.outputs.contains_key(view), InvalidBinding)?;
+        }
         if let Some(input) = interface.delegate {
             let def = self.input(input)?;
             let RefKind::Instance { interface: id } = self.reference(def.ty)? else {

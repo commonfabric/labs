@@ -529,6 +529,9 @@ impl<'a> Lower<'a, '_> {
                 label: LabelExpr::Dynamic,
             },
         );
+        if !reduction {
+            self.plan.interface.sequences.insert(view);
+        }
         self.plan.interface.outputs.insert(
             view,
             ExportOutput {

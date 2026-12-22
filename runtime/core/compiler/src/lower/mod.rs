@@ -535,6 +535,18 @@ pub(crate) fn build(
             l.graph.budget,
         )?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
+        for (&ty, names) in &l.names {
+            if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
+                && fields.len() == names.len()
+                && !l.member_records.contains(&ty)
+            {
+                l.graph.budget.charge(&root, names.len() * 8)?;
+                l.plan.interface.record_names.insert(
+                    ty,
+                    names.iter().map(|name| Text::from(name.as_str())).collect(),
+                );
+            }
+        }
         #[cfg(test)]
         inspect(&l.plan, &flows);
         for (id, mut trace) in l.arguments {

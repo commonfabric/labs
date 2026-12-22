@@ -2138,6 +2138,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
+            let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2394,16 +2395,26 @@ impl<'a> Lower<'a, '_> {
             let live = if let Some(v) = pipeline {
                 inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
                 inputs.extend(v.inputs);
+                let declared =
+                    caller_slot.and_then(|slot| parameters.get(slot.0 as usize).cloned());
                 parameters = v.parameters;
+                if let Some(caller) = declared
+                    && !parameters
+                        .iter()
+                        .any(|p| p.source == ParameterSource::Caller)
+                {
+                    parameters.push(caller);
+                }
                 nodes = v.nodes;
                 sources.push(v.edge);
                 Map::new()
             } else {
-                compact(
+                compact_with_caller(
                     &self.plan.functions,
                     &mut f.block,
                     &mut inputs,
                     &mut parameters,
+                    caller_slot,
                 )?
             };
             // A response projection also depends on its request and the
@@ -2739,6 +2750,9 @@ impl<'a> Lower<'a, '_> {
                     },
                 );
             } else {
+                if mapped {
+                    self.plan.interface.sequences.insert(view);
+                }
                 self.plan.interface.outputs.insert(
                     view,
                     ExportOutput {
@@ -2768,7 +2782,19 @@ pub(super) fn compact(
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
 ) -> Result<Map<ValueId, ValueId>> {
-    let ids = compact_block(functions, block, None)?;
+    compact_with_caller(functions, block, inputs, parameters, None)
+}
+
+// The provider's public signature includes an unused caller argument.
+// Other exports in the same frame still discard that parameter.
+fn compact_with_caller(
+    functions: &[Function],
+    block: &mut Block,
+    inputs: &mut Set<ViewInput>,
+    parameters: &mut Vec<Parameter>,
+    keep: Option<ValueId>,
+) -> Result<Map<ValueId, ValueId>> {
+    let ids = compact_block(functions, block, keep)?;
     parameters.retain_mut(|p| {
         if let Some(new) = ids.get(&ValueId(p.id.0)) {
             p.id = ParameterId(new.0);

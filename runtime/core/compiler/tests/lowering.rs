@@ -5528,6 +5528,73 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
 }
 
 #[test]
+fn a_mapped_query_can_filter_by_position() {
+    let source = r#"
+        import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+        export const App = pattern((s:PatternState<{rows:Default<{n:number}[],[]>}>)=>({
+            select:(q:{n:number})=>s.rows.filter((row,i)=>row.n===q.n+i).map(row=>row.n)
+        }));
+    "#;
+    accepted(&request(source));
+}
+
+#[test]
+fn an_instance_query_has_a_caller_argument_and_a_named_result() {
+    let source = r#"
+        import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        interface Board {
+            detail: (page: { number: number; start: number }) => { revision: number };
+        }
+        export const App = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+            value:s.board.detail({number:4786, start:0}).revision,
+        }));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let contract = plan.interface.requires.values().next().unwrap();
+    let query = contract
+        .queries
+        .values()
+        .find(|q| q.name.current.index_key() == b"detail")
+        .unwrap();
+    assert_eq!(query.parameters.len(), 1);
+    assert_eq!(
+        plan.interface.record_names[&query.row_type][0].index_key(),
+        b"revision"
+    );
+    let reader = verify_plan(&plan).unwrap();
+    let provider = r#"
+        import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const Board = pattern((s:PatternState<{revision:number}>)=>({
+            detail:(q:{start:number;number:number})=>({title:"Extra",revision:q.number+q.start+s.revision})
+        }));
+    "#;
+    let (_, exact) = accepted(&request(provider));
+    assert!(
+        reader
+            .member_query(query, &verify_plan(&exact).unwrap())
+            .is_some()
+    );
+    for wrong in [
+        provider
+            .replace("number:number", "index:number")
+            .replace("q.number", "q.index"),
+        provider.replace("revision:q.", "version:q."),
+    ] {
+        let (_, different) = accepted(&request(&wrong));
+        assert!(
+            reader
+                .member_query(query, &verify_plan(&different).unwrap())
+                .is_none()
+        );
+    }
+    let argument = query.parameters[0].ty;
+    let mut invalid = plan.clone();
+    let fields = invalid.interface.record_names.get_mut(&argument).unwrap();
+    fields[1] = fields[0].clone();
+    assert!(verify_plan(&invalid).is_err());
+}
+
+#[test]
 fn only_handlers_replacing_an_instance_need_its_writable_input() {
     use commonfabric_core_ir::plan::{RefKind, TypeDef};
 
