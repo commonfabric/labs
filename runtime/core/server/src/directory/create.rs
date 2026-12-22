@@ -608,13 +608,17 @@ impl Sweeper {
                 let mut trimmed = swept;
                 let mut signaled = false;
                 let mut deferred = BTreeSet::new();
-                if let Err(error) = shared.collect_files() {
-                    crate::auth::log_error("File collection failed", error);
+                // Opening a space can start tasks, which belong to the host's
+                // runtime.
+                let enter = || shared.runtime.get().map(|host| host.enter());
+                {
+                    let _host = enter();
+                    if let Err(error) = shared.collect_files() {
+                        crate::auth::log_error("File collection failed", error);
+                    }
                 }
                 while !shared.stop.is_cancelled() {
-                    // Opening a space can start tasks, which belong to the
-                    // host's runtime.
-                    let host = shared.runtime.get().map(|host| host.enter());
+                    let host = enter();
                     if host.is_some() {
                         shared.reopen_due(Instant::now());
                     }
