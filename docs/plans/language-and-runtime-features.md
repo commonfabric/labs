@@ -169,6 +169,14 @@ bytes from outside keep the label they arrived with.
     handles character sets and nested parts. A malformed message gives the parts
     that could be read and a list of problems. _Needs_ step 12.
 
+18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null` in
+    a function and in a stored field. The compiler refuses the type, and the
+    verifier refuses a stored null. Most JSON from services holds nulls, such as
+    `"closed_at": null`. Accept null in functions first, then in stored fields,
+    with the comparisons of LANG-98 in filters, grouping and indexes.
+    _Done when_ a list of issues with an absent, a null and a dated `closed_at`
+    decodes, is stored, and is filtered by each of the three.
+
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
 no option that exposes how it is implemented, so that a module can replace it
@@ -194,7 +202,7 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9 and 11 to 15 can start at once. Step 3 follows 1 and 2, step
+Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2, step
 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12, and step 17
 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to #10804
 carry out the plan for [live
