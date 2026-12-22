@@ -361,7 +361,6 @@ fn request(generation: u64) -> RemoteStageRequest {
                 labels: vec![evidence(false)],
                 references: BTreeMap::new(),
                 wrapped: false,
-                reason: None,
             },
         )]
         .into(),

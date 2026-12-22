@@ -320,11 +320,15 @@ impl Datum {
         self.value.children()
     }
 
-    /// Gives the reason that this value, or one that it holds, is unavailable.
+    /// Gives the first-ranked reason that this value, or one that it holds, is
+    /// unavailable (VIEW-80).
     pub fn reason(&self) -> Option<UnavailableReason> {
         match *self.value {
             Value::Reason(reason) => Some(reason),
-            _ => self.children().find_map(Self::reason),
+            _ => self
+                .children()
+                .filter_map(Self::reason)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority()),
         }
     }
 }

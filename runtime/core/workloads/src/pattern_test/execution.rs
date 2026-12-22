@@ -781,16 +781,14 @@ impl Runner<'_> {
         let bindings = Default::default();
         let authority = Default::default();
         let snapshot = || {
-            let mut evaluator = Evaluator::new(
+            Evaluator::new(
                 &plan,
                 &snap.world,
                 &snap.session,
                 &snap.identity,
                 &bindings,
                 &authority,
-            );
-            evaluator.isolated = true;
-            evaluator
+            )
         };
         let collection = Id::from_bytes(self.instances[index].id);
         let mut inputs = ProjectionInputs {
@@ -828,7 +826,7 @@ impl Runner<'_> {
             }
             evaluator.query_bindings = Some(&inputs);
             let mut output =
-                evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
             if let Some(window) = window {
                 output = evaluator.template_window(
                     query,

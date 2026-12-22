@@ -155,10 +155,10 @@ pub struct Evaluator<'a> {
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
-    /// Set for a reader that shows each expression by itself, as a view does.
-    /// A failed expression then gives a reason in its place (VIEW-79). For a
-    /// handler, an effect or a rule the whole query fails.
-    pub isolated: bool,
+    /// Set where a view is read. A failed expression of the view then gives a
+    /// reason in its place (VIEW-79). For a handler, an effect or a rule the
+    /// whole query fails.
+    pub(crate) isolated: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -308,6 +308,14 @@ impl<'a> Evaluator<'a> {
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
     }
 
+    /// Reads the query of a view, where each expression fails by itself.
+    pub(crate) fn as_view(&self) -> Self {
+        Self {
+            isolated: true,
+            ..*self
+        }
+    }
+
     /// Evaluates a view with its authorized unavailable outcome.
     pub fn available_query(
         &self,
@@ -318,7 +326,8 @@ impl<'a> Evaluator<'a> {
         counters: &mut EvalCounters,
     ) -> crate::availability::Outcome<QueryOutput> {
         use crate::availability::{Reason, Unavailable};
-        self.query(query, args, labels, budget, counters)
+        self.as_view()
+            .query(query, args, labels, budget, counters)
             .map_err(|error| {
                 counters
                     .unavailable

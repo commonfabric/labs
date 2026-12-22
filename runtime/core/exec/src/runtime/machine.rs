@@ -1057,8 +1057,10 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Makes the failed instruction's result unavailable (VIEW-79), and with
     /// it every collection and variable that the instruction could have
-    /// changed. A failure passes to the enclosing instruction where this one
-    /// could have left its block, since what follows may then not run.
+    /// changed. The failure passes to the enclosing instruction where this one
+    /// could have left its block, since what follows may then not run, and
+    /// where it has nothing to make unavailable, as a call of a function that
+    /// only checks its arguments does. Such a failure ends at a result.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn isolate(
         &mut self,
@@ -1088,33 +1090,44 @@ impl<'p> Machine<'p, '_, '_> {
         // What follows in this function depends on where the work stopped.
         self.branch_on()?;
         let result = self.result(reason, false)?;
-        let mut nested = false;
+        let mut checked = false;
         while let Some(frame) = stack.last_mut() {
             let failed = frame
                 .next
                 .checked_sub(1)
                 .and_then(|at| frame.block.instructions.get(at))
                 .filter(|instruction| !instruction.operation.may_leave_block());
-            let Some(instruction) = failed else {
-                stack.pop();
-                nested = true;
-                continue;
-            };
-            for id in instruction.operation.changes() {
-                self.spoil(frame.slot(id)?, &result.datum)?;
-            }
-            if nested {
-                for local in frame.locals.borrow_mut().iter_mut().flatten() {
-                    *local = result.clone();
+            if let Some(instruction) = failed {
+                let mut changed = false;
+                for id in instruction.operation.changes() {
+                    changed |= self.spoil(frame.slot(id)?, &result.datum)?;
                 }
+                for (local, assigned) in instruction.operation.locals() {
+                    let mut locals = frame.locals.borrow_mut();
+                    let local = &mut locals[local.0 as usize];
+                    if let Some(slot) = local {
+                        changed |= self.spoil(slot, &result.datum)?;
+                    }
+                    if assigned {
+                        *local = Some(result.clone());
+                        changed = true;
+                    }
+                }
+                if instruction.result.is_some() || (changed && !checked) {
+                    return self.publish(frame, Some(result));
+                }
+                checked = true;
+            } else if frame.next > frame.block.instructions.len() {
+                checked |= matches!(frame.block.exit, Exit::Fault { .. });
             }
-            return self.publish(frame, Some(result));
+            stack.pop();
         }
         Err(failure)
     }
 
     /// Replaces a collection, and each collection it holds, by a reason.
-    fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<()> {
+    /// Reports whether the slot holds one.
+    fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<bool> {
         let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
         while let Some(cell) = cells.pop() {
             let spoiled = LocalCollection::new(reason.clone());
@@ -1126,7 +1139,7 @@ impl<'p> Machine<'p, '_, '_> {
                 held.extend(datum.value.children());
             }
         }
-        Ok(())
+        Ok(slot.mutable.is_some())
     }
 
     /// Runs until the function returns or an instruction fails.

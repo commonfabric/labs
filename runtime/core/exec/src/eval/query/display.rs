@@ -20,7 +20,7 @@ impl Evaluator<'_> {
         evaluate(
             &Evaluator {
                 slice_view: Some(query),
-                ..*self
+                ..self.as_view()
             },
             (query, args, Some((view, display))),
             labels.public(),

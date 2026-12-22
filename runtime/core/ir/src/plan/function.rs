@@ -197,6 +197,24 @@ impl Operation {
         }
     }
 
+    /// The variables that a block of this instruction reads or, where the flag
+    /// is set, assigns.
+    pub fn locals(&self) -> Vec<(LocalId, bool)> {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut locals = Vec::new();
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                match instruction.operation {
+                    Self::LocalGet { local } => locals.push((local, false)),
+                    Self::LocalSet { local, .. } => locals.push((local, true)),
+                    ref operation => operation.push_blocks(&mut pending),
+                }
+            }
+        }
+        locals
+    }
+
     fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {
             Self::Block { arm } => pending.push(&arm.body),

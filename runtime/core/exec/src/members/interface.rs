@@ -704,8 +704,8 @@ impl Projection {
                         pending.extend(part.children());
                     }
                     let label = class(labels, &label)?;
-                    if let Some(reason) = Unavailable::from_datum(value) {
-                        Err((label, reason.reason))
+                    if let Some(reason) = value.reason() {
+                        Err((label, reason.into()))
                     } else {
                         let value = crate::client::encode_field(plan, column.ty.ty, value)
                             .map_err(|_| Error::Format("Invalid exported field"))?;
