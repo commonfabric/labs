@@ -118,12 +118,16 @@ After a failed comparison, the workflow does these steps:
    run passes and its summary says that it was repeated.
 2. It finds the cause. It compares published programs from between the last
    passing night and tonight, and halves the range each time. Not every commit has
-   a published program, so the result is one commit or a short range.
+   a published program, so the result is one commit or a short range. When it
+   cannot narrow the range, for example because the programs have expired, the
+   Topic gives the whole range and says that the cause was not found.
 3. It files a Topic on the team board. The Topic names the action, the timings
    before and after, the commits with their authors, and the run.
 
-The Topic's title names the action and the accepted version. The workflow searches
-for that title first, so a slowdown that lasts for several nights has one Topic.
+The Topic's title names the action and the accepted version. The workflow
+searches for that title first and accepts only a Topic whose whole title is equal.
+Only one run posts at a time. A slowdown that lasts for several nights therefore
+has one Topic.
 It adds a comment only when the action has become slower again by more than its
 limit.
 
