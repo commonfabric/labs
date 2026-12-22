@@ -1906,6 +1906,37 @@ fn svg_geometry_requires_static_attributes() {
 }
 
 #[test]
+fn svg_numbers_are_finite_decimals() {
+    let svg = |attributes: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<svg><rect {attributes}/></svg>}}));"#,
+        ))
+    };
+    for attributes in [
+        r#"width="1e2" height="+.5" x="-3." y="1E-2px" rx="50%""#,
+        r#"opacity="0""#,
+        r#"opacity="1.0""#,
+    ] {
+        accepted(&svg(attributes));
+    }
+    for attributes in [
+        r#"width="""#,
+        r#"width="1e""#,
+        r#"width="0x10""#,
+        r#"width="inf""#,
+        r#"width="Infinity""#,
+        r#"width="1e309""#,
+        r#"width=" 1""#,
+        r#"opacity="nan""#,
+        r#"opacity="1.0000000000000003""#,
+        r#"opacity="-0.1""#,
+    ] {
+        refused(&svg(attributes), "PLAN-7");
+    }
+}
+
+#[test]
 fn tagged_arrays_default_to_empty_values() {
     accepted(&request(
         r#"import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
