@@ -35,7 +35,7 @@ import {
   savedDevice,
 } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
-import { DeviceIdentity, spaceDigest } from "./device-identity.ts";
+import { DeviceIdentity, newSpace, spaceDigest } from "./device-identity.ts";
 
 const hour = 3_600_000n;
 
@@ -787,5 +787,34 @@ describe("reviewed space actions", () => {
       ),
     ).rejects.toThrow();
     expect(snapshot).toEqual(Uint8Array.of(0, 0));
+  });
+});
+
+describe("newSpace()", () => {
+  it("returns a genesis naming the principal first owner, signed by the key of a fresh space", () => {
+    const owner = new SigningKey(new Uint8Array(32).fill(5));
+    const { createdAtMs: _, signature, spaceKey, ...genesis } = newSpace(
+      owner.did,
+      "ab".repeat(32),
+    );
+    const key = Uint8Array.fromHex(spaceKey);
+
+    expect(genesis).toEqual({
+      root: "ab".repeat(32),
+      space: spaceDigest(didFromPublicKey(key)),
+      firstOwner: spaceDigest(owner.did),
+    });
+    expect(Uint8Array.fromHex(signature).length).toBeGreaterThan(3309);
+    expect(newSpace(owner.did).spaceKey).not.toBe(spaceKey);
+  });
+});
+
+describe("spaceDigest()", () => {
+  it("returns the hexadecimal digest an identifier names, and throws for a string that names none", () => {
+    const key = new SigningKey(new Uint8Array(32).fill(6));
+    expect(spaceDigest(key.did)).toHaveLength(64);
+    expect(() => spaceDigest("did:key:z6MkExample")).toThrow(
+      "Invalid space DID",
+    );
   });
 });

@@ -46,7 +46,7 @@ import {
   coseSign1WithLength,
   coseToBeSigned,
   readCoseRecord,
-} from "../protocol/cose.ts";
+} from "@commonfabric/identity/cose";
 
 // A proof that stands in for a record's signature and key holds both.
 const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;

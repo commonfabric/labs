@@ -821,8 +821,8 @@ impl Live {
                         time,
                     )?);
                 }
-                // RULING-PENDING(SPACE-26) Q27. A `delete` with no evidence
-                // comes only from a session of the principal's own key.
+                // A `delete` with no evidence comes only from a session of the
+                // principal's own key (SPACE-26).
                 if verb.id() == SpaceVerbId::Delete
                     && evidence.is_none()
                     && (m.evidence.is_some() || !peer.direct())

@@ -1,0 +1,243 @@
+//! Finds uses of a row after the handler removed it.
+//!
+//! The check follows the names a handler gives to a row. Two names that the
+//! compiler cannot relate are left to the executor, which refuses the event.
+
+use super::function::{Binding, Frame};
+use super::*;
+
+/// A source expression that always holds the same row until it is assigned.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RowPlace {
+    Value(ValueId),
+    Local(LocalId),
+    Event(String, Vec<String>),
+}
+
+/// A removal and the relation of the row. The place is absent when no name
+/// in scope is known to hold the row.
+#[derive(Clone, PartialEq, Eq)]
+struct Removal {
+    place: Option<RowPlace>,
+    relation: RelationId,
+    line: usize,
+}
+
+/// The removals and the field uses on the paths that reach a point of a handler.
+#[derive(Clone, Default)]
+pub(super) struct RowUses {
+    removals: Vec<Removal>,
+    /// Removals on the paths that have left this function.
+    left: Vec<Removal>,
+    uses: Map<RowPlace, Span>,
+    /// The rows a helper received, and the line that called it.
+    pub(super) arguments: Vec<Option<RowPlace>>,
+    pub(super) line: usize,
+    pub(super) call: Span,
+}
+
+impl RowUses {
+    pub(super) fn work(&self) -> usize {
+        size_of::<Removal>() * (self.removals.len() + self.left.len())
+            + size_of::<RowPlace>() * self.uses.len()
+    }
+
+    /// Adds what a nested block did. `len` counts the slots of this block,
+    /// which cannot name a value of the nested one. `leaves` says that the
+    /// nested block ends the function.
+    pub(super) fn merge(&mut self, inner: &Self, len: usize, leaves: bool) {
+        let visible =
+            |place: &RowPlace| !matches!(place, RowPlace::Value(id) if id.0 as usize >= len);
+        let mut add = |removals: &[Removal], leaves: bool| {
+            let list = if leaves {
+                &mut self.left
+            } else {
+                &mut self.removals
+            };
+            for removal in removals {
+                let mut removal = removal.clone();
+                removal.place = removal.place.filter(visible);
+                if !list.contains(&removal) {
+                    list.push(removal);
+                }
+            }
+        };
+        add(&inner.removals, leaves);
+        add(&inner.left, true);
+        for (place, &at) in &inner.uses {
+            if visible(place) {
+                self.uses.entry(place.clone()).or_insert(at);
+            }
+        }
+    }
+
+    /// Forgets a variable that now holds another value.
+    pub(super) fn assign(&mut self, local: LocalId) {
+        let place = RowPlace::Local(local);
+        for removal in self.removals.iter_mut().chain(&mut self.left) {
+            if removal.place.as_ref() == Some(&place) {
+                removal.place = None;
+            }
+        }
+        self.uses.remove(&place);
+    }
+
+    /// Starts one step of a loop with the removals that came before it.
+    pub(super) fn step(&self) -> Self {
+        Self {
+            uses: Map::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Starts a helper. Each link pairs a place of the caller with the
+    /// helper's own place for the same row.
+    pub(super) fn enter(&mut self, caller: &Self, links: &[(RowPlace, RowPlace)]) {
+        self.removals = caller
+            .removals
+            .iter()
+            .filter_map(|removal| {
+                let (_, own) = links
+                    .iter()
+                    .find(|(place, _)| Some(place) == removal.place.as_ref())?;
+                Some(Removal {
+                    place: Some(own.clone()),
+                    ..removal.clone()
+                })
+            })
+            .collect();
+    }
+
+    /// Adds a helper's removals and uses to its caller at the line of the call.
+    pub(super) fn leave(&mut self, helper: &Self, links: &[(RowPlace, RowPlace)], span: Span) {
+        let outer = |own: &RowPlace| {
+            links
+                .iter()
+                .find(|(_, place)| place == own)
+                .map(|(place, _)| place.clone())
+        };
+        for removal in helper.removals.iter().chain(&helper.left) {
+            let removal = Removal {
+                place: removal.place.as_ref().and_then(outer),
+                relation: removal.relation,
+                line: helper.line,
+            };
+            if !self
+                .removals
+                .iter()
+                .any(|known| removal.place.is_some() && known.place == removal.place)
+            {
+                self.removals.push(removal);
+            }
+        }
+        for place in helper.uses.keys().filter_map(outer) {
+            self.uses.entry(place).or_insert(span);
+        }
+    }
+}
+
+impl Lower<'_, '_> {
+    pub(super) fn is_row(&self, value: &Value) -> bool {
+        self.row_relation(value.ty).is_some()
+    }
+
+    /// Finds the relation of a row, or of a row that can be absent.
+    fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        self.relation(ty).ok()
+    }
+
+    pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
+        Some(match self.binding(f, e)? {
+            Binding::Local(value) => RowPlace::Value(value.id),
+            Binding::Row(_, id) => RowPlace::Value(id),
+            Binding::Mutable(local, ..) => RowPlace::Local(local),
+            Binding::EventField(name) => RowPlace::Event(name, vec![]),
+            Binding::EventPath(name, path) => RowPlace::Event(name, path),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn remove_row(&self, f: &mut Frame, e: &Expression, relation: RelationId) {
+        let place = self.row_place(f, e);
+        let line = self.graph.error(&f.file, e.span(), "LANG-44", "").line;
+        f.rows.removals.push(Removal {
+            place,
+            relation,
+            line,
+        });
+    }
+
+    /// Checks a read or a write of a field of the row `owner`.
+    pub(super) fn use_row(&self, f: &mut Frame, owner: &Expression, span: Span) -> Result<()> {
+        if f.pure {
+            return Ok(());
+        }
+        let Some(place) = self.row_place(f, owner) else {
+            return Ok(());
+        };
+        if let Some(removal) = f
+            .rows
+            .removals
+            .iter()
+            .find(|removal| removal.place.as_ref() == Some(&place))
+        {
+            return Err(self.graph.error(
+                &f.file,
+                span,
+                "LANG-44",
+                format!(
+                    "The handler removed this row on line {}, so its fields can no longer be \
+                     used. Read the field into a `const` before the removal.",
+                    removal.line
+                ),
+            ));
+        }
+        f.rows.uses.entry(place).or_insert(span);
+        Ok(())
+    }
+
+    /// Checks that no step of a loop can use a row that an earlier step
+    /// removed. `entry` is the frame around the loop and `body` is the frame
+    /// after one step. `item` holds the element that the step visits.
+    pub(super) fn check_loop_rows(
+        &self,
+        entry: &Frame,
+        body: &Frame,
+        item: ValueId,
+        element: TypeId,
+    ) -> Result<()> {
+        let len = entry.types.len();
+        let item = RowPlace::Value(item);
+        let relation = self.row_relation(element);
+        for removal in &body.rows.removals[entry.rows.removals.len()..] {
+            let outer = removal.place.as_ref().filter(|place| {
+                matches!(place, RowPlace::Value(id) if (id.0 as usize) < len)
+                    || matches!(place, RowPlace::Event(..))
+            });
+            let used = outer
+                .and_then(|place| body.rows.uses.get(place))
+                .or_else(|| {
+                    (relation == Some(removal.relation) && removal.place.as_ref() != Some(&item))
+                        .then(|| body.rows.uses.get(&item))
+                        .flatten()
+                });
+            if let Some(&span) = used {
+                return Err(self.graph.error(
+                    &body.file,
+                    span,
+                    "LANG-44",
+                    format!(
+                        "A later step of this loop can use the row that line {} removes. \
+                         Collect the rows to remove in an array, and remove them after the loop.",
+                        removal.line
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}

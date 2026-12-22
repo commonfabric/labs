@@ -1,6 +1,6 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 
-import { writeStyle } from "./css.ts";
+import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
 
@@ -76,6 +76,9 @@ interface Writer {
 
   /** Releases resources held by the sink. */
   readonly dispose?: () => void;
+
+  /** Names the declaration a style sink refuses, as `refusedDeclaration()`. */
+  readonly refused?: (value: unknown, constant: boolean) => string | undefined;
 }
 
 const NAME = /^[a-z_][a-z0-9_.:-]*$/i;
@@ -261,8 +264,8 @@ export function makeWriter(
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
-  const field = (sink.kind === "ComponentProperty" ? sink.property : name)
-    ?.toLowerCase();
+  const target = sink.kind === "ComponentProperty" ? sink.property : name;
+  const field = target?.toLowerCase();
   const style = sink.kind === "Style"
     ? field === "style" || field === "transition"
     : field === "style" &&
@@ -270,6 +273,16 @@ export function makeWriter(
         (component && sink.kind === "ComponentProperty"));
   return {
     dispose: writer.dispose,
+    refused:
+      target !== undefined && (sink.kind === "Style" || field === "style")
+        ? (value, constant) =>
+          refusedDeclaration(
+            node as DomElement,
+            target,
+            scalarText(value) ?? value,
+            constant,
+          )
+        : undefined,
     write(value) {
       try {
         const accepted = writer.write(value);
