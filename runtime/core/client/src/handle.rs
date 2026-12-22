@@ -1,6 +1,8 @@
 //! A shareable service interface to one authenticated session.
 
-use crate::{Address, Client, ClientError, ClientResult, Described, Id, Json, Read};
+use crate::{
+    Address, Client, ClientError, ClientResult, Described, Id, Json, Read, calls::Gesture,
+};
 
 /// Clones share a lease, request IDs, subscriptions, and interface cache.
 /// A handle stays on its original session when its owner reconnects.
@@ -64,7 +66,7 @@ impl ClientHandle {
     ) -> ClientResult<Json> {
         self.0
             .clone()
-            .call_inner(address, args, id, None, confirm)
+            .call_inner(address, args, id, Gesture::AsNeeded(None), confirm)
             .await
             .map(|v| v.json)
             .map_err(ClientError::classify)

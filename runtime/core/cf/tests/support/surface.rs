@@ -79,6 +79,7 @@ fn completion_slots() {
                 | "successor"
                 | "sender"
                 | "addressee"
+                | "confirm"
                 | "target"
                 | "deprecation"
                 | "entity"

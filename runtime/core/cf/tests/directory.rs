@@ -114,7 +114,7 @@ impl Server {
         fs::create_dir(root.join("spaces")).unwrap();
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
-            "creators": { did(1): 4 },
+            "creators": { did(1): 5 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
@@ -4468,4 +4468,98 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
         "guard"
     );
     assert_eq!(read()["edits"], before["edits"]);
+}
+
+/// Lists a space in the home, as the shell does after `create`.
+fn list_in_home(s: &Server, home: &str, space: &str) {
+    let instance = s.ok(&["resolve", &format!("{space}/~space")])["address"].clone();
+    let joined = s.ok(&[
+        "call",
+        &format!("{home}/~root/join"),
+        &json!({
+            "did": space.rsplit('/').next().unwrap(),
+            "instance": instance,
+            "invitationId": "",
+            "needsSecret": false,
+        })
+        .to_string(),
+    ]);
+    let entry = field(&s.ok(&["read", &format!("{space}/~space/me")]), "3");
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/recordSpace"),
+        &json!({"membershipId": entry, "role": "owner", "run": joined["minted"][0]}).to_string(),
+    ]);
+}
+
+#[test]
+fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
+    let s = Server::start();
+    let home = s.ok(&["home", "setup"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = || s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let (private, demoted, unlisted) = (create(), create(), create());
+    let (published, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &published, lineage, "--audience", "everyone"]);
+    s.ok(&["grant", &demoted, &did(2), "owner", "--confirm-stdin"]);
+    s.run(
+        2,
+        &["grant", &demoted, &did(1), "reader", "--confirm-stdin"],
+        0,
+    );
+    for space in [&private, &demoted, &published] {
+        list_in_home(&s, &home, space);
+    }
+    // A sender in a home only delivers to its person, so it keeps nothing.
+    s.ok(&["grant", &home, &did(3), "sender", "--confirm-stdin"]);
+    // A profile on another server is named and kept.
+    let instance = s.ok(&["instantiate", &published, lineage])["instance"].clone();
+    let elsewhere = format!(
+        "cf://elsewhere.example/{}",
+        private.rsplit('/').next().unwrap()
+    );
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/addProfile"),
+        &json!({"root": format!("{elsewhere}/~root"), "target": instance}).to_string(),
+    ]);
+
+    s.run(1, &["id", "retire", "--confirm", &did(2)], 2);
+    // A session with a scope would read the spaces outside it as missing.
+    let bounded = json!({"spaces": [home.rsplit('/').next().unwrap()]}).to_string();
+    s.run(
+        1,
+        &["id", "retire", "--confirm", &did(1), "--scope", &bounded],
+        2,
+    );
+    s.ok(&["members", &private]);
+    s.ok(&["members", &home]);
+
+    // Standard input is a pipe, so no person confirms anything.
+    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    assert_eq!(
+        retired,
+        json!({
+            "status": "retired",
+            "deleted": [private, home],
+            "kept": [
+                {"space": demoted, "reason": "not-owner"},
+                {"space": published, "reason": "read-by-others"},
+                {"space": elsewhere, "reason": "elsewhere"},
+            ],
+            "missing": [],
+        })
+    );
+    s.run(1, &["members", &private], 11);
+    s.run(1, &["members", &home], 11);
+    s.run(2, &["members", &demoted], 0);
+    s.ok(&["publications", &published]);
+    s.ok(&["members", &unlisted]);
+    assert_eq!(
+        s.ok(&["id", "retire", "--confirm", &did(1)]),
+        json!({"status": "retired", "deleted": [], "kept": [], "missing": [home]})
+    );
 }

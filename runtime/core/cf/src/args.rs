@@ -198,6 +198,17 @@ pub struct Follow {
 }
 
 #[derive(Subcommand)]
+pub enum Identity {
+    /// Delete each space the home lists that nobody else can read, then the
+    /// home, with consent given in advance and nobody present
+    Retire {
+        /// The signing key's DID, to confirm which identity is retired
+        #[arg(long)]
+        confirm: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum Home {
     /// Create the authenticated principal's home and install its root
     #[command(alias = "create")]
@@ -374,8 +385,12 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
-    /// Print the signing key’s DID
-    Identity,
+    /// Print the signing key’s DID, or retire its identity
+    #[command(visible_alias = "id")]
+    Identity {
+        #[command(subcommand)]
+        action: Option<Identity>,
+    },
     /// Print the signing key’s DID and the 24 words that restore it
     RecoveryPhrase,
     /// Sign a genesis and create a space
