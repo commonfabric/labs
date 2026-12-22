@@ -159,6 +159,46 @@ describe("manifest", () => {
       });
     });
 
+    it("returns each member a package depends on with what it can turn on there", async () => {
+      const crate = (name: string) => ({
+        [`${name}/Cargo.toml`]:
+          `[package]\nname = "${name}"\nedition = "2024"\n`,
+        [`${name}/src/lib.rs`]: "",
+      });
+      const root = await workspace({
+        "Cargo.toml": '[workspace]\nmembers = ["a", "b", "c"]\n',
+        "a/Cargo.toml": [
+          "[package]",
+          'name = "a"',
+          'edition = "2024"',
+          "[features]",
+          'fast = ["b/y", "c?/z"]',
+          "[dependencies]",
+          'b = { path = "../b", features = ["x"] }',
+          'serde = { version = "1", features = ["std"] }',
+          "[dev-dependencies]",
+          'c = { path = "../c", default-features = false, optional = false }',
+        ].join("\n"),
+        "a/src/lib.rs": "",
+        ...crate("b"),
+        ...crate("c"),
+      });
+      const packages = await readWorkspace(root);
+      expect(Object.fromEntries(packages.map(({ name, dependsOn }) => [
+        name,
+        Object.fromEntries(
+          Object.entries(dependsOn).map(([at, turned]) => [
+            path.relative(root, at),
+            turned,
+          ]),
+        ),
+      ]))).toEqual({
+        a: { b: ["default", "x", "y"], c: ["z"] },
+        b: {},
+        c: {},
+      });
+    });
+
     it("throws for what Cargo refuses and for what the reading does not follow", async () => {
       const unfollowed = "does not follow: extend the reading";
       const refused: [Record<string, string | { link: string }>, string][] = [
@@ -267,6 +307,16 @@ describe("manifest", () => {
         [
           member("[dependencies]\nx = { workspace = true }"),
           "the inherited dependency `x`",
+        ],
+        [
+          member(
+            '[dependencies]\nx = { version = "1", default_features = false }',
+          ),
+          "`default_features` of `x`",
+        ],
+        [
+          member('[dependencies]\nx = { version = "1", features = "std" }'),
+          "`dependencies.x.features` in",
         ],
         [
           member('[dependencies]\nb = { path = "../b" }', {

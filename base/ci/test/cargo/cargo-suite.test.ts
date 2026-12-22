@@ -157,6 +157,7 @@ describe("cargo-suite", () => {
           name: "sums",
           requiredFeatures: [],
           packageFeatures: {},
+          memberFeatures: [],
           harness: true,
         },
         {
@@ -166,6 +167,7 @@ describe("cargo-suite", () => {
           name: "sums",
           requiredFeatures: [],
           packageFeatures: {},
+          memberFeatures: [],
           harness: true,
         },
         {
@@ -175,6 +177,7 @@ describe("cargo-suite", () => {
           name: "adding",
           requiredFeatures: [],
           packageFeatures: {},
+          memberFeatures: [],
           harness: true,
         },
         {
@@ -184,6 +187,7 @@ describe("cargo-suite", () => {
           name: "whole",
           requiredFeatures: [],
           packageFeatures: {},
+          memberFeatures: [],
           harness: false,
         },
       ]);

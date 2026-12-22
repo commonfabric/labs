@@ -68,8 +68,13 @@ export interface DeclaredPackage {
 
   targets: DeclaredTarget[];
 
-  /** The directories of the members it depends on by path, absolute. */
-  dependsOn: string[];
+  /**
+   * The members it depends on by path, by their directories, absolute, each
+   * with the features of it this package can turn on: those its declarations
+   * of the dependency name, `default` unless one sets `default-features =
+   * false`, and those its features name as `dependency/feature`.
+   */
+  dependsOn: Record<string, string[]>;
 }
 
 /** A table of a manifest, read as TOML. */
@@ -164,7 +169,7 @@ export async function readWorkspace(
   const packages: DeclaredPackage[] = [];
   for (const directory of directories) {
     const declared = await packageOf(directory, await readManifest(directory));
-    for (const at of declared.dependsOn) {
+    for (const at of Object.keys(declared.dependsOn)) {
       if (!directories.has(at)) {
         unfollowed(directory, `a path dependency on ${at}, no member`);
       }
@@ -271,31 +276,75 @@ async function packageOf(
     KINDS.map((kind) => targetsOf(directory, table, name, kind)),
   );
   const dependencies = dependenciesOf(directory, table);
+  const features = featuresOf(directory, table, dependencies);
   return {
     name,
     directory,
-    features: featuresOf(directory, table, dependencies),
+    features,
     targets: [...library === undefined ? [] : [library], ...others.flat()],
-    dependsOn: [
-      ...new Set(
-        dependencies.flatMap(({ at }) => at === undefined ? [] : [at]),
-      ),
-    ].sort(),
+    dependsOn: pathDependencies(dependencies, features),
   };
+}
+
+/** One dependency of a package, as {@link pathDependencies} takes it. */
+export interface Dependency {
+  /** Its name in the package, which `dependency/feature` uses. */
+  name: string;
+
+  /** For a path dependency, its directory, absolute. */
+  at?: string;
+
+  /** Its features the declaration turns on, `default` among them. */
+  turnsOn: readonly string[];
+}
+
+/**
+ * Each member a package with `dependencies` and `features` depends on by
+ * path, with the features of it the package can turn on, as
+ * {@link DeclaredPackage.dependsOn} gives them.
+ */
+export function pathDependencies(
+  dependencies: readonly Dependency[],
+  features: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const on = new Map<string, Set<string>>();
+  const named = new Map<string, Set<string>>();
+  for (const { name, at, turnsOn } of dependencies) {
+    if (at === undefined) continue;
+    const turned = on.get(at) ?? new Set();
+    for (const feature of turnsOn) turned.add(feature);
+    on.set(at, turned);
+    named.set(name, turned);
+  }
+  for (const implied of Object.values(features)) {
+    for (const one of implied) {
+      const slash = one.indexOf("/");
+      if (slash < 0) continue;
+      named.get(one.slice(0, slash).replace(/\?$/, ""))?.add(
+        one.slice(slash + 1),
+      );
+    }
+  }
+  return Object.fromEntries(
+    [...on].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      .map(([at, turned]) => [at, [...turned].sort()]),
+  );
 }
 
 /**
  * Each dependency the manifest `table` in `directory` declares, its
- * platform-specific ones included: its name, whether it is optional, and,
- * for a path dependency, its directory, absolute.
+ * platform-specific ones included: its name, whether it is optional, the
+ * features of it the declaration turns on, and, for a path dependency, its
+ * directory, absolute.
  *
  * @throws where a dependency is neither a version nor a table, or is
- * inherited from the workspace, which the reading does not follow.
+ * inherited from the workspace or spells `default-features` the old way,
+ * which the reading does not follow.
  */
 function dependenciesOf(
   directory: string,
   table: Table,
-): { name: string; optional: boolean; at?: string }[] {
+): (Dependency & { optional: boolean })[] {
   const platforms = tableOf(table, "target", directory);
   const levels: [string, Table][] = [
     ["", table],
@@ -317,7 +366,9 @@ function dependenciesOf(
     );
   });
   return declared.map(({ key, where, name, value }) => {
-    if (typeof value === "string") return { name, optional: false };
+    if (typeof value === "string") {
+      return { name, optional: false, turnsOn: ["default"] };
+    }
     if (!isObjectNotArray(value)) {
       throw new Error(
         `the dependency \`${name}\` in ${directory}/Cargo.toml is neither a ` +
@@ -327,8 +378,15 @@ function dependenciesOf(
     if (value.workspace !== undefined) {
       unfollowed(directory, `the inherited dependency \`${name}\``);
     }
+    if (value.default_features !== undefined) {
+      unfollowed(directory, `\`default_features\` of \`${name}\``);
+    }
     const at = stringOf(value, "path", directory);
     const optional = flagOf(value, "optional", false, directory);
+    const turnsOn = [
+      ...flagOf(value, "default-features", true, directory) ? ["default"] : [],
+      ...stringsOf(value.features, `${where}.${name}.features`, directory),
+    ];
     if (optional && key === "dev-dependencies") {
       throw new Error(
         `the dependency \`${name}\` in \`${where}\` of ${directory}/Cargo.toml ` +
@@ -338,6 +396,7 @@ function dependenciesOf(
     return {
       name,
       optional,
+      turnsOn,
       ...at === undefined ? {} : { at: path.resolve(directory, at) },
     };
   });

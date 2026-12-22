@@ -186,6 +186,7 @@ describe("featuresOff()", () => {
       full: ["fast", "dep:serde"],
       fast: [],
     },
+    memberFeatures: [],
     harness: true,
     sources: [],
   };
@@ -222,5 +223,25 @@ describe("featuresOff()", () => {
     expect(featuresOff(target, ["fast"], ["--no-default-features"])).toEqual([
       "search",
     ]);
+  });
+
+  it("returns what is off where another member turns on only what is on", () => {
+    expect(featuresOff({ ...target, memberFeatures: ["default"] }, []))
+      .toEqual(["fast"]);
+  });
+
+  it("throws where another member can turn on what is off", () => {
+    expect(() => featuresOff({ ...target, memberFeatures: ["full"] }, []))
+      .toThrow(
+        "core/kit/tests/search.rs requires fast, which another member of its " +
+          "workspace can turn on",
+      );
+    expect(() =>
+      featuresOff(
+        { ...target, memberFeatures: ["default"] },
+        ["fast"],
+        ["--no-default-features"],
+      )
+    ).toThrow("requires search, which another member");
   });
 });

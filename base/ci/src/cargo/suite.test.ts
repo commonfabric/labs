@@ -26,6 +26,7 @@ function target(
     name: unit.split("/")[1]!,
     requiredFeatures: [],
     packageFeatures: {},
+    memberFeatures: [],
     harness: true,
     sources: [unit, unit.replace("lib.rs", "extra.rs")],
     ...overrides,

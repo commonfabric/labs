@@ -40,6 +40,12 @@ export interface CargoTarget {
   packageFeatures: Readonly<Record<string, readonly string[]>>;
 
   /**
+   * The features of its package that the workspace's other members can turn
+   * on through their dependencies on it, wherever Cargo builds them with it.
+   */
+  memberFeatures: readonly string[];
+
+  /**
    * Whether its binary is Rust's test harness, which lists its tests and
    * runs one when asked. A target its manifest gives `harness = false` runs
    * whole, as one test named for the target.
@@ -90,7 +96,9 @@ export async function cargoCrates(
   return (await readWorkspace(path.join(root, workspace))).map((declared) => ({
     package: declared.name,
     directory: relativeInside(root, declared.directory),
-    dependsOn: declared.dependsOn.map((at) => relativeInside(root, at)),
+    dependsOn: Object.keys(declared.dependsOn).map((at) =>
+      relativeInside(root, at)
+    ),
   }));
 }
 
@@ -109,7 +117,15 @@ export async function cargoTargets(
   workspace: string,
 ): Promise<CargoTarget[]> {
   const targets: CargoTarget[] = [];
-  for (const declared of await readWorkspace(path.join(root, workspace))) {
+  const packages = await readWorkspace(path.join(root, workspace));
+  for (const declared of packages) {
+    const memberFeatures = [
+      ...new Set(
+        packages.flatMap((other) =>
+          other === declared ? [] : other.dependsOn[declared.directory] ?? []
+        ),
+      ),
+    ].sort();
     const roots = new Set(declared.targets.map((target) => target.root));
     for (const target of declared.targets.filter(({ test }) => test)) {
       const unit = relativeInside(root, target.root);
@@ -120,6 +136,7 @@ export async function cargoTargets(
         name: target.name,
         requiredFeatures: target.requiredFeatures,
         packageFeatures: declared.features,
+        memberFeatures,
         harness: target.harness,
         sources: [
           unit,
@@ -158,6 +175,10 @@ function relativeInside(root: string, file: string): string {
  * other arguments take them. Cargo builds a target only where this is empty.
  * A required feature of a dependency is the dependency's to resolve, and is
  * not among them.
+ *
+ * @throws where another member of the workspace can turn on one of them, so
+ * that whether Cargo builds the target turns on which packages a build
+ * selects with it.
  */
 export function featuresOff(
   target: CargoTarget,
@@ -170,9 +191,19 @@ export function featuresOff(
     features,
     !cargoArgs.includes("--no-default-features"),
   );
-  return target.requiredFeatures.filter((feature) =>
+  const off = target.requiredFeatures.filter((feature) =>
     !feature.includes("/") && !on.has(feature)
   );
+  const elsewhere = enabledFeatures(target, target.memberFeatures, false);
+  const unsure = off.filter((feature) => elsewhere.has(feature));
+  if (unsure.length > 0) {
+    throw new Error(
+      `${target.unit} requires ${unsure.join(", ")}, which another member ` +
+        "of its workspace can turn on, so whether Cargo builds it turns on " +
+        "which packages a build selects with it",
+    );
+  }
+  return off;
 }
 
 /**

@@ -130,14 +130,23 @@ describe("metadata", () => {
   describe("metadataFacts()", () => {
     it("returns each package's features, test targets and path dependencies as lines", async () => {
       const { exec } = cargoPrinting(described("/w", {
-        dependencies: [{ name: "util", path: "/w/util" }, { name: "serde" }],
+        dependencies: [
+          {
+            name: "util",
+            rename: "tools",
+            path: "/w/util",
+            features: ["fast"],
+            uses_default_features: false,
+          },
+          { name: "serde", features: [], uses_default_features: true },
+        ],
       }));
       expect(await metadataFacts("/w", exec)).toEqual(
         new Map([[
           "kit",
           new Set([
             "feature fast = ",
-            "depends on util",
+            "depends on util, turning on fast",
             "lib kit at kit/src/lib.rs",
             "test figures at kit/tests/figures.rs, needing fast",
           ]),

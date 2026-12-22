@@ -19,6 +19,7 @@ import {
   type DeclaredTarget,
   isStringList,
   isTargetKind,
+  pathDependencies,
   readWorkspace,
 } from "./manifest.ts";
 
@@ -74,19 +75,39 @@ export async function metadataFacts(
       throw new Error("`cargo metadata` printed a package it did not describe");
     }
     const lines = new Set<string>();
-    for (const dependency of described.dependencies) {
-      if (!isObjectNotArray(dependency)) {
-        throw new Error("`cargo metadata` printed an unreadable dependency");
-      }
-      if (typeof dependency.path === "string") {
-        lines.add(dependencyLine(workspace, dependency.path));
-      }
-    }
+    const features: Record<string, string[]> = {};
     for (const [feature, implied] of Object.entries(described.features)) {
       if (!isStringList(implied)) {
         throw new Error(`\`cargo metadata\` printed an unreadable feature`);
       }
+      features[feature] = implied;
       lines.add(featureLine(feature, implied));
+    }
+    const dependencies = described.dependencies.map((dependency) => {
+      if (
+        !isObjectNotArray(dependency) || typeof dependency.name !== "string" ||
+        !isStringList(dependency.features) ||
+        typeof dependency.uses_default_features !== "boolean"
+      ) {
+        throw new Error("`cargo metadata` printed an unreadable dependency");
+      }
+      return {
+        name: typeof dependency.rename === "string"
+          ? dependency.rename
+          : dependency.name,
+        ...typeof dependency.path === "string" ? { at: dependency.path } : {},
+        turnsOn: [
+          ...dependency.uses_default_features ? ["default"] : [],
+          ...dependency.features,
+        ],
+      };
+    });
+    for (
+      const [at, turned] of Object.entries(
+        pathDependencies(dependencies, features),
+      )
+    ) {
+      lines.add(dependencyLine(workspace, at, turned));
     }
     for (const target of described.targets) {
       if (
@@ -133,14 +154,21 @@ export function manifestFacts(
         featureLine(feature, implied)
       ),
       ...declared.targets.map((target) => targetLine(workspace, target)),
-      ...declared.dependsOn.map((at) => dependencyLine(workspace, at)),
+      ...Object.entries(declared.dependsOn).map(([at, turned]) =>
+        dependencyLine(workspace, at, turned)
+      ),
     ]),
   ]));
 }
 
 /** One path dependency, as both readings write it. */
-function dependencyLine(workspace: string, at: string): string {
-  return `depends on ${path.relative(workspace, at)}`;
+function dependencyLine(
+  workspace: string,
+  at: string,
+  turned: readonly string[],
+): string {
+  return `depends on ${path.relative(workspace, at)}, turning on ` +
+    (turned.length === 0 ? "nothing" : turned.join(", "));
 }
 
 /** One feature, as both readings write it. */
