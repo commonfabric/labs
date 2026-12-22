@@ -6,10 +6,7 @@ import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { debugStr } from "@commonfabric/data-model";
-import {
-  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
-  parsePlanLockForTestingOnly as parsePlanLock,
-} from "@commonfabric/pattern-language/for-testing-only";
+import type { PlanLock } from "@commonfabric/pattern-language/for-testing-only";
 
 import {
   connectDirectory,
@@ -212,11 +209,10 @@ export async function seed(
   topics: SnapshotTopic[],
   signers: SessionSigners,
 ): Promise<string[]> {
-  const lock = parsePlanLock(
+  const lock: PlanLock = JSON.parse(
     await Deno.readTextFile(resolve(dir, "instance.lock")),
   );
   const bytes = await Deno.readFile(resolve(dir, "instance.plan"));
-  const plan = decodeExecutablePlan(bytes);
   const planHash = sha256(bytes).toHex();
   const relation = lock.relations.active["entry#Topics.topics"];
   const root = lock.views.active["entry#Topics.[UI]"];
@@ -241,7 +237,7 @@ export async function seed(
     }
     return await replayTopics(topics, async (name, batch, offset) => {
       const verb = lock.exports.active["verb:entry#Topics." + name];
-      if (!plan.interface.verbs.has(verb)) {
+      if (verb === undefined) {
         throw new Error(debugStr`Missing verb $quote${name}`);
       }
       const clientEventId = crypto.getRandomValues(new Uint8Array(32))
