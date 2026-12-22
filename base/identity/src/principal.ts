@@ -6,8 +6,10 @@
  */
 
 import { hkdf } from "@noble/hashes/hkdf.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 as hkdfHash } from "@noble/hashes/sha2.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+
+import { sha256 } from "@commonfabric/content-hash";
 
 import { encodeBase58btc } from "./base58.ts";
 import {
@@ -39,7 +41,7 @@ export const SEED_LENGTH = 32;
 export const HYBRID_SIGNATURE_LENGTH = PUBLIC_KEY_LENGTH + SIGNATURE_LENGTH;
 
 /** The varint of the multicodec code `mldsa-65-pub`, 0x1211. */
-export const MLDSA65_PUB_TAG = Uint8Array.of(0x91, 0x24);
+const MLDSA65_PUB_TAG = Uint8Array.of(0x91, 0x24);
 
 /**
  * Derives 32 bytes from `seed` for `purpose`, with HKDF-SHA-256 and an empty
@@ -53,7 +55,7 @@ function derive(seed: Uint8Array, purpose: string): Uint8Array<ArrayBuffer> {
   if (!purpose.isWellFormed()) {
     throw new RangeError("A derivation name must be well-formed Unicode");
   }
-  return hkdf(sha256, seed, undefined, utf8.encode(domain + purpose), 32);
+  return hkdf(hkdfHash, seed, undefined, utf8.encode(domain + purpose), 32);
 }
 
 /** Derives the FIPS 204 key generation seed. */

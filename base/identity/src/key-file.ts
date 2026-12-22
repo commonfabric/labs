@@ -8,6 +8,8 @@
 import { decode, encode } from "@commonfabric/text/utf8";
 import { base64pad } from "multiformats/bases/base64";
 
+import { SEED_LENGTH } from "./principal.ts";
+
 /** The PEM label of an ML-DSA-65 principal's seed. */
 export const MLDSA65_SEED_LABEL = "COMMONFABRIC ML-DSA-65 SEED";
 
@@ -40,7 +42,7 @@ export function toKeyFile(seed: Uint8Array): Uint8Array {
  * Decodes the seed a key file holds. Whitespace may surround the block.
  *
  * @throws If `input` is anything but one seed block whose body is padded
- *   base64.
+ *   base64 of 32 bytes.
  */
 export function readKeyFile(input: Uint8Array): Uint8Array {
   const block = PEM_BLOCK.exec(decode(input).trim());
@@ -53,5 +55,11 @@ export function readKeyFile(input: Uint8Array): Uint8Array {
   if (!PADDED_BASE64.test(body)) {
     throw new SyntaxError("The PEM body is not padded base64.");
   }
-  return base64pad.baseDecode(body);
+  const seed = base64pad.baseDecode(body);
+  if (seed.length !== SEED_LENGTH) {
+    throw new SyntaxError(
+      `An ML-DSA-65 seed is ${SEED_LENGTH} bytes; this one is ${seed.length}.`,
+    );
+  }
+  return seed;
 }

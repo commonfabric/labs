@@ -28,6 +28,8 @@ The package has these entry points:
   material.
 - `@commonfabric/identity/did` holds the DID vocabulary the whole repository
   shares.
+- `@commonfabric/identity/dag-cbor` holds the deterministic DAG-CBOR subset that
+  UCAN delegations are encoded in.
 - `@commonfabric/identity` holds `Identity`, a principal that carries its key
   pair as a `FabricKeyPair` and reads and writes key files, and the functions
   that issue and verify UCAN delegations.

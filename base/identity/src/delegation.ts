@@ -33,7 +33,7 @@ import {
 import type { DIDPeer } from "./did.ts";
 import type { AsBytes, Signer } from "./interface.ts";
 import { isPrincipalDID } from "./peer.ts";
-import { MLDSA65_PUB_TAG, verifyHybridSignature } from "./principal.ts";
+import { verifyHybridSignature } from "./principal.ts";
 
 /** The envelope tag of a UCAN delegation. */
 export const DELEGATION_TAG = "ucan/dlg@1.0.0";
@@ -49,7 +49,8 @@ export const DELEGATION_TAG = "ucan/dlg@1.0.0";
 export const MLDSA65_DAG_CBOR_VARSIG: Uint8Array = Uint8Array.of(
   0x34,
   0x01,
-  ...MLDSA65_PUB_TAG,
+  0x91,
+  0x24,
   DAG_CBOR_CODE,
 );
 

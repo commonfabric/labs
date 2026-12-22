@@ -44,12 +44,15 @@ describe("key-file", () => {
       }
     });
 
-    it("throws for a body that is not padded base64", () => {
+    it("throws for a body that is not padded base64, or not 32 bytes", () => {
       expect(() =>
         readKeyFile(
           file(`${BEGIN}\nAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM\n${END}`),
         )
       ).toThrow("The PEM body is not padded base64.");
+      expect(() => readKeyFile(toKeyFile(new Uint8Array(31)))).toThrow(
+        "An ML-DSA-65 seed is 32 bytes; this one is 31.",
+      );
     });
   });
 });
