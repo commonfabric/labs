@@ -80,6 +80,9 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           expect(shell?.headers()["content-security-policy"]).toBe(
             "frame-src 'none'",
           );
+          // The bundle awaits its hashing core first, so `load` can precede this.
+          await page.locator("body[data-fragment-cleared]")
+            .waitFor({ state: "attached" });
           expect(
             await page.evaluate(
               () => [

@@ -1273,7 +1273,7 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>, entry: bool) -> Result<()> {
+    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
                 for (name, f) in &row.fields {
@@ -1464,7 +1464,7 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !entry
+                        if !self.entry
                             || row.scope != Scope::PerSpace
                             || f.attributes
                                 .iter()
@@ -1610,7 +1610,7 @@ impl Lower<'_, '_> {
                     let (ty, kind) = match self.plan.types[value_ty.0 as usize] {
                         TypeDef::Reference {
                             kind: RefKind::RowRef { .. },
-                        } if entry => (
+                        } if self.entry => (
                             self.ty(TypeDef::Reference {
                                 kind: RefKind::FieldRef { row_type, field },
                             }),
