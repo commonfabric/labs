@@ -1,7 +1,7 @@
 # Mixed List
 
 The
-[mixed-list workload](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md#workloads)
+[mixed-list workload](../../../../docs/specs/runtime/01-targets-and-measurement.md#workloads)
 describes independently installed message plans in a common list. The consumer
 names one interface. The sample providers export it from a stored title, a
 computed title and another instance's bound output.

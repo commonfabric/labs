@@ -12,9 +12,9 @@ from today's runtime to the new engine once, with every space, and the
 packages the new engine replaces are removed.
 
 Specification:
-[Lifecycle and migration](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md),
+[Lifecycle and migration](../../../specs/runtime/13-lifecycle-and-migration.md),
 "The transition", and the table of what is replaced and what is kept in
-[the specification's overview](../../../specs/compiled-row-runtime/README.md).
+[the specification's overview](../../../specs/runtime/README.md).
 
 Needs: [M11](m11-lifecycle-and-rewrite.md), and
 [M9](m9-effects-and-agents.md) and [M10](m10-two-servers.md) for whatever
@@ -64,7 +64,7 @@ something others depend on. Each is confirmed by the owner before it runs.
       client, with backup, monitoring, and the counts of work visible to an
       operator.
 - **Read first.**
-  [Server host](../../../specs/compiled-row-runtime/11-server-host.md):
+  [Server host](../../../specs/runtime/11-server-host.md):
   configuration, deployment, backup, "Observability". The deployment
   documents indexed in `docs/development/README.md`.
 - **Rules.** A backup is restored once, as a test, before the switch.
@@ -142,7 +142,7 @@ something others depend on. Each is confirmed by the owner before it runs.
 - The targets hold on real spaces in the deployment.
 - The replaced packages are gone, and the gates pass.
 - Every surface in
-  [Surfaces](../../../specs/compiled-row-runtime/24-surfaces.md) has passed
+  [Surfaces](../../../specs/runtime/24-surfaces.md) has passed
   the conformance kit of [the contracts lane](contracts-lane.md), or the
   owner has recorded for that surface that the deployment moves without
   it.

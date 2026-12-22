@@ -1,7 +1,7 @@
 # Mixed Board
 
 The
-[mixed-board workload](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md#workloads)
+[mixed-board workload](../../../../docs/specs/runtime/01-targets-and-measurement.md#workloads)
 lists, orders, filters and searches a collection of independent plans through
 the board minimum. The source includes providers with a stored summary and a
 computed checklist summary.

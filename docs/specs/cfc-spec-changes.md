@@ -11,7 +11,7 @@ request, respectively. `applied` and `adopted` refer to specification text,
 either as proposed or in the specification's own words. Check the governing
 section before migrating an entry.
 
-For implementation coverage, use the [runtime conformance statement](compiled-row-runtime/conformance-statement.md).
+For implementation coverage, use the [runtime conformance statement](runtime/conformance-statement.md).
 The [archived change list](../history/specs/cfc-spec-changes-runner.md)
 preserves the Cell implementation notes, evidence and decision history.
 
@@ -376,7 +376,7 @@ The conditional exclusion depends on unobservability and private guard
 state. A deployment claiming it documents the marker, scopes, affected
 consumed sets and any observable write elision (§18.6.4). For example, a
 skipped write can reveal equality with a stored value to an observer of
-the write set. The [runtime profile](compiled-row-runtime/conformance-statement.md)
+the write set. The [runtime profile](runtime/conformance-statement.md)
 reports no marked destination-read scope, no claimed exemption from either
 consumed set and no guarantee of write-set invisibility.
 

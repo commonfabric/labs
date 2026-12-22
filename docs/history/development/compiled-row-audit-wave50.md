@@ -296,7 +296,7 @@ from the remaining Home integration work.
    repair forward.
 
 See [M12](../../plans/compiled-row-runtime/m12-cutover.md) and
-[LIFE-34–44](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md). No
+[LIFE-34–44](../../specs/runtime/13-lifecycle-and-migration.md). No
 owner acceptance, deployment change or removal is implied by this review.
 
 ## 5. Exact verification command log

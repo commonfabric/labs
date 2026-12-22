@@ -13,6 +13,6 @@ the rendered control. Use `docs/development/cf.md` for reply recovery when a
 caller lost the outcome. A repeated invocation can duplicate a write.
 
 For an unexpected refusal, trace the inputs to the decision in
-`docs/specs/compiled-row-runtime/08-labels-and-policy.md`. For a missing control
-check `runtime/client/src/render/sinks.ts` and the accessible tree as described
-in `docs/development/UI_TESTING.md`.
+`docs/specs/runtime/08-labels-and-policy.md`. For a missing control check
+`runtime/client/src/render/sinks.ts` and the accessible tree as described in
+`docs/development/UI_TESTING.md`.

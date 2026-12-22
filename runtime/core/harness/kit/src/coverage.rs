@@ -173,7 +173,7 @@ pub fn read_inputs(root: &Path) -> Result<Inputs, String> {
         let text = read(&specs.join("agent-harness").join(file))?;
         inputs.clauses.extend(stated(&text, &["AH-"]));
     }
-    let modules = specs.join("compiled-row-runtime");
+    let modules = specs.join("runtime");
     for file in [
         "26-agent-harness.md",
         "27-tool-providers.md",
@@ -656,7 +656,7 @@ mod tests {
             );
         }
         let statement =
-            read(&checkout().join("docs/specs/compiled-row-runtime/conformance-statement.md"))
+            read(&checkout().join("docs/specs/runtime/conformance-statement.md"))
                 .unwrap();
         let table = statement
             .split_once("## Deviations and retirement")

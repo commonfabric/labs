@@ -13,19 +13,19 @@ owned by a row, collections of instances, values that come from elsewhere,
 and writes through references.
 
 Workloads: "A room", "A Home", "A mixed list", and "A mixed board" in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads).
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#workloads).
 The room is a FabriChat room opened and sent to, at 30 and 120 messages,
 where message rows own state and embed sub-patterns, and one message is of
 a pattern the room's plan does not name. The Home is created for the first
 time and opened cold, with values from other spaces. The mixed list and
 the mixed board are collections whose members are of plans their reader
 does not name, up to one plan per member, held to
-[the mixed-kind targets](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets).
+[the mixed-kind targets](../../../specs/runtime/01-targets-and-measurement.md#mixed-kind-targets).
 
 Specification:
-[Data model](../../../specs/compiled-row-runtime/05-data-model.md), from
+[Data model](../../../specs/runtime/05-data-model.md), from
 "Instances and bindings" to "Where a value comes from", and
-[Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md#writes-through-a-reference).
+[Labels and policy](../../../specs/runtime/08-labels-and-policy.md#writes-through-a-reference).
 
 Needs: [M4](m4-views-and-demand.md). The owner has ruled on D6, so the
 work packages on writes wait for nothing.
@@ -167,7 +167,7 @@ the same number of rows to open as a room with 120.
       requirements stated on the field, on the reference, and on the
       recipient's input.
 - **Needs.** Nothing more. The ruling on D6 is in
-  [Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+  [Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Labels and policy: LABEL-45 to LABEL-50.
 - **Files owned.** The write-admission check in `runtime/core/kernel/`,
   under the correspondence gate, and the declaration check in
@@ -278,7 +278,7 @@ the same number of rows to open as a room with 120.
 - [ ] **Goal.** The chat, its ten message kinds and Sticker, the two
       reaction kinds and Quote, Note, Planner, and Installer as plans
       written by hand, and the server run of
-      [the chat extensions workload](../../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      [the chat extensions workload](../../../specs/runtime/16-chat-extensions-workload.md)
       passing.
 - **Needs.** M5.9 to M5.13.
 - **Read first.** The whole of that module.
@@ -316,12 +316,12 @@ the same number of rows to open as a room with 120.
       instantiates its default pieces, and a cold open that reads values
       from other spaces on the same server. The options for the first screen
       in
-      [Client and rendering](../../../specs/compiled-row-runtime/09-client-and-rendering.md)
+      [Client and rendering](../../../specs/runtime/09-client-and-rendering.md)
       are each measured on the room and on the Home, and the owner chooses
       one.
 - **Read first.** The Home source from the language lane's L.1. Client and
   rendering: "The first screen".
-  [Across spaces and servers](../../../specs/compiled-row-runtime/12-across-spaces-and-servers.md):
+  [Across spaces and servers](../../../specs/runtime/12-across-spaces-and-servers.md):
   "Reads across spaces".
 - **Files owned.** `runtime/core/workloads/home/`, and the first-screen
   path in `runtime/client/`.

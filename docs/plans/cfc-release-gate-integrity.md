@@ -4,7 +4,7 @@
 
 The gate names, cell label views and enforcement settings in this plan
 belong to the Cell runtime. For compiled rows, see
-[Reviewed writes and confidentiality](../specs/compiled-row-runtime/conformance-statement.md#reviewed-writes-and-confidentiality).
+[Reviewed writes and confidentiality](../specs/runtime/conformance-statement.md#reviewed-writes-and-confidentiality).
 The question common to both is which evidence belongs to each value.
 Evidence for one field cannot by itself authorize a wider audience for
 another field.

@@ -18,7 +18,7 @@ tree. A manual share does not cover subsequent changes.
 - [ ] Have a separate publisher verify the revision, manifest and brand
       before sending any source. Keep the publishing authority out of
       pattern execution and the agent's
-      [knowledge provider](../specs/compiled-row-runtime/27-tool-providers.md#the-knowledge-provider).
+      [knowledge provider](../specs/runtime/27-tool-providers.md#the-knowledge-provider).
 - [ ] Reconcile the complete eligible tree on each run. Exercise a missed
       push, a duplicate delivery and a retry after partial failure. Verify
       that unchanged entries keep their revisions and a delayed run cannot

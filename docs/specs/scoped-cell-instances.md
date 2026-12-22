@@ -14,5 +14,5 @@ Each partition has its own sequence numbers. Scope determines storage and
 addressing. A value keeps its label when copied across scopes, and a field
 that needs confidentiality declares a policy.
 
-[Data model, DATA-23 through DATA-26 and DATA-67](compiled-row-runtime/05-data-model.md#scopes)
+[Data model, DATA-23 through DATA-26 and DATA-67](runtime/05-data-model.md#scopes)
 defines these rules.

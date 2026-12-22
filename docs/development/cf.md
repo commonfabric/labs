@@ -456,7 +456,7 @@ cf read "$app/count"
 ## Releases and following
 
 These commands require a deployment that exposes the
-[release and follow interface](../specs/compiled-row-runtime/25-releases-and-following.md).
+[release and follow interface](../specs/runtime/25-releases-and-following.md).
 A missing export returns `not-found`.
 
 ### Publish from the source space

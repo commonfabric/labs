@@ -394,9 +394,8 @@ the list's key lookup.
 declared handles. A binding that requests scalar fields also receives a
 `payload`. The core computes arguments from rows and the host supplies only the
 person's input
-([CLIENT-30](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
-A field the host cannot supply is absent, so the core refuses a binding that
-requests it.
+([CLIENT-30](../../docs/specs/runtime/09-client-and-rendering.md)). A field the
+host cannot supply is absent, so the core refuses a binding that requests it.
 
 - A native `input`, `textarea` or `select` supplies the event's `type` on its
   own `input` and `change` events. Checkbox and radio inputs supply only
@@ -425,9 +424,9 @@ row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
 evidence and the server reconstructs its template captures
-([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
-[CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
-[LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).
+([LANG-32–34](../../docs/specs/runtime/02-pattern-language.md),
+[CLIENT-53, CLIENT-67](../../docs/specs/runtime/09-client-and-rendering.md),
+[LABEL-24, LABEL-25, LABEL-75](../../docs/specs/runtime/08-labels-and-policy.md)).
 Declared event floors still apply. The kernel checks the resulting integrity and
 all data dependencies at commit (LABEL-46, LABEL-71, LABEL-92–93).
 
@@ -441,10 +440,10 @@ session. The server applies that confidentiality floor to nested arguments and
 any captured session inputs, records the labels and decodes them again on
 replay. Bounded sessions cannot submit a branch event or control refresh. A
 session without a stated read bound gets no automatic floor
-([IDENT-13–16, IDENT-26](../../docs/specs/compiled-row-runtime/22-identity-and-delegation.md#acting-for-a-principal)).
+([IDENT-13–16, IDENT-26](../../docs/specs/runtime/22-identity-and-delegation.md#acting-for-a-principal)).
 The harness sink additionally checks that a prompt came directly from the
 authenticated input before retaining its authorship
-([EFFECT-55](../../docs/specs/compiled-row-runtime/10-effects-and-agents.md)).
+([EFFECT-55](../../docs/specs/runtime/10-effects-and-agents.md)).
 
 ### File controls
 

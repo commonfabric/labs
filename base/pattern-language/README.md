@@ -2,7 +2,7 @@
 
 Import declarations from `@commonfabric/pattern-language`. TypeScript checks
 assignability and the data types visible at these declarations. The
-[Rust compiler](../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
+[Rust compiler](../../docs/specs/runtime/03-compiler-and-plan.md)
 checks the source against the pattern language rules, including restrictions on
 stored values, symbol resolution, and reference provenance. Those rules disallow
 `any` and reserve `unknown` for opaque values. The package uses the policy
@@ -33,7 +33,7 @@ host and are outside the compiler's authoring language.
 A field whose type includes `null` can hold `null` in a row, an input, an output
 and an event payload. A field whose type includes `undefined` can be absent. The
 two are
-[different values](../../docs/specs/compiled-row-runtime/05-data-model.md#values-and-absence).
+[different values](../../docs/specs/runtime/05-data-model.md#values-and-absence).
 A presence field cannot hold `null`. Creation inputs may omit fields whose types
 include `undefined` or declare a `Default<T, Value>`.
 

@@ -3,12 +3,12 @@
 These are
 [L.10](../../../../docs/history/plans/compiled-row-runtime/language-lane.md#l10-the-chat-extensions-written-in-the-language)
 source fixtures for
-[Module 16](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md).
-The 20 entry points include the separate open-task projection of W5.
-`interfaces.ts` supplies types. Only Planner and Installer import a concrete
-provider. Chat imports the language and the shared contracts. The server run
-against hand-written plans belongs to M5.14, the comparison against compiled
-sources to M7.9 and browser behavior to M8.
+[Module 16](../../../../docs/specs/runtime/16-chat-extensions-workload.md). The
+20 entry points include the separate open-task projection of W5. `interfaces.ts`
+supplies types. Only Planner and Installer import a concrete provider. Chat
+imports the language and the shared contracts. The server run against
+hand-written plans belongs to M5.14, the comparison against compiled sources to
+M7.9 and browser behavior to M8.
 
 ## Constructs used
 
@@ -108,13 +108,12 @@ separate store checks. The normal browser dispatch path still needs integration.
 
 ### S2 and S5 deletion check
 
-[DATA-84](../../../../docs/specs/compiled-row-runtime/05-data-model.md#shared-text)
-moves an anchor inside a deletion to its start. The first anchor precedes “a
-blanket”. Deleting that suffix leaves `"please bring along "` highlighted,
-including the trailing space. Deleting the highlighted prefix next collapses
-both anchors at its start. The comment survives both operations. This two-step
-check awaits
-[S2 prose alignment](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md#s2-a-comment-stays-on-its-words)
+[DATA-84](../../../../docs/specs/runtime/05-data-model.md#shared-text) moves an
+anchor inside a deletion to its start. The first anchor precedes “a blanket”.
+Deleting that suffix leaves `"please bring along "` highlighted, including the
+trailing space. Deleting the highlighted prefix next collapses both anchors at
+its start. The comment survives both operations. This two-step check awaits
+[S2 prose alignment](../../../../docs/specs/runtime/16-chat-extensions-workload.md#s2-a-comment-stays-on-its-words)
 and also applies to S5. Exercise one, two and three readers.
 
 ### Session drafts and publication

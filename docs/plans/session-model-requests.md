@@ -13,16 +13,16 @@ There is no switch to enable the proposed behavior.
 
 ## Where the boundary falls
 
-[DATA-24 and DATA-67](../specs/compiled-row-runtime/05-data-model.md) separate
+[DATA-24 and DATA-67](../specs/runtime/05-data-model.md) separate
 where state lives from who may read it. `PerUser` persists across a person's
 tabs. An event that copies a draft into a persistent field also changes
 what the server learns.
 
-[CLIENT-53 through CLIENT-56](../specs/compiled-row-runtime/09-client-and-rendering.md)
+[CLIENT-53 through CLIENT-56](../specs/runtime/09-client-and-rendering.md)
 cover session inputs to a mixed write, final view computation in the browser
 and the prohibition on a rule reading session rows. A display check gives
 no permission to send a prompt. An explicit submit alone provides no
-private return path. A [derived request](../specs/compiled-row-runtime/10-effects-and-agents.md)
+private return path. A [derived request](../specs/runtime/10-effects-and-agents.md)
 uses a rule. EFFECT-24 and EFFECT-52 give it a logged response that survives
 a restart. Hiding that response in another tab's template still leaves the
 underlying data accessible there if the viewer can read the row.
@@ -78,12 +78,12 @@ A reconnect never repeats the work. There is no fallback to shared generation.
 
 ### Which operations the proposal uses
 
-The proposed [control](../specs/compiled-row-runtime/02-pattern-language.md#proposed-model-control-for-one-tab),
-[slot lifetime](../specs/compiled-row-runtime/09-client-and-rendering.md#proposed-lifetime-of-a-model-control-in-one-tab)
-and [local computation](../specs/compiled-row-runtime/10-effects-and-agents.md#proposed-local-computation-for-one-tab)
+The proposed [control](../specs/runtime/02-pattern-language.md#proposed-model-control-for-one-tab),
+[slot lifetime](../specs/runtime/09-client-and-rendering.md#proposed-lifetime-of-a-model-control-in-one-tab)
+and [local computation](../specs/runtime/10-effects-and-agents.md#proposed-local-computation-for-one-tab)
 describe an experiment within the browser's trusted boundary. They add no
 CFC decision, release or exception. Reject a binding that needs a decision
-the kernel cannot supply. The [conformance statement](../specs/compiled-row-runtime/conformance-statement.md)
+the kernel cannot supply. The [conformance statement](../specs/runtime/conformance-statement.md)
 lists gaps in trusted rendering. Until the control has the required evidence
 and isolation, it stays unavailable to patterns.
 

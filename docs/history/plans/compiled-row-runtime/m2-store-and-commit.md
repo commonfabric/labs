@@ -12,7 +12,7 @@ the core that keeps rows: the SQLite layout, event admission, the sequencer
 and its batches, the memory image, durability, parking, and recovery.
 
 Specification:
-[Store and commit](../../../specs/compiled-row-runtime/06-store-and-commit.md).
+[Store and commit](../../../specs/runtime/06-store-and-commit.md).
 
 Needs: [M1](m1-core-foundations.md).
 
@@ -62,7 +62,7 @@ of a park. M2.8 needs all of them.
       before it runs, records a retry key scoped to its principal and
       target, and records its outcome.
 - **Read first.** Store and commit: events.
-  [Data model](../../../specs/compiled-row-runtime/05-data-model.md): DATA-18.
+  [Data model](../../../specs/runtime/05-data-model.md): DATA-18.
 - **Files owned.** `runtime/core/store/src/events/`.
 - **Tests.** T-DATA-2. A retry key sent by another principal, or to another
   target, is a new action. An ingress identifier is never reused after a
@@ -109,7 +109,7 @@ of a park. M2.8 needs all of them.
 - [ ] **Goal.** Label identifiers, their atoms and clauses, policies, and
       grants are stored in the space's database and loaded on open.
 - **Read first.**
-  [Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md):
+  [Labels and policy](../../../specs/runtime/08-labels-and-policy.md):
   LABEL-1 to LABEL-8.
 - **Files owned.** `runtime/core/store/src/labels/`, with the kernel's
   in-memory form from M1.7.

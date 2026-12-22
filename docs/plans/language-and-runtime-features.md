@@ -9,7 +9,7 @@ planned separately once these exist. The research behind this plan is in the
 
 Each step is one pull request or a few. A step that changes the language or a
 contract changes its document under
-[`docs/specs/compiled-row-runtime/`](../specs/compiled-row-runtime/README.md) in
+[`docs/specs/runtime/`](../specs/runtime/README.md) in
 the same pull request.
 
 ## Rules for every step
@@ -31,12 +31,12 @@ the same pull request.
 
 1. [ ] **Record a rule whose query fails.** The operator's log names a rule of
    `once` or `agent` whose query failed, with the cause
-   ([VIEW-95](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). A
+   ([VIEW-95](../specs/runtime/07-queries-views-and-rules.md)). A
    commit that changes nothing the query reads usually does not evaluate it
    again. The server still does so after a restart, once a row has expired,
    while an event waits, and where a wish, a response or another instance can
    decide the events. A person who may not read the log learns of the failure
-   only where [LABEL-34](../specs/compiled-row-runtime/08-labels-and-policy.md)
+   only where [LABEL-34](../specs/runtime/08-labels-and-policy.md)
    allows, because whether a query reaches a limit can depend on rows that
    person may not read. Anything more waits for the ruling in step 10. A write
    to a collection still evaluates the rules over it for every row. Evaluate
@@ -47,7 +47,7 @@ the same pull request.
    row reads only that row.
 2. [x] **Run rules in `cf test`.** The test runner sends the events of `once`
    and starts the runs of `agent`, and `mock` answers a run
-   ([LIFE-89](../specs/compiled-row-runtime/13-lifecycle-and-migration.md)).
+   ([LIFE-89](../specs/runtime/13-lifecycle-and-migration.md)).
    _Done when_ a test of a two-step pipeline passes without sending an internal
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
@@ -78,7 +78,7 @@ the same pull request.
    further changes before they run, written `settle: { minutes: 5 }` in the
    options. That extends LANG-136, by which a later change under the same key
    sends nothing, and
-   [EFFECT-62](../specs/compiled-row-runtime/10-effects-and-agents.md). The wait
+   [EFFECT-62](../specs/runtime/10-effects-and-agents.md). The wait
    covers the call and its row, even when the key changes. Changes with
    different label classes are combined separately, so that a private change
    never delays a run that others can see. A run uses the last value of its
@@ -120,7 +120,7 @@ the same pull request.
 
 7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
    reads an index for the filters and maps of [SEARCH-38 and
-   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   SEARCH-39](../specs/runtime/15-search.md), where a filter
    compares with an input or the viewer. A comparison with the day or with a
    field of a row that the query looked up, a union (SEARCH-42), withheld rows,
    and `nearest` over a filter or a map turn the index off. A search without an
@@ -144,7 +144,7 @@ the same pull request.
    query returns its first 100 rows without saying that more follow, and a
    result over 64 KiB reaches the model without any of its fields. Offer the
    author's own name, which needs
-   [TOOL-3](../specs/compiled-row-runtime/27-tool-providers.md) to accept
+   [TOOL-3](../specs/runtime/27-tool-providers.md) to accept
    capital letters, key fields by name, and let the model ask for the next page.
    A page stays correct when rows are added, removed or moved between two calls.
    The cursor of a read is a row without its order key today, although VIEW-2
@@ -152,7 +152,7 @@ the same pull request.
    _Done when_ a scripted run reads a list of 500 rows in pages while rows
    change, and calls a camel-case verb.
 10. [ ] **The cause of a fault, shown to the pattern's author.**
-    [SERVER-37](../specs/compiled-row-runtime/11-server-host.md) withholds it,
+    [SERVER-37](../specs/runtime/11-server-host.md) withholds it,
     because it may depend on data the author may not read. This step first needs
     a ruling on who may see which part. The name of the failing function and
     limit may be a smaller thing to release than the values involved.
@@ -166,13 +166,13 @@ bytes from outside keep the label they arrived with.
 
 11. [x] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
     declared type, on the server and in the browser
-    ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
+    ([LANG-141](../specs/runtime/02-pattern-language.md)). Parsing
     faults on the first value that does not match. `decode` checks one item at a
     time and gives its value, or the reason that it does not match
-    ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
+    ([LANG-142](../specs/runtime/02-pattern-language.md)).
 12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
     hexadecimal and UTF-8 text, and `sha256`
-    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    ([LANG-143](../specs/runtime/02-pattern-language.md)). A text
     holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
     bytes in its row, and `BlobRef` is the type for a large file.
 13. [x] **A response with its status and headers.** An author's `fetch` gives
@@ -184,7 +184,7 @@ bytes from outside keep the label they arrived with.
     not.
 14. [x] **Dates and time zones.** A pattern has a part of the standard
     `Temporal`
-    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    ([LANG-165 to LANG-168](../specs/runtime/02-pattern-language.md)),
     and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
     zone data is a snapshot in the operation library. Repeating events are out
     of scope: a library in the pattern language can expand them with this step.
@@ -193,7 +193,7 @@ bytes from outside keep the label they arrived with.
     reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
-    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    ([LANG-144](../specs/runtime/02-pattern-language.md)). It drops
     scripts, styles and comments. It does not guess which part of a page is the
     main content. Tools differ in that, so it stays a choice of the author. Only
     a handler can call it.
@@ -212,7 +212,7 @@ leave it out there if it is large, as search is.
 
 _Done when_, for each pure function, there are test vectors that give the same
 result on every target
-([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
+([T-CORE-11](../specs/runtime/04-core-execution.md)).
 
 ## Large responses
 
@@ -279,7 +279,7 @@ result on every target
 20. [ ] **Events of a shared list are independent.** Send the `once` event of
     each row of a shared list whatever the results of the other rows are. This
     holds for a callback that reads its own row and single values
-    ([VIEW-110](../specs/compiled-row-runtime/07-queries-views-and-rules.md)).
+    ([VIEW-110](../specs/runtime/07-queries-views-and-rules.md)).
     Open: a callback that also reads another list, as in
     `s.reviews.map((r) => once(classify, { text: r.text, topics: s.topics.map((t) => t.name).join() }))`.
     It is evaluated with all rows together, because reading the second list

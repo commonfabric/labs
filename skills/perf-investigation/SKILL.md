@@ -14,9 +14,8 @@ survey example alone cannot establish user-visible latency.
 Compiled patterns run as verified IR plans over labeled rows inside the Rust
 `cf` server (`runtime/core/`), backed by per-space SQLite stores, with a thin
 browser/Wasm projection client (`runtime/core/wasm/`, `runtime/core/abi/`,
-`runtime/client/`).
-`docs/specs/compiled-row-runtime/01-targets-and-measurement.md` states the
-latency, work-count, memory, and disk targets the system is held to;
+`runtime/client/`). `docs/specs/runtime/01-targets-and-measurement.md` states
+the latency, work-count, memory, and disk targets the system is held to;
 `runtime/core/README.md` indexes the measurement binaries;
 `docs/development/BENCHMARKS.md` owns CI benchmarking and trend tracking. This
 skill is the map between a slow symptom and the layer that owns it.
@@ -53,7 +52,7 @@ For Deno `deno bench` suites (`base/collections`, `base/js-values`,
 the `bench-results` artifact and exposes `/bench/tiles.json` and
 `/bench/steps.json` (`dashboard/README.md`, "Benchmark data as JSON"). Read
 those before downloading GitHub artifacts. The same runs upload every Topics
-engine timing, with its rows, pages and syncs, in a `compiled-row-bench-results`
+engine timing, with its rows, pages and syncs, in a `runtime-bench-results`
 (`topics-figures.jsonl`) artifact that the dashboard does not ingest
 (`docs/development/BENCHMARKS.md`). Once the regression window is narrowed to a
 few commits, use the instruments below.
@@ -227,14 +226,13 @@ browser benchmark.
 
 ## Where cost comes from in this runtime
 
-Seed list, not a boundary — these are the dominant cost shapes in the compiled
-row stack:
+Seed list, not a boundary — these are the dominant cost shapes in the runtime:
 
 - **Extra full syncs (`syncs` in `CF_WORK_LOG`).** The durable event budget (1.5
-  ms median in `docs/specs/compiled-row-runtime/01-targets-and-measurement.md`)
-  leaves room for one sync per write and zero on a cold read wake. Redundant
-  `F_FULLFSYNC` or `fdatasync` calls on label writes, epoch claims, cold wakes,
-  or background outbox drains dominate wall time even when CPU is idle.
+  ms median in `docs/specs/runtime/01-targets-and-measurement.md`) leaves room
+  for one sync per write and zero on a cold read wake. Redundant `F_FULLFSYNC`
+  or `fdatasync` calls on label writes, epoch claims, cold wakes, or background
+  outbox drains dominate wall time even when CPU is idle.
 - **Lock serialization defeating group commit.** Holding a per-space mutex
   across event execution and durable commit
   (`runtime/core/server/src/directory/create.rs`) serializes concurrent
@@ -276,8 +274,8 @@ row stack:
   workers than CPUs help when synchronous writes block. Check `wchan` and CPU
   together.
 - **Over-wide text search or unbounded candidate scoring.** Verify text search
-  work stays bounded per `docs/specs/compiled-row-runtime/15-search.md` by
-  inspecting matched rows and index entries read across store sizes.
+  work stays bounded per `docs/specs/runtime/15-search.md` by inspecting matched
+  rows and index entries read across store sizes.
 - **Memory and disk amplification.** Measure resident memory (`VmRSS`/`VmHWM`
   minus an empty space, taken from outside the process) and `.sqlite` +
   `.sqlite-wal` bytes alongside latency — unbounded caches, retained snapshots,
@@ -299,10 +297,10 @@ row stack:
   Interleave before/after arms on matched fresh fixtures rather than running all
   of one arm then all of the other.
 - **State hardware and sync characteristics.** Durable targets in
-  `docs/specs/compiled-row-runtime/01-targets-and-measurement.md` ("Reference
-  hardware") assume ~1 ms stable-media syncs. Calibrate native syncs with
+  `docs/specs/runtime/01-targets-and-measurement.md` ("Reference hardware")
+  assume ~1 ms stable-media syncs. Calibrate native syncs with
   `cargo run --locked --release -p commonfabric-core-floors` (`F1-sqlite`). See
-  `docs/development/compiled-row-reference-machine.md` for reference runs.
+  `docs/development/reference-machine.md` for reference runs.
   `runtime/client/bench/server-controls/sync-check.ts` measures filesystem
   flushes. Measure multi-user capacity on target Linux hardware.
 - **Never sleep to stabilize a measurement.** Wait on explicit protocol
@@ -313,7 +311,7 @@ row stack:
 
 ## Landing a performance change
 
-1. **Prove correctness and CFC soundness first.** Run the relevant compiled-row
+1. **Prove correctness and CFC soundness first.** Run the relevant runtime
    suites (including `CF_CHECK_LOADS=1` for read/load optimizations, plus
    `cargo clippy` on native and `wasm32`) so faster never means looser.
 2. **Attach the evidence.** Include before/after median and p95 latencies, the

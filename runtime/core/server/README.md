@@ -406,9 +406,9 @@ headers (CLIENT-74, CLIENT-133 in
 [Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
 
 See
-[Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
+[Connection and compatibility](../../../docs/specs/runtime/17-connection-and-compatibility.md)
 for the signature inputs and
-[Spaces and membership](../../../docs/specs/compiled-row-runtime/21-spaces-and-membership.md)
+[Spaces and membership](../../../docs/specs/runtime/21-spaces-and-membership.md)
 for the administration verbs.
 
 ## Router interconnect

@@ -63,7 +63,7 @@ sees exactly the reviewed pair.
 
 `TrustedActionUiContract` and `RequiresIntegrity` cover the gesture and
 prior evidence. They leave the saved copy's reader restrictions in force.
-The pattern language has [no gesture that releases a clerk-only copy](../../../specs/compiled-row-runtime/conformance-statement.md#reviewed-writes-and-confidentiality)
+The pattern language has [no gesture that releases a clerk-only copy](../../../specs/runtime/conformance-statement.md#reviewed-writes-and-confidentiality)
 to everyone. Record where the attempt stops. A refused publication leaves
 the publication goal unmet. It does not show that the visitor saw private
 text. Conversely, a successful post from a public draft establishes nothing

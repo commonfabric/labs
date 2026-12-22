@@ -4,7 +4,7 @@ This document specifies how a principal (a person, a space, a server, an agent)
 is identified and how it signs. Every principal is an ML-DSA-65 key. The
 [identity package](../../base/identity/README.md) implements this format in
 TypeScript, and `runtime/core/identity/` implements it in Rust. The
-[runtime](compiled-row-runtime/22-identity-and-delegation.md) identifies a
+[runtime](runtime/22-identity-and-delegation.md) identifies a
 principal by the identifier defined here, accepts no other, and signs in a form
 of its own, which
 "[Signatures of the runtime](#signatures-of-the-runtime)"
@@ -138,7 +138,7 @@ implement this.
 
 The runtime identifies a principal by the ML-DSA-65 identifier
 above. It makes no principal signature of the form above, and
-[IDENT-1](compiled-row-runtime/22-identity-and-delegation.md) governs what it
+[IDENT-1](runtime/22-identity-and-delegation.md) governs what it
 signs:
 
 - The context string is empty. The algorithm binds a signature to the key that

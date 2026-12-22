@@ -11,5 +11,5 @@ passes to it. The host tracks the labels of everything delivered to the
 frame and checks outgoing messages, writes and broadcasts against their
 join.
 
-[Guest frames, CLIENT-74 through CLIENT-78](compiled-row-runtime/09-client-and-rendering.md#guest-frames)
+[Guest frames, CLIENT-74 through CLIENT-78](runtime/09-client-and-rendering.md#guest-frames)
 defines the boundary and the bridge.

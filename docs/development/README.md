@@ -65,7 +65,7 @@ in [`../README.md`](../README.md).
 
 ## Continuous integration, deployment, and measurement
 
-- [Runtime reference machine](compiled-row-reference-machine.md) —
+- [Runtime reference machine](reference-machine.md) —
   measurement conditions and stable storage checks
 - [`pr-review-comments.md`](pr-review-comments.md) — reading the review comments
   on a pull request: the commands that list a reviewer's findings and tell you

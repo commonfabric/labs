@@ -1,11 +1,11 @@
 # harness-model
 
 The model gateway of the agent harness
-([module 26](../../../../docs/specs/compiled-row-runtime/26-agent-harness.md),
-AGENT-20 to AGENT-25). It implements the loop's `Gateways` and `Gateway`: it
-turns the loop's model request into a request to a model service and the
-service's response back. It links `harness-loop` and `harness-records`, and
-`harness-kit` for its tests alone.
+([module 26](../../../../docs/specs/runtime/26-agent-harness.md), AGENT-20 to
+AGENT-25). It implements the loop's `Gateways` and `Gateway`: it turns the
+loop's model request into a request to a model service and the service's
+response back. It links `harness-loop` and `harness-records`, and `harness-kit`
+for its tests alone.
 
 | Part                                             | File                 |
 | ------------------------------------------------ | -------------------- |

@@ -4,7 +4,7 @@ Status: draft 0.1
 
 This profile defines how an agent harness participates in Contextual Flow
 Control without becoming the source of authoritative CFC meaning. The
-[runtime profile](../compiled-row-runtime/conformance-statement.md) records
+[runtime profile](../runtime/conformance-statement.md) records
 the decisions the kernel implements and the limits of its coverage. The
 clauses below define the harness obligations. The engine owns label,
 policy and release decisions.

@@ -453,9 +453,10 @@ come up.
   parts take no adjective either: the server, the shell, patterns, plans, and
   the pattern language, not the compiled-row server or compiled row patterns.
   The old names are kept for text that contrasts this runtime with the
-  Deno-based runtime it replaced. Identifiers named for the old name, such as
-  `docs/specs/compiled-row-runtime/`, `compiled-row-core.yml`, and
-  `check-row-patterns`, keep their names: changing one is a rename.
+  Deno-based runtime it replaced. New files and identifiers follow the same
+  rule. `compiled-row-publish.yml` keeps its name, because the infra
+  repository's Watershed deployment finds that workflow's runs by its file
+  name.
 
 ## Code Design & Principles
 

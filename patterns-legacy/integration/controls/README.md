@@ -43,5 +43,5 @@ existed before navigation.
 
 Run the in-process server controls with
 `deno run -A runtime/runner/bench/server-controls/run.ts --samples=1`. The
-[reference-machine procedure](../../../docs/development/compiled-row-reference-machine.md)
+[reference-machine procedure](../../../docs/development/reference-machine.md)
 runs independently of the runtime.

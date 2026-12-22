@@ -14,7 +14,7 @@ is involved. Everything a production path needs is on: labels, access
 control, durable commits, and the real transport.
 
 Workload: "One vote" in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#workloads):
 a cast and a recast in Lunch Poll at ten voters and ten options, with the
 tally and its labels, and three viewers in browsers.
 
@@ -44,10 +44,10 @@ screen. A defect in any layer shows here, at a size where it can be found.
 - [ ] **Goal.** The tests that say what a correct vote is exist before the
       code that passes them.
 - **Read first.**
-  [Verification](../../../specs/compiled-row-runtime/14-verification.md);
-  [Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md):
+  [Verification](../../../specs/runtime/14-verification.md);
+  [Labels and policy](../../../specs/runtime/08-labels-and-policy.md):
   T-LABEL-1, T-LABEL-3, T-LABEL-10;
-  [Data model](../../../specs/compiled-row-runtime/05-data-model.md): T-DATA-2.
+  [Data model](../../../specs/runtime/05-data-model.md): T-DATA-2.
 - **Role.** Tester. It does not read the implementation.
 - **Files owned.** `runtime/core/workloads/lunch_poll/tests/`.
 - **Tests to write.**
@@ -79,9 +79,9 @@ screen. A defect in any layer shows here, at a size where it can be found.
       window, and each viewer's own mark, written as a plan in the function
       representation, with label derivations.
 - **Read first.**
-  [Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md):
+  [Compiler and plan](../../../specs/runtime/03-compiler-and-plan.md):
   the plan's sections and the function representation.
-  [Pattern language](../../../specs/compiled-row-runtime/02-pattern-language.md):
+  [Pattern language](../../../specs/runtime/02-pattern-language.md):
   the bakery example, which has the same shape.
 - **Files owned.** `runtime/core/workloads/lunch_poll/plan/`.
 - **Rules.** The plan is what a compiler would emit for the source in
@@ -98,7 +98,7 @@ screen. A defect in any layer shows here, at a size where it can be found.
       current rows, keeping nothing: scan, filter, lookup by reference,
       group and count, sort with a window, and a lookup per viewer.
 - **Read first.**
-  [Queries, views, and rules](../../../specs/compiled-row-runtime/07-queries-views-and-rules.md):
+  [Queries, views, and rules](../../../specs/runtime/07-queries-views-and-rules.md):
   operators, the recomputing evaluator, sharing across viewers.
 - **Files owned.** The operator modules of `runtime/core/exec/`.
 - **Out of scope.** Any incremental form, any cache, any kept state.
@@ -139,7 +139,7 @@ screen. A defect in any layer shows here, at a size where it can be found.
       on a frame tick.
 - **Read first.** Queries, views, and rules: demand, output deltas. Labels
   and policy: LABEL-54.
-  [Client and rendering](../../../specs/compiled-row-runtime/09-client-and-rendering.md):
+  [Client and rendering](../../../specs/runtime/09-client-and-rendering.md):
   the protocol.
 - **Files owned.** The subscription module of `runtime/core/exec/` and the
   delta encoding in `runtime/core/abi/`.
@@ -162,7 +162,7 @@ screen. A defect in any layer shows here, at a size where it can be found.
       socket, serves one space, runs its sequencer on one thread, and passes
       events, reads, and subscriptions to the core.
 - **Read first.**
-  [Server host](../../../specs/compiled-row-runtime/11-server-host.md):
+  [Server host](../../../specs/runtime/11-server-host.md):
   transport, sessions, the sequencer's queue.
 - **Files owned.** `runtime/core/server/`.
 - **Rules.** The acting principal is the session's. The host holds no

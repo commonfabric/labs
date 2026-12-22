@@ -7,7 +7,7 @@ address and first failing command with the report. Omit private keys.
    plans, locks and test scenarios. Run `deno task check` for iframe guests
    and shared contracts. Check imports,
    category order and the first diagnostic against the
-   [language](../../specs/compiled-row-runtime/02-pattern-language.md).
+   [language](../../specs/runtime/02-pattern-language.md).
 2. **State.** Reproduce with `bin/cf test PATH --json`. Set `--root` to
    include local imports. Compare the first differing field as the actor
    that observed it. See [test steps](../pattern-tests.md).

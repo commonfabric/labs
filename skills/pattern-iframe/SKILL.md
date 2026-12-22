@@ -6,7 +6,7 @@ description: Build a sandboxed guest with a typed contract and bound pattern han
 # Guest frames
 
 Read `docs/specs/iframe-static-assets.md` and the guest frame rules in
-`docs/specs/compiled-row-runtime/09-client-and-rendering.md`. Use
+`docs/specs/runtime/09-client-and-rendering.md`. Use
 `patterns/examples/guest-counter/main.tsx` with its sibling `contract.ts` as the
 minimal binding. `patterns/examples/guest-list/main.tsx` shows a collection.
 Declare the document and script with `guest` from

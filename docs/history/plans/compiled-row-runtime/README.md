@@ -10,7 +10,7 @@ reason: "Implementation plan for the compiled row runtime at cutover."
 Status: not started.
 
 This plan builds what
-[the runtime specification](../../../specs/compiled-row-runtime/README.md)
+[the runtime specification](../../../specs/runtime/README.md)
 describes. It is written to be executed by one coordinating agent that
 delegates work packages to subagents, with a person deciding at each gate.
 [How to execute this plan](execution.md) says how that works: who does what,
@@ -53,7 +53,7 @@ milestones 0 to 6.
 - [ ] [M6 Many spaces on one server](m6-many-spaces.md). Reads and rules
       across spaces, and waking parked spaces.
 - [ ] **Gate A.** Every target in
-      [Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
+      [Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#the-gate)
       holds on hand-written plans, apart from the targets across servers,
       the large-store targets, and the signed-interaction and
       speculative-burst targets of D52. The first need a second server host
@@ -120,7 +120,7 @@ The first aim is that every pattern can be written, CFC included, and that
 the workloads hold their targets. M10, M11, and M12 come after that, and so
 do the cases where access changes while work is in flight. The rulings
 those need are parked
-([Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)).
+([Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed)).
 
 No ruling holds up a milestone. A row with no ruling is built as the
 specification proposes and marked. When the workloads hold their targets,

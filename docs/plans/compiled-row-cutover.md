@@ -5,7 +5,7 @@ Watershed. Keep general writes closed during the Topics transfer and
 verify the destination before reopening them.
 
 [Implementation PR #10529](https://github.com/commonfabric/labs/pull/10529)
-lands the runtime and the [specification](../specs/compiled-row-runtime/README.md)
+lands the runtime and the [specification](../specs/runtime/README.md)
 together on `main`. The owner makes the final merge. Update this checklist
 when a gate changes and record the revision for each new measurement.
 
@@ -27,7 +27,7 @@ Checks on this revision do not cover follow-up patches.
       isolate the traffic savings. Profile the remaining server time
       before delivery and check that the composer leaves the new row visible.
       Keep both durability barriers in the harness. The 100-session
-      [AGENT-46](../specs/compiled-row-runtime/29-harness-targets-and-conformance.md)
+      [AGENT-46](../specs/runtime/29-harness-targets-and-conformance.md)
       target is 12 ms median and 20 ms p95.
 - [x] Deploy Watershed, verify discovery and exercise a private counter
       through the CLI and Chrome with the same key. Watershed allows 1,000
@@ -115,7 +115,7 @@ the destination.
       its switch. Keep the source available until acceptance.
 - [ ] Retire automatic pattern-index sync at cutover. Manual sharing in
       [#10639](https://github.com/commonfabric/labs/pull/10639) covers
-      individual shares. Follow the [compiled publisher plan](compiled-row-index-publishing.md)
+      individual shares. Follow the [compiled publisher plan](pattern-index-publishing.md)
       before enabling automatic publication again.
 
 ### Value model and stored data
@@ -126,7 +126,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 
 1. [ ] Distinguish instants, calendar days and both duration units
        (LANG-100). Check decoding and define how to migrate unitless numbers.
-2. [ ] Implement [DATA-7](../specs/compiled-row-runtime/05-data-model.md#values-and-absence)
+2. [ ] Implement [DATA-7](../specs/runtime/05-data-model.md#values-and-absence)
        and LANG-96. Store `null` as a present value. Preserve absent fields
        on upgrade. Check optional and nullable declarations independently
        through compilation, the wire, SQLite, identity keys and replay.
@@ -178,7 +178,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the upgrade tests reject unavailable profiles on handler plans,
          source roots and imports. Trimming the last event that needs
          the unavailable profile lets the upgrade proceed.
-4. [ ] Reconcile compound keys in the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
+4. [ ] Reconcile compound keys in the [key comparison](../specs/runtime/05-data-model.md#value-equality-and-keys)
        with the operation library's scalar input restriction. Replay the Map
        and Set vectors in native and WebAssembly builds.
 5. [x] Compare compiled values with a JavaScript engine's (LANG-5). The
@@ -254,7 +254,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       and topic 4583. Audit component events outside the reviewed list,
       test initial toggle state for leaks and derive argument labels on the
       server independently of browser claims.
-- [ ] Reconcile CFC coverage against the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+- [ ] Reconcile CFC coverage against the [conformance statement](../specs/runtime/conformance-statement.md).
       Check exchange rules and witnesses, confidentiality atoms, disclosure
       and prompt influence, mailbox and record labels, sub-agent dialog
       ceilings, protected writes and the eleven browser suites. Record an
@@ -292,7 +292,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
       sessions without an opening view.
 - [ ] Replace the shared directory frame tick with per-batch scheduling
       for combined releases under
-      [LABEL-54](../specs/compiled-row-runtime/08-labels-and-policy.md).
+      [LABEL-54](../specs/runtime/08-labels-and-policy.md).
       Change the two-gesture case in
       [`a_directory_release_with_multiple_batches_waits_in_either_order`](../../runtime/core/server/src/queue/worker.rs)
       to expect immediate delivery to UI viewers. For a gesture and a

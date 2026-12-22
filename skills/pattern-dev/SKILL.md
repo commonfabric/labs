@@ -8,9 +8,8 @@ description: Write a new compiled Common Fabric pattern from scratch, change its
 Start with `docs/common/patterns/compiled.md` for a complete entry and the
 commands to run it. Read `patterns/README.md` for the source layout and
 `base/pattern-language/README.md` for the authoring surface. Check language
-questions against `docs/specs/compiled-row-runtime/02-pattern-language.md`. For
-a port, also use `skills/pattern-rewrite/SKILL.md` and keep `patterns-legacy/`
-read-only.
+questions against `docs/specs/runtime/02-pattern-language.md`. For a port, also
+use `skills/pattern-rewrite/SKILL.md` and keep `patterns-legacy/` read-only.
 
 ## Start with one observable change
 

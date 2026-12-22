@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = ROOT / "docs/specs/compiled-row-runtime/01-targets-and-measurement.md"
+SPEC = ROOT / "docs/specs/runtime/01-targets-and-measurement.md"
 SECTIONS = {
     "End-to-end targets", "Server targets", "Search targets", "Mixed-kind targets",
     "Shared-text targets",

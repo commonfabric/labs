@@ -117,8 +117,7 @@ target/release/examples/mail-floors write --work /tmp/mail-floors --messages 215
 
 ## Targets and figures
 
-The
-[targets](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md)
+The [targets](../../../../docs/specs/runtime/01-targets-and-measurement.md)
 apply at 1,000,000 messages. Times are server medians in milliseconds unless
 marked otherwise.
 

@@ -10,21 +10,21 @@ reason: "Implementation plan for the compiled row runtime at cutover."
 Part of [the implementation plan](README.md). It makes one space hold a
 mirrored store of a million rows and ten gigabytes of text, with every
 figure of
-[the large-store targets](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#large-store-targets)
+[the large-store targets](../../../specs/runtime/01-targets-and-measurement.md#large-store-targets)
 held at each size from 1,000 rows to that one.
 
 Specification: the large-store targets and the "A mirrored store" workload
 in [Targets and
-measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md),
+measurement](../../../specs/runtime/01-targets-and-measurement.md),
 indexes, loading, and large values in [Store and
-commit](../../../specs/compiled-row-runtime/06-store-and-commit.md), windows
+commit](../../../specs/runtime/06-store-and-commit.md), windows
 and derived relations in [Queries, views, and
-rules](../../../specs/compiled-row-runtime/07-queries-views-and-rules.md), the
+rules](../../../specs/runtime/07-queries-views-and-rules.md), the
 recognized shapes in [Compiler and
-plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md#lowering-derived-values),
-[Search](../../../specs/compiled-row-runtime/15-search.md), and bounds in
+plan](../../../specs/runtime/03-compiler-and-plan.md#lowering-derived-values),
+[Search](../../../specs/runtime/15-search.md), and bounds in
 [Invocation and
-outcomes](../../../specs/compiled-row-runtime/20-invocation-and-outcomes.md).
+outcomes](../../../specs/runtime/20-invocation-and-outcomes.md).
 
 ## Why this is a lane
 

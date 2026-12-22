@@ -14,11 +14,11 @@ interpreter, the plan verifier, the first kernel functions, and the entry
 points, in both builds.
 
 Specification:
-[Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md)
+[Compiler and plan](../../../specs/runtime/03-compiler-and-plan.md)
 for the plan format and the function representation,
-[Core execution](../../../specs/compiled-row-runtime/04-core-execution.md),
-[Data model](../../../specs/compiled-row-runtime/05-data-model.md#identity), and
-[Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md)
+[Core execution](../../../specs/runtime/04-core-execution.md),
+[Data model](../../../specs/runtime/05-data-model.md#identity), and
+[Labels and policy](../../../specs/runtime/08-labels-and-policy.md)
 for the kernel.
 
 Needs: [M0](m0-controls-and-floors.md), for the workspace and its checks.
@@ -79,7 +79,7 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
       regular-expression operation the language's standard library table
       lists, with JavaScript's results.
 - **Read first.** Core execution: the operation library.
-  [Pattern language](../../../specs/compiled-row-runtime/02-pattern-language.md):
+  [Pattern language](../../../specs/runtime/02-pattern-language.md):
   the standard library table.
 - **Files owned.** `runtime/core/oplib/src/`.
 - **Tests.** The vectors from [the language lane](language-lane.md)'s L.6,
@@ -155,7 +155,7 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
 - **Files owned.** `runtime/core/kernel/`.
 - **Rules.** A function takes no input the pseudocode lacks. A pair with no
   entry is derived or is a fault. What a row of
-  [Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+  [Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed)
   with no ruling proposes is built as proposed and marked with the row.
 - **Tests.** T-LABEL-2: the shared vectors pass here and in today's
   implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8. `check_flows` (CORE-99)

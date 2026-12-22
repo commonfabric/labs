@@ -13,7 +13,7 @@ operation costs when written by hand, and on what hardware the durable
 targets are judged. Every later figure is printed beside these.
 
 Specification:
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md).
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md).
 
 ## Why this comes first
 
@@ -94,7 +94,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
       WebAssembly and runs `cargo fmt --check`, `cargo clippy` with warnings
       as errors, and `cargo test`.
 - **Read first.**
-  [Core execution](../../../specs/compiled-row-runtime/04-core-execution.md),
+  [Core execution](../../../specs/runtime/04-core-execution.md),
   the sections on the source tree and the two builds.
   `docs/development/DEPENDENCIES.md` and
   `docs/development/automated-gates.md`.
@@ -298,7 +298,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   with qualified tokens, sqlite-vec's partitions, and the ordinary table
   hold the search targets there. If sqlite-vec does not, the owner is told
   before M4.10 starts
-  ([Search](../../../specs/compiled-row-runtime/15-search.md#open-questions)).
+  ([Search](../../../specs/runtime/15-search.md#open-questions)).
 
 - **Tests.** Each floor asserts its own result against a naive computation.
 - **Done when.** Each floor that is a time reports a median and a 95th

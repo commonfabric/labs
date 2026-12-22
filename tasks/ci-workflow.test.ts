@@ -2004,7 +2004,7 @@ test("the Topics engine is timed on the machine that the charted report describe
   // Without a condition, a failed measurement uploads and charts nothing.
   const [upload, report] = steps.slice(measurement + 1);
   assertEquals([upload.if, report.if], [undefined, undefined]);
-  assertEquals(upload.with?.name, "compiled-row-bench-results");
+  assertEquals(upload.with?.name, "runtime-bench-results");
   assertStringIncludes(
     report.run!,
     'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +

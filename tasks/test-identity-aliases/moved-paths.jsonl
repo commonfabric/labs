@@ -1390,3 +1390,6 @@
 {"date": "2026-12-31", "from": {"p": "tasks/coverage-metrics.ts"}, "to": {"p": "base/ci/src/coverage-metrics.ts"}}
 {"date": "2026-12-31", "from": {"p": "tasks/test-selection/policy.ts"}, "to": {"p": "base/ci/src/test-selection/policy.ts"}}
 {"date": "2026-12-31", "from": {"p": "tasks/test-selection/testing.ts"}, "to": {"p": "base/ci/src/test-selection/testing.ts"}}
+{"date": "2026-12-31", "from": {"p": "docs/specs/compiled-row-runtime"}, "to": {"p": "docs/specs/runtime"}}
+{"date": "2026-12-31", "from": {"p": "docs/development/compiled-row-reference-machine.md"}, "to": {"p": "docs/development/reference-machine.md"}}
+{"date": "2026-12-31", "from": {"p": "docs/plans/compiled-row-index-publishing.md"}, "to": {"p": "docs/plans/pattern-index-publishing.md"}}

@@ -3,7 +3,7 @@
 Two related pieces of work on what an invocation leaves behind: how long the
 record of one is kept, and what the runtime knows about who caused it. Both are
 about the invocation surface. Review the proposal against
-[invocation and outcomes](../specs/compiled-row-runtime/20-invocation-and-outcomes.md)
+[invocation and outcomes](../specs/runtime/20-invocation-and-outcomes.md)
 and the Rust server and CLI in `runtime/core/`.
 
 **This plan is gated on a CFC review.** Resolve the questions below before

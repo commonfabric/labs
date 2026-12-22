@@ -2,8 +2,8 @@
 
 Common Fabric compiles patterns into plans. The engine executes them over
 labeled rows, and clients subscribe to projections of those rows. Start with
-`docs/specs/compiled-row-runtime/README.md` for the contracts. The Rust agent
-harness lives in `runtime/core/harness/`.
+`docs/specs/runtime/README.md` for the contracts. The Rust agent harness lives
+in `runtime/core/harness/`.
 
 ## Pace Layers
 

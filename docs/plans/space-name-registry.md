@@ -65,9 +65,9 @@ random space identities use existing DID routes without this registry.
   consumes the ASP and DID produced by Common Fabric URL resolution. The move
   redirect proposed here preserves old browser URLs. Replacing an open storage
   session remains part of the separate space-transfer and runtime-routing work.
-- [Addresses](../specs/compiled-row-runtime/18-addresses.md) defines the
+- [Addresses](../specs/runtime/18-addresses.md) defines the
   syntax a registry must resolve to.
-- [Identity and delegation](../specs/compiled-row-runtime/22-identity-and-delegation.md)
+- [Identity and delegation](../specs/runtime/22-identity-and-delegation.md)
   governs authority for registry mutations.
 - The proposed registry uses a separate PostgreSQL authority.
 

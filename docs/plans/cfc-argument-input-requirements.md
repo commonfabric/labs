@@ -274,10 +274,10 @@ keeps a fixed threshold:
   - Move to `enforce` and remove the marker.
   - Note in the kernel manifest that `verifyInputRequirements` also walks
     argument schemas.
-  - Update the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+  - Update the [conformance statement](../specs/runtime/conformance-statement.md).
 - [ ] **Builtin input requirements** for `policySecretHash`, with labs#8557.
 - [ ] **Documents.**
-  - Document input witnesses in the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+  - Document input witnesses in the [conformance statement](../specs/runtime/conformance-statement.md).
     Once labs#8557 lands, update the policy-secret design ("A second
     confidential input").
   - Archive this plan.
