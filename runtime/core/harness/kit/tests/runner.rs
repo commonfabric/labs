@@ -770,8 +770,8 @@ fn htest_1_the_time_of_a_run_is_divided_between_the_harness_and_its_waits() {
 /// clock at which it asked.
 type Noted = Arc<Mutex<Vec<(&'static str, Duration)>>>;
 
-/// The toy, with each read of a session's events and the session's stop
-/// noted.
+/// The toy, with each read of a session's records, each start of its
+/// process after the first, and the session's stop noted.
 struct Noting {
     noted: Noted,
 }
@@ -794,6 +794,10 @@ impl Driver for Noting {
 
     fn names(&self) -> NameTable {
         Toy::default().names()
+    }
+
+    fn halts_after_events(&self) -> bool {
+        Toy::default().halts_after_events()
     }
 
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
@@ -839,7 +843,17 @@ impl Session for NotingSession {
         self.session.kill()
     }
 
+    fn halted(&mut self) -> Result<bool, DriverError> {
+        self.session.halted()
+    }
+
+    fn stored_export(&mut self) -> Result<Export, DriverError> {
+        self.note("stored export");
+        self.session.stored_export()
+    }
+
     fn start_again(&mut self) -> Result<(), DriverError> {
+        self.note("start again");
         self.session.start_again()
     }
 
@@ -871,6 +885,35 @@ fn htest_1_the_span_of_a_run_ends_when_its_last_action_has() {
     let names: Vec<&str> = noted.iter().map(|(what, _)| *what).collect();
     assert_eq!(names, ["events", "export", "stop"]);
     assert!(noted.iter().all(|(_, at)| ran.span.to <= *at), "{noted:?}");
+}
+
+#[test]
+fn htest_15_the_store_is_read_before_the_harness_is_started_again() {
+    // A process that runs has a request in flight, and its limit on a
+    // silent gateway would pass while the kit reads the store.
+    let noted = Noted::default();
+    let driver = Noting {
+        noted: noted.clone(),
+    };
+    let options = Options {
+        halt_after_events: Some(2),
+        ..Options::default()
+    };
+    let places = Places::new().unwrap();
+    let ran = run_world_with(&in_order().scenario, &driver, &places, None, options).unwrap();
+    assert_eq!(ran.failures, Vec::<String>::new());
+    assert_eq!(ran.restarts, 1);
+    let noted = noted.lock().unwrap();
+    let names: Vec<&str> = noted.iter().map(|(what, _)| *what).collect();
+    let restart = names
+        .iter()
+        .position(|name| *name == "start again")
+        .unwrap();
+    assert_eq!(names[..restart].last(), Some(&"stored export"), "{names:?}");
+    assert!(
+        names[restart..].iter().all(|name| *name != "stored export"),
+        "{names:?}"
+    );
 }
 
 #[test]

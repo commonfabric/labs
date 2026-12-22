@@ -320,42 +320,7 @@ impl Program {
             world,
             session,
         )?;
-        self.input_arguments(input, id, interface, world)
-    }
-
-    fn input_arguments(
-        &self,
-        input: &str,
-        id: Id,
-        interface: InterfaceId,
-        world: &mut World,
-    ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
-        let reader = self.declaration();
-        let mut arguments = BTreeMap::new();
-        for (&export, required) in &reader.plan.interface.requires[&interface].outputs {
-            let name = String::from_utf16(&required.name.current.to_utf16())?;
-            let Some(&argument) = self
-                .lock
-                .exports
-                .active
-                .get(&format!("member:{}.{}.{}", self.name, input, name))
-            else {
-                continue;
-            };
-            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
-                arguments.insert(InputId(argument), value.clone());
-            }
-        }
-        for (&q, query) in &reader.plan.queries {
-            for param in &query.parameters {
-                if let ParameterSource::Input { input } = param.source
-                    && let Some(value) = arguments.get(&input)
-                {
-                    world.query_parameters.insert((q, param.id), value.clone());
-                }
-            }
-        }
-        Ok(arguments)
+        reader.input_arguments(input, id, interface, world)
     }
 
     pub(crate) fn declaration(&self) -> Declaration<'_> {
@@ -1273,6 +1238,7 @@ impl Live {
                     if let Some(input) = input {
                         current.home_inputs.extend(
                             program
+                                .declaration()
                                 .input_arguments(input, id, interface, &mut host.world)
                                 .ok()?,
                         );

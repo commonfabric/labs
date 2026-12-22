@@ -44,6 +44,27 @@ pub(super) fn allowed(e: &Export, d: &Described, scope: &Scope) -> bool {
         })
 }
 
+/// The name of the input that continues a read. It is no parameter's name.
+pub(super) fn more(parameters: &[Field]) -> String {
+    let mut name = String::from("more");
+    while parameters.iter().any(|f| f.name == name) {
+        name.push('_');
+    }
+    name
+}
+
+/// The input that continues a read, and the position of its handle.
+fn continues(name: &str) -> (Value, ReferencePosition) {
+    (
+        json!({"type":"string","description":
+            "Shows the rows that follow a result. Pass the handle that result gave here, with its other arguments unchanged."}),
+        ReferencePosition {
+            pointer: child("", name),
+            kind: Some(views::PAGE.into()),
+        },
+    )
+}
+
 /// JSON Pointer for a field, including field names containing separators.
 pub(super) fn child(path: &str, key: &str) -> String {
     format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
@@ -153,7 +174,7 @@ fn tool(
             repeatable_for_ms: (effect != ToolEffect::Read).then_some(window),
             runs_in: RunsIn::Service,
             owes: vec![],
-            view_bytes: None,
+            view_bytes: Some(views::VIEW_BYTES),
         },
     })
 }
@@ -196,7 +217,12 @@ fn describe(e: &Export, name: &str, label: Label, window: u64) -> Result<Describ
             args
         }
     } else {
-        record(&e.parameters, "", &mut refs, false)
+        let mut input = record(&e.parameters, "", &mut refs, false);
+        let more = more(&e.parameters);
+        let (property, position) = continues(&more);
+        input["properties"][more] = property;
+        refs.push(position);
+        input
     };
     let mut result = tool(
         name,
@@ -286,6 +312,11 @@ impl Catalog {
                     pointer: "/handles".into(),
                     kind: None,
                 });
+            }
+            if name == "fabric_read" {
+                let (property, position) = continues("more");
+                item.descriptor.input_schema["properties"]["more"] = property;
+                item.descriptor.references.push(position);
             }
             catalog.tools.insert(name.into(), item);
         }
@@ -381,8 +412,6 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     #[test]
@@ -399,6 +428,20 @@ mod tests {
         assert!(indexed(&rows));
         let input = schema(&rows, "", &mut vec![], true);
         assert_eq!(input["items"]["properties"]["order"]["type"], "integer");
+    }
+
+    #[test]
+    fn t_tool_4_the_input_that_continues_a_read_is_no_parameter() {
+        let parameter = |name: &str| Field {
+            id: 0,
+            name: name.into(),
+            ty: Type::Scalar("string".into()),
+            label: String::new(),
+            optional: false,
+        };
+        assert_eq!(more(&["bread"].map(parameter)), "more");
+        assert_eq!(more(&["more"].map(parameter)), "more_");
+        assert_eq!(more(&["more_", "more"].map(parameter)), "more__");
     }
 
     #[test]

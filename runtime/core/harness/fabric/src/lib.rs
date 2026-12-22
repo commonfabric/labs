@@ -15,14 +15,19 @@ mod events;
 mod proposals;
 mod views;
 
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use commonfabric_core_address::{Address, Entity, parse_lenient};
 use commonfabric_core_client::{self as client, Client, ClientError, Credentials, Id, Journal};
 use commonfabric_core_identity::{Delegation, MlDsa65Did, Scope, SigningKey, verify_chain};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::describe::{Described, Export, ExportKind};
-use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
+use harness_loop::{BoxFuture, Call, Fault, Opening, Provider, Reference};
 use harness_records::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -177,7 +182,16 @@ impl Fabric {
                     Some("plan-changed") => {
                         return engine.changed(call).await.map(Some).map_err(failure);
                     }
-                    Some("usage") => Class::invalid(),
+                    Some("usage") => {
+                        // The message is the client's or this provider's own.
+                        // It names an argument or a type, and holds no address
+                        // and no value.
+                        let mut out = events::failed(Class::invalid(), true, &engine.ceiling);
+                        let message = status["message"].as_str().unwrap_or_default();
+                        let view = out.view.get_or_insert_default();
+                        view.text.push(Span::Text(message.into()));
+                        return Ok(Some(out));
+                    }
                     Some("not-found") => Class::not_found(),
                     Some("refused") if status["reason"].is_null() => {
                         let class = status["class"]

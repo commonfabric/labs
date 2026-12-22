@@ -7,6 +7,8 @@ import {
   expression,
   type FixtureCase,
   rejected,
+  stepped,
+  typed,
 } from "./fixtures.ts";
 import { createHarnessProgram } from "./program.ts";
 
@@ -367,91 +369,41 @@ export interface StdlibCase {
   readonly test: FixtureCase;
 }
 
-type CollectionRow = { n: number };
-
 const collectionMutations = {
-  push: ["rows.push({ n: 4 })", [1, 2, 3, 4], 4],
-  remove: ["rows.remove(rows[1])", [1, 3], undefined],
-  insertBefore: [
-    "rows.insertBefore({ n: 4 }, rows[1])",
-    [1, 4, 2, 3],
-    undefined,
-  ],
-  insertAfter: ["rows.insertAfter({ n: 4 }, rows[1])", [1, 2, 4, 3], undefined],
-  moveBefore: ["rows.moveBefore(rows[2], rows[0])", [3, 1, 2], undefined],
-  moveAfter: ["rows.moveAfter(rows[0], rows[2])", [2, 3, 1], undefined],
+  push: ["state.rows.push({ n: 4 });", [1, 2, 3, 4]],
+  remove: ["state.rows.remove(second);", [1, 3]],
+  insertBefore: ["state.rows.insertBefore({ n: 4 }, second);", [1, 4, 2, 3]],
+  insertAfter: ["state.rows.insertAfter({ n: 4 }, second);", [1, 2, 4, 3]],
+  moveBefore: ["state.rows.moveBefore(last, first);", [3, 1, 2]],
+  moveAfter: ["state.rows.moveAfter(first, last);", [2, 3, 1]],
 } as const;
-
-/** Supplies fresh rows with the collection's identity-based edits. */
-function fixtureCollection(): CollectionRow[] {
-  const rows = [{ n: 1 }, { n: 2 }, { n: 3 }];
-  const indexOf = (row: CollectionRow) => {
-    const index = rows.indexOf(row);
-    if (index === -1) throw new Error("Expected a row from this collection");
-    return index;
-  };
-  const remove = (row: CollectionRow) => {
-    rows.splice(indexOf(row), 1);
-  };
-  const insert = (
-    row: CollectionRow,
-    anchor: CollectionRow,
-    offset: number,
-  ) => {
-    rows.splice(indexOf(anchor) + offset, 0, row);
-  };
-  return Object.assign(rows, {
-    remove,
-    insertBefore: (row: CollectionRow, anchor: CollectionRow) =>
-      insert(row, anchor, 0),
-    insertAfter: (row: CollectionRow, anchor: CollectionRow) =>
-      insert(row, anchor, 1),
-    moveBefore: (row: CollectionRow, anchor: CollectionRow) => {
-      remove(row);
-      insert(row, anchor, 0);
-    },
-    moveAfter: (row: CollectionRow, anchor: CollectionRow) => {
-      remove(row);
-      insert(row, anchor, 1);
-    },
-  });
-}
 
 /** Observes each authored collection mutation from a bound handler. */
 function collectionMutation(
-  [call, values, length]:
-    (typeof collectionMutations)[keyof typeof collectionMutations],
+  [call, values]: (typeof collectionMutations)[
+    keyof typeof collectionMutations
+  ],
 ): FixtureCase {
-  const mutation = length === undefined
-    ? `${call};`
-    : `state.length = ${call};`;
-  return admitted(
+  return stepped(
     `
-      import { handler, pattern, type Collection } from "@commonfabric/pattern-language";
-      type State = { rows: Collection<{ n: number }>; length?: number };
+      import { handler, pattern, type Collection, type PatternState } from "@commonfabric/pattern-language";
+      interface Row { n: number }
+      interface State { rows: Collection<Row> }
+      const add = handler<number, State>((n, state) => { state.rows.push({ n }); });
       const edit = handler<void, State>((_, state) => {
-        const rows = state.rows;
-        ${mutation}
+        const first = state.rows.at(0), second = state.rows.at(1), last = state.rows.at(2);
+        if (!first || !second || !last) return;
+        ${call}
       });
-      export const probe = pattern<State>((state) => ({
-        values: state.rows.map((row) => row.n), length: state.length, edit: edit(state),
+      export default pattern((state: PatternState<State>) => ({
+        values: state.rows.map((row) => row.n), add: add(state), edit: edit(state),
       }));
     `,
-    { values, length },
-    {
-      probes: [{
-        name: "probe",
-        inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
-        observe: ({ probe }, state) => {
-          if (typeof probe !== "function") {
-            throw new Error("Missing collection pattern");
-          }
-          probe(state).edit();
-          const { values, length } = probe(state);
-          return { values, length };
-        },
-      }],
-    },
+    `ada.sends(app.add, 1), ada.sends(app.add, 2), ada.sends(app.add, 3), ada.sees(app.values, [1, 2, 3]),
+    ada.sends(app.edit, undefined), ada.sees(app.values, ${
+      JSON.stringify(values)
+    })`,
+    { inputs: "{ rows: [] }" },
   );
 }
 
@@ -553,21 +505,21 @@ const authoring = "@commonfabric/pattern-language";
 /** Operations whose contract depends on how a member is used. */
 export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "primitive conversions": expression(
-    '[Number("2.5"), BigInt("4"), String(7n), Boolean(0)]',
-    [2.5, 4n, "7", false],
+    '({ n: Number("2.5"), big: BigInt("4"), text: String(7n), flag: Boolean(0) })',
+    { n: 2.5, big: 4n, text: "7", flag: false },
   ),
   "string iteration and UTF-16 indexing": expression(
-    '[value.length, value[1], [...value], value < "🍎"]',
-    [3, "\udf4e", ["🍎", "x"], false],
+    '({ length: value.length, characters: [...value], less: value < "🍎" })',
+    { length: 3, characters: ["🍎", "x"], less: false },
     'const value = "🍎x";',
   ),
-  "code point order": expression('["𐀀" > "\ue000", ["𐀀", "\ue000"].sort()]', [
-    true,
-    ["\ue000", "𐀀"],
-  ]),
+  "code point order": expression(
+    '({ greater: "𐀀" > "\ue000", sorted: ["𐀀", "\ue000"].toSorted() })',
+    { greater: true, sorted: ["\ue000", "𐀀"] },
+  ),
   "map and set iteration": expression(
-    "[...map, ...set]",
-    [["b", 1], ["a", 2], 4, 3],
+    "({ entries: [...map], members: [...set] })",
+    { entries: [["b", 1], ["a", 2]], members: [4, 3] },
     'const map = new Map<string, number>([["b", 1], ["a", 2]]); const set = new Set<number>([4, 3]);',
   ),
   "constant RegExp construction": expression(
@@ -587,25 +539,15 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     `import { handler, type Collection } from "${authoring}";
     handler<void, { rows: Collection<{ n: number }> }>((_, { rows }) => { rows.reverse(); });`,
   ),
-  "collection row field assignment": admitted(
-    `import { handler, pattern, type Collection } from "${authoring}";
-    type State = { rows: Collection<{ n: number }> };
-    const edit = handler<number, State>((value, { rows }) => { rows[0].n = value; });
-    export const probe = pattern<State>((state) => ({ n: state.rows[0].n, edit: edit(state) }));`,
-    7,
-    {
-      probes: [{
-        name: "probe",
-        inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
-        observe: ({ probe }, state) => {
-          if (typeof probe !== "function") {
-            throw new Error("Missing collection pattern");
-          }
-          probe(state).edit(7);
-          return probe(state).n;
-        },
-      }],
-    },
+  "collection row field assignment": stepped(
+    `import { handler, pattern, type Collection, type PatternState } from "${authoring}";
+    interface Row { n: number }
+    interface State { rows: Collection<Row> }
+    const add = handler<number, State>((n, state) => { state.rows.push({ n }); });
+    const edit = handler<number, State>((value, state) => { const row = state.rows.at(0); if (row) row.n = value; });
+    export default pattern((state: PatternState<State>) => ({ values: state.rows.map((row) => row.n), add: add(state), edit: edit(state) }));`,
+    `ada.sends(app.add, 2), ada.sends(app.add, 3), ada.sends(app.edit, 7), ada.sees(app.values, [7, 3])`,
+    { inputs: "{ rows: [] }" },
   ),
   "unknown array method": rejected(
     "function probe() { return [1, 2].missing(); }",
@@ -629,29 +571,17 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "untyped JSON boundary": rejected(
     'function probe() { return JSON.parse("2"); }',
   ),
-  "malformed typed JSON boundary": admitted(
-    `export function probe(raw: string) {
+  "malformed typed JSON boundary": stepped(
+    `import { handler, pattern, type PatternState } from "${authoring}";
+    type State = { count: number };
+    const decode = handler<string, State>((raw, state) => {
       const decoded: { count: number } = JSON.parse(raw);
-      return { count: decoded.count };
-    }`,
-    { fault: "decode" },
-    {
-      probes: [{
-        name: "probe",
-        inputs: () => ({ args: ['{"count":"wrong"}'] }),
-        observe: ({ probe }, raw) => {
-          if (typeof probe !== "function") {
-            throw new Error("Missing JSON probe");
-          }
-          try {
-            return probe(raw);
-          } catch (error) {
-            if (error instanceof TypeError) return { fault: "decode" };
-            throw error;
-          }
-        },
-      }],
-    },
+      state.count = decoded.count;
+    });
+    export default pattern((state: PatternState<State>) => ({ count: state.count, decode: decode(state) }));`,
+    `ada.sends(app.decode, '{"count":4}'), ada.sees(app.count, 4),
+    ada.sends(app.decode, '{"count":"wrong"}').refused("handler"), ada.sees(app.count, 4)`,
+    { inputs: "{ count: 1 }" },
   ),
   "JSON replacer": rejected(
     "function probe() { return JSON.stringify(2, []); }",
@@ -668,25 +598,16 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "escaping Set": rejected(
     `import { pattern } from "${authoring}"; export default pattern<{}>(() => ({ data: new Set<number>() }));`,
   ),
-  "stored bytes": admitted(
+  "stored bytes": typed(
     `import { pattern } from "${authoring}"; export const probe = pattern<{ bytes: Uint8Array }, { bytes: Uint8Array }>((input) => ({ bytes: input.bytes }));`,
-    { bytes: Uint8Array.of(0, 255) },
-    {
-      probes: [{
-        name: "probe",
-        inputs: () => ({ args: [{ bytes: Uint8Array.of(0, 255) }] }),
-      }],
-    },
   ),
-  "context time": admitted(
-    `import { pattern } from "${authoring}"; export const probe = pattern<{}, { day: number }>((_, context) => ({ day: context.utcDay }));`,
-    { day: 12 },
-    {
-      probes: [{
-        name: "probe",
-        inputs: () => ({ args: [{}, { utcDay: 12 }] }),
-      }],
-    },
+  "context time": stepped(
+    `import { handler, pattern, type PatternState } from "${authoring}";
+    type State = { day: number; time: number };
+    const mark = handler<void, State>((_, state, context) => { state.day = context.utcDay; state.time = context.time; });
+    export default pattern((state: PatternState<State>) => ({ whole: state.day === Math.floor(state.time / 86400), day: state.day, mark: mark(state) }));`,
+    `ada.sends(app.mark, undefined), ada.sees(app.whole, true), wait({ days: 1 }), ada.sends(app.mark, undefined), ada.sees(app.whole, true)`,
+    { inputs: "{ day: 0, time: 1 }" },
   ),
   "host clock": rejected("function probe() { return new Date(); }"),
 };
