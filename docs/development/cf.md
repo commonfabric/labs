@@ -683,9 +683,10 @@ For a new profile, use its key to create its home and run
 profile control statement. The person can act as the profile with owner
 scope over every space and verb, including further delegation, until
 revocation. The statement names no server and holds on each. Revoke it at
-the profile's home on every server that has one. Use the statement first in the chain. The session acts only as
-the profile. Verify that the person can open the profile, then discard
-the profile key. The command does not delete your key file.
+the profile's home on every server that has one. Use the statement first in
+the chain. The session acts only as the profile. Verify that the person can
+open the profile, then discard the profile key. The command does not delete
+your key file.
 
 Use `--expires` for devices and agents. The server checks its lifetime
 limits on each finite link. To accommodate clock skew, the command sets

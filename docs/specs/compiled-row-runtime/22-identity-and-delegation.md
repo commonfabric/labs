@@ -279,9 +279,9 @@ enum Covered<T> { All, Only(Vec<T>) }
   session, and the browser saves its key after verifying `welcome`.
 - **IDENT-11.** A profile is a principal with a _control statement_: a
   `represents` delegation, issued by the profile's key to a person, with no
-  server, every space and verb in scope, the `owner` role, further delegation
-  permitted, and no expiry. The profile's key signs it and the genesis of
-  the profile's home space
+  server, with every space and verb in scope, the `owner` role, further
+  delegation permitted, and no expiry. The profile's key signs it and the
+  genesis of the profile's home space
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)), which names the
   profile as first owner, and is then discarded. The person, and each device
   that represents the person, opens a session as the profile by presenting
@@ -400,9 +400,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   `revoke-delegation` of the space instance of the issuer's home space,
   from a session whose principal is the issuer and whose chain has no
   `acts-for` link. Where the issuer has a home space on the server that the
-  delegation names, it is recorded there. Revocations are part of the monotone plane of that
-  space ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A
-  revoked delegation never holds again.
+  delegation names, it is recorded there. Revocations are part of the
+  monotone plane of that space
+  ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A revoked
+  delegation never holds again.
 - **IDENT-19.** A delegation is valid without being recorded anywhere.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
