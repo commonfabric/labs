@@ -208,9 +208,11 @@ result on every target
     a function, and a nullable field in a record, an event or stored state. The
     verifier refuses a stored null. Most JSON from services holds nulls, such as
     `"closed_at": null`. Accept null in functions first, then in stored fields,
-    with the comparisons of LANG-98 in filters, grouping and indexes.
+    with the comparisons of LANG-98 in filters, joins, grouping, distinct keys
+    and indexes.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
-    decodes, is stored, and is filtered by each of the three.
+    decodes, is stored, and is filtered, joined, grouped and made distinct by
+    `closed_at` with the three kept apart.
 
 ## Order
 
