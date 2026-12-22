@@ -185,6 +185,9 @@ pub(crate) struct Flight {
     pub(crate) turn: TurnId,
     pub(crate) run: RunId,
     pub(crate) canceled: Canceled,
+    /// Monotonic active timestamp (`Clock::active_ms`) when this run started
+    /// in this process, or `None` when recovered after a process restart.
+    pub(crate) active_started: Option<u64>,
     /// The events of the parts that arrived for the run and that the task
     /// carrying it forward has not taken, in the order of their positions.
     /// Each is recorded before it is put here, and the lock is held from
@@ -196,7 +199,7 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
-    fn new(turn: TurnId, run: RunId, canceled: Canceled) -> Arc<Self> {
+    fn new(turn: TurnId, run: RunId, canceled: Canceled, active_started: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             view: Mutex::new(RunView {
                 turn: turn.clone(),
@@ -207,6 +210,7 @@ impl Flight {
             turn,
             run,
             canceled,
+            active_started,
             inbox: Mutex::new(Vec::new()),
             driving: AtomicBool::new(false),
         })
@@ -283,6 +287,10 @@ impl Live {
 pub(crate) struct Shared {
     pub(crate) setup: Setup,
     sessions: Mutex<HashMap<SessionId, Arc<Live>>>,
+    /// Monotonic active start timestamps (`Clock::active_ms`) for runs started
+    /// in this process so in-process reloads preserve active elapsed-time
+    /// budgets across wall-clock sleep jumps.
+    active_starts: Mutex<HashMap<RunId, u64>>,
 }
 
 /// The loop: the sessions of one process over one store.
@@ -337,6 +345,7 @@ impl Harness {
             shared: Arc::new(Shared {
                 setup,
                 sessions: Mutex::new(HashMap::new()),
+                active_starts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -660,7 +669,12 @@ impl Harness {
         if let Ok(live) = self.live(session) {
             let mut flight = lock(&live.flight);
             if let Some(held) = flight.as_ref() {
-                *flight = Some(Flight::new(held.turn.clone(), held.run.clone(), canceled));
+                *flight = Some(Flight::new(
+                    held.turn.clone(),
+                    held.run.clone(),
+                    canceled,
+                    held.active_started,
+                ));
             }
         }
     }
@@ -992,9 +1006,11 @@ impl Harness {
             if field.is_none() {
                 flight.canceled.supersede();
             }
+            let run = flight.run.clone();
             Run::load(self.clone(), Arc::new(live), flight, None)?
                 .interrupt(field)
                 .await?;
+            lock(&self.shared.active_starts).remove(&run);
         }
         Ok(())
     }
@@ -1095,7 +1111,8 @@ impl Harness {
                 if requested {
                     canceled.cancel();
                 }
-                Some(Flight::new(turn, run, canceled))
+                let active_started = lock(&self.shared.active_starts).get(&run).copied();
+                Some(Flight::new(turn, run, canceled, active_started))
             }
             _ => None,
         };
@@ -1432,7 +1449,14 @@ impl Harness {
                 Err(error) => return Err(failure::store(error)),
             }
             *conversation = raised;
-            *flight = Some(Flight::new(ids.0.clone(), ids.1.clone(), canceled));
+            let active_started = self.setup().clock.active_ms();
+            lock(&self.shared.active_starts).insert(ids.1.clone(), active_started);
+            *flight = Some(Flight::new(
+                ids.0.clone(),
+                ids.1.clone(),
+                canceled,
+                Some(active_started),
+            ));
             break Ok((ids, decisions));
         };
         match started {
@@ -1493,6 +1517,7 @@ impl Harness {
         }
         flight.driving.store(false, Ordering::Release);
         if result.is_ok() {
+            lock(&self.shared.active_starts).remove(&flight.run);
             *lock(&live.flight) = None;
         }
         result

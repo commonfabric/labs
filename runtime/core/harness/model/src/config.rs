@@ -195,6 +195,12 @@ pub struct ModelEntry {
     pub compaction: bool,
 }
 
+/// Default idle bound for non-streaming responses (10 minutes).
+pub const DEFAULT_NON_STREAMING_IDLE_MS: u64 = 600_000;
+
+/// Default idle bound for streaming responses (2 minutes).
+pub const DEFAULT_STREAM_IDLE_MS: u64 = 120_000;
+
 /// The bounds of one gateway's requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -204,14 +210,39 @@ pub struct Bounds {
     pub response_bytes: u64,
     /// How long a connection may take to open, in milliseconds.
     pub connect_ms: u64,
-    /// How long the gateway may send nothing while a response is awaited or
-    /// in progress, in milliseconds. A response that is not streamed sends
-    /// nothing until it is complete.
+    /// How long the gateway may send nothing while a non-streaming response is
+    /// awaited or in progress, in milliseconds, and the fallback bound for
+    /// streaming responses when `stream_idle_ms` is absent and `idle_ms` was
+    /// configured away from its 600_000 ms default.
     pub idle_ms: u64,
+    /// How long the gateway may send nothing while a streamed response is
+    /// awaited or in progress, in milliseconds. Absent, streamed responses use
+    /// 120_000 ms when `idle_ms` is at its default, or `idle_ms` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_ms: Option<u64>,
     /// The wait the adapter states before the second attempt of a request
     /// where the gateway states none, in milliseconds. It doubles for each
     /// attempt after that (AGENT-17).
     pub retry_delay_ms: u64,
+}
+
+impl Bounds {
+    /// Effective idle bound in milliseconds for a streamed or non-streamed
+    /// request. Non-streaming requests preserve the 600_000 ms default while
+    /// streaming defaults to 120_000 ms.
+    pub fn idle_ms_for(&self, streamed: bool) -> u64 {
+        if !streamed {
+            return self.idle_ms;
+        }
+        if let Some(ms) = self.stream_idle_ms {
+            return ms;
+        }
+        if self.idle_ms == DEFAULT_NON_STREAMING_IDLE_MS {
+            DEFAULT_STREAM_IDLE_MS
+        } else {
+            self.idle_ms
+        }
+    }
 }
 
 impl Default for Bounds {
@@ -219,7 +250,8 @@ impl Default for Bounds {
         Self {
             response_bytes: 32 * 1024 * 1024,
             connect_ms: 30_000,
-            idle_ms: 120_000,
+            idle_ms: DEFAULT_NON_STREAMING_IDLE_MS,
+            stream_idle_ms: None,
             retry_delay_ms: 1_000,
         }
     }
@@ -444,6 +476,7 @@ impl GatewayEntry {
         if self.bounds.response_bytes == 0
             || self.bounds.connect_ms == 0
             || self.bounds.idle_ms == 0
+            || self.bounds.stream_idle_ms == Some(0)
         {
             return Err("a bound of the entry is zero".into());
         }
@@ -606,5 +639,32 @@ mod tests {
         } }))
         .unwrap_err();
         assert!(problem.contains("input price"), "{problem}");
+    }
+
+    #[test]
+    fn idle_bounds_default_separately_for_streaming_and_non_streaming_and_honor_overrides() {
+        let defaults = Bounds::default();
+        assert_eq!(defaults.idle_ms, DEFAULT_NON_STREAMING_IDLE_MS);
+        assert_eq!(defaults.stream_idle_ms, None);
+        assert_eq!(defaults.idle_ms_for(false), 600_000);
+        assert_eq!(defaults.idle_ms_for(true), 120_000);
+
+        let custom_idle = Bounds {
+            idle_ms: 45_000,
+            ..Bounds::default()
+        };
+        assert_eq!(custom_idle.idle_ms_for(false), 45_000);
+        assert_eq!(custom_idle.idle_ms_for(true), 45_000);
+
+        let split = Bounds {
+            idle_ms: 45_000,
+            stream_idle_ms: Some(15_000),
+            ..Bounds::default()
+        };
+        assert_eq!(split.idle_ms_for(false), 45_000);
+        assert_eq!(split.idle_ms_for(true), 15_000);
+
+        let problem = entry(json!({ "bounds": { "stream_idle_ms": 0 } })).unwrap_err();
+        assert!(problem.contains("bound"), "{problem}");
     }
 }

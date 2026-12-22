@@ -4899,3 +4899,105 @@ async fn wall_clock_sleep_jump_does_not_expire_active_elapsed_limit() {
         Some(LimitName::ElapsedTime)
     );
 }
+
+#[tokio::test]
+async fn wall_jump_between_start_and_drive_and_in_process_reload_preserves_active_budget() {
+    use harness_records::Timestamp;
+
+    let mut prof = profile();
+    prof.limits.elapsed_ms = 500;
+
+    // (a) Wall-clock sleep jump between `start` and `drive` must not consume
+    //     active elapsed budget (500 ms budget, 20-min wall jump + 50 ms active -> 450 ms left).
+    let seen_a = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let seen_a_ref = Arc::clone(&seen_a);
+    let tool_a = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        seen_a_ref.lock().unwrap().push(call.context.deadline);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_a = World::new(prof.clone(), vec![tool_a]);
+    world_a.script.push([
+        calls(&[("look", json!({}))]),
+        says("done after delayed drive"),
+    ]);
+    let session_a = world_a.open("delayed-drive").await;
+    world_a
+        .harness
+        .start(
+            &session_a,
+            TurnStart {
+                parts: vec![command("wait before driving")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_a.clock.advance_wall(1_200_000);
+    world_a.clock.advance_active(50);
+    let report_a = world_a.harness.drive(&session_a).await.unwrap();
+    assert!(
+        matches!(report_a.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report_a.outcome
+    );
+    assert_eq!(*seen_a.lock().unwrap(), vec![Timestamp(1_201_450)]);
+
+    // (b) Subsequent in-process reload (`forget` -> `drive`) after a wall-clock
+    //     jump still preserves the active budget recorded at `start`.
+    let seen_b = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let seen_b_ref = Arc::clone(&seen_b);
+    let tool_b = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        seen_b_ref.lock().unwrap().push(call.context.deadline);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_b = World::new(prof.clone(), vec![tool_b]);
+    world_b
+        .script
+        .push([calls(&[("look", json!({}))]), says("done after reload")]);
+    let session_b = world_b.open("in-process-reload").await;
+    world_b
+        .harness
+        .start(
+            &session_b,
+            TurnStart {
+                parts: vec![command("reload before driving")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_b.harness.forget(&session_b).await;
+    world_b.clock.advance_wall(1_200_000);
+    world_b.clock.advance_active(50);
+    world_b.harness.restore(&session_b, None).await.unwrap();
+    let report_b = world_b.harness.drive(&session_b).await.unwrap();
+    assert!(
+        matches!(report_b.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report_b.outcome
+    );
+    assert_eq!(*seen_b.lock().unwrap(), vec![Timestamp(1_201_450)]);
+
+    // (c) Genuine active time between `start` and `drive` exhausting `elapsed_ms`
+    //     still fails cleanly with `LimitName::ElapsedTime`.
+    let world_c = World::new(prof, vec![look()]);
+    world_c.script.push([says("never sent")]);
+    let session_c = world_c.open("active-before-drive").await;
+    world_c
+        .harness
+        .start(
+            &session_c,
+            TurnStart {
+                parts: vec![command("too slow")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world_c.clock.advance_active(500);
+    let report_c = world_c.harness.drive(&session_c).await.unwrap();
+    assert_eq!(
+        failure_of(&report_c.outcome).limit,
+        Some(LimitName::ElapsedTime)
+    );
+}

@@ -205,8 +205,8 @@ cannot be read fails the attempt before any request.
 ### A machine that sleeps
 
 A request that is open across a sleep ends when the gateway has sent nothing for
-the entry's `bounds.idle_ms`, counted in time the machine is awake, as a failure
-that may be sent again. The default of `idle_ms` is two minutes. The binary
+the entry's `bounds.idle_ms` (or `bounds.stream_idle_ms` for streams), counted in time the machine is awake, as a failure
+that may be sent again. The default of `idle_ms` is ten minutes for non-streaming responses and two minutes for streaming responses. The binary
 decides whether to add a watch, or to state a shorter `idle_ms` for a harness
 that runs on a machine that sleeps.
 
