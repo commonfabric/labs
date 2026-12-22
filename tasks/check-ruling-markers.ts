@@ -9,6 +9,7 @@ import { join } from "@std/path";
 import { repositoryFiles } from "./repository-files.ts";
 
 const roots = [
+  "base/identity/src/",
   "runtime/core/",
   "runtime/client/",
   "runtime/lib-shell/src/row/",
@@ -51,8 +52,8 @@ const manifest: Manifest = {
     SPACE-23 SPACE-25 XSPACE-21 XSPACE-22 XSPACE-34
   `.trim().split(/\s+/),
   open: `
-    CALL-15 CALL-16 CALL-21 CORE-102 DATA-12 DATA-76 IDENT-21
-    LABEL-15 LABEL-18 LABEL-27 LABEL-76 LABEL-78
+    CALL-15 CALL-16 CALL-21 CORE-102 DATA-12 DATA-76 IDENT-21 IDENT-27 IDENT-28
+    IDENT-29 LABEL-15 LABEL-18 LABEL-27 LABEL-76 LABEL-78
     LIFE-62 LIFE-68 READ-6 READ-15 SHARE-15 XSPACE-51
   `.trim().split(/\s+/),
   ruled: `
@@ -60,6 +61,7 @@ const manifest: Manifest = {
     LABEL-19 LABEL-20 LABEL-31 LABEL-36 LABEL-37 LABEL-38 LABEL-40 LABEL-44
     LABEL-45 LABEL-46 LABEL-47 LABEL-48 LABEL-49 LABEL-50 LABEL-54 LABEL-62
     LABEL-82 LABEL-91 LABEL-96 LABEL-98 LANG-121 LANG-125 LIFE-59 LIFE-60 LIFE-61
+    SPACE-26
   `.trim().split(/\s+/),
 };
 

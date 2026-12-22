@@ -56,6 +56,10 @@ export class UnknownValue extends BaseFabricInstance {
 
     this.#wireTypeTag = wireTypeTag;
     this.#state = state;
+
+    if (new.target === UnknownValue) {
+      Object.seal(this);
+    }
   }
 
   /** Arbitrary raw instance state. */
@@ -107,11 +111,6 @@ export class UnknownValue extends BaseFabricInstance {
     return new UnknownValue(this.wireTypeTag, this.state);
   }
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class UnknownValueCodec extends BaseNonterminalCodec {
       /** Constructs an instance. */
@@ -154,6 +153,11 @@ export class UnknownValue extends BaseFabricInstance {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {

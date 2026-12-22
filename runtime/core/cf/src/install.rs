@@ -17,6 +17,7 @@ use crate::{
     args::{Cli, Command, Install},
     bundle::bundle,
     event_id,
+    revisions::{self, Target},
 };
 
 fn read_lock(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
@@ -30,8 +31,8 @@ fn parse_lock(bytes: &[u8]) -> Result<PlanLock> {
     Ok(PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| usage("Invalid pattern lock"))?)
 }
 
-/// Leaves the prior lock intact on rejection or a partial local write.
-fn write_lock(path: &Path, text: &str) -> Result<()> {
+/// Replaces the file whole, so a partial write leaves the prior text intact.
+pub fn write_file(path: &Path, text: &str) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
@@ -64,7 +65,22 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
     }
 }
 
-/// Each watched save pins the revision returned by the last committed save.
+/// The local refusal of a save whose source has no recorded revision. The
+/// present revision is left out, because naming it would invite a save over
+/// source that nobody has read.
+fn unknown_revision(json_only: bool) -> Value {
+    let message = "No record of the revision this source was read at. The installed source is \
+        unchanged. Compare your source with the installed one, which `cf lineages` and `cf source` \
+        show, then pass --revision with the revision that `cf source` printed.";
+    if !json_only {
+        eprintln!("{message}");
+    }
+    json!({"status":"refused","class":"guard","message":message})
+}
+
+/// Without `--first` or `--revision`, a save is conditional on the revision
+/// recorded beside the lock (LIFE-64). Each watched save pins the revision
+/// returned by the last committed save.
 pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Value> {
     let check = matches!(cli.command, Command::Check(_));
     if check && args.watch {
@@ -82,13 +98,19 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
     let mut revision = args.revision;
     if !args.first
         && revision.is_none()
+        && let Some(path) = path
         && let Some(bytes) = &lock
     {
-        let lineage = fixed(&parse_lock(bytes)?.lineage)?;
-        revision = client
-            .installed_lineage(&space, lineage)
-            .await?
-            .map(|(_, n)| n);
+        let lineage = parse_lock(bytes)?.lineage;
+        revision = revisions::read(path, &Target::new(&space, cli.branch, &lineage)?)?;
+        if revision.is_none()
+            && client
+                .installed_lineage(&space, fixed(&lineage)?)
+                .await?
+                .is_some()
+        {
+            return Ok(unknown_revision(args.json));
+        }
     }
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let _watcher = if args.watch {
@@ -146,15 +168,16 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             describe_refusal(&mut result, args.json);
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;
+                let saved = result["revision"]
+                    .as_u64()
+                    .ok_or("Missing committed revision")?;
                 if let Some(path) = path {
-                    write_lock(path, text)?;
+                    write_file(path, text)?;
+                    let lineage = parse_lock(text.as_bytes())?.lineage;
+                    revisions::write(path, Target::new(&space, cli.branch, &lineage)?, saved)?;
                 }
                 lock = Some(text.as_bytes().to_vec());
-                revision = Some(
-                    result["revision"]
-                        .as_u64()
-                        .ok_or("Missing committed revision")?,
-                );
+                revision = Some(saved);
             }
             if !args.watch || !matches!(result["status"].as_str(), Some("committed" | "rejected")) {
                 return Ok(result);
@@ -334,7 +357,7 @@ async fn home_root(
                     )?,
                 )
                 .await?;
-            write_lock(
+            write_file(
                 path,
                 source["lock"].as_str().ok_or("Missing installed lock")?,
             )?;
@@ -359,7 +382,7 @@ async fn home_root(
                     .await?
                     .ok_or("Missing Home plan")?;
                 let source = client.source(&base, hash).await?;
-                write_lock(
+                write_file(
                     path,
                     source["lock"].as_str().ok_or("Missing installed lock")?,
                 )?;
@@ -408,6 +431,7 @@ async fn home_root(
     if !exists {
         committed(client.create(true, Some(lineage), random()?).await?)?;
     }
+    let mut revision = None;
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
         if hash != plan.plan_hash {
             return Err("Installed root differs from the local plan".into());
@@ -432,9 +456,15 @@ async fn home_root(
         if saved["plan_hash"] != hex::encode(plan.plan_hash) || saved["lock"] != text {
             return Err("Server and local compiles disagree".into());
         }
+        revision = saved["revision"].as_u64();
     }
     if let Some(path) = path {
-        write_lock(path, &text)?;
+        write_file(path, &text)?;
+        // A plan installed earlier can come from source that differs from
+        // this in comments, so only a save made here is recorded.
+        if let Some(revision) = revision {
+            revisions::write(path, Target::new(&base, None, &lock.lineage)?, revision)?;
+        }
     }
     let mut initial = serde_json::Map::new();
     let profile_lineage = commonfabric_core_server::directory::system::PROFILE_ROOT

@@ -85,7 +85,7 @@ export const cards =
       p.sees(control("cell", "Exercise 2023-11-14").textContent, "14"),
       p.sees(
         control("cell", "Exercise 2023-11-14").style.backgroundColor,
-        "var(--cf-colors-gray-200)",
+        "var(--cf-theme-color-surface-tertiary)",
       ),
       p.presses(button("Toggle Exercise")),
       p.sees(control("status", "Exercise").textContent, "Streak: 3 days"),

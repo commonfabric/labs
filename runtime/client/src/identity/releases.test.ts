@@ -22,7 +22,7 @@ import {
   coseSign1WithLength,
   coseToBeSigned,
   readCoseRecord,
-} from "../protocol/cose.ts";
+} from "@commonfabric/identity/cose";
 
 /** Returns where the payload of a statement starts and ends in its bytes. */
 function payloadSpan(record: Uint8Array<ArrayBuffer>) {

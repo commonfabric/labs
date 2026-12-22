@@ -2251,7 +2251,7 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
-async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_session() {
+async fn damaged_space_defers_a_signed_event_without_interrupting_the_same_session() {
     use commonfabric_core_abi::{
         describe::{Describe, Described},
         source::{SaveResult, SourceMessage},
@@ -2302,7 +2302,7 @@ async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_sess
     assert!(matches!(
         SourceMessage::decode(&bytes),
         Some(SourceMessage::SavePatternResult {
-            result: SaveResult::Refused,
+            result: SaveResult::Busy { .. },
             ..
         })
     ));
@@ -2317,7 +2317,7 @@ async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_sess
         ServerMessage::decode(&bytes).unwrap(),
         ServerMessage::Refusal(RefusalMessage {
             request_id: 8,
-            reason: Refusal::NotFound,
+            reason: Refusal::Busy { .. },
             ..
         })
     ));
@@ -2356,9 +2356,9 @@ async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_sess
         .unwrap();
     signed.signature = key(1).try_sign_cose(&payload).unwrap().to_vec();
     let bytes = exchange(&mut socket, signed.encode().unwrap()).await;
-    let (reply, _) = FrameMessage::decode_batch(&bytes).expect("expected a refusal frame");
+    let (reply, _) = FrameMessage::decode_batch(&bytes).expect("expected a reply frame");
     assert!(
-        matches!(&reply.replies[0].kind, Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+        matches!(&reply.replies[0].kind, Outcome::Busy { .. }),
         "{reply:?}"
     );
     Described::decode(&exchange(&mut socket, describe(11, good, 5)).await).unwrap();

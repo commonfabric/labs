@@ -928,7 +928,7 @@ async function report(
     }
     // Labels that ask for no run this can read leave no plan to explain
     // what the run left out by.
-    const requested = requestedRun(facts.labels);
+    const requested = requestedRun(facts.labels, repository.ownLabels);
     if (!requested.ok) {
       console.log(`No plan for PR #${pullRequest}: ${requested.problem}`);
     }

@@ -67,10 +67,34 @@ such as `deno task ci lane` and `deno task ci coverage-gate`, are entries of
 The lane topology reads the active workspace members. The frozen Cell
 packages listed in `FROZEN_CELL_PACKAGES` remain importable for the Deno
 harness. They contribute neither unit tests nor coverage members. The
-workspace type check still runs. Tests listed in
-`tasks/test-topology/compiled-row.ts` run with their native prerequisites
-in `compiled-row-core.yml`. A member whose tests all run there has no
-Deno units to measure, independently of the coverage exclusion list.
+workspace type check still runs.
+
+The runtime's tests are suites like the rest. `tasks/test-topology/cargo.ts`
+holds its Rust tests, one unit per test target, and its checks: formatting,
+lints, the WebAssembly builds and the Python scripts.
+`tasks/test-topology/native.ts` holds the Deno tests that start the runtime's
+binaries or its browser build, and the pattern tests `cf test` runs, one unit
+per file. Each of these builds what it needs from the checkout, in Cargo's
+debug profile; the Deno tests use prebuilt binaries instead where
+`CF_TEST_BIN_DIR` names them, and the pattern tests always run the `cf` that
+`bin/cf` builds. A lane therefore needs the `cargo` capability for them,
+`binaryen` where they build the browser module, so that it is optimized as the
+shipped one is, and `browser` or `webkit` for the tests that drive one. In a
+lane, the `cargo` capability fetches the runtime's dependencies, which some of
+its tests build without the network, and points the Cargo builds of every
+suite that needs it at one target directory with one profile, so that their
+builds share what they can.
+
+A change reaches each of these as it reaches the Deno counterpart. A Rust
+target is reached by the files under its directory, and a Deno test or a
+pattern test by its own file. `cargo fmt` and clippy, like `deno fmt` and
+`deno lint`, are reached by no path. A check that builds crates, like the type
+check, is reached through the crates it builds and those they depend on by
+path, and the size budget and the ABI's two builds by the lockfile and the
+toolchain too. Beyond what a change reaches, each is chosen by its history,
+like any other test. A package's own unit suite leaves out the files
+`native.ts` claims, so a member whose tests all run there has no Deno units to
+measure, independently of the coverage exclusion list.
 
 ## The modes
 
@@ -375,6 +399,16 @@ workflow. A run's lanes come from two jobs.
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
   saying it did not run and why.
+- A lane looks at the checkout's tracked files before it opens its
+  capabilities, and again once every batch has run and its capabilities
+  have closed (`base/ci/src/clean-tree.ts`). A test run reads the checkout
+  and writes nothing into it, so a tracked file the batches changed, such
+  as a lockfile a program was not told to hold, fails the lane, which names
+  each file in its log. It compares with what it found rather than with the commit,
+  so a checkout changed before the lane began is no failure of its own.
+  Untracked files are build output and caches, and are not asked about.
+  Nothing can ask a lane to run this, so it records nothing
+  (`docs/specs/test-records.md`): its verdict is the lane's.
 - After each batch, the lane raises GitHub Actions error annotations for the
   failures it fails for, with a local rerun command where one exists. These
   appear while the remaining batches, diagnostic reruns, and coverage work
@@ -456,14 +490,14 @@ and nothing chosen by score. On an `every-push` platform:
   and gating.
 
 Every label beginning `ci:`, however it is spelled or capitalized, must be
-one of these, and a pull request may carry only one of them. A label such as
-`ci: 2`, `CI: 2x` or `ci: fast`, or two such labels even where they agree,
-fails `plan` with an error naming them, before any lane starts. Labels
-outside that namespace are ignored. The `ci:` namespace holds these run-size
-labels alone, in every repository the package serves: a repository adds no
-other `ci:` label. A need such as "run this lane when that file changes" or
-"always run this suite" is expressed in the topology, as a suite, a variant, or
-a `reachedBy` declaration, not as a label. The scale the count settled on is among
+one of these, except the labels a repository lists in `ownLabels`, each
+matched exactly as spelled there, and a pull request may carry only one of
+them. A label such as `ci: 2`, `CI: 2x` or `ci: fast`, or two such labels
+even where they agree, fails `plan` with an error naming them, before any lane
+starts. Labels outside that namespace are ignored, as are a repository's own.
+A need such as "run this lane when that file changes" or "always run this
+suite" is expressed in the topology, as a suite, a variant, or a `reachedBy`
+declaration, not as a label. The scale the count settled on is among
 the arguments it hands the lanes, which each lane's job log shows as
 `LANE_ARGS`.
 
@@ -536,8 +570,9 @@ failed, and not in a run that was cancelled. It reads what every lane uploaded:
 A run the next day's test-order workflow calls runs no `Status`, since the
 commit's own run already covers it.
 
-The [compiled row workflow](../../.github/workflows/compiled-row-core.yml)
-runs native and browser checks separately. See [deployment](deploying.md).
+The [compiled row publish workflow](../../.github/workflows/compiled-row-publish.yml)
+builds the release binaries, checks what it built, and publishes it. See
+[deployment](deploying.md).
 
 ## Running locally what a pull request leaves out
 
@@ -868,7 +903,7 @@ measurement to look at rather than a setting to fix.
 | `LANES_MAX` | 30 | lanes | chosen | The most lanes a run other than the full run takes. Up when the lane-count job says such a run needs more lanes than this, and the organization's runner limit has room; down when one run crowds out the runs behind it. A pull request needing more lanes than this takes this many, and then runs fewer tests chosen by score, and its mandatory work may put its lanes past their budget. |
 | `FULL_LANES_MAX` | 256 | lanes | chosen | The most lanes the full run takes, which GitHub's job-matrix limit caps. Up when the full run's lanes run past their budget for want of more of them; down when it takes more jobs than are worth running. Concurrency per run is limited by the workflow's `max-parallel`, independently of how many lanes the work needs. |
 | `FULL_RUN_LABEL` | ci: full | a label | fixed | Not a quantity, and not a repository's to move: every repository's pull requests ask for the full run with the same label. |
-| `UNMEASURED_COST_SECONDS` | 1 | seconds | chosen | Up when a lane holding new tests runs long; down when it finishes early. It is reached for only by a suite with no measured unit at all, since a suite that has any charges an unmeasured one the larger of its units' mean and their ninetieth percentile. |
+| `UNMEASURED_COST_SECONDS` | 30 | seconds | chosen | Up when a lane holding new tests runs long; down when it finishes early. It is reached for only by a suite with no measured unit at all, since a suite that has any charges an unmeasured one the larger of its units' mean and their ninetieth percentile. |
 | `VALUE_FLOOR` | 0.05 | score | chosen | Up when the cheap tail is not being swept up; down when it crowds out tests with a record of new real test failures. |
 | `WEIGHT_PROVEN` | 0.55 | share of the score | chosen | Up when a record of new real test failures should count for more. The three weights are shares of one score, so what this gains the other two lose. |
 | `WEIGHT_BREADTH` | 0.25 | share of the score | chosen | Up when a test that several distinct sources have hit should count for more; down when breadth is mostly telling you about the environment rather than the test. |

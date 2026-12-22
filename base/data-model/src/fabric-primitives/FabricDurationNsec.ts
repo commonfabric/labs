@@ -40,6 +40,8 @@ export class FabricDurationNsec extends BaseFabricPrimitive
   constructor(value: bigint) {
     super(BLESSING_TOKEN, FabricDurationNsec);
     this.#value = value;
+
+    Object.freeze(this);
   }
 
   //
@@ -64,11 +66,6 @@ export class FabricDurationNsec extends BaseFabricPrimitive
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   static #jsonCodec = Object.freeze(
     new (class DurationNsecCodec
@@ -139,6 +136,11 @@ export class FabricDurationNsec extends BaseFabricPrimitive
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [JSON_CODEC](): TerminalCodec<JsonCodecValue> {

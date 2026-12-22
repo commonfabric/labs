@@ -40,6 +40,8 @@ export class FabricEpochDay extends BaseFabricPrimitive
   constructor(value: bigint) {
     super(BLESSING_TOKEN, FabricEpochDay);
     this.#value = value;
+
+    Object.freeze(this);
   }
 
   //
@@ -64,11 +66,6 @@ export class FabricEpochDay extends BaseFabricPrimitive
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   static #jsonCodec = Object.freeze(
     new (class EpochDayCodec extends BaseTerminalCodec<JsonCodecValue, string> {
@@ -135,6 +132,11 @@ export class FabricEpochDay extends BaseFabricPrimitive
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [JSON_CODEC](): TerminalCodec<JsonCodecValue> {

@@ -119,11 +119,11 @@ describe("the test topology", () => {
 
     // A run that read nothing satisfies the check above, and so does one
     // that stopped at the recorder instead of reaching what the recorder
-    // was handed. Every gate whose name begins `check-` runs the task its
-    // first word names, once for each part where it is split into parts,
-    // so the two counts agree only where each of them was reached and read
-    // past the recorder.
-    const gates = ["repo-gates", "repo-history-gates"]
+    // was handed. Every gate whose name begins `check-`, the runtime's
+    // among them, runs the task its first word names, once for each part
+    // where it is split into parts, so the two counts agree only where each
+    // of them was reached and read past the recorder.
+    const gates = ["repo-gates", "repo-history-gates", "cargo-checks"]
       .flatMap((id) => suiteNamed(id).units)
       .filter((unit) => unit.startsWith("check-"))
       .map((unit) => unit.split(" ")[0]!);
@@ -150,7 +150,8 @@ describe("the test topology", () => {
       const whole = new Set(suite.whole);
       for (const unit of suite.units) {
         if (whole.has(unit)) continue;
-        if (!DENO_TEST_FILE.test(unit)) {
+        // The Rust test driver keys a target's skip list on its root file.
+        if (!DENO_TEST_FILE.test(unit) && !unit.endsWith(".rs")) {
           wrong.push(`${suite.id}: ${unit} is not a test file`);
           continue;
         }
@@ -251,7 +252,8 @@ describe("type checking in a test run", () => {
           baseRef: "origin/main",
         })
       ) {
-        if (invocation.command[1] !== "test") continue;
+        const [program, subcommand] = invocation.command;
+        if (program !== Deno.execPath() || subcommand !== "test") continue;
         started++;
         const flags = invocation.command.filter((word) =>
           /^--(no-)?check(=|$)/.test(word)
