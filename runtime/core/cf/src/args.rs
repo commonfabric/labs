@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use commonfabric_core_client::LockEdit;
 use serde_json::Value;
 
@@ -226,7 +227,7 @@ pub enum Home {
 pub struct Init {
     pub dir: PathBuf,
     /// A key file or creator DID. Repeat for multiple creators
-    #[arg(long)]
+    #[arg(long, value_hint = clap::ValueHint::AnyPath)]
     pub creator_key: Vec<String>,
     #[arg(long, default_value_t = 8)]
     pub creator_limit: usize,
@@ -387,6 +388,8 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
+    /// Print a script that completes cf's commands, flags and fixed values
+    Completion { shell: Shell },
     /// Print the signing key’s DID, or retire its identity
     #[command(visible_alias = "id")]
     Identity {
