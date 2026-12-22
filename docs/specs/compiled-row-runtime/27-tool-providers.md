@@ -177,6 +177,9 @@ engine's protocol, and a _server outcome_ is the outcome of
   handle: one returns an instance's description, one reads a query or a
   row, and one calls a verb. The class of a call of the third is the
   verb's.
+  A call with arguments that the provider or its client refuses, to any of
+  the provider's tools, gives a failure that says what was wrong with them.
+  It names no address and holds none of the values.
 - **TOOL-16.** A description's text that a pattern's author wrote reaches a
   model as quoted material (AGENT-8). Types reach a model as structure
   ([READ-8](19-interface-and-reads.md)). A description's label is the
@@ -186,7 +189,15 @@ engine's protocol, and a _server outcome_ is the outcome of
   from the label identifiers the server sent with them
   ([READ-10](19-interface-and-reads.md),
   [CLIENT-20](09-client-and-rendering.md)). Each row or instance a result
-  names is a referent.
+  names is a referent. A result shows as many rows as fit the tool's bound on
+  size, and at most 100. Where rows follow, it says so and names a referent
+  that continues the read. The model repeats the call with the same arguments
+  and that handle, and is shown the rows that the read has not shown yet, as
+  the list is at that time. A row that is added, removed, or moved between
+  two calls therefore causes no other row to be left out or to be shown
+  twice. The handle continues no read with other arguments, and the outcome
+  carries its label as well. A row larger than the bound begins a result,
+  which shows the row's handle and the start of each of its long texts.
 - **TOOL-18.** A call of a verb is one event whose client event identifier
   is the call's (AGENT-12, EFFECT-43). The tool is repeatable for the
   retry window the server stated when the engine session opened
@@ -434,7 +445,12 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   its declared effects. The author's description is in a part marked as
   quoted material. A read of the query gives an outcome whose label is the
   join of its rows' labels, and the model names each row by a handle
-  (TOOL-17).
+  (TOOL-17). A list of 500 rows is read in pages. Between two pages the last
+  row that was shown leaves the list, then the last row shown moves to its
+  end, then a row is added and one that was not shown moves to the front.
+  Every row is shown once, and only the last page names nothing that
+  continues the read. A page carries the label of a row that an earlier page
+  showed and that has since left the list.
 - **T-TOOL-5. One event for one call.** A scripted response is delivered to
   the harness twice. The server holds one event for each tool call, counted
   by the orders placed. With the connection cut after the event is durable,

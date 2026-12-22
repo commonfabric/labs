@@ -76,8 +76,14 @@ fn mint(
     {
         return None;
     }
+    let result = &read.raw["result"];
+    let page = result[result["kind"].as_str()?].as_str()?;
     let content = match &read.shown.cut {
-        Some(cut) => read.shown.text.get(..cut.shown_bytes as usize)?,
+        // The view's fields follow the page's text and are no part of it.
+        Some(cut) => {
+            let end = page.len().min(cut.shown_bytes as usize);
+            read.shown.text.get(..end)?
+        }
         None => &read.shown.text,
     };
     let text = shown(content, wanted)
