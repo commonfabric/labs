@@ -6,11 +6,111 @@ use crate::{
     frontend::Origin,
     limits::Budget,
     spans::{GetSpan, Span},
-    types::{Facts, Key, Source, Ty},
+    types::{Facts, Fields, Key, Source, Ty},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 pub(crate) type Result<T> = std::result::Result<T, Diagnostic>;
+
+/// A lexical binding and its constant projections, before alias substitution.
+pub(crate) type Path = (Key, Vec<String>);
+
+type CallSite = (String, u32, u32);
+type Site = (String, u32);
+pub(crate) type PatternHandlers = BTreeMap<CallSite, BTreeSet<CallSite>>;
+
+/// Effective storage for one binding of a handler. Standalone declarations
+/// keep their own schema when no pattern supplies the state.
+pub(crate) struct HandlerState {
+    pub pattern: Option<CallSite>,
+    pub fields: Rc<Fields>,
+}
+
+fn fields(ty: &Ty) -> Rc<Fields> {
+    match ty {
+        Ty::Record(fields) | Ty::Row(_, fields) => fields.clone(),
+        Ty::Instance(inner) => fields(inner),
+        _ => Rc::default(),
+    }
+}
+
+/// Nested types are shared. Charge only the text a shallow clone owns.
+fn copied_text(ty: &Ty) -> usize {
+    match ty {
+        Ty::Literal(text) => text.index_key().len(),
+        Ty::Numeric(name)
+        | Ty::Author(name)
+        | Ty::Namespace(name)
+        | Ty::Builtin(name)
+        | Ty::Method(_, name) => name.len(),
+        Ty::Row(key, _)
+        | Ty::Ref(key)
+        | Ty::Generic(key)
+        | Ty::Parameter(key, _)
+        | Ty::Writer(key)
+        | Ty::ReviewedWriter(key, _)
+        | Ty::Policy(key) => key.0.len(),
+        _ => 0,
+    }
+}
+
+/// Exported write policies apply to the corresponding stored columns.
+/// Keep the checked input schema shared unless an export adds a policy.
+fn pattern_fields(types: &[Ty], budget: &mut Budget, entry: &str) -> Result<Rc<Fields>> {
+    let mut state = fields(&types[0]);
+    for (name, output) in types.get(1).and_then(Ty::fields).into_iter().flatten() {
+        budget.charge(entry, 1 + name.len() + output.attributes.len())?;
+        if !state.contains_key(name) {
+            continue;
+        }
+        for attr in output.write_attributes() {
+            let attrs = &state[name].attributes;
+            budget.charge(entry, 1 + attrs.len())?;
+            if attrs.iter().any(|(role, _)| role == &attr.0) {
+                continue;
+            }
+            if Rc::strong_count(&state) > 1 {
+                for (key, field) in state.iter() {
+                    budget.charge(entry, 128 + key.len() + copied_text(&field.ty))?;
+                    for (role, ty) in &field.attributes {
+                        budget
+                            .charge(entry, 96 + role.len() + ty.as_ref().map_or(0, copied_text))?;
+                    }
+                }
+            }
+            budget.charge(
+                entry,
+                96 + attr.0.len() + attr.1.as_ref().map_or(0, copied_text),
+            )?;
+            let field = Rc::make_mut(&mut state).get_mut(name).unwrap();
+            field.attributes.push(attr.clone());
+        }
+    }
+    Ok(state)
+}
+
+/// Both narrowing and checked bodies recognize the same constant field paths.
+pub(crate) fn path(
+    mut e: &Expression,
+    resolve: impl FnOnce(&IdentifierReference) -> Option<Key>,
+) -> Option<Path> {
+    let mut names = vec![];
+    while let Some(m) = e.as_member_expression() {
+        let n = m.static_property_name()?;
+        #[cfg(feature = "oxc-0-158")]
+        let n = n.as_str()?;
+        names.push(n.to_string());
+        e = m.object();
+    }
+    let Expression::Identifier(id) = e else {
+        return None;
+    };
+    names.reverse();
+    Some((resolve(id)?, names))
+}
 
 pub(crate) struct Graph<'a, 'b> {
     pub request: &'b CompileRequest,
@@ -72,7 +172,7 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
-        Some((file.into(), *self.sources[file].refs.get(&id.span.start)?))
+        self.sources[file].symbol(file, id)
     }
 
     pub fn target(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
@@ -98,6 +198,96 @@ impl<'a> Graph<'a, '_> {
             return v.init.as_ref().map(Expression::get_inner_expression);
         }
         None
+    }
+
+    /// Follows each pattern's lexical references and transitive handler captures.
+    /// Full call keys preserve declaration order for plan allocation.
+    pub(crate) fn pattern_handlers(&mut self) -> Result<PatternHandlers> {
+        let entry = &self.request.entry;
+        let reachable = crate::lock::reachable(self.analysis, entry);
+        self.budget.charge(entry, self.facts.calls.len())?;
+        let mut patterns = BTreeMap::new();
+        for (site, (_, op, _)) in &self.facts.calls {
+            if reachable.contains(site.0.as_str()) && matches!(op,Ty::Author(n) if n=="pattern") {
+                self.budget.charge(entry, 64 + site.0.len())?;
+                patterns.insert(site.clone(), BTreeSet::new());
+            }
+        }
+        for (site, handlers) in &mut patterns {
+            let call = self.facts.calls[site].0;
+            let Ok((file, body)) = self.resolved_callback(&site.0, call) else {
+                // Lowering diagnoses an unresolved pattern callback. Its
+                // handlers can still be explained as standalone declarations.
+                continue;
+            };
+            let mut pending = vec![(file, body.body.span)];
+            while let Some((file, span)) = pending.pop() {
+                let source = &self.sources[file.as_str()];
+                for (_, symbol) in source.refs.range(span.start..span.end) {
+                    let (module, id) = match source.origins.get(symbol) {
+                        Some(Origin::Local(module, id)) => (module, *id),
+                        _ => (&file, *symbol),
+                    };
+                    self.budget.charge(entry, 8 + 3 * module.len())?;
+                    let Some(init) = self.initializer(&(module.clone(), id)) else {
+                        continue;
+                    };
+                    let start = init.span().start;
+                    if let Some((key, (call, Ty::Author(name), _))) = self
+                        .facts
+                        .calls
+                        .range((module.clone(), start, 0)..=(module.clone(), start, u32::MAX))
+                        .next()
+                        && name == "handler"
+                        && reachable.contains(module.as_str())
+                    {
+                        self.budget.charge(entry, 64 + 2 * module.len())?;
+                        if handlers.insert(key.clone()) {
+                            pending.push((module.clone(), call.span));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(patterns)
+    }
+
+    /// Shares each pattern's declared inputs across its handlers. A field
+    /// absent from those inputs may be an external capture with a live policy.
+    pub(crate) fn handler_states(
+        &mut self,
+        owners: &PatternHandlers,
+    ) -> Result<BTreeMap<Site, Vec<HandlerState>>> {
+        let entry = &self.request.entry;
+        let mut states = BTreeMap::<Site, Vec<HandlerState>>::new();
+        for (site, handlers) in owners {
+            if handlers.is_empty() {
+                continue;
+            }
+            let state = pattern_fields(&self.facts.calls[site].2, self.budget, entry)?;
+            for (file, start, _) in handlers {
+                self.budget.charge(entry, 96 + site.0.len() + file.len())?;
+                states
+                    .entry((file.clone(), *start))
+                    .or_default()
+                    .push(HandlerState {
+                        pattern: Some(site.clone()),
+                        fields: state.clone(),
+                    });
+            }
+        }
+        for ((file, start, _), (_, op, types)) in &self.facts.calls {
+            if matches!(op,Ty::Author(n) if n=="handler") {
+                self.budget.charge(entry, 96 + file.len())?;
+                states.entry((file.clone(), *start)).or_insert_with(|| {
+                    vec![HandlerState {
+                        pattern: None,
+                        fields: types.get(1).map(fields).unwrap_or_default(),
+                    }]
+                });
+            }
+        }
+        Ok(states)
     }
 
     pub fn helper(&self, key: &Key) -> Option<Body<'a>> {

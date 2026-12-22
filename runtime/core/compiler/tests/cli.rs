@@ -89,6 +89,30 @@ fn frames(out: &Path, artifact: &Value) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn flow_notices_leave_standard_output_for_the_manifest_path() {
+    let dir = Temp::new("mixed");
+    let out = dir.0.join("compiled");
+    let entry = dir.0.join("mixed.tsx");
+    fs::write(&entry, r#"import {handler,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type State={secret:Confidential<number,Team>;visible:number;gate:boolean};
+const copy=handler<void,State>((_,s)=>{s.visible=s.gate?s.secret:0;});
+export const App=pattern((s:PatternState<State>)=>({copy:copy(s)}));"#).unwrap();
+    let result = compile(&entry, &out, &[]);
+    let notice = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        notice.contains("notice: mixed.tsx:4:") && notice.contains("[D18]"),
+        "{notice}"
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        Path::new(stdout.trim()),
+        out.canonicalize().unwrap().join("manifest.json")
+    );
+    assert_eq!(manifest(&out, result)["flowNotices"], 1);
+}
+
+#[test]
 fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     let dir = Temp::new("lunch");
     let out = dir.0.join("compiled");

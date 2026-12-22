@@ -183,6 +183,31 @@ function location(value: number): number {
   return value;
 }
 
+function writeDiagnostics(
+  w: FrameWriter,
+  diagnostics: readonly SourceDiagnostic[],
+) {
+  w.list(diagnostics, (d) => {
+    w.text(text(d.file));
+    w.u32(location(d.line));
+    w.u32(location(d.column));
+    w.text(text(d.rule));
+    w.u8(["error", "notice"].indexOf(d.severity));
+    w.text(text(d.message));
+  });
+}
+
+function readDiagnostics(r: FrameReader) {
+  return r.list<SourceDiagnostic>(() => ({
+    file: text(r.text()),
+    line: location(r.u32()),
+    column: location(r.u32()),
+    rule: text(r.text()),
+    severity: r.bool() ? "notice" : "error",
+    message: text(r.text()),
+  }));
+}
+
 /** Checks that a compiler error prevents admission and a mismatch differs. */
 function checked(result: SaveResult): SaveResult {
   if (
@@ -217,14 +242,7 @@ export function writeSaveResult(
         w.list(result.subPlanHashes, (hash) => writeHash(w, hash));
         w.blob(result.lock);
       } else w.u8(1);
-      w.list(result.diagnostics, (d) => {
-        w.text(text(d.file));
-        w.u32(location(d.line));
-        w.u32(location(d.column));
-        w.text(text(d.rule));
-        w.u8(["error", "notice"].indexOf(d.severity));
-        w.text(text(d.message));
-      });
+      writeDiagnostics(w, result.diagnostics);
       if (result.kind === "accepted") writeResponse(w, result.outcome);
       break;
     case "busy":
@@ -262,15 +280,6 @@ function readInstall(r: FrameReader, requestId: number) {
 
 /** Reads a compile or admission result, including a server retry interval. */
 export function readSaveResult(r: FrameReader, requestId: number): SaveResult {
-  const diagnostics = () =>
-    r.list<SourceDiagnostic>(() => ({
-      file: text(r.text()),
-      line: location(r.u32()),
-      column: location(r.u32()),
-      rule: text(r.text()),
-      severity: r.bool() ? "notice" : "error",
-      message: text(r.text()),
-    }));
   switch (r.u8()) {
     case 0:
       return checked({
@@ -278,11 +287,11 @@ export function readSaveResult(r: FrameReader, requestId: number): SaveResult {
         planHash: r.bytes(32).toHex(),
         subPlanHashes: r.list(() => r.bytes(32).toHex()),
         lock: r.blob(),
-        diagnostics: diagnostics(),
+        diagnostics: readDiagnostics(r),
         outcome: readInstall(r, requestId),
       });
     case 1:
-      return checked({ kind: "rejected", diagnostics: diagnostics() });
+      return checked({ kind: "rejected", diagnostics: readDiagnostics(r) });
     case 2:
       return { kind: "busy", retryAfterMs: r.u32() };
     case 3:
@@ -317,6 +326,15 @@ export function readBranch(bytes: Bytes, previous?: bigint): bigint {
 }
 
 type SourceFrame = SavePattern | SavePatternResult | SourceReply;
+
+function validateCheckNotices(m: SourceFrame) {
+  if (
+    m.kind === "saved" && m.checkNotices?.length && (
+      !m.check || m.result.kind !== "refused" || !m.report?.planHash ||
+      m.report.refusal || m.checkNotices.some((d) => d.severity !== "notice")
+    )
+  ) throw new TypeError("Invalid check notices");
+}
 
 /** Writes LIFE-63..70 extensions without changing a legacy frame. */
 export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
@@ -375,7 +393,7 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
     fields.push([10, branchField(m.revision)[1]]);
   }
   if (m.kind === "saved") {
-    const { bundleId, report, guests } = m;
+    const { bundleId, report, guests, checkNotices } = m;
     if (bundleId !== undefined) add(11, (w) => writeHash(w, bundleId));
     if (report) {
       add(12, (w) => {
@@ -387,6 +405,10 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
     }
     if (guests?.length) {
       add(15, (w) => w.list(guests, (guest) => w.text(text(guest))));
+    }
+    if (checkNotices?.length) {
+      validateCheckNotices(m);
+      add(17, (w) => writeDiagnostics(w, checkNotices));
     }
   }
 }
@@ -400,6 +422,7 @@ export function readAdministration(
   let branch: bigint | undefined, revision: bigint | undefined;
   let createdAtMs: bigint | undefined;
   let guests: string[] | undefined;
+  let checkNotices: SourceDiagnostic[] | undefined;
   let edits: SavePattern["edits"];
   let condition: SaveCondition | undefined, report: SaveReport | undefined;
   let check = false,
@@ -411,7 +434,7 @@ export function readAdministration(
         ? tag !== 10
         : m.kind === "save"
         ? tag !== 16 && tag !== 14 && (tag < 6 || tag > 9)
-        : tag !== 15 && (tag < 8 || tag > 12)
+        : tag !== 17 && tag !== 15 && (tag < 8 || tag > 12)
     ) return;
     if (seen.has(tag)) throw new TypeError("Duplicate administration field");
     seen.add(tag);
@@ -458,6 +481,10 @@ export function readAdministration(
         guests = f.list(() => text(f.text()));
         if (!guests.length) throw new TypeError("Empty guest inventory");
         break;
+      case 17:
+        checkNotices = readDiagnostics(f);
+        if (!checkNotices.length) throw new TypeError("Empty check notices");
+        break;
       case 14:
         if (m.kind !== "save" || m.lockMode !== "update") {
           throw new TypeError("Expected lock update");
@@ -481,7 +508,7 @@ export function readAdministration(
     }
     f.end();
   });
-  return {
+  const frame: SourceFrame = {
     ...m,
     ...route,
     ...(branch !== undefined && { branch }),
@@ -494,5 +521,8 @@ export function readAdministration(
     ...(bundleId && { bundleId }),
     ...(report && { report }),
     ...(guests && { guests }),
+    ...(checkNotices && { checkNotices }),
   };
+  validateCheckNotices(frame);
+  return frame;
 }

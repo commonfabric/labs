@@ -4,6 +4,7 @@ use crate::{
     AUTHORING_MODULE, Analysis, Diagnostic,
     frontend::{Exports, Origin, literal},
     limits::Budget,
+    resolve::Path,
     table,
 };
 use oxc_ast::{AstKind, ast::*};
@@ -29,7 +30,6 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
-type Path = (Key, Vec<String>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -400,6 +400,10 @@ pub(crate) struct Source<'a> {
     calls: Map<u32, usize>,
 }
 impl<'a> Source<'a> {
+    pub(crate) fn symbol(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
+        Some((file.into(), *self.refs.get(&id.span.start)?))
+    }
+
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
@@ -680,10 +684,7 @@ impl<'a> Checker<'a, '_> {
             .ok_or_else(|| self.bad(id.span, "missing declaration"))
     }
     fn symbol(&self, id: &IdentifierReference) -> Option<Key> {
-        self.source()
-            .refs
-            .get(&id.span.start)
-            .map(|s| (self.file.clone(), *s))
+        self.source().symbol(&self.file, id)
     }
     fn origin(&self, id: &IdentifierReference) -> Option<Origin> {
         let (file, s) = self.symbol(id)?;

@@ -6198,6 +6198,33 @@ fn text_control(scope: Scope, tag: &str, shared: bool) -> (ExecutablePlan, Relat
 mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
+fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    compiled
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/handler_admission.rs"]
+mod handler_admission;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
 
