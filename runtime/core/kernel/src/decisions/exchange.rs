@@ -134,31 +134,78 @@ fn match_rule_with_bindings(
     matches
 }
 
-/// An empty postcondition removes only the matched alternative.
-/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462
-fn apply_exchange_rule(
+/// Removes each clause whose every alternative is released, and leaves the
+/// others as they are. Each removed clause consumes one unit.
+/// @spec 04-label-representation.md §4.4.5 releaseClauses sha256:e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516
+fn release_clauses(
     label: &mut Label,
-    clause: usize,
-    alternative: usize,
-    post: Option<Atom>,
-) -> bool {
-    let choices = &mut label.confidentiality[clause];
-    if let Some(atom) = post {
-        if choices.contains(&atom) {
-            return false;
-        }
-        choices.push(atom);
-    } else {
-        choices.remove(alternative);
-        if choices.is_empty() {
-            label.confidentiality.remove(clause);
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    mut remaining: usize,
+) -> Result<usize, super::super::ExchangeFailure> {
+    // Visit clauses in reverse so a removal cannot shift an unvisited position.
+    let mut i = label.confidentiality.len();
+    while i > 0 {
+        i -= 1;
+        if clause_released(&label.confidentiality[i], integrity, facts, policies)? {
+            label.confidentiality.remove(i);
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(super::super::ExchangeFailure::Exhausted)?;
         }
     }
+    Ok(remaining)
+}
+
+/// An empty clause has nothing to release.
+fn clause_released(
+    clause: &[Atom],
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+) -> Result<bool, super::super::ExchangeFailure> {
+    for atom in clause {
+        let Atom::ModulePolicy(reference) = atom else {
+            return Ok(false);
+        };
+        let record =
+            resolve(policies, reference).ok_or(super::super::ExchangeFailure::Unresolved)?;
+        if !record_releases(record, integrity, facts) {
+            return Ok(false);
+        }
+    }
+    Ok(!clause.is_empty())
+}
+
+/// An empty postcondition releases the alternative that its rule matched.
+fn record_releases(
+    record: &super::super::ModulePolicy,
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+) -> bool {
+    for rule in &record.rules {
+        let posts = match_rule_with_bindings(rule, &record.reference, integrity, facts);
+        if posts.iter().any(|post| post.is_none()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds one alternative to the clause. Returns whether the clause changed.
+/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bc13625c84f2f0be1867c3da79653a8e5b4ac7b666aa649df5a2cd60f1ce1017
+fn apply_exchange_rule(label: &mut Label, clause: usize, atom: Atom) -> bool {
+    let choices = &mut label.confidentiality[clause];
+    if choices.contains(&atom) {
+        return false;
+    }
+    choices.push(atom);
     true
 }
 
 /// Resolves every selected record before firing. Failure never returns an intermediate label.
-/// @spec 04-label-representation.md §4.4.5 evaluateExchangeRules sha256:bf9e01771ae03eaf9409398edab5fb2131f8c2b4e54caaef5e86c7483bcfd124
+/// @spec 04-label-representation.md §4.4.5 evaluateExchangeRules sha256:2293d29f1911667e2793e444fb178d2c5e8c63b9b1904ee7032847e75873ff4a
 pub fn evaluate_exchange_rules(
     label: &Label,
     facts: &[Atom],
@@ -220,7 +267,7 @@ fn apply_pass(
     policies: &[super::super::ModulePolicy],
     mut remaining: usize,
 ) -> Result<usize, super::super::ExchangeFailure> {
-    // Visit targets in reverse so a drop cannot shift an unvisited position.
+    remaining = release_clauses(result, integrity, facts, policies, remaining)?;
     let mut i = result.confidentiality.len();
     while i > 0 {
         i -= 1;
@@ -243,19 +290,16 @@ fn apply_clause(
         if let Atom::ModulePolicy(reference) = &result.confidentiality[i][j] {
             let record =
                 resolve(policies, reference).ok_or(super::super::ExchangeFailure::Unresolved)?;
-            remaining = apply_record(result, i, j, record, integrity, facts, remaining)?;
+            remaining = apply_record(result, i, record, integrity, facts, remaining)?;
         }
     }
-    if let Some(clause) = result.confidentiality.get_mut(i) {
-        super::super::sort_unique(clause);
-    }
+    super::super::sort_unique(&mut result.confidentiality[i]);
     Ok(remaining)
 }
 
 fn apply_record(
     result: &mut Label,
     i: usize,
-    j: usize,
     record: &super::super::ModulePolicy,
     integrity: &[IntegrityAtom],
     facts: &[Atom],
@@ -263,11 +307,7 @@ fn apply_record(
 ) -> Result<usize, super::super::ExchangeFailure> {
     for rule in &record.rules {
         let posts = match_rule_with_bindings(rule, &record.reference, integrity, facts);
-        let (left, dropped) = apply_posts(result, i, j, posts, remaining)?;
-        remaining = left;
-        if dropped {
-            break;
-        }
+        remaining = apply_posts(result, i, posts, remaining)?;
     }
     Ok(remaining)
 }
@@ -275,20 +315,20 @@ fn apply_record(
 fn apply_posts(
     result: &mut Label,
     i: usize,
-    j: usize,
     posts: Vec<Option<Atom>>,
     mut remaining: usize,
-) -> Result<(usize, bool), super::super::ExchangeFailure> {
-    let mut dropped = false;
+) -> Result<usize, super::super::ExchangeFailure> {
     for post in posts {
-        dropped = post.is_none();
-        if apply_exchange_rule(result, i, j, post) {
+        // A release here belongs to a clause that keeps another alternative.
+        if let Some(atom) = post
+            && apply_exchange_rule(result, i, atom)
+        {
             remaining = remaining
                 .checked_sub(1)
                 .ok_or(super::super::ExchangeFailure::Exhausted)?;
         }
     }
-    Ok((remaining, dropped))
+    Ok(remaining)
 }
 
 /// The closed operation grammar permits no extra integrity preservation.
