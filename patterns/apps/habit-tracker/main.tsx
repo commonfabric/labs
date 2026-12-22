@@ -161,13 +161,13 @@ export default pattern((s: PatternState<Input>, { utcDay }) => {
                         borderRadius: "4px",
                         backgroundColor: completed
                           ? (h.color ?? "#3b82f6")
-                          : "var(--cf-colors-gray-200)",
+                          : "var(--cf-theme-color-surface-tertiary)",
                         display: "grid",
                         placeItems: "center",
                         fontSize: "0.625rem",
                         color: completed
                           ? "white"
-                          : "var(--cf-colors-gray-400)",
+                          : "var(--cf-theme-color-text-tertiary)",
                       }}
                     >
                       {day.slice(-2)}

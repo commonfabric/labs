@@ -23,10 +23,10 @@ input type guarantees what the wrapper can read. Clients can also discover
 provider exports added later. List individual fields instead of spreading the
 instance to expose a fixed set of names.
 
-The [reference tests](test/README.md) cover plain evaluation, agreement with
-strict TypeScript and binary plan compatibility.
+The [reference tests](test/README.md) compare compiled programs with JavaScript
+and the type checker with strict TypeScript.
 
-For plain evaluation, import the dialog handlers, tool schemas and transcript
+To test dialog handling, import the dialog handlers, tool schemas and transcript
 types from `@commonfabric/pattern-language/dialog`. These helpers run in the
 host and are outside the compiler's authoring language.
 
@@ -90,8 +90,7 @@ role and a missing role (`refused`) are confidential to the viewer. The
 reference's own label also applies. Show ordinary editing controls when
 `myRole() === "owner" || myRole() === "writer"`. Use `myRole() === "owner"` only
 for controls whose handlers enforce access with `RequiresOwner`. Handlers and
-rules cannot read `myRole`. A plain evaluation supplies a `role` function in its
-fixture.
+rules cannot read `myRole`.
 
 Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
 to propose a membership change. The shell shows its own confirmation. The
@@ -170,8 +169,7 @@ field types. A policy type can wrap a nested field independently of its parent.
 interface relation. An `Available<T>` field holds `T` or an unavailable reason,
 including when `T` legitimately includes `undefined`. Use `isPending`,
 `isSyncing`, `isRefused`, `hasError`, or `isObsolete` to inspect a reason. Error
-and obsolete reasons are the ones that can expose a message. The
-plain-evaluation harness shares these guards.
+and obsolete reasons are the ones that can expose a message.
 
 ## Search reference
 
@@ -182,10 +180,9 @@ Give the reference functions the rows readable by the fixture's viewer.
 `searchText` returns up to 1,000 hits. Scores use statistics over all readable
 rows. For an all-word query the reference scores the 10,000 most recent matches.
 For an any-word query it also scores every row containing a word found in at
-most 10,000 rows, before counting the 10,000 remaining matches. The plain
-evaluator's `searchNumber` callback supplies each row's index entry number.
-Without that callback the reference takes input order as entry order. Ties in
-the final ranking always keep input order.
+most 10,000 rows, before counting the 10,000 remaining matches. The reference
+takes input order as entry order. Ties in the final ranking always keep input
+order.
 
 Embedding requests need supplied responses. In a test, use
 `createEmbedForTestingOnly` from the package's `/for-testing-only` entry to

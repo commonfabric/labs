@@ -245,7 +245,7 @@ impl<'a> Checker<'a, '_> {
                 TSFunctionType(f) => {
                     let args = c.parameters(&f.params, &[])?;
                     let result = c.annotation(&f.return_type.type_annotation)?;
-                    T::Function(args.into(), result.into(), false)
+                    T::Function(args.into(), result.into(), Effect::Pure)
                 }
                 TSTypeReference(r) => {
                     let origin = c.type_name(&r.type_name);
@@ -883,7 +883,7 @@ impl<'a> Checker<'a, '_> {
                     ("utcDay", T::Number),
                     (
                         "random",
-                        T::Function(vec![].into(), T::Number.into(), false),
+                        T::Function(vec![].into(), T::Number.into(), Effect::Pure),
                     ),
                 ]),
                 ("PatternContext", []) => {
@@ -1162,7 +1162,7 @@ impl<'a> Checker<'a, '_> {
                         T::Function(
                             vec![row.clone()].into(),
                             T::Array(T::String.into(), Mode::Readonly).into(),
-                            false,
+                            Effect::Pure,
                         ),
                     ),
                     ("prefix", T::Bool.optional()),

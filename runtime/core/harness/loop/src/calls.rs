@@ -215,13 +215,22 @@ fn assign(
     )
 }
 
-/// Cuts a view to `bound` bytes and states the cut in it (AGENT-53).
+/// Cuts a view to `bound` bytes and states the cut in it (AGENT-53). What is
+/// left is text: the start of the view's text, a blank line, and its fields.
 fn cut(text: &mut String, fields: &mut Option<Value>, bound: u64) -> Option<Cut> {
-    let whole = text.len() + fields.as_ref().map_or(0, |fields| fields.to_string().len());
-    if whole as u64 <= bound {
+    let written = fields.as_ref().map(Value::to_string);
+    if (text.len() + written.as_ref().map_or(0, String::len)) as u64 <= bound {
         return None;
     }
     *fields = None;
+    if let Some(written) = written {
+        *text = if text.is_empty() {
+            written
+        } else {
+            format!("{text}\n\n{written}")
+        };
+    }
+    let whole = text.len();
     let mut end = text.len().min(bound as usize);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -353,7 +362,7 @@ impl Run {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }
-        if self.now() >= self.deadline {
+        if self.active_ms() >= self.active_deadline {
             return Err(Stop::Fail(failure::limit(LimitName::ElapsedTime)));
         }
         Ok(())
@@ -887,7 +896,7 @@ impl Run {
             conversation: head.conversation.clone(),
             evidence: self.evidence(),
             delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
-            deadline: self.deadline,
+            deadline: self.call_deadline(),
         }
     }
 
