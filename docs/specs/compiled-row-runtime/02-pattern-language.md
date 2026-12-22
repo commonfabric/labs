@@ -1659,7 +1659,9 @@ not in this table is a compile error that names the method.
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 A `for ... of` loop over a local array reads its length before each step and
-visits elements appended during the loop. An `Array.from` mapper over a
+visits elements appended during the loop. A `for ... of` loop over a stored
+collection visits the rows the collection held when the loop started, so it
+does not visit a row that its body adds. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
