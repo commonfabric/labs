@@ -465,15 +465,31 @@ const RUN_LABEL = /^\s*ci\s*:/i;
  * chosen by score, under `ci: <n>x`; and the default where neither is
  * there.
  *
- * A label beginning `ci:` in any spelling is one of these. Any such label
- * this cannot read, and more than one of them, is a problem: running the
+ * A label beginning `ci:` in any spelling is one of these, except the
+ * repository's `own` labels, each matched exactly. Any such label this
+ * cannot read, and more than one of them, is a problem: running the
  * default instead would run something the label did not ask for, and say
- * nothing.
+ * nothing. An `own` label outside the namespace, or one that is a run
+ * size, would hide a mistake in the repository's list, so it throws.
  */
 export function requestedRun(
   labels: readonly string[],
+  own: readonly string[],
 ): { ok: true; full: boolean; scale: number } | { ok: false; problem: string } {
-  const asking = labels.filter((label) => RUN_LABEL.test(label)).sort();
+  for (const label of own) {
+    if (
+      !RUN_LABEL.test(label) || label === FULL_RUN_LABEL ||
+      SCALE_LABEL.test(label)
+    ) {
+      throw new Error(
+        `the repository's own label \`${label}\` must begin \`ci:\` and ` +
+          `not be a run size`,
+      );
+    }
+  }
+  const asking = labels.filter((label) =>
+    RUN_LABEL.test(label) && !own.includes(label)
+  ).sort();
   if (asking.length > 1) {
     return {
       ok: false,
@@ -3738,7 +3754,7 @@ export async function main(
     // the run here, before any lane starts, and says why.
     const requested = options.labels === undefined
       ? { ok: true as const, full: options.full, scale: options.scale ?? 1 }
-      : requestedRun(options.labels);
+      : requestedRun(options.labels, repository.ownLabels);
     if (!requested.ok) {
       console.error(`::error::${requested.problem}`);
       return 1;

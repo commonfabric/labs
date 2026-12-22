@@ -502,25 +502,25 @@ describe("reading the lane's command line", () => {
 
 describe("what a pull request's labels ask of its run", () => {
   it("asks for the default where no label says otherwise", () => {
-    expect(requestedRun([])).toEqual({
+    expect(requestedRun([], [])).toEqual({
       ok: true,
       full: false,
       scale: 1,
     });
-    expect(requestedRun(["bug", "dependencies"]))
+    expect(requestedRun(["bug", "dependencies"], []))
       .toEqual({ ok: true, full: false, scale: 1 });
   });
 
   it("asks for everything under `ci: full`", () => {
-    expect(requestedRun(["bug", "ci: full"]))
+    expect(requestedRun(["bug", "ci: full"], []))
       .toEqual({ ok: true, full: true, scale: 1 });
   });
 
   it("asks for everything under the full-run label alone", () => {
-    expect(requestedRun([FULL_RUN_LABEL]))
+    expect(requestedRun([FULL_RUN_LABEL], []))
       .toEqual({ ok: true, full: true, scale: 1 });
 
-    const other = requestedRun(["ci: everything"]);
+    const other = requestedRun(["ci: everything"], []);
     expect(other.ok).toBe(false);
     expect(other.ok ? "" : other.problem).toContain(
       `\`${FULL_RUN_LABEL}\` runs`,
@@ -538,7 +538,7 @@ describe("what a pull request's labels ask of its run", () => {
         ["ci: 1x", 1],
       ] as const
     ) {
-      expect(requestedRun([label])).toEqual({
+      expect(requestedRun([label], [])).toEqual({
         ok: true,
         full: false,
         scale,
@@ -560,10 +560,37 @@ describe("what a pull request's labels ask of its run", () => {
         "ci: fast",
       ]
     ) {
-      expect(requestedRun([label])).toEqual({
+      expect(requestedRun([label], [])).toEqual({
         ok: false,
         problem: expect.stringContaining(`\`${label}\``),
       });
+    }
+  });
+
+  it("passes over the repository's own labels in its namespace", () => {
+    const own = ["ci:red-main-fix"];
+    expect(requestedRun(["ci:red-main-fix", "ci: 2x"], own))
+      .toEqual({ ok: true, full: false, scale: 2 });
+    expect(requestedRun(["ci:red-main-fix"], own))
+      .toEqual({ ok: true, full: false, scale: 1 });
+    // Only the names it gives, exactly: another repository's own label,
+    // or a near miss of its own, is still refused.
+    const refused: [string, string[]][] = [
+      ["ci:red-main-fix", []],
+      ["ci:red-main-fixes", own],
+      ["CI:red-main-fix", own],
+    ];
+    for (const [label, own] of refused) {
+      expect(requestedRun([label], own)).toEqual({
+        ok: false,
+        problem: expect.stringContaining(`\`${label}\``),
+      });
+    }
+  });
+
+  it("throws at an own label outside the namespace or that is a run size", () => {
+    for (const label of ["red-main-fix", "ci: full", "ci: 2x"]) {
+      expect(() => requestedRun([], [label])).toThrow(`\`${label}\``);
     }
   });
 
@@ -577,7 +604,7 @@ describe("what a pull request's labels ask of its run", () => {
       ]
     ) {
       for (const label of labels) {
-        expect(requestedRun(labels)).toEqual({
+        expect(requestedRun(labels, [])).toEqual({
           ok: false,
           problem: expect.stringContaining(`\`${label}\``),
         });
@@ -1304,7 +1331,12 @@ describe("how many lanes a run asks for", () => {
     });
 
     /** What `main` printed and returned, and whether it read the store. */
-    async function counted(...labels: string[]) {
+    function counted(...labels: string[]) {
+      return countedOwning([], ...labels);
+    }
+
+    /** `counted` for a repository with labels of its own. */
+    async function countedOwning(own: string[], ...labels: string[]) {
       const out: string[] = [];
       const err: string[] = [];
       const log = console.log;
@@ -1323,6 +1355,7 @@ describe("how many lanes a run asks for", () => {
           ],
           {
             ...deps,
+            repository: { ...deps.repository, ownLabels: own },
             root: REPOSITORY,
             manifest: () => {
               asked = true;
@@ -1359,6 +1392,14 @@ describe("how many lanes a run asks for", () => {
         "HEAD",
         "--full",
       ]);
+    });
+
+    it("passes over the repository's own labels", async () => {
+      const own = await countedOwning(["ci:own"], "ci:own", "ci: 2x");
+      expect(own.status).toBe(0);
+      expect(JSON.parse(own.out[0]!)[TEST_PLATFORM.id].args)
+        .toContain("2");
+      expect((await counted("ci:own", "ci: 2x")).status).toBe(1);
     });
 
     it("stops before reading anything at a label it cannot read", async () => {
