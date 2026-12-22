@@ -763,13 +763,16 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   that faults or is refused. A held firing is recorded and is visible to
   whoever installed the rule.
 - **VIEW-95.** Where the trigger query of a rule that runs as its writer
-  (VIEW-90) is refused, the rule fires nothing and the operator's
-  instrumentation receives the space, the plan, the rule, and the bound of
-  CALL-29 that the query passed or the kind of refusal. While the space is
-  loaded this is reported once for each rule and writer, until the query
-  succeeds or the plan or the cause changes. Where a commit of the same space
+  (VIEW-90) is refused, or its rows cannot be loaded, the rule fires nothing.
+  The operator's instrumentation receives the space, the plan, the rule, and
+  the cause: the bound of CALL-29 that the query passed, the kind of refusal,
+  or that the rows could not be loaded. While the space is loaded this is
+  reported once for each rule and writer, until the query succeeds or the plan
+  or the cause changes. Work that runs for the writer without a session that
+  can load every input is reported on its own. Where a commit of the same space
   asked for the evaluation, the record of that request says that it failed.
-  An input without a value (VIEW-80) is not a failure: the rule waits for it.
+  An input that is pending or syncing (VIEW-80), or a wish without a match, is
+  not a failure: the rule waits for it.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
 - **VIEW-70.** An event carries the number of rule firings between it and

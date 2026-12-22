@@ -7,6 +7,7 @@ const ID: InputId = InputId(12);
 const FLOOR: PolicyId = PolicyId(0);
 enum Payload {
     Number,
+    Text(&'static str),
     Profile(&'static str),
     Link,
 }
@@ -29,6 +30,7 @@ impl Root for Source {
             let mut row = key(&self.identity, 1);
             let value = match self.payload {
                 Payload::Number => Value::Int(*n),
+                Payload::Text(text) => Value::Text(text.into()),
                 Payload::Profile(name) => Value::Record(
                     [(0, Datum::new(Value::Text(name.into()), labels.public()))].into(),
                 ),
@@ -103,10 +105,13 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
         .ok()
         .unwrap();
     let plan = &mut root.plan;
-    let ty = if matches!(payload, Payload::Link) {
-        REF
-    } else {
-        profile_type(plan)
+    let ty = match payload {
+        Payload::Link => REF,
+        Payload::Text(_) => {
+            plan.types.push(TypeDef::String);
+            TypeId(plan.types.len() as u32 - 1)
+        }
+        _ => profile_type(plan),
     };
     root.payload = payload;
     let row_type = TypeId(plan.types.len() as u32);
@@ -440,4 +445,68 @@ fn empty_wish_requires_evidence_for_existence() {
             assert!(value.is_ok());
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_exec::issues::{Failure, trigger};
+
+    let source_code = r#"
+        import { handler, once, pattern, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
+        interface State { saved: Default<{ note: string }[], []>; offer: Wish<string, "space", "profile"> }
+        const save = handler<{ note: string }, State>(({ note }, s) => { s.saved.push({ note }); });
+        export const Notes = pattern((s: PatternState<State>) => {
+            const send = save(s);
+            return { send, sent: once(send, { note: s.offer }).pending };
+        });
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source_code.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let rule = *plan.rules.keys().next().unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let local = [7; 32];
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("Alice".into())]],
+        ..Default::default()
+    };
+    let mut run = |root: Option<Arc<Source>>| {
+        let mut data = world(&labels);
+        data.wishes.reset(local);
+        match root {
+            Some(root) => data.wishes.designate(local, root),
+            None => data.wishes.no_root(local),
+        }
+        let events = trigger(&verified, &mut data, &viewer, &identity, rule, &mut labels);
+        events.map(|events| events.len())
+    };
+    assert_eq!(run(None), Err(Failure::Waiting));
+    assert_eq!(run(Some(source("other", None))), Err(Failure::Waiting));
+    assert_eq!(run(Some(source("profile", None))), Err(Failure::Offer));
+    let text = |label| Some(offered_profile(Payload::Text("Hello"), label));
+    assert_eq!(
+        run(text(private)),
+        Err(Failure::Input(UnavailableReason::Refused))
+    );
+    assert_eq!(run(text(Label::default())), Ok(1));
 }

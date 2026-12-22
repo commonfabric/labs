@@ -12734,6 +12734,69 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_scan_that_waits_for_its_budget_remembers_a_failed_rule() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; marks:Default<{mark:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});s.marks.push({mark:"mark"});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,
+ marks:s.marks.map(mark=>({pending:once(send,{text:mark.mark}).pending})),
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        const QUERY_FUEL: u64 = 256;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.fuel = QUERY_FUEL;
+                rule.budget.effects = 1;
+            }
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        let tasks = space.relation("text");
+        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, true)?;
+        space.submit(shared, &mut turn, 2, &first, "add")?;
+        space.copies(shared, &mut turn, tasks, 0..QUERY_FUEL, false)?;
+
+        let live = turn.slot.live.as_ref().unwrap();
+        let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+        let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let path = path.join("space.sqlite");
+        let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
+        assert_eq!((scan.targets.len(), scan.failed.len()), (1, 1));
+        // The retry sends the event that waited. The other query now
+        // succeeds, but its rule did not run for the commit of this scan.
+        turn.slot.update(|mut live| {
+            live.application.issue_time = Some(at);
+            let scan = live.drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?;
+            Ok(scan.0)
+        })?;
+        assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
+        let outcome: Vec<u8> = rusqlite::Connection::open(&path)?.query_row(
+            "SELECT outcome FROM events WHERE ingress=?",
+            [ingress],
+            |r| r.get(0),
+        )?;
+        assert_eq!(outcome, b"failed");
+        Ok(())
+    }
+
     async fn check_local_retry(case: LocalRetry) -> HostResult<()> {
         let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_store::{members::Subject, schema::Value};
@@ -12843,7 +12906,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             if matches!(case, LocalRetry::ExhaustFuel) {
                 assert_eq!(outcome, b"failed");
                 let reported = failed(&turn);
-                let [((instance, rule, writer), cause)] = &Vec::from_iter(&reported)[..] else {
+                let [((instance, rule, writer, _), (_, cause))] = &Vec::from_iter(&reported)[..]
+                else {
                     panic!("{reported:?}")
                 };
                 assert_eq!((*instance, rule.0), (target, markers.relation.0));

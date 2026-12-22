@@ -972,7 +972,7 @@ pub(super) fn settle_withdrawn(
 pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> HostResult<()> {
     space_writer(database)?.execute(
         "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
-        params![ingress, rmp_serde::to_vec(scan)?],
+        params![ingress, rmp_serde::to_vec_named(scan)?],
     )?;
     Ok(())
 }
@@ -1522,6 +1522,18 @@ impl super::Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deferred_scan_without_a_record_of_failures_can_be_read() -> HostResult<()> {
+        let actor = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::new(actor, None);
+        let targets = std::collections::BTreeSet::from([vec![2u8]]);
+        let bytes = rmp_serde::to_vec(&(&writer, 3u64, &targets))?;
+        let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
+        assert_eq!((scan.deadline, scan.targets), (3, targets));
+        assert!(scan.failed.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
