@@ -306,6 +306,17 @@ export interface Sample {
 /** All endpoints observed during one iteration. */
 export type Samples = Record<string, Sample | Sample[]>;
 
+/** The smallest, mean, upper-quartile (nearest rank) and largest time. */
+function spread(ms: number[]) {
+  const sorted = ms.toSorted((a, b) => a - b);
+  return {
+    minMs: sorted[0],
+    avgMs: ms.reduce((sum, value) => sum + value, 0) / ms.length,
+    p75Ms: sorted[Math.ceil(ms.length * 0.75) - 1],
+    maxMs: sorted[ms.length - 1],
+  };
+}
+
 /** Aggregates matched samples with separate transfer medians. */
 export function aggregate(runs: Samples[]) {
   const keys = Object.keys(runs[0]);
@@ -328,6 +339,7 @@ export function aggregate(runs: Samples[]) {
         summarize(samples.map(fn)).medianMs;
       return [key, {
         ...summarize(samples.map((s) => s.ms)),
+        ...spread(samples.map((s) => s.ms)),
         samples: samples.length,
         payloadBytes: median((s) => s.payloadBytes),
         sentBytes: median((s) => s.sentBytes),
