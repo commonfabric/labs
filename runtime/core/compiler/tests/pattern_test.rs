@@ -214,3 +214,45 @@ fn rejected_before_execution() {
         assert!(d.column > 0 && d.message.contains(message), "{d:?}");
     }
 }
+
+#[test]
+fn a_local_test_bounds_each_pattern_and_the_combined_work() {
+    use commonfabric_core_compiler::pattern_test::compile_test_sources;
+    // Expanding one long calculation into many outputs costs more than
+    // sharing the source text of a handful of small tests.
+    let scenario = |patterns: usize, outputs: usize| {
+        let mut source = String::from(
+            r#"import { pattern, type PatternState } from '@commonfabric/pattern-language';
+export default pattern((s: PatternState<{ n: number }>) => {
+  const k0 = s.n + 1;
+"#,
+        );
+        for i in 1..=150 {
+            source.push_str(&format!("  const k{i} = k{} + 1;\n", i - 1));
+        }
+        source.push_str("  return {");
+        for i in 0..outputs {
+            source.push_str(&format!("out{i}: k150,"));
+        }
+        source.push_str("};\n});");
+        let mut test = String::from("import {test} from '@commonfabric/pattern-language/test';\n");
+        let mut modules = std::collections::BTreeMap::new();
+        for i in 0..patterns {
+            modules.insert(format!("app{i}.ts"), source.clone());
+            test.push_str(&format!("import App{i} from './app{i}.ts';\n"));
+        }
+        test.push_str(
+            r#"export const check = test("shared", t => {
+          const owner = t.owner("Ada");
+          const app = App0({n: 0});
+          return [owner.sees(app.out0, 151)];
+        });"#,
+        );
+        modules.insert("main.test.ts".into(), test);
+        compile_test_sources("main.test.ts".into(), modules)
+    };
+    scenario(2, 135).unwrap();
+    for errors in [scenario(1, 280).unwrap_err(), scenario(4, 135).unwrap_err()] {
+        assert_eq!(errors[0].message, "work budget exhausted");
+    }
+}

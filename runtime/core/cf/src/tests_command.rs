@@ -7,8 +7,8 @@ use std::{
 };
 
 use commonfabric_core_compiler::{
-    CompileRequest, Diagnostic, LockMode, MAX_MODULE_BYTES, TestPlan, collect_test_modules,
-    compile_test_bundle, compile_test_file,
+    Diagnostic, MAX_MODULE_BYTES, TestPlan, collect_test_modules, compile_test_file,
+    pattern_test::compile_test_sources,
 };
 use commonfabric_core_workloads::pattern_test::{Report, ResultKind, run_test_plan};
 
@@ -103,15 +103,7 @@ fn compile(path: &Path, root: Option<(&Path, &Path)>) -> Result<TestPlan, Vec<se
     .map_err(|error| diagnostics(root, vec![error]))?;
     commonfabric_core_compiler::collect_guest_files(base, &entry, &mut modules, |_| true)
         .map_err(|error| diagnostics(root, vec![error]))?;
-    compile_test_bundle(&CompileRequest {
-        entry,
-        modules,
-        limits: Default::default(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-    })
-    .map_err(|errors| diagnostics(root, errors))
+    compile_test_sources(entry, modules).map_err(|errors| diagnostics(root, errors))
 }
 
 /// A compile error stops the suite. A failed file lets the remaining files run.

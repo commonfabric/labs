@@ -78,7 +78,7 @@ impl Binding {
 pub(super) struct Frame {
     pub file: String,
     pub id: FunctionId,
-    pub env: Map<Key, Binding>,
+    pub env: Rc<Map<Key, Binding>>,
     pub slots: Map<String, Value>,
     pub snapshots: Map<String, Value>,
     pub context: Map<String, Value>,
@@ -148,7 +148,7 @@ impl Frame {
             ready: Set::new(),
             next_allocation: Rc::default(),
             heap: Sites::default(),
-            env: Map::new(),
+            env: Rc::default(),
             slots: Map::new(),
             snapshots: Map::new(),
             context: Map::new(),
@@ -189,7 +189,7 @@ impl Frame {
     ) -> Result<()> {
         caller.write_count = self.write_count;
         caller.last_unknown_write = caller.last_unknown_write.max(self.last_unknown_write);
-        for binding in caller.env.values_mut() {
+        for binding in Frame::writable(&mut caller.env, &caller.file, budget)?.values_mut() {
             if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding
                 && !value.allocations.ids.is_empty()
             {
@@ -348,7 +348,7 @@ impl Frame {
             _ => None,
         };
         let work = flow::TRACE_ENTRY_WORK * collection.trace.len();
-        for binding in self.env.values_mut() {
+        for binding in Frame::writable(&mut self.env, &self.file, budget)?.values_mut() {
             // Parameters can have a local slot without a known allocation.
             let value = match binding {
                 Binding::Local(value) if value.id == collection.id => value,
@@ -416,7 +416,10 @@ impl Frame {
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
         changed |= self.heap.merge(&inner.heap, &self.file, budget)?;
 
-        for (key, binding) in &mut self.env {
+        if Rc::ptr_eq(&self.env, &inner.env) {
+            return Ok(changed);
+        }
+        for (key, binding) in Self::writable(&mut self.env, &self.file, budget)? {
             let (target, value) = match (binding, inner.env.get(key)) {
                 (Binding::Mutable(id, target, _), Some(Binding::Mutable(other, value, _)))
                     if id == other =>
@@ -467,14 +470,28 @@ impl Frame {
         });
     }
 
-    pub fn bind(&mut self, p: &BindingPattern, b: Binding) -> Result<()> {
+    /// Branches share their caller's lexical bindings until a declaration,
+    /// assignment or change to a captured value requires a separate map.
+    pub(super) fn writable<'b>(
+        env: &'b mut Rc<Map<Key, Binding>>,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<&'b mut Map<Key, Binding>> {
+        if Rc::strong_count(env) > 1 {
+            budget.charge(file, 64 * env.len())?;
+        }
+        Ok(Rc::make_mut(env))
+    }
+
+    pub fn bind(&mut self, p: &BindingPattern, b: Binding, budget: &mut Budget) -> Result<()> {
         match p {
             BindingPattern::BindingIdentifier(id) => {
                 let s = id
                     .symbol_id
                     .get()
                     .ok_or_else(|| self.fail("missing lexical binding"))?;
-                self.env.insert((self.file.clone(), s), b);
+                Frame::writable(&mut self.env, &self.file, budget)?
+                    .insert((self.file.clone(), s), b);
             }
             BindingPattern::ObjectPattern(o) if o.rest.is_none() => {
                 for prop in &o.properties {
@@ -501,7 +518,7 @@ impl Frame {
                         }
                         _ => return Err(self.fail("destructure the event or state parameter")),
                     };
-                    self.bind(&prop.value, field)?;
+                    self.bind(&prop.value, field, budget)?;
                 }
             }
             _ => return Err(self.fail("use a fixed binding")),
@@ -754,10 +771,12 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use fixed handler parameters"));
             }
             match i {
-                0 if args[0].fields().is_none() && !event.is_empty() => {
-                    f.bind(&p.pattern, Binding::EventField("value".into()))?
-                }
-                0 => f.bind(&p.pattern, Binding::Event)?,
+                0 if args[0].fields().is_none() && !event.is_empty() => f.bind(
+                    &p.pattern,
+                    Binding::EventField("value".into()),
+                    self.graph.budget,
+                )?,
+                0 => f.bind(&p.pattern, Binding::Event, self.graph.budget)?,
                 1 => {
                     for name in args[1]
                         .fields()
@@ -856,10 +875,10 @@ impl<'a> Lower<'a, '_> {
                             }
                         }
                     }
-                    f.bind(&p.pattern, Binding::State)?;
+                    f.bind(&p.pattern, Binding::State, self.graph.budget)?;
                     self.snapshot(&mut f, p.span)?;
                 }
-                2 => f.bind(&p.pattern, Binding::Context)?,
+                2 => f.bind(&p.pattern, Binding::Context, self.graph.budget)?,
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
@@ -969,7 +988,8 @@ impl<'a> Lower<'a, '_> {
             .collect::<Vec<_>>();
         for (key, name) in fields {
             let value = self.read(f, &name, span)?;
-            f.env.insert(key, Binding::Local(value.into()));
+            Frame::writable(&mut f.env, &f.file, self.graph.budget)?
+                .insert(key, Binding::Local(value.into()));
         }
         Ok(())
     }
@@ -1898,7 +1918,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
+            64 + flow::TRACE_ENTRY_WORK * f.branch.len()
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
@@ -2547,7 +2567,7 @@ impl<'a> Lower<'a, '_> {
                 } else {
                     b.clone()
                 };
-                inner.env.insert(k, b);
+                Frame::writable(&mut inner.env, &inner.file, self.graph.budget)?.insert(k, b);
             }
         }
         if inner
@@ -2596,7 +2616,7 @@ impl<'a> Lower<'a, '_> {
             if let Binding::Local(v) = b {
                 self.bind_value(&mut inner, &p.pattern, Rc::unwrap_or_clone(v))?;
             } else {
-                inner.bind(&p.pattern, b)?;
+                inner.bind(&p.pattern, b, self.graph.budget)?;
             }
         }
         self.graph.budget.charge(
@@ -2766,7 +2786,7 @@ impl<'a> Lower<'a, '_> {
                     {
                         if n == "llmDialog" {
                             let dialog = self.dialog(f, c)?;
-                            f.bind(&decl.id, dialog)?;
+                            f.bind(&decl.id, dialog, self.graph.budget)?;
                         } else {
                             let value = self.expr(f, e)?;
                             self.bind_value(f, &decl.id, value)?;
@@ -2827,7 +2847,7 @@ impl<'a> Lower<'a, '_> {
                         self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
                         continue;
                     }
-                    f.bind(&decl.id, binding)?;
+                    f.bind(&decl.id, binding, self.graph.budget)?;
                     if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
                         self.snapshot(f, decl.span)?
                     }
@@ -3016,7 +3036,8 @@ impl<'a> Lower<'a, '_> {
         f.effect(Operation::LocalSet { local, value: v.id });
         f.write_count += 1;
         f.heap.mark(site, f.write_count);
-        f.env.insert(key, Binding::Mutable(local, v.into(), site));
+        Frame::writable(&mut f.env, &f.file, self.graph.budget)?
+            .insert(key, Binding::Mutable(local, v.into(), site));
         Ok(())
     }
 

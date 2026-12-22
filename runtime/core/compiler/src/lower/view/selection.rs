@@ -50,7 +50,7 @@ impl<'a> Lower<'a, '_> {
         }
         let mut singles = Set::new();
         let mut candidates = Map::new();
-        for (key, binding) in &base.env {
+        for (key, binding) in base.env.iter() {
             if let Binding::Local(v) = binding
                 && live.contains_key(&v.id)
                 && let Some(expr) = self.graph.initializer(key)
@@ -128,9 +128,9 @@ impl<'a> Lower<'a, '_> {
             let row_type = from.row_type;
             self.graph
                 .budget
-                .charge(&base.file, 64 * (1 + base.types.len() + base.env.len()))?;
+                .charge(&base.file, 64 * (1 + base.types.len()))?;
             let mut f = base.clone_with_budget(self.graph.budget)?;
-            let item = f.item_parameter(row_type)?;
+            let item = f.item_parameter(row_type, self.graph.budget)?;
             let guard = self.expr(&mut f, &branch.test)?;
             let mut skip = self.branch_frame(&f, 0)?;
             let empty = self.literal(&mut skip, TypeDef::Bool, Literal::Bool { value: false });

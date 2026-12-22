@@ -30,6 +30,37 @@ pub(crate) fn is_test(file: &str) -> bool {
 pub fn compile_test_bundle(
     request: &CompileRequest,
 ) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
+    compile_bundle(request, request.limits)
+}
+
+/// Local test files can import several complete, independently deployed
+/// patterns. Keep each import within its normal save limit and share the
+/// hard work ceiling across the file.
+pub fn compile_test_sources(
+    entry: String,
+    modules: Map<String, String>,
+) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
+    let limits = crate::Limits::default();
+    compile_bundle(
+        &CompileRequest {
+            entry,
+            modules,
+            limits: crate::Limits {
+                work_budget: limits::MAX_WORK,
+                ..limits
+            },
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+        },
+        limits,
+    )
+}
+
+fn compile_bundle(
+    request: &CompileRequest,
+    pattern_limits: crate::Limits,
+) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
     let mut budget = limits::validate(request)?;
     let file = &request.entry;
     if !is_test(file) {
@@ -49,7 +80,7 @@ pub fn compile_test_bundle(
         };
         for st in &src.program.body {
             if let Statement::ImportDeclaration(d) = st {
-                module.import(d, request, &mut budget)?;
+                module.import(d, request, pattern_limits, &mut budget)?;
             }
         }
         let mut tests = vec![];
@@ -174,15 +205,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
     } else {
         modules
     };
-    compile_test_bundle(&CompileRequest {
-        entry,
-        modules,
-        limits: Default::default(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-    })
-    .map_err(|errors| {
+    compile_test_sources(entry, modules).map_err(|errors| {
         if standalone {
             errors
         } else {
@@ -332,6 +355,7 @@ impl Module<'_> {
         &mut self,
         d: &ImportDeclaration,
         request: &CompileRequest,
+        pattern_limits: crate::Limits,
         budget: &mut limits::Budget,
     ) -> std::result::Result<(), Vec<Diagnostic>> {
         use ImportDeclarationSpecifier::*;
@@ -377,16 +401,24 @@ impl Module<'_> {
             let req = CompileRequest {
                 entry: path.clone(),
                 modules,
-                limits: request.limits,
+                limits: pattern_limits,
                 lock: None,
                 edits: Default::default(),
                 lock_mode: LockMode::InitWithLineage(commonfabric_core_ir::bundle::content_hash(
                     path.as_bytes(),
                 )),
             };
-            let compiled = frontend::analyze_with(&req, budget, Stage::Emit, Some(&mut interface))?
-                .executable
-                .ok_or_else(fail)?;
+            // Validation charged all source bytes to the file once. Count
+            // each import's own bytes toward its independent limit, then
+            // debit only the work of analysis from the remaining file budget.
+            let mut local = limits::validate(&req)?;
+            local.0 = local.0.min(budget.0);
+            let before = local.0;
+            let compiled =
+                frontend::analyze_with(&req, &mut local, Stage::Emit, Some(&mut interface))?
+                    .executable
+                    .ok_or_else(fail)?;
+            budget.charge(&path, before - local.0)?;
             // A named row and a record have the same structural fields, but
             // only an exported reference can supply a row's identity.
             use commonfabric_core_ir::plan::{RefKind, TypeDef, decode_executable};

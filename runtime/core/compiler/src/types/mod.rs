@@ -9,7 +9,7 @@ use crate::{
 };
 use oxc_ast::{AstKind, ast::*};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::symbol::SymbolId;
+pub(crate) use oxc_syntax::symbol::SymbolId;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     rc::Rc,

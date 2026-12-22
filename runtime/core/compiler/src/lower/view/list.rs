@@ -64,7 +64,7 @@ impl Pipeline {
 impl Frame {
     /// Appends the item parameter before existing instructions and shifts
     /// their result slots. Nested blocks retain their own numbering.
-    pub(super) fn item_parameter(&mut self, ty: TypeId) -> Result<Value> {
+    pub(super) fn item_parameter(&mut self, ty: TypeId, budget: &mut Budget) -> Result<Value> {
         let at = self.block.parameters.len();
         let shift = |v: &mut ValueId| {
             if v.0 as usize >= at {
@@ -74,9 +74,11 @@ impl Frame {
         for ins in &mut self.block.instructions {
             operands(&mut ins.operation, shift)?
         }
-        for b in self.env.values_mut() {
-            if let Binding::Local(v) = b {
-                shift(&mut std::rc::Rc::make_mut(v).id);
+        for b in Frame::writable(&mut self.env, &self.file, budget)?.values_mut() {
+            if let Binding::Local(v) = b
+                && v.id.0 as usize >= at
+            {
+                Value::make_mut(v, &self.file, budget)?.id.0 += 1;
             }
         }
         self.types.insert(at, ty);
@@ -706,7 +708,7 @@ impl<'a> Lower<'a, '_> {
         let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph.budget.charge(
             &base.file,
-            64 * (base.types.len() + base.env.len() + base.block.instructions.len()),
+            64 * (base.types.len() + base.block.instructions.len()),
         )?;
         let mut f = base.clone_with_budget(self.graph.budget)?;
         let params = params.clone();
@@ -2267,11 +2269,11 @@ impl<'a> Lower<'a, '_> {
         let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph
             .budget
-            .charge(&base.file, 64 * (base.types.len() + base.env.len()))?;
+            .charge(&base.file, 64 * base.types.len())?;
         let mut f = base.clone_with_budget(self.graph.budget)?;
         let params = params.clone();
         self.fork_projection(&mut f);
-        let row = f.item_parameter(from.row_type)?;
+        let row = f.item_parameter(from.row_type, self.graph.budget)?;
         if matches!(
             self.plan.types[row.ty.0 as usize],
             TypeDef::Reference {
@@ -2571,4 +2573,21 @@ impl<'a> Lower<'a, '_> {
             key,
         })
     }
+}
+
+#[test]
+fn shifting_a_shared_local_charges_for_its_allocation_facts() {
+    let mut frame = Frame::empty("main.tsx", FunctionId(0), true);
+    let ty = TypeId(0);
+    let captured =
+        std::rc::Rc::new(frame.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new()));
+    let key = (frame.file.clone(), crate::types::SymbolId::new(0));
+    frame.env = std::rc::Rc::new([(key, Binding::Local(captured.clone()))].into());
+    let mut limited = Budget(captured.fact_work() - 1);
+    assert!(matches!(frame.item_parameter(ty, &mut limited), Err(d) if d.rule == "D16"));
+    frame
+        .item_parameter(ty, &mut Budget(captured.fact_work()))
+        .unwrap();
+    assert_eq!(captured.id, ValueId(0));
+    assert!(matches!(frame.env.values().next(), Some(Binding::Local(v)) if v.id == ValueId(1)));
 }

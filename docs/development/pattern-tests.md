@@ -33,6 +33,12 @@ directories. For example, `cf test --root . suite/` selects tests under
 the test file. The root bounds each selected file and its local imports,
 including the targets of symbolic links. Only reachable modules are loaded.
 
+Each imported pattern must fit the same compilation budget as an
+individual save (4 Mi work units). A local test file has 8 Mi units
+in total, including source, test syntax and the work of compiling each
+import. If a suite reaches the combined limit, split independent scenarios
+into separate test files.
+
 ## Write a test
 
 Put a `.test.ts` or `.test.tsx` file beside the pattern. Import the pattern

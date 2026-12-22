@@ -8428,6 +8428,76 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 #[test]
+fn unrelated_exports_do_not_copy_a_large_preamble() {
+    let mut source = String::from(
+        r#"import { pattern, type PatternState } from '@commonfabric/pattern-language';
+export default pattern((s: PatternState<{ n: number }>) => {
+  const k0 = s.n + 1;
+"#,
+    );
+    for i in 1..275 {
+        source.push_str(&format!("  const k{i} = k{} + 1;\n", i - 1));
+    }
+    source.push_str("  return { total: k274,\n");
+    for i in 0..120 {
+        source.push_str(&format!("    out{i}: s.n,\n"));
+    }
+    source.push_str("  };\n});");
+    let (_, plan) = accepted(&request(&source));
+    assert_eq!(plan.interface.outputs.len(), 121);
+    let expanded = source.replace(": s.n,", ": k274,");
+    let diagnostic = refused(&request(&expanded), "D16");
+    assert_eq!(diagnostic.message, "work budget exhausted");
+}
+
+#[test]
+fn list_replay_and_title_follow_their_own_preamble_dependencies() {
+    let source = r#"
+        import { pattern, type PatternState, TITLE, UI } from '@commonfabric/pattern-language';
+        interface Item { n: number }
+        interface State { items: Item[]; title: string; offset: number }
+        export const App = pattern((s: PatternState<State>) => {
+            const { offset } = s;
+            const title = s.title + "!";
+            const adjust = (n: number) => n + offset;
+            return {
+                a: s.items.map(row => row.n),
+                b: s.items.map(row => adjust(row.n)),
+                c: s.items.toReversed().map(row => row.n),
+                d: (n: number) => adjust(n),
+                [TITLE]: title,
+                [UI]: <div>{s.items.map(row => <span>{row.n}</span>)}</div>
+            };
+        });
+    "#;
+    let mut req = request(source);
+    let (compiled, plan) = accepted(&req);
+    use commonfabric_core_ir::plan::{InputId, ViewInput};
+    let input = |name: &str| ViewInput::Binding {
+        input: InputId(compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")]),
+    };
+    for (id, output) in &plan.interface.outputs {
+        let inputs = &plan.queries[&plan.views[id].query].inputs;
+        assert_eq!(
+            inputs.contains(&input("offset")),
+            output.name.current == "b".into() || output.name.current == "d".into(),
+            "{:?}",
+            output.name.current
+        );
+    }
+    let ui = plan
+        .views
+        .values()
+        .find(|view| view.template.is_some())
+        .unwrap();
+    assert!(ui.inputs.contains(&input("title")));
+    req.lock = Some(compiled.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let (_, replayed) = accepted(&req);
+    assert_eq!(plan, replayed);
+}
+
+#[test]
 fn large_branch_fanout_exhausts_the_default_work_budget() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { count: number };
@@ -10296,4 +10366,24 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
     }
+}
+
+#[test]
+fn read_only_branches_share_the_surrounding_bindings() {
+    let mut source = String::from(
+        r#"import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{n:number}>)=>{
+    const k0 = s.n + 1;
+"#,
+    );
+    for i in 1..210 {
+        source.push_str(&format!("    const k{i} = k{} + 1;\n", i - 1));
+    }
+    source.push_str("    return { total: k209, rows: [");
+    for i in 0..120 {
+        source.push_str(&format!("s.n > {i} ? k{i} : s.n,"));
+    }
+    source.push_str("]};\n});");
+    let (_, plan) = accepted(&request(&source));
+    assert_eq!(plan.interface.outputs.len(), 2);
 }
