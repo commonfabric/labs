@@ -19,12 +19,11 @@ import {
   parseTrackId,
 } from "./helpers.ts";
 import {
-  seedDecisions,
-  seedRunScorecards,
-  seedSteps,
-  seedTopicQuestions,
-  seedTrackedTopics,
-  seedWatchedPrs,
+  seedDecisionsTsv,
+  seedQuestionsTsv,
+  seedScorecardsTsv,
+  seedStepsTsv,
+  seedTopicsTsv,
 } from "./seed.ts";
 import type {
   AstraVerdict,
@@ -159,10 +158,10 @@ export type ToggleTopicQuestionEvent = {
 
 export type AddDecisionEvent = {
   title: string;
-  track: TrackId;
-  context: string;
-  recommendation: string;
-  relatedRef: string;
+  track?: TrackId;
+  context?: string;
+  recommendation?: string;
+  relatedRef?: string;
 };
 
 export type UpdateDecisionEvent = {
@@ -211,77 +210,82 @@ export const seedM1DefaultsHandler = handler<
   >
 >((_, state, { issuer, time }) => {
   if (state.seeded) return;
-  for (const s of seedSteps()) {
+  for (const stepLine of seedStepsTsv().split("\n")) {
+    const sp = stepLine.split("\t");
     state.steps.push({
-      id: s.id,
-      track: s.track,
-      stepNumber: s.stepNumber,
-      title: s.title,
-      description: s.description,
-      status: s.status,
-      linkedPrs: s.linkedPrs,
-      note: s.note,
-      updatedAt: s.updatedAt,
+      id: sp.at(0) ?? "",
+      track: parseMilestoneTrack(sp.at(1) ?? "s1") ?? "s1",
+      stepNumber: Number(sp.at(2) ?? "1"),
+      title: sp.at(5) ?? "",
+      description: sp.at(6) ?? "",
+      status: parseStepStatus(sp.at(3) ?? "not-started") ?? "not-started",
+      linkedPrs: (sp.at(4) ?? "").split(",").filter((x) => x !== ""),
+      note: sp.at(7) ?? "",
+      updatedAt: 0,
     });
   }
-  for (const sc of seedRunScorecards()) {
+  for (const scLine of seedScorecardsTsv().split("\n")) {
+    const cp = scLine.split("\t");
     state.runScorecards.push({
-      id: sc.id,
-      track: sc.track,
-      runLabel: sc.runLabel,
-      date: sc.date,
-      commit: sc.commit,
-      passed: sc.passed,
-      failed: sc.failed,
-      notReached: sc.notReached,
-      notJudged: sc.notJudged,
-      durationMin: sc.durationMin,
-      costUsd: sc.costUsd,
-      summary: sc.summary,
-      updatedAt: sc.updatedAt,
+      id: cp.at(0) ?? "",
+      track: parseMilestoneTrack(cp.at(1) ?? "s1") ?? "s1",
+      runLabel: cp.at(2) ?? "",
+      date: cp.at(3) ?? "",
+      commit: cp.at(4) ?? "",
+      passed: Number(cp.at(5) ?? "0"),
+      failed: Number(cp.at(6) ?? "0"),
+      notReached: Number(cp.at(7) ?? "0"),
+      notJudged: Number(cp.at(8) ?? "0"),
+      durationMin: Number(cp.at(9) ?? "0"),
+      costUsd: Number(cp.at(10) ?? "0"),
+      updatedAt: Number(cp.at(11) ?? "0"),
+      summary: cp.at(12) ?? "",
     });
   }
-  for (const w of seedWatchedPrs()) {
-    state.watchedPrs.push({
-      key: w.key,
-      repo: w.repo,
-      number: w.number,
-      track: w.track,
-      reason: w.reason,
-      addedAt: w.addedAt,
-    });
-  }
-  for (const t of seedTrackedTopics()) {
+  state.watchedPrs.push({
+    key: "commonfabric/cfs#12852",
+    repo: "commonfabric/cfs",
+    number: 12852,
+    track: "overlap",
+    reason:
+      "Berni's release-by-stance R3 + G1 (+844 chars to STANDING_RESERVE); directly interacts with wp-4 SHARED_ARTIFACT.",
+    addedAt: 1797379200000,
+  });
+  for (const topLine of seedTopicsTsv().split("\n")) {
+    const tp = topLine.split("\t");
     state.trackedTopics.push({
-      number: t.number,
-      label: t.label,
-      role: t.role,
-      addedAt: t.addedAt,
+      number: Number(tp.at(0) ?? "0"),
+      addedAt: Number(tp.at(1) ?? "0"),
+      label: tp.at(2) ?? "",
+      role: tp.at(3) ?? "",
     });
   }
-  for (const q of seedTopicQuestions()) {
+  for (const qLine of seedQuestionsTsv().split("\n")) {
+    const qp = qLine.split("\t");
+    const qts = Number(qp.at(2) ?? "0");
     state.topicQuestions.push({
-      id: q.id,
-      topicNumber: q.topicNumber,
-      question: q.question,
-      status: q.status,
-      note: q.note,
-      createdAt: q.createdAt,
-      updatedAt: q.updatedAt,
+      id: qp.at(0) ?? "",
+      topicNumber: Number(qp.at(1) ?? "0"),
+      question: qp.at(3) ?? "",
+      status: "open",
+      note: qp.at(4) ?? "",
+      createdAt: qts,
+      updatedAt: qts,
     });
   }
-  for (const d of seedDecisions()) {
+  for (const decLine of seedDecisionsTsv().split("\n")) {
+    const dp = decLine.split("\t");
     state.decisions.push({
-      id: d.id,
-      title: d.title,
-      track: d.track,
-      context: d.context,
-      recommendation: d.recommendation,
-      status: d.status,
-      decisionNote: d.decisionNote,
-      relatedRef: d.relatedRef,
-      createdAt: d.createdAt,
-      updatedAt: d.updatedAt,
+      id: dp.at(0) ?? "",
+      track: parseTrackId(dp.at(1) ?? "overlap") ?? "overlap",
+      title: dp.at(2) ?? "",
+      context: dp.at(3) ?? "",
+      recommendation: dp.at(4) ?? "",
+      status: "open",
+      decisionNote: "",
+      relatedRef: dp.at(5) ?? "",
+      createdAt: 1797379200000,
+      updatedAt: 1797379200000,
     });
   }
   state.seeded = true;
@@ -679,17 +683,19 @@ export const addDecisionHandler = handler<
     { issuer, time, random },
   ) => {
     const title = rawTitle.trim();
-    const parsedTrack = parseTrackId(rawTrack);
-    if (title === "" || parsedTrack === undefined) return;
+    if (title === "") return;
+    const track = rawTrack !== undefined
+      ? (parseTrackId(rawTrack) ?? "overlap")
+      : "overlap";
     state.decisions.push({
       id: mintId("dec", time, random()),
       title,
-      track: parsedTrack,
-      context: context.trim(),
-      recommendation: recommendation.trim(),
+      track,
+      context: (context ?? "").trim(),
+      recommendation: (recommendation ?? "").trim(),
       status: "open",
       decisionNote: "",
-      relatedRef: relatedRef.trim(),
+      relatedRef: (relatedRef ?? "").trim(),
       createdAt: time,
       updatedAt: time,
     });

@@ -23,27 +23,27 @@ import type {
 export type SemanticTone = "green" | "yellow" | "orange" | "red" | "neutral";
 
 const PILL_BASE =
-  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: var(--cf-theme-border-radius-full); font-family: var(--cf-theme-font-family); font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;";
+  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 9999px; font-family: system-ui, -apple-system, sans-serif; font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;";
 
 export function semanticPillStyle(tone: SemanticTone): string {
   if (tone === "green") {
     return PILL_BASE +
-      "background-color: rgba(33, 193, 123, 0.16); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-success);";
+      "background-color: rgba(33, 193, 123, 0.16); color: #166534; border: 1px solid #21c17b;";
   }
   if (tone === "yellow") {
     return PILL_BASE +
-      "background-color: rgba(229, 161, 38, 0.18); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-warning);";
+      "background-color: rgba(229, 161, 38, 0.20); color: #854d0e; border: 1px solid #e5a126;";
   }
   if (tone === "orange") {
     return PILL_BASE +
-      "background-color: rgba(252, 133, 109, 0.18); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-accent);";
+      "background-color: rgba(252, 133, 109, 0.20); color: #9a3412; border: 1px solid #f97316;";
   }
   if (tone === "red") {
     return PILL_BASE +
-      "background-color: rgba(255, 96, 87, 0.16); color: var(--cf-theme-color-text); border: 1px solid var(--cf-theme-color-error);";
+      "background-color: rgba(255, 96, 87, 0.16); color: #991b1b; border: 1px solid #ff6057;";
   }
   return PILL_BASE +
-    "background-color: var(--cf-theme-color-surface-tertiary); color: var(--cf-theme-color-text-muted); border: 1px solid var(--cf-theme-color-border);";
+    "background-color: #f1f5f9; color: #475569; border: 1px solid #cbd5e1;";
 }
 
 export function trackLabel(track: TrackId): string {

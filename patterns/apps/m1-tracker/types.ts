@@ -397,6 +397,26 @@ export interface ActivityEntryRow {
   at: number;
 }
 
+export type SessionDraft = {
+  editingId: string;
+  status: string;
+  note: string;
+  formA: string;
+  formB: string;
+  formC: string;
+};
+
+export function emptySessionDraft(): SessionDraft {
+  return {
+    editingId: "",
+    status: "",
+    note: "",
+    formA: "",
+    formB: "",
+    formC: "",
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Complete Pattern Input State
 // ---------------------------------------------------------------------------
@@ -431,8 +451,11 @@ export interface M1TrackerState {
   decisions: PerSpace<Default<DecisionRow[], []>>;
   activity: PerSpace<Default<ActivityEntryRow[], []>>;
 
-  /** Session-local navigation & filters (`AdmitsSender` reader-safe). */
+  /** Session-local navigation, filters & editor scalars (`PerSession` on root). */
   activeView: PerSession<Default<ActiveViewId, "matrix">>;
   trackFilter: PerSession<Default<string, "all">>;
   searchQuery: PerSession<Default<string, "">>;
+  draftId: PerSession<Default<string, "">>;
+  draftStatus: PerSession<Default<string, "">>;
+  draftNote: PerSession<Default<string, "">>;
 }

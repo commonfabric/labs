@@ -5,8 +5,9 @@
  * Artifacts M1 Project Tracker — Level 2 Compiled Row Runtime v2 Pattern.
  *
  * First-class SQLite `PerSpace` row tables + live cross-space `InstanceRef`
- * bindings to Watershed's single Topics board and CFS's `cf-github-store`,
- * composed with four modular view sub-patterns.
+ * bindings to Watershed's single Topics board and CFS's `cf-github-store`.
+ * All `PerSession` navigation/editor/form state lives on the root plan;
+ * the four tab list/card views are purely stateless sub-patterns.
  */
 
 import {
@@ -19,6 +20,8 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   buildTopicRollups,
+  parseDecisionStatus,
+  parsePriorityLevel,
   semanticPillStyle,
   sortDecisions,
 } from "./helpers.ts";
@@ -50,17 +53,18 @@ import type {
   TopicsBoardTopicRow,
 } from "./types.ts";
 import {
-  quickUpdateStepHandler,
   selectViewHandler,
+  setDraftNoteHandler,
+  setDraftStatusHandler,
   setSearchQueryHandler,
   setTrackFilterHandler,
-  uiAddWatchedPrHandler,
+  toggleEditorHandler,
 } from "./ui-handlers.ts";
 import { DecisionsView } from "./view-decisions.tsx";
 import {
+  editorWrapStyle,
   formatLiveStoreMarkdown,
   formatLiveTopicsMarkdown,
-  tabColor,
   tabVariant,
   viewerDisplayName,
 } from "./view-helpers.ts";
@@ -75,19 +79,14 @@ export const M1Tracker = pattern(
     const viewerName = viewerDisplayName(state.profile, viewer);
 
     const seedM1Defaults = seedM1DefaultsHandler(state);
+    const setStepStatus = setStepStatusHandler(state);
     const removeWatchedPr = removeWatchedPrHandler(state);
     const annotatePr = annotatePrHandler(state);
-    const addTopic = addTopicHandler(state);
     const removeTopic = removeTopicHandler(state);
-    const addTopicQuestion = addTopicQuestionHandler(state);
     const toggleTopicQuestion = toggleTopicQuestionHandler(state);
-    const addDecision = addDecisionHandler(state);
     const updateDecision = updateDecisionHandler(state);
     const selectView = selectViewHandler(state);
-    const setTrackFilter = setTrackFilterHandler(state);
-    const setSearchQuery = setSearchQueryHandler(state);
-    const quickUpdateStep = quickUpdateStepHandler(state);
-    const uiAddWatchedPr = uiAddWatchedPrHandler(state);
+    const toggleEditor = toggleEditorHandler(state);
 
     const topicsBoard = state.topicsBoard;
     const topicsLive = topicsBoard !== undefined &&
@@ -122,6 +121,10 @@ export const M1Tracker = pattern(
       ? githubStore.pullRequestItems
       : emptyStorePrs;
 
+    const needle = state.searchQuery.trim().toLowerCase();
+    const openDecisionCount =
+      state.decisions.filter((d) => d.status === "open").length;
+
     return {
       [TITLE]: state.title,
       name: state.title,
@@ -130,14 +133,7 @@ export const M1Tracker = pattern(
       steps: state.steps,
       runScorecards: state.runScorecards,
       pullRequests: mergePullRequests(liveStorePrs, state.githubSnapshotPrs),
-      watchedPrs: state.watchedPrs.map((w) => ({
-        addedAt: w.addedAt,
-        key: w.key,
-        number: w.number,
-        reason: w.reason,
-        repo: w.repo,
-        track: w.track,
-      })),
+      watchedPrs: state.watchedPrs,
       trackedTopics: state.trackedTopics,
       topicRollups: buildTopicRollups(
         state.trackedTopics,
@@ -148,26 +144,25 @@ export const M1Tracker = pattern(
       topicQuestions: state.topicQuestions,
       decisions: sortDecisions(state.decisions),
       readyToMergeCount: countReadyPrs(liveStorePrs, state.githubSnapshotPrs),
-      openDecisionCount: state.decisions.filter((d) => d.status === "open")
-        .length,
+      openDecisionCount,
       topicsLive,
       topicsBoardRevision,
       topicsSnapshotRevision: state.topicsSnapshotRevision,
       githubStoreLive,
       activeView: state.activeView,
       seedM1Defaults,
-      setStepStatus: setStepStatusHandler(state),
+      setStepStatus,
       publishGitHubSnapshot: publishGitHubSnapshotHandler(state),
       publishTopicsSnapshot: publishTopicsSnapshotHandler(state),
       publishRunScorecard: publishRunScorecardHandler(state),
       addWatchedPr: addWatchedPrHandler(state),
       removeWatchedPr,
       annotatePr,
-      addTopic,
+      addTopic: addTopicHandler(state),
       removeTopic,
-      addTopicQuestion,
+      addTopicQuestion: addTopicQuestionHandler(state),
       toggleTopicQuestion,
-      addDecision,
+      addDecision: addDecisionHandler(state),
       updateDecision,
 
       [UI]: (
@@ -213,9 +208,12 @@ export const M1Tracker = pattern(
                         {" "}
                         PRs
                       </span>
-                      <span style={semanticPillStyle("orange")}>
-                        {state.decisions.filter((d) => d.status === "open")
-                          .length} open decisions
+                      <span
+                        style={semanticPillStyle(
+                          openDecisionCount > 0 ? "red" : "green",
+                        )}
+                      >
+                        {openDecisionCount} open decisions
                       </span>
                     </cf-hstack>
                   </cf-hstack>
@@ -230,7 +228,6 @@ export const M1Tracker = pattern(
                       <cf-button
                         size="sm"
                         variant={tabVariant(state.activeView, "matrix")}
-                        color={tabColor(state.activeView, "matrix")}
                         aria-label="Milestone Readiness"
                         onClick={() => selectView({ view: "matrix" })}
                       >
@@ -239,7 +236,6 @@ export const M1Tracker = pattern(
                       <cf-button
                         size="sm"
                         variant={tabVariant(state.activeView, "prs")}
-                        color={tabColor(state.activeView, "prs")}
                         aria-label="PR Pipeline"
                         onClick={() => selectView({ view: "prs" })}
                       >
@@ -248,7 +244,6 @@ export const M1Tracker = pattern(
                       <cf-button
                         size="sm"
                         variant={tabVariant(state.activeView, "topics")}
-                        color={tabColor(state.activeView, "topics")}
                         aria-label="Topics Pulse"
                         onClick={() => selectView({ view: "topics" })}
                       >
@@ -257,7 +252,6 @@ export const M1Tracker = pattern(
                       <cf-button
                         size="sm"
                         variant={tabVariant(state.activeView, "decisions")}
-                        color={tabColor(state.activeView, "decisions")}
                         aria-label="Decision Queue"
                         onClick={() => selectView({ view: "decisions" })}
                       >
@@ -268,8 +262,8 @@ export const M1Tracker = pattern(
                       <select
                         aria-label="Filter by track"
                         value={state.trackFilter}
-                        onChange={setTrackFilter}
-                        style="padding:6px 10px;border-radius:6px;border:1px solid var(--cf-theme-color-border);"
+                        onChange={setTrackFilterHandler(state)}
+                        style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;"
                       >
                         <option value="all">All tracks</option>
                         <option value="s1">Story 1 (Japan)</option>
@@ -282,7 +276,7 @@ export const M1Tracker = pattern(
                         aria-label="Search tracker"
                         placeholder="Search..."
                         value={state.searchQuery}
-                        oncf-input={setSearchQuery}
+                        oncf-input={setSearchQueryHandler(state)}
                         style="min-width:200px;"
                       />
                     </cf-hstack>
@@ -290,14 +284,110 @@ export const M1Tracker = pattern(
                 </cf-vstack>
               </cf-card>
 
+              <div style={editorWrapStyle(canEdit && state.draftId !== "")}>
+                <cf-card>
+                  <cf-hstack
+                    gap="2"
+                    align="center"
+                    style="padding:12px 14px;flex-wrap:wrap;"
+                  >
+                    <cf-text variant="body-compact" style="font-weight:700;">
+                      Edit {state.draftId}:
+                    </cf-text>
+                    <cf-input
+                      aria-label="Status or priority"
+                      placeholder={state.activeView === "matrix"
+                        ? "passing-live | merged | open-pr | blocked"
+                        : state.activeView === "prs"
+                        ? "high | normal | low"
+                        : "open | decided | deferred"}
+                      value={state.draftStatus}
+                      oncf-input={setDraftStatusHandler(state)}
+                      style="min-width:190px;"
+                    />
+                    <cf-input
+                      aria-label="Item note"
+                      placeholder="Note or rationale..."
+                      value={state.draftNote}
+                      oncf-input={setDraftNoteHandler(state)}
+                      style="flex:1;min-width:180px;"
+                    />
+                    {state.activeView === "matrix" && (
+                      <cf-button
+                        size="sm"
+                        variant="solid"
+                        color="primary"
+                        aria-label="Save step"
+                        onClick={() =>
+                          setStepStatus({
+                            stepId: state.draftId,
+                            status: state.draftStatus,
+                            note: state.draftNote,
+                          })}
+                      >
+                        Save
+                      </cf-button>
+                    )}
+                    {state.activeView === "prs" && (
+                      <cf-button
+                        size="sm"
+                        variant="solid"
+                        color="primary"
+                        aria-label="Save PR note"
+                        onClick={() =>
+                          annotatePr({
+                            key: state.draftId,
+                            priority: parsePriorityLevel(state.draftStatus) ??
+                              "normal",
+                            note: state.draftNote,
+                          })}
+                      >
+                        Save
+                      </cf-button>
+                    )}
+                    {state.activeView === "decisions" && (
+                      <cf-button
+                        size="sm"
+                        variant="solid"
+                        color="primary"
+                        aria-label="Save decision"
+                        onClick={() =>
+                          updateDecision({
+                            decisionId: state.draftId,
+                            status: parseDecisionStatus(state.draftStatus) ??
+                              "open",
+                            decisionNote: state.draftNote,
+                          })}
+                      >
+                        Save
+                      </cf-button>
+                    )}
+                    <cf-button
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Close editor"
+                      onClick={() =>
+                        toggleEditor({
+                          id: "",
+                          status: "",
+                          note: "",
+                        })}
+                    >
+                      Close
+                    </cf-button>
+                  </cf-hstack>
+                </cf-card>
+              </div>
+
               {state.activeView === "matrix" && (
                 <MatrixView
                   steps={state.steps}
                   runScorecards={state.runScorecards}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={state.searchQuery.trim().toLowerCase()}
-                  onSaveStep={quickUpdateStep}
+                  needle={needle}
+                  editingStepId={state.draftId}
+                  onToggleEditor={toggleEditor}
                 />
               )}
 
@@ -313,10 +403,10 @@ export const M1Tracker = pattern(
                   githubSource={state.githubSource}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={state.searchQuery.trim().toLowerCase()}
-                  annotatePr={annotatePr}
-                  addWatchedPr={uiAddWatchedPr}
+                  needle={needle}
+                  editingPrKey={state.draftId}
                   removeWatchedPr={removeWatchedPr}
+                  onToggleAnnotator={toggleEditor}
                 />
               )}
 
@@ -332,10 +422,8 @@ export const M1Tracker = pattern(
                   topicsSnapshot={state.topicsSnapshot}
                   topicQuestions={state.topicQuestions}
                   canEdit={canEdit}
-                  needle={state.searchQuery.trim().toLowerCase()}
-                  addTopic={addTopic}
+                  needle={needle}
                   removeTopic={removeTopic}
-                  addTopicQuestion={addTopicQuestion}
                   toggleTopicQuestion={toggleTopicQuestion}
                 />
               )}
@@ -345,9 +433,9 @@ export const M1Tracker = pattern(
                   decisions={state.decisions}
                   canEdit={canEdit}
                   trackFilter={state.trackFilter}
-                  needle={state.searchQuery.trim().toLowerCase()}
-                  addDecision={addDecision}
-                  updateDecision={updateDecision}
+                  needle={needle}
+                  editingDecisionId={state.draftId}
+                  onToggleEditor={toggleEditor}
                 />
               )}
             </cf-vstack>

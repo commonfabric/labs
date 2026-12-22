@@ -137,10 +137,10 @@ export function filterWatchedPrsByAllowlist(
   const allowed: WatchedPrItem[] = [];
   const skipped: WatchedPrItem[] = [];
   for (const w of watches) {
-    const repo = w.repo.trim();
+    const repo = w.repo.trim().toLowerCase();
     if (
       isValidRepoSlug(repo) &&
-      allowedRepos.has(repo.toLowerCase()) &&
+      allowedRepos.has(repo) &&
       Number.isSafeInteger(w.number) &&
       w.number > 0
     ) {
@@ -196,7 +196,9 @@ const NEGATED_SUPPORTS_RE = new RegExp(
   [
     /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(support|recommend|approve|merge)\b/
       .source,
-    /\b(not|isn't|aren't|no\s+longer)\s+(ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/
+    /\b(doesn't|does\s+not|didn't|did\s+not)\s+(look\s+good\s+to\s+merge|support\s+(merging|landing))\b/
+      .source,
+    /\b(not|isn't|aren't|no\s+longer)\s+([a-z'-]+\s+){0,3}(ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/
       .source,
   ].join("|"),
   "i",
@@ -207,15 +209,32 @@ const HOLDS_RE = new RegExp(
     /\bi\s+would\s+(still\s+)?hold\b/.source,
     /\bwould\s+(still\s+)?hold\b/.source,
     /^\s*hold\s+(?:[0-9a-f]{7,40}\b|for\b|merging\b|until\b)/i.source,
-    /\bhold\s+merging\b/.source,
+    /\bhold\s+(?:for|merging|until)\b/.source,
+    /\bblocking\s+finding\b/.source,
+    /\bneeds\s+fixes?\s+before\s+merge\b/.source,
+    /\bp[12]\s+finding\b/.source,
     /\brequest(ing)?\s+changes\b/.source,
     /\bdo\s+not\s+merge\b/.source,
   ].join("|"),
   "i",
 );
 
+const RESOLVED_HISTORICAL_LINE_RE =
+  /\b(?:previously|previous|earlier|prior)\b.{0,60}\b(?:hold|finding|p[12]|blocker)\b.{0,60}\b(?:resolved|fixed|addressed|cleared)\b/i;
+
 const matchesHoldOrNegation = (text: string): boolean =>
   HOLDS_RE.test(text) || NEGATED_SUPPORTS_RE.test(text);
+
+const hasActiveHoldOrNegation = (body: string): boolean =>
+  body
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/\r?\n/)
+    .some((rawLine) => {
+      const line = stripMarkdownInline(rawLine);
+      return line.length > 0 &&
+        !RESOLVED_HISTORICAL_LINE_RE.test(line) &&
+        matchesHoldOrNegation(line);
+    });
 
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
 const CUBIC_SIGNED_OFF_RE =
@@ -235,9 +254,14 @@ const stripMarkdownInline = (line: string): string =>
     .trim();
 
 export function sameCommitSha(aSha: string, bSha: string): boolean {
-  if (aSha === "" || bSha === "" || aSha === bSha) return true;
-  return aSha.length >= 7 && bSha.length >= 7 &&
-    (aSha.startsWith(bSha) || bSha.startsWith(aSha));
+  const a = aSha.trim().toLowerCase();
+  const b = bSha.trim().toLowerCase();
+  if (a === "" || b === "") return false;
+  if (a === b) return true;
+  if (a.length !== b.length && a.length >= 7 && b.length >= 7) {
+    return a.startsWith(b) || b.startsWith(a);
+  }
+  return false;
 }
 
 export function isAstraStaleForHead(
@@ -248,11 +272,14 @@ export function isAstraStaleForHead(
   headCommittedAt: string,
 ): boolean {
   if (verdict !== "supports") return false;
-  if (commitId !== "" && headSha !== "" && !sameCommitSha(commitId, headSha)) {
-    return true;
+  if (headSha.trim() === "") return true;
+  if (commitId.trim() !== "") {
+    if (!sameCommitSha(commitId, headSha)) return true;
+    return updatedAt !== "" && headCommittedAt !== "" &&
+      updatedAt < headCommittedAt;
   }
-  return updatedAt !== "" && headCommittedAt !== "" &&
-    updatedAt < headCommittedAt;
+  if (updatedAt === "" || headCommittedAt === "") return true;
+  return updatedAt < headCommittedAt;
 }
 
 export function inferTrackFromBranch(
@@ -353,8 +380,10 @@ export interface RawGraphQlPr {
 }
 
 export const isSessionSelfNote = (body: string): boolean => {
-  if (body.includes(SESSION_NOTE_MARK)) return true;
-  const normalized = normalizeText(body);
+  if (body.toLowerCase().includes(SESSION_NOTE_MARK)) return true;
+  const stripped = body.replace(/<!--[\s\S]*?-->/g, "").trim();
+  if (stripped === "") return true;
+  const normalized = normalizeText(stripped);
   const opening = extractOpeningVerdictText(normalized);
   if (
     REVIEW_HEADING_RE.test(normalized) ||
@@ -434,13 +463,12 @@ export const classifyAstraFromNodes = (
   const opening = extractOpeningVerdictText(normalizedBody);
 
   let verdict: AstraVerdict = "reviewed";
-  if (latest.state === "CHANGES_REQUESTED" || matchesHoldOrNegation(opening)) {
+  if (
+    latest.state === "CHANGES_REQUESTED" ||
+    hasActiveHoldOrNegation(normalizedBody)
+  ) {
     verdict = "holds";
-  } else if (SUPPORTS_RE.test(opening)) {
-    verdict = "supports";
-  } else if (matchesHoldOrNegation(normalizedBody)) {
-    verdict = "holds";
-  } else if (SUPPORTS_RE.test(normalizedBody)) {
+  } else if (SUPPORTS_RE.test(opening) || SUPPORTS_RE.test(normalizedBody)) {
     verdict = "supports";
   } else if (latest.state === "APPROVED") {
     verdict = "supports";
@@ -1036,10 +1064,11 @@ export async function runGitHubSync(
 
   const watchedByRepo = new Map<string, Map<number, TrackId>>();
   for (const w of effectiveWatches) {
-    let m = watchedByRepo.get(w.repo);
+    const repoKey = w.repo.toLowerCase();
+    let m = watchedByRepo.get(repoKey);
     if (!m) {
       m = new Map();
-      watchedByRepo.set(w.repo, m);
+      watchedByRepo.set(repoKey, m);
     }
     m.set(w.number, w.track);
   }
@@ -1047,8 +1076,8 @@ export async function runGitHubSync(
   const defaultRepos = opts.defaultRepos ?? DEFAULT_REPOS;
   const allRepos = new Set<string>(
     defaultRepos
-      .map(([o, n]) => `${o}/${n}`)
-      .filter((r) => opts.allowedRepos.has(r.toLowerCase())),
+      .map(([o, n]) => `${o}/${n}`.toLowerCase())
+      .filter((r) => opts.allowedRepos.has(r)),
   );
   for (const repo of watchedByRepo.keys()) {
     allRepos.add(repo);

@@ -286,6 +286,52 @@ test("classifyAstraFromNodes handles negation, bodyless approvals, curly apostro
     ).verdict,
     "holds",
   );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["Not yet ready to merge."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["Doesn't look good to merge."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["LGTM\nBlocking finding remains."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["I would hold for a P1.", "LGTM\n<!-- session-note -->"]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  assertEquals(
+    classifyAstraFromNodes(
+      {
+        ...makePr([]),
+        comments: {
+          nodes: [{
+            author: { login: "other-reviewer" },
+            createdAt: "2026-12-16T20:05:00Z",
+            url:
+              "https://github.com/commonfabric/cfs/pull/12817#issuecomment-99",
+            body: "Review by Astra: LGTM",
+          }],
+        },
+      },
+      "mathpirate",
+    ).verdict,
+    "none",
+  );
 
   // Positive approvals & opening precedence still work.
   assertEquals(
@@ -380,6 +426,32 @@ test("normalizePrNode downgrades stale Astra approvals when head commit advances
   assertEquals(normalized.headCommittedAt, "2026-12-02T12:00:00Z");
   assertEquals(normalized.astraCommitId, "oldhead1234");
   assertEquals(normalized.astraVerdict, "reviewed");
+
+  // Two distinct 40-char SHAs sharing a 7-char prefix MUST downgrade to reviewed.
+  const collision: RawGraphQlPr = {
+    ...staleBySha,
+    reviews: {
+      nodes: [{
+        author: { login: "mathpirate" },
+        createdAt: "2026-12-02T12:05:00Z",
+        body: "I support merging.",
+        state: "APPROVED",
+        commit: { oid: "abc1234000000000000000000000000000000001" },
+      }],
+    },
+    commits: {
+      nodes: [{
+        commit: {
+          oid: "abc1234000000000000000000000000000000002",
+          committedDate: "2026-12-02T12:00:00Z",
+        },
+      }],
+    },
+  };
+  assertEquals(
+    normalizePrNode("commonfabric/cfs", collision, "mathpirate").astraVerdict,
+    "reviewed",
+  );
 });
 
 test("encodeLexicalRecord encodes all 31 SnapshotPrPayload fields in lexical key order", () => {
@@ -459,8 +531,8 @@ test("operator allowlist blocks unapproved watched repos from any GitHub fetch o
   const { allowed, skipped } = filterWatchedPrsByAllowlist(
     [
       {
-        key: "commonfabric/cfs#12852",
-        repo: "commonfabric/cfs",
+        key: "CommonFabric/CFS#12852",
+        repo: "CommonFabric/CFS",
         number: 12852,
         track: "overlap",
       },
@@ -474,6 +546,8 @@ test("operator allowlist blocks unapproved watched repos from any GitHub fetch o
     allowedRepos,
   );
   assertEquals(allowed.length, 1);
+  assertEquals(allowed[0].repo, "commonfabric/cfs");
+  assertEquals(allowed[0].key, "commonfabric/cfs#12852");
   assertEquals(skipped.length, 1);
   assertEquals(skipped[0].repo, "secret-org/private-repo");
 

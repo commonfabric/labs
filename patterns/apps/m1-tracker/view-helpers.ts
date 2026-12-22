@@ -22,18 +22,15 @@ import type {
   TopicRollupRow,
 } from "./types.ts";
 
+export function editorWrapStyle(open: boolean): string {
+  return open ? "display:block;" : "display:none;";
+}
+
 export function tabVariant(
   active: ActiveViewId,
   target: ActiveViewId,
 ): "solid" | "outline" {
   return active === target ? "solid" : "outline";
-}
-
-export function tabColor(
-  active: ActiveViewId,
-  target: ActiveViewId,
-): "primary" | "neutral" {
-  return active === target ? "primary" : "neutral";
 }
 
 export function viewerDisplayName(
@@ -121,12 +118,60 @@ export function formatLiveTopicsMarkdown(
 ): string {
   if (activityRows.length === 0) return "";
   return activityRows
+    .slice(0, 12)
     .map((a) =>
       `- **top/${a.number}** — ${
         escapeMarkdownText(a.title)
       } · ${a.count} comments`
     )
     .join("\n");
+}
+
+export function stepMetaText(
+  linkedPrs: readonly string[],
+  note: string,
+): string {
+  const prs = linkedPrs.length > 0 ? `PRs: ${linkedPrs.join(" · ")}` : "";
+  if (prs !== "" && note !== "") return `${prs} — ${note}`;
+  return prs !== "" ? prs : note;
+}
+
+export function ciBadgeText(rollup: string, failedCount: number): string {
+  return failedCount > 0
+    ? `CI: ${rollup} (${failedCount} red)`
+    : `CI: ${rollup}`;
+}
+
+export function prMetaText(
+  failedChecks: readonly string[],
+  astraSummary: string,
+  note: string,
+): string {
+  const p1 = failedChecks.length > 0
+    ? `Failed: ${failedChecks.join(", ")}`
+    : "";
+  const p2 = astraSummary !== "" ? `Astra: ${astraSummary}` : "";
+  const p3 = note !== "" ? `Note: ${note}` : "";
+  const a = p1 !== "" && p2 !== "" ? `${p1} · ${p2}` : p1 !== "" ? p1 : p2;
+  return a !== "" && p3 !== "" ? `${a} · ${p3}` : a !== "" ? a : p3;
+}
+
+export function decisionMetaText(
+  context: string,
+  recommendation: string,
+  relatedRef: string,
+  decisionNote: string,
+): string {
+  const p2 = recommendation !== "" ? `Recommendation: ${recommendation}` : "";
+  const p3 = relatedRef !== "" ? `Refs: ${relatedRef}` : "";
+  const p4 = decisionNote !== "" ? `Decision: ${decisionNote}` : "";
+  const a = context !== "" && p2 !== ""
+    ? `${context} · ${p2}`
+    : context !== ""
+    ? context
+    : p2;
+  const b = a !== "" && p3 !== "" ? `${a} · ${p3}` : a !== "" ? a : p3;
+  return b !== "" && p4 !== "" ? `${b} · ${p4}` : b !== "" ? b : p4;
 }
 
 export function formatLiveStoreMarkdown(
