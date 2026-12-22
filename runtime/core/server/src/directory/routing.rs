@@ -439,7 +439,24 @@ impl Peer {
     /// retry it here or find the space's other host. An outcome query learns
     /// nothing about the event, rather than that the event is absent.
     pub(crate) fn defer(&self, request: &Request) {
-        let retry_after_ms = self.limits.retry_after_ms;
+        self.defer_for(request, self.limits.retry_after_ms);
+    }
+
+    /// Answers a request that ran nothing because its space is unavailable,
+    /// and says when to repeat it.
+    fn defer_for(&self, request: &Request, retry_after_ms: u32) {
+        let refusal = |request_id| {
+            self.send(
+                ServerMessage::Refusal(crate::protocol::RefusalMessage {
+                    seq: 1,
+                    sub_id: 0,
+                    request_id,
+                    reason: Refusal::Busy { retry_after_ms },
+                })
+                .encode()
+                .expect("bounded busy refusal"),
+            )
+        };
         match request {
             Request::View(
                 ClientMessage::Event(EventMessage {
@@ -483,27 +500,35 @@ impl Peer {
                 .encode()
                 .expect("bounded busy save"),
             ),
-            Request::Outcome(OutcomeQuery { request_id, .. }) => self.send(
-                ServerMessage::Refusal(crate::protocol::RefusalMessage {
+            Request::Outcome(OutcomeQuery { request_id, .. })
+            | Request::Describe(crate::protocol::Describe { request_id, .. })
+            | Request::Source(commonfabric_core_abi::source::SourceMessage::FetchSource {
+                request_id,
+                ..
+            }) => refusal(*request_id),
+            Request::Review(m) | Request::PatternReview(m, ..) => refusal(m.request_id),
+            Request::CreationReview(m) => refusal(m.request_id),
+            Request::Resolve(m, _) => self.send(
+                commonfabric_core_abi::resolve::ResolvedMessage {
                     seq: 1,
-                    sub_id: 0,
-                    request_id: *request_id,
-                    reason: Refusal::Busy { retry_after_ms },
-                })
+                    request_id: m.request_id,
+                    result: commonfabric_core_abi::resolve::Resolved::Unavailable {
+                        retry_after_ms,
+                    },
+                }
                 .encode()
-                .expect("bounded outcome refusal"),
+                .expect("bounded unavailable resolution"),
             ),
-            _ => self.busy(request),
+            _ => self.busy_for(request, retry_after_ms),
         }
     }
 
     fn busy(&self, request: &Request) {
-        self.refuse_with(
-            request,
-            Refusal::Busy {
-                retry_after_ms: self.limits.retry_after_ms,
-            },
-        );
+        self.busy_for(request, self.limits.retry_after_ms);
+    }
+
+    fn busy_for(&self, request: &Request, retry_after_ms: u32) {
+        self.refuse_with(request, Refusal::Busy { retry_after_ms });
     }
 
     /// Refuses a read, naming the bound it reached where one is given.
@@ -983,7 +1008,7 @@ impl RuleWriter {
 }
 
 #[derive(Clone)]
-struct RuleCause {
+pub(super) struct RuleCause {
     writer: RuleWriter,
     peer: Option<Arc<Peer>>,
 }
@@ -1016,6 +1041,11 @@ fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
 pub(super) struct Waves {
     pub epoch: u64,
     pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
+    /// The queued rules that a wave runs, retries later, or failed to run.
+    owned: BTreeSet<i64>,
+    /// The writer's session for each rule that a fenced space kept from
+    /// running, to resume it while that session lasts.
+    stalled: BTreeMap<i64, Weak<Peer>>,
 }
 
 impl Waves {
@@ -1031,6 +1061,13 @@ impl Waves {
             .iter()
             .filter_map(|id| self.reserved.insert(*id, token.clone()))
             .collect()
+    }
+
+    /// Leaves `rule` in the durable queue for when its spaces reopen.
+    fn stall(&mut self, rule: i64, peer: Option<&Arc<Peer>>) {
+        self.owned.remove(&rule);
+        self.stalled
+            .insert(rule, peer.map(Arc::downgrade).unwrap_or_default());
     }
 }
 
@@ -1874,8 +1911,15 @@ impl Shared {
         };
         let id = turn.id;
         let slot = &mut turn.slot;
-        if slot.fenced() || !peer.verified.covers(&id) {
+        if !peer.verified.covers(&id) {
             peer.refuse(&request);
+            return Ok(());
+        }
+        if slot.fenced() {
+            // An event that failed may have committed, and only the reopened
+            // space can tell. Its client repeats the event until then.
+            let wait = self.fenced_for_ms(id);
+            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
             return Ok(());
         }
         if let Err(error) = slot.wake(self, id) {
@@ -2242,7 +2286,7 @@ impl Shared {
         }))
     }
 
-    fn invalidate_from(
+    pub(super) fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
         writer: Option<RuleCause>,
@@ -2347,14 +2391,52 @@ impl Shared {
         Ok(())
     }
 
+    /// Resumes the queued rules that no wave owns, after a space reopened.
+    /// Rules that still wait for another fenced space stay in the queue.
+    pub(super) fn resume_stalled(self: &Arc<Self>) -> HostResult<()> {
+        let mut cuts = Vec::new();
+        {
+            // A cut is queued and its wave started under this lock.
+            let mut waves = self.waves.lock().unwrap();
+            self.catalog.recover_intents()?;
+            let pending = self.catalog.pending_rules(None)?;
+            // An unmount removes queued rules without a wave.
+            let queued: BTreeSet<_> = pending.iter().map(|item| item.id).collect();
+            waves.owned.retain(|id| queued.contains(id));
+            waves.stalled.retain(|id, _| queued.contains(id));
+            for item in pending {
+                if !waves.owned.contains(&item.id) && !cuts.iter().any(|(c, _)| *c == item.cut) {
+                    let peer = waves.stalled.get(&item.id).and_then(Weak::upgrade);
+                    cuts.push((item.cut, peer));
+                }
+            }
+        }
+        for (cut, peer) in cuts {
+            self.resume(cut, peer, true)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn resume_cut(
         self: &Arc<Self>,
         cut: RuleCut,
         peer: Option<Arc<Peer>>,
     ) -> HostResult<()> {
+        self.resume(cut, peer, false)
+    }
+
+    fn resume(
+        self: &Arc<Self>,
+        cut: RuleCut,
+        peer: Option<Arc<Peer>>,
+        stalled: bool,
+    ) -> HostResult<()> {
         let (mut ranks, mut targets) = self.delivery_graph(cut.source, true)?;
         let mut waves = self.waves.lock().unwrap();
-        let pending = self.catalog.pending_rules(Some(cut))?;
+        let mut pending = self.catalog.pending_rules(Some(cut))?;
+        if stalled {
+            pending.retain(|item| !waves.owned.contains(&item.id));
+        }
         if pending.is_empty() {
             return Ok(());
         }
@@ -2379,6 +2461,9 @@ impl Shared {
         peer: Option<Arc<Peer>>,
     ) {
         if self.fenced(home) {
+            for item in &pending {
+                waves.stall(item.id, peer.as_ref());
+            }
             return;
         }
         // Leave damaged branches and their descendants in the durable queue.
@@ -2393,7 +2478,13 @@ impl Shared {
                 true
             });
         }
-        pending.retain(|item| !blocked.contains(&item.consumer));
+        pending.retain(|item| {
+            let runs = !blocked.contains(&item.consumer);
+            if !runs {
+                waves.stall(item.id, peer.as_ref());
+            }
+            runs
+        });
         if ranks.iter().all(BTreeMap::is_empty) {
             return;
         }
@@ -2406,6 +2497,11 @@ impl Shared {
         // wave inherits the fence and waits without owning a writer turn.
         let token = Arc::new(CancellationToken::new());
         let prior = waves.reserve(&participants, &token);
+        let owned: Vec<_> = pending.iter().map(|item| item.id).collect();
+        for id in &owned {
+            waves.owned.insert(*id);
+            waves.stalled.remove(id);
+        }
         let directory = self.clone();
         self.tasks.spawn(async move {
             for predecessor in prior {
@@ -2541,6 +2637,7 @@ impl Shared {
                 }
             }
             let blocked = directory.settlement_blocked(blocked, ancestors);
+            let mut finished = Vec::new();
             let deadline = {
                 let deferred = deferred.lock().unwrap();
                 let complete = pending
@@ -2571,6 +2668,7 @@ impl Shared {
                             failed = true;
                         }
                     }
+                    finished = complete;
                 }
                 pending
                     .iter()
@@ -2596,6 +2694,19 @@ impl Shared {
                         .is_some_and(|t| Arc::ptr_eq(t, &token))
                     {
                         waves.reserved.remove(id);
+                    }
+                }
+                // A failed wave keeps its rules until a restart. A refused or
+                // deferred one keeps those that no fence blocks.
+                for id in owned.into_iter().filter(|_| !failed) {
+                    let blocks = pending
+                        .iter()
+                        .find(|item| item.id == id)
+                        .is_none_or(|item| blocked.contains(&item.consumer));
+                    if finished.contains(&id) {
+                        waves.owned.remove(&id);
+                    } else if blocks {
+                        waves.stall(id, peer.as_ref());
                     }
                 }
                 token.cancel();
@@ -3913,7 +4024,7 @@ impl Shared {
                     let mut result = match self.follow_event(live, peer, m, branch) {
                         Ok(out) => out,
                         Err(error) => {
-                            slot.fence();
+                            slot.fence(&*error);
                             return Err(error);
                         }
                     };
@@ -3923,7 +4034,7 @@ impl Shared {
                     let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
-                            slot.fence();
+                            slot.fence(&*error);
                             return Err(error);
                         }
                         if m.handler == 27 {
@@ -4035,7 +4146,7 @@ impl Shared {
                                     peer.closed.cancel();
                                 }
                             }
-                            slot.fence();
+                            slot.fence(&*error);
                             return Err(error);
                         }
                     };
@@ -4052,7 +4163,7 @@ impl Shared {
                         HostResult::Ok(())
                     };
                     if let Err(error) = publish() {
-                        slot.fence();
+                        slot.fence(&*error);
                         return Err(error);
                     }
                 }
@@ -4063,7 +4174,7 @@ impl Shared {
                     && let Err(error) =
                         super::create::checkpoint(&self.space_root(id), id, live.core.store())
                 {
-                    slot.fence();
+                    slot.fence(&*error);
                     return Err(error);
                 }
                 if let Some(previous) = guard {
@@ -12778,6 +12889,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Publish,
         Panic,
         Fail(&'static str),
+        /// The space reopens after the failure, without a restart.
+        Reopen(&'static str),
     }
 
     #[tokio::test]
@@ -12862,6 +12975,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             EngineCase::Fail("rule_queue"),
         ] {
             check_rule_delivery(false, Role::Writer, AuthorityCase::EngineWrite(case)).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_space_reopened_after_a_failed_publication_fires_its_rule_once() -> HostResult<()> {
+        for table in ["rule_intents", "rule_queue"] {
+            let case = AuthorityCase::EngineWrite(EngineCase::Reopen(table));
+            check_rule_delivery(false, Role::Writer, case).await?;
         }
         Ok(())
     }
@@ -13401,7 +13523,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     maintenance = shared.maintenance_turn(hub).await;
                 }
                 let mut maintenance = maintenance.unwrap();
-                maintenance.slot.fence();
+                maintenance.slot.fence(&super::super::fence::damage());
                 drop(maintenance);
                 shared.tasks.close();
                 tokio::select! {
@@ -13503,7 +13625,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     dependencies: vec![],
                 })
                 .unwrap();
-                let EngineCase::Fail(table) = engine_case else {
+                let (EngineCase::Fail(table) | EngineCase::Reopen(table)) = engine_case else {
                     let result = dispatch(ClientMessage::decode(&message)?);
                     if matches!(engine_case, EngineCase::Panic) {
                         let error = result.unwrap_err();
@@ -13538,8 +13660,11 @@ export const Work=pattern((s:PatternState<State>)=>{
                     "CREATE TRIGGER refuse_intent BEFORE INSERT ON {table}
                     BEGIN SELECT RAISE(ABORT,'intent failed'); END;"
                 ))?;
+                let hold = std::sync::atomic::Ordering::Relaxed;
+                shared.hold_fences.store(true, hold);
                 let error = dispatch(ClientMessage::decode(&message)?).unwrap_err();
                 assert!(error.to_string().contains("intent failed"), "{error}");
+                assert!(shared.fenced(source));
                 assert!(output.try_recv().is_err());
                 assert!(shared.catalog.pending_rules(None)?.is_empty());
                 assert_eq!(shared.published.lock().unwrap()[&source], (0, 0));
@@ -13550,6 +13675,26 @@ export const Work=pattern((s:PatternState<State>)=>{
                     1
                 );
                 db.execute_batch("DROP TRIGGER refuse_intent")?;
+                if matches!(engine_case, EngineCase::Reopen(_)) {
+                    directory.bind_cold_projection(
+                        consumer,
+                        vec![input(source, numbers)],
+                        Stage::Input(key, target, incoming, stamp),
+                    )?;
+                    shared.reopen_fenced(shared.turn(source).await.unwrap());
+                    assert!(!shared.fenced(source));
+                    shared.tasks.close();
+                    shared.tasks.wait().await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    let turn = shared.turn(consumer).await.unwrap();
+                    let store = turn.slot.live.as_ref().unwrap().core.store();
+                    assert_eq!(
+                        store.read(|s| s.scan_relation(key))?[0].fields[&stamp],
+                        Value::text(&"4".into())
+                    );
+                    assert_eq!(calls.lock().unwrap().len(), 1);
+                    return Ok(());
+                }
             } else if restart {
                 // Persist the projected input and the cause, then park before evaluation.
                 let mut turn = shared.turn(consumer).await.unwrap();
@@ -13709,6 +13854,19 @@ export const Work=pattern((s:PatternState<State>)=>{
                     }
                 );
                 assert_eq!(pending[0].writer.actor, first);
+                // The rule waits for its budget. Another space's recovery
+                // must not start it again without its writer's session.
+                drop(turn);
+                shared
+                    .hold_fences
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut turn = shared.turn(subscriber).await.unwrap();
+                turn.slot.fence(&binding::Error::WritePoisoned);
+                drop(turn);
+                assert!(shared.waves.lock().unwrap().reserved.is_empty());
+                shared.reopen_fenced(shared.turn(subscriber).await.unwrap());
+                assert!(!shared.fenced(subscriber));
+                assert!(shared.waves.lock().unwrap().reserved.is_empty());
             }
             directory.shutdown().await;
             drop(directory);
