@@ -46,6 +46,7 @@ pub fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
             attachments: None,
             idle_ms: None,
             pending_ms: None,
+            task: None,
         },
         model: ModelSnapshot {
             gateway: "gateway".into(),

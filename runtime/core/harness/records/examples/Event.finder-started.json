@@ -1,0 +1,60 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 9
+  },
+  "id": "evt_0022",
+  "session": "ses_b7e1",
+  "position": 22,
+  "time": 1797238931000,
+  "turn": "turn_b1",
+  "run": "run_b1",
+  "kind": "child-started",
+  "body": {
+    "child": {
+      "call": "run_b1:resp_3:0",
+      "session": "ses_c2f8",
+      "run": "run_f1",
+      "profile": "finder",
+      "records": "ses_c2f8"
+    },
+    "listed": [
+      {
+        "user": "did:key:z6MkAda"
+      }
+    ],
+    "exceeding": {
+      "for": "release",
+      "person": "did:key:z6MkAda"
+    }
+  },
+  "labels": {
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "resource": {
+              "class": "browser-task",
+              "subject": "did:key:z6MkAda",
+              "scope": {
+                "browsingScope": "ses_4b0d"
+              }
+            }
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "listed": [
+      {
+        "resource": {
+          "class": "browser-task",
+          "subject": "did:key:z6MkAda",
+          "scope": {
+            "browsingScope": "ses_4b0d"
+          }
+        }
+      }
+    ]
+  }
+}

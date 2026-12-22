@@ -5,7 +5,11 @@ edition = "2024"
 publish = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-client = { path = "../../client" }
+commonfabric-core-identity = { path = "../../identity" }
 commonfabric-core-kernel = { path = "../../kernel" }
+commonfabric-core-protocol = { path = "../../protocol", features = ["tooling"] }
+fluent-uri = "0.4"
 getrandom = "0.4"
 harness-loop = { path = "../loop" }
 harness-records = { path = "../records" }

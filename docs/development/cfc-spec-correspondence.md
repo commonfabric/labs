@@ -150,6 +150,36 @@ The vocabulary:
    ruled. The change that re-derives the kernel at the merged pin removes the
    marker.
 
+   **A departure: agent browsing and specs#126.** Four arrangements of
+   agent browsing admit more than the merged rulings, and they run at
+   `enforce-strict` under `SPEC-PENDING` markers naming
+   [specs#126](https://github.com/commonfabric/specs/pull/126) with no dial:
+   - the public web's fixed ceiling for an anonymous fetch, and R-fetch-prompt
+     (`runtime/core/harness/loop/src/calls.rs` and `session.rs`);
+   - reading runs that browse (`runtime/core/harness/browsing/src/run.rs`);
+   - R-card's entry of a card number the person wrote (the same file), with
+     the masking that precedes it (`runtime/core/harness/loop/src/session.rs`).
+   - a stored picture's web-page caveats and who observes them, as WF7 and
+     WF8 on the anonymous-fetch branch rule them: a stored file takes the
+     caveats of each page its fetches read from
+     (`runtime/core/server/src/directory/files.rs`); a clause of the prompt
+     caveats alone restricts no reader, so code admits it and the write-fit
+     of a field's value or a created row sets it aside
+     (`runtime/core/kernel/src/factored.rs`); and a display admits a web
+     page's caveats only where its session lists `web-disclosure`, which
+     stands for the renderer's mark for the person alone until the kernel
+     has `BoundaryContext` and `DisclosureRendered`
+     (`runtime/core/kernel/src/decisions/mod.rs`,
+     `runtime/core/server/src/session/lifecycle.rs`). Every other sink, a
+     model's input included, compares them as before, and refuses them.
+
+   The person ruled out a dial: "do not put anything behind experimental
+   flags". On rulings still pending they said to "work under that
+   assumption". For card entry they decided that "we will support the agent
+   filling in payment instrument details if they have them". A mode used as
+   the dial would be an experimental flag by another name. The re-pin that
+   removes these markers changes nothing else.
+
 5. **Keep the pin current.** When specs `main` changes a critical function's
    pseudocode, the next CFC pull request here re-derives every kernel function
    whose recorded hash no longer matches, or argues the divergence in review
@@ -301,13 +331,12 @@ The browsing and web providers live in `runtime/core/harness/browsing/` and
 §13.13.19 and §13.14 respectively, including the label of each result
 released to the model. Changes to prompt authority also require §14.2.2.
 
-For Weaver sessions, check the [session companion](../../runtime/agent-browsing/README.md)
-against §13.13.19. The Rust harness enforces the owner boundary of the
-isolated session. The companion enforces the narrower task, role and site
-conditions before returning a view. Trace those labels through
-`runtime/agent-browsing/src/roles.ts`, `runs.ts` and `job.ts`. The companion's
-payment card restrictions count against the shared marker budget while
-[specs#126](https://github.com/commonfabric/specs/pull/126) awaits a ruling.
+For agents browsing on the person's browser host, check the
+[browsing provider](../../runtime/core/harness/browsing/README.md) against
+§13.13.19. It enforces the task, role and site conditions before returning a
+view, and its payment card restrictions count against the shared marker budget
+while [specs#126](https://github.com/commonfabric/specs/pull/126) awaits a
+ruling.
 
 For passages, [specs#130](https://github.com/commonfabric/specs/pull/130)
 governs the private observation record, the address clause and the conditions

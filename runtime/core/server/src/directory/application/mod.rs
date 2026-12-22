@@ -1368,6 +1368,12 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
+        if let Some(peer) = peer {
+            policy
+                .access
+                .display_caveats
+                .clone_from(&peer.verified.display_caveats);
+        }
         let mut mount_members = None;
         // Current authority gates the read. Only the signed display uses
         // the role and ordered entries from the render batch.

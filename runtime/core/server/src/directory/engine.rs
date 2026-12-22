@@ -3812,7 +3812,13 @@ mod recovery {
             use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
             let upload = |data: &[u8]| -> HostResult<_> {
                 let reply = shared
-                    .upload(shared.blocking_turn(id), &writer, "image/png".into(), data)
+                    .upload(
+                        shared.blocking_turn(id),
+                        &writer,
+                        "image/png".into(),
+                        data,
+                        &[],
+                    )
                     .unwrap()
                     .unwrap()
                     .unwrap();

@@ -3278,8 +3278,13 @@ impl Execution<'_> {
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
                     .is_some();
+            // A web page's caveats join every write of a turn that read an
+            // admitted file: a label that is a known class without them is
+            // staged as one with ingest evidence is.
+            let caveated = classes.find_class(&shape.without_caveats()).is_some();
             if installed.branch.is_some()
                 || !matches!(input, Input::Demand(..))
+                    && !caveated
                     && !shape.integrity().iter().any(|atom| match atom {
                         IntegrityAtom::ExternalIngest(_) => true,
                         IntegrityAtom::PolicyCertified { enforcer: None, .. } => reviewed,

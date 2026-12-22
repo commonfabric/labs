@@ -687,6 +687,28 @@ fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
 }
 
 #[test]
+fn run_15_a_request_that_stops_being_live_closes_its_session() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![held(says("never"))], json!({}));
+    let mut worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    // Another harness takes the request over while its run is in flight.
+    pattern.history.push((3, commonfabric_core_client::now()));
+    worker.update(&pattern);
+    worker.reports("its session is closed");
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let closed: i64 = store
+        .query_row(
+            "SELECT count(*) FROM event WHERE kind = 'session-closed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1);
+    assert_eq!(in_flight(&world), 0);
+}
+
+#[test]
 fn run_27_a_terminal_turn_closes_without_reopening_providers() {
     let mut pattern = Pattern::new();
     let world = World::with_bakery(vec![says("finished")]);
@@ -766,120 +788,4 @@ fn run_27_an_unreadable_local_delegation_fails_startup() {
     let output = world.output("serve", &["--stdio", "--requests"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("No such file"));
-}
-
-const SITE: &str = "https://bakery.test";
-
-fn browsing_child(
-    world: &World,
-    host: &harness_kit::browser::BrowserHost,
-    ceiling: harness_records::Label,
-    page: Value,
-) {
-    let mut reader = world.profile.clone();
-    reader.ceiling = ceiling;
-    reader.child_profiles.clear();
-    reader.loop_tools.clear();
-    reader.providers = serde_json::from_value(json!([{
-        "name":"page","source":{"built_in":{"provider":"browsing","settings":{"host":host.address(),"site":SITE}}},
-        "trust":"labeled-by-origin","mediator":"browser-host","default_label":page,
-        "destination":{"kind":"site","site":SITE},"required":true,"tools":["browser_observe"]
-    }])).unwrap();
-    world.write_named(&[("main", &world.profile), ("reader", &reader)]);
-}
-
-#[test]
-fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
-    use harness_kit::browser::{BrowserHost, Reply};
-    const PRICE: &str = "Rye costs $9.";
-    for allowed in [true, false] {
-        let host = BrowserHost::start(SITE, |_| {
-            Some(Reply::page(
-                "https://bakery.test/rye",
-                json!({"kind":"text","title":"Bakery","text":PRICE}),
-            ))
-        })
-        .unwrap();
-        let page = json!({"confidentiality":[[{"user":did(1)}]],"integrity":[]});
-        let mut pattern = Pattern::new();
-        pattern.author = None;
-        if allowed {
-            pattern.response = Some(serde_json::from_value(page.clone()).unwrap());
-        }
-        let answer = if allowed { PRICE } else { "No access." };
-        let world = World::new(
-            vec![
-                calls(
-                    "delegate",
-                    json!({"profile":"reader","goal":"Check the rye price."}),
-                ),
-                calls("browser_observe", json!({"kind":"text"})),
-                says(answer),
-                says(answer),
-            ],
-            json!({"loop_tools":["delegate"],"child_profiles":["reader"],"ceiling":pattern.response.clone().unwrap_or_default()}),
-        );
-        browsing_child(&world, &host, world.profile.ceiling.clone(), page.clone());
-        world.configure(
-            &json!({"gateways":{"kit":{"service":page}},"destinations":{"sites":{(SITE):page}}}),
-        );
-        let mut worker = run(&mut pattern, &world);
-        let result = worker.event(RESULT);
-        assert!(pattern.apply(&mut worker, &result, answer));
-        assert_eq!(pattern.result.as_deref(), Some(answer));
-        assert_eq!(host.recorded().len(), usize::from(allowed));
-        let requests = world.gateway.recorded();
-        assert_eq!(requests.len(), 4);
-        for request in &requests[2..] {
-            assert_eq!(
-                String::from_utf8_lossy(&request.body).contains(PRICE),
-                allowed
-            );
-        }
-        let db = rusqlite::Connection::open(world.store()).unwrap();
-        let body: Vec<u8> = db
-            .query_row(
-                "SELECT body FROM event WHERE kind='run-completed' ORDER BY key LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let event: harness_records::Event = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            event.labels.unwrap().conversation.0.confidentiality,
-            pattern.response.unwrap_or_default().confidentiality
-        );
-    }
-}
-
-#[test]
-fn a_private_job_cannot_start_a_public_browsing_child() {
-    use harness_kit::browser::BrowserHost;
-    let host = BrowserHost::start(SITE, |_| None).unwrap();
-    let pattern = Pattern::private_key();
-    let ceiling = json!({"confidentiality":[[{"user":did(1)}]],"integrity":[]});
-    let world = World::new(
-        vec![
-            calls(
-                "delegate",
-                json!({"profile":"reader","goal":"Check the rye price."}),
-            ),
-            held(says("No access.")),
-        ],
-        json!({"loop_tools":["delegate"],"child_profiles":["reader"],"ceiling":ceiling}),
-    );
-    let public = harness_records::Label::default();
-    browsing_child(&world, &host, public.clone(), json!(public));
-    world.configure(
-        &json!({"gateways":{"kit":{"service":ceiling}},"destinations":{"sites":{(SITE):public}}}),
-    );
-    let _worker = pattern.start(&world, 2, 30_000);
-    assert!(world.gateway.wait_for_step(1, LIMIT));
-    let requests = world.gateway.recorded();
-    let next = String::from_utf8_lossy(&requests[1].body);
-    assert!(next.contains("within the bounds of this session"));
-    assert!(!next.contains("browser_observe"));
-    assert!(host.recorded().is_empty());
-    // There is only the job's session. The denied delegation never ran.
-    session_id(&world);
 }

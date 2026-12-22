@@ -125,10 +125,14 @@ pub fn init(args: &Init, development: bool) -> Result<Value> {
         keys::private(&dir.join(".gitignore"), b"*\n")?;
     }
     let did = keys::generate(&seed)?;
-    let settings = json!({
+    let mut settings = json!({
         "listen":args.listen, "data_dir":"data", "server":did,
         "signing_seed_file":"deployment.seed"
     });
+    if development {
+        // Room for two of the largest frames relayed to one session.
+        settings["browser_host"] = json!({"max_unsent_bytes": 1 << 25, "max_channels": 16});
+    }
     keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
     keys::private(&config, &serde_json::to_vec_pretty(&settings)?)?;
     Ok(json!({"status":"committed","config":config,"deployment":did}))
@@ -374,7 +378,9 @@ async fn agent(
         acts_for: true,
         expires: Some(space::valid_from(now()) + ready.acts_for_ms),
         no_expiry: false,
-        grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
+        grant_scope: Some(json!({
+            "spaces": [client.principal().as_str()], "further": false, "browse": true
+        })),
         out: out.clone(),
     };
     let revoke = |link: &Link| Delegation::Revoke {

@@ -126,6 +126,19 @@ named features.
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
   client still keeps and catches up what CONN-22 lists.
+  A client lists the optional `web-disclosure` feature where it is the
+  trusted renderer of a display the person alone reads, one no agent can
+  observe by capturing the screen, reading the client's view or taking the
+  session over (the CFC specification's WF7). Beside each value whose label
+  carries a web page's caveats it renders that page's disclosure: the
+  page's site, or that it had none, and that the value came from the page
+  where `ExternalIngest` or `BrowserObserved` vouches for that, or else that
+  an agent made it after reading the page. The server offers the feature
+  in `welcome` only to a session whose chain has no acts-for link, and that
+  session's display then admits the caveat kinds the deployment's
+  `display_caveats` names, a web page's in every tier by default. Every
+  other session's display admits none, so a value that carries them, such
+  as a picture an agent fetched and stored, is undisclosed to it.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not

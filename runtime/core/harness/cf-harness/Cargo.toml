@@ -26,7 +26,6 @@ faults = ["harness-loop/faults", "harness-store/faults"]
 # The loop crate and the records crate are empty on WebAssembly, so this
 # crate is too and needs nothing there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-base64 = "0.22"
 commonfabric-core-client = { path = "../../client" }
 commonfabric-core-identity = { path = "../../identity" }
 commonfabric-core-ir = { path = "../../ir" }
@@ -58,6 +57,7 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-m
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+base64 = "0.22"
 harness-kit = { path = "../kit" }
 # A test changes a store that no process holds (T-RUN-5).
 rusqlite = { version = "0.32.1", features = ["bundled"] }

@@ -47,6 +47,19 @@ impl Binary for u64 {
     }
 }
 
+impl Binary for bool {
+    fn read(input: &mut Reader) -> Result<Self> {
+        match input.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Encoding),
+        }
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.byte(u8::from(*self))
+    }
+}
+
 impl<T: Binary> Binary for Vec<T> {
     fn read(input: &mut Reader) -> Result<Self> {
         list(input, T::read)
@@ -162,11 +175,57 @@ impl Binary for Atom {
             5 => Self::Runtime {
                 environment: Binary::read(input)?,
             },
+            7 => {
+                let class = String::read(input)?;
+                let subject = String::read(input)?;
+                let pairs = list(input, |input| {
+                    Ok((String::read(input)?, String::read(input)?))
+                })?;
+                // One canonical encoding: names ascend and none repeats.
+                if !pairs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                    return Err(Error::Encoding);
+                }
+                Self::Resource {
+                    class,
+                    subject,
+                    scope: pairs.into_iter().collect(),
+                }
+            }
+            8 => Self::Caveat {
+                kind: String::read(input)?,
+                source: match input.byte()? {
+                    0 => CaveatSource::WebPage(String::read(input)?),
+                    _ => return Err(Error::Encoding),
+                },
+            },
             _ => return Err(Error::Encoding),
         })
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
+            Self::Resource {
+                class,
+                subject,
+                scope,
+            } => {
+                out.byte(7)?;
+                class.write(out)?;
+                subject.write(out)?;
+                count(out, scope.len())?;
+                scope.iter().try_for_each(|(name, value)| {
+                    name.write(out)?;
+                    value.write(out)
+                })
+            }
+            Self::Caveat {
+                kind,
+                source: CaveatSource::WebPage(page),
+            } => {
+                out.byte(8)?;
+                kind.write(out)?;
+                out.byte(0)?;
+                page.write(out)
+            }
             Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
                 Err(Error::Encoding)
             }
@@ -224,6 +283,11 @@ impl Binary for IntegrityAtom {
                 principal: Binary::read(input)?,
                 delegate: Binary::read(input)?,
             },
+            6 => Self::NetworkProvenance {
+                host: Binary::read(input)?,
+                tls: Binary::read(input)?,
+                code_hash: Binary::read(input)?,
+            },
             _ => return Err(Error::Encoding),
         })
     }
@@ -233,6 +297,12 @@ impl Binary for IntegrityAtom {
             #[cfg(not(target_arch = "wasm32"))]
             Self::PromptSlotInfluence(_) => Err(Error::Encoding),
             Self::TransformedBy(_) => Err(Error::Encoding),
+            // A release's evidence stays inside the trusted harness.
+            Self::ReleaseDecided { .. }
+            | Self::AnswerReleased { .. }
+            | Self::NeedReleased { .. }
+            | Self::FetchPromptCovered { .. }
+            | Self::Generalized { .. } => Err(Error::Encoding),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
@@ -266,6 +336,16 @@ impl Binary for IntegrityAtom {
                 principal.write(out)?;
                 delegate.write(out)
             }
+            Self::NetworkProvenance {
+                host,
+                tls,
+                code_hash,
+            } => {
+                out.byte(6)?;
+                host.write(out)?;
+                tls.write(out)?;
+                code_hash.write(out)
+            }
         }
     }
 }
@@ -273,6 +353,51 @@ impl Binary for IntegrityAtom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_and_caveat_atoms_round_trip_and_scopes_have_one_encoding() {
+        let resource = Atom::Resource {
+            class: "web-account-data".into(),
+            subject: "did:key:ada".into(),
+            scope: [
+                ("browsingScope".to_string(), "s".to_string()),
+                ("site".to_string(), "https://shop.example".to_string()),
+            ]
+            .into(),
+        };
+        let caveat = Atom::Caveat {
+            kind: "https://commonfabric.org/cfc/concepts/prompt-influence".into(),
+            source: CaveatSource::WebPage("https://shop.example".into()),
+        };
+        let label = Label {
+            confidentiality: vec![
+                vec![Atom::User("did:key:ada".into()), resource],
+                vec![caveat],
+            ],
+            integrity: vec![],
+        };
+        let mut output = Writer::payload();
+        encode(&mut output, &label).unwrap();
+        let bytes = output.finish();
+        assert_eq!(
+            decode::<Label>(&mut Reader::payload(&bytes)).unwrap(),
+            label
+        );
+
+        let mut swapped = Writer::payload();
+        swapped.byte(7).unwrap();
+        for text in ["web-account-data", "did:key:ada"] {
+            text.to_string().write(&mut swapped).unwrap();
+        }
+        count(&mut swapped, 2).unwrap();
+        for text in ["site", "https://shop.example", "browsingScope", "s"] {
+            text.to_string().write(&mut swapped).unwrap();
+        }
+        assert!(matches!(
+            Atom::read(&mut Reader::payload(&swapped.finish())),
+            Err(Error::Encoding)
+        ));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -295,6 +420,8 @@ mod tests {
         for origin in [
             IngestOrigin::UrlFetch {
                 url: "http://a.example".into(),
+                redirects: vec![],
+                anonymous: false,
                 final_url: "https://a.example".into(),
             },
             IngestOrigin::Tool {
@@ -317,6 +444,54 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn a_fetched_pictures_evidence_round_trips_and_a_malformed_flag_is_refused() {
+        let record = picture_record(
+            "run",
+            "http://a.example/go",
+            "https://b.example:8443/pic.png",
+            "2026-12-20T10:00:00Z",
+            "sha256:aa",
+            Some("code"),
+        )
+        .unwrap();
+        for code_hash in [Some("code".to_string()), None] {
+            let mut evidence = record.evidence.clone();
+            evidence[1] = IntegrityAtom::NetworkProvenance {
+                host: "b.example:8443".into(),
+                tls: true,
+                code_hash,
+            };
+            let label = Label {
+                confidentiality: vec![],
+                integrity: evidence,
+            };
+            let mut output = Writer::payload();
+            encode(&mut output, &label).unwrap();
+            assert_eq!(
+                decode::<Label>(&mut Reader::payload(&output.finish())).unwrap(),
+                label
+            );
+        }
+        let mut output = Writer::payload();
+        IntegrityAtom::NetworkProvenance {
+            host: "b.example".into(),
+            tls: true,
+            code_hash: None,
+        }
+        .write(&mut output)
+        .unwrap();
+        let mut bytes = output.finish();
+        // The TLS flag is the byte before the absent code hash's marker.
+        let flag = bytes.len() - 2;
+        assert_eq!(bytes[flag], 1);
+        bytes[flag] = 2;
+        assert!(matches!(
+            IntegrityAtom::read(&mut Reader::payload(&bytes)),
+            Err(Error::Encoding)
+        ));
     }
 
     #[test]

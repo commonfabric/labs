@@ -11,6 +11,48 @@ use tokio::time::sleep;
 use super::*;
 use crate::views::{arguments, bindings, instance, refer};
 
+/// The statement an upload makes of each fetch whose bytes it holds.
+fn fetches(fetches: &[harness_loop::Fetch]) -> Vec<client::Fetched> {
+    fetches
+        .iter()
+        .map(|fetch| client::Fetched {
+            received_at: fetch.received_at.clone(),
+            url: fetch.url.clone(),
+            redirects: fetch.redirects.clone(),
+            final_url: fetch.final_url.clone(),
+        })
+        .collect()
+}
+
+impl Engine {
+    /// Stores the file of the session `reference` names in the space of
+    /// `address`, with the web fetches its bytes came from, and returns the
+    /// receipt a verb's argument takes in place of the handle (EFFECT-57).
+    /// The file's media type is the referent's shape.
+    async fn store_file(
+        &self,
+        address: &Address,
+        call: Call<'_>,
+        reference: &harness_loop::Reference,
+    ) -> Result<client::UploadReceipt> {
+        let digest = Digest::new(reference.referent.identity.clone())
+            .map_err(|_| client::usage("A file handle names no file"))?;
+        let bytes = call
+            .files
+            .read(&digest)
+            .map_err(|fault| client::usage(&fault.message))?;
+        Ok(self
+            .client
+            .upload_bytes(
+                client::space(address)?,
+                bytes,
+                &reference.referent.shape,
+                &fetches(&reference.fetches),
+            )
+            .await?)
+    }
+}
+
 pub(super) fn plain(disposition: Disposition, label: &Label) -> ToolOutcome {
     let mut out = ToolOutcome::of(disposition);
     out.label = Some(label.clone());
@@ -247,7 +289,7 @@ impl Engine {
                     .iter()
                     .find(|e| e.name == "instances")
                     .ok_or("Missing instances")?;
-                let args = arguments(call, e, false)?;
+                let (args, _) = arguments(call, e, false)?;
                 return self.read(&base, e, args, true, call, false).await.map(Some);
             }
             if verb != "instantiate" {
@@ -323,7 +365,7 @@ impl Engine {
                 ),
                 None => (address, plan),
             };
-            let args = arguments(
+            let (mut args, files) = arguments(
                 call,
                 &e,
                 generic || e.event.as_ref().is_some_and(catalog::indexed),
@@ -333,6 +375,13 @@ impl Engine {
                     .read(&address, &e, args, false, call, false)
                     .await
                     .map(Some);
+            }
+            for file in &files {
+                let receipt = self.store_file(&address, call, &file.reference).await?;
+                *args
+                    .pointer_mut(&file.at)
+                    .ok_or_else(|| client::usage("A file argument has no position"))? =
+                    serde_json::to_value(receipt)?;
             }
             if e.needs_person {
                 let (inbox, plan) = self.inbox().await?;
@@ -510,6 +559,26 @@ impl Engine {
 mod tests {
     use super::*;
     use commonfabric_core_protocol::outcome::Value as Data;
+
+    #[test]
+    fn an_upload_states_each_fetch_of_its_bytes() {
+        let fetch = harness_loop::Fetch {
+            received_at: "2026-12-20T10:00:01Z".into(),
+            url: "https://a.example/1".into(),
+            redirects: vec!["https://c.example/hop".into()],
+            final_url: "https://b.example/1".into(),
+        };
+        assert_eq!(
+            fetches(std::slice::from_ref(&fetch)),
+            [client::Fetched {
+                received_at: fetch.received_at,
+                url: fetch.url,
+                redirects: fetch.redirects,
+                final_url: fetch.final_url,
+            }]
+        );
+        assert!(fetches(&[]).is_empty());
+    }
 
     #[test]
     fn t_tool_5_hidden_prices_have_identical_views_and_labels() {

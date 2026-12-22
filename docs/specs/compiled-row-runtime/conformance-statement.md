@@ -10,9 +10,10 @@ below follow §§18.4.4 and 18.6.4 of
 ## Kernel correspondence
 
 The public decisions in
-[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs) and
-[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) identify
-their specification functions by section and digest.
+[`decisions/mod.rs`](../../../runtime/core/kernel/src/decisions/mod.rs),
+[`exchange.rs`](../../../runtime/core/kernel/src/decisions/exchange.rs) and
+[`web_fetch.rs`](../../../runtime/core/kernel/src/decisions/web_fetch.rs)
+identify their specification functions by section and digest.
 
 | Operation  | Implemented decision                                                                                                           |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -21,6 +22,7 @@ their specification functions by section and digest.
 | Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
 | Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
+| Pictures   | Record a host fetch's URL-fetch ingest and network provenance, and give a stored picture its own run's matching fetches (§18.3.4). |
 
 The integrity floor is matched by `integrity_satisfies_floor` in
 [`integrity.rs`](../../../runtime/core/kernel/src/integrity.rs) against one

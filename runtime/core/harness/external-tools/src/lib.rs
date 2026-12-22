@@ -18,7 +18,6 @@ mod client;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, CallRequest, Class, Content, DescribedTool, Digest, Disposition, EffectClass,
@@ -288,39 +287,56 @@ impl ExternalTools {
         self.read_outcome(call, what, &reply).await
     }
 
-    /// Only settled outcomes carry attachment bytes (TOOL-6). Validate the whole
-    /// set before writing any file. A digest alone cannot select a file
-    /// the session holds for another provider.
+    /// Only settled outcomes have attachments (TOOL-6). The endpoint serves
+    /// the bytes of each at `/calls/{call}/attachments/{digest}`, as they
+    /// are. Validate the whole set before writing any file. A digest alone
+    /// cannot select a file the session holds for another provider.
+    /// Together the attachments are held to the bound of one body. A request
+    /// for an attachment that fails, or whose bytes are not those the outcome
+    /// names, fails the call, and is sent within the call's deadline.
     async fn read_outcome(
         &self,
         call: Call<'_>,
         what: &str,
         reply: &Reply,
     ) -> Result<ToolOutcome, Fault> {
-        let mut outcome: ToolOutcome = self.read(what, reply)?;
-        if matches!(outcome.disposition, Disposition::Pending { .. })
-            && !outcome.attachment_data.is_empty()
-        {
-            return Err(self.broken(what, "a pending outcome carries attachment data"));
-        }
+        let outcome: ToolOutcome = self.read(what, reply)?;
         let attachments = outcome
             .view
             .as_ref()
             .map_or(&[][..], |view| &view.attachments);
-        if attachments.len() != outcome.attachment_data.len() {
-            return Err(self.broken(what, "expected one payload per attachment"));
+        if matches!(outcome.disposition, Disposition::Pending { .. }) && !attachments.is_empty() {
+            return Err(self.broken(what, "a pending outcome has attachments"));
+        }
+        let declared = attachments
+            .iter()
+            .try_fold(0u64, |sum, attachment| sum.checked_add(attachment.bytes));
+        if declared.is_none_or(|sum| sum > self.bounds.body_bytes as u64) {
+            return Err(self.broken(what, "the attachments exceed a body's bound"));
         }
         let mut files = Vec::new();
-        for (attachment, data) in attachments.iter().zip(outcome.attachment_data.drain(..)) {
-            let bytes = STANDARD
-                .decode(data.0)
-                .map_err(|_| self.broken(what, "invalid base64 attachment"))?;
+        for attachment in attachments {
+            let fetched = self
+                .client
+                .send(
+                    "GET",
+                    &format!(
+                        "{}/attachments/{}",
+                        path(&call.context.call),
+                        attachment.digest
+                    ),
+                    None,
+                    until(call.context.deadline),
+                )
+                .await
+                .map_err(|error| self.broken(what, error))?;
+            let bytes = fetched.body;
+            if fetched.status != 200 {
+                return Err(self.broken(what, "an attachment's bytes were not served"));
+            }
             if bytes.len() as u64 != attachment.bytes || Digest::of(&bytes) != attachment.digest {
                 return Err(self.broken(what, "attachment size or digest mismatch"));
             }
-            self.client
-                .check_body(&bytes)
-                .map_err(|error| self.broken(what, error))?;
             files.push((bytes, attachment.media_type.clone()));
         }
         for (bytes, media_type) in files {

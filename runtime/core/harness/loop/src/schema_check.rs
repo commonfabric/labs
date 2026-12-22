@@ -123,7 +123,7 @@ pub(crate) fn embed_result(input: &mut Value, result: &Value) {
 
 /// The first keyword of `schema` that the check does not apply, with where
 /// it is.
-pub(crate) fn unsupported(schema: &Value) -> Option<String> {
+pub fn unsupported(schema: &Value) -> Option<String> {
     fn walk<'a>(
         schema: &'a Value,
         at: &str,

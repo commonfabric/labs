@@ -216,23 +216,6 @@ pub struct PromptPart {
     /// The binding of this part to a captured prompt slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,
-    /// For a part that is an image: the image's bytes. A sender leaves them
-    /// out where the session already holds the file `image` names.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<ImageData>,
-}
-
-/// The bytes of an image a prompt part carries, in the standard base64
-/// alphabet with padding. The harness stores them as the file the part's
-/// `image` names, and no record holds them.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct ImageData(pub String);
-
-impl std::fmt::Debug for ImageData {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "ImageData({} characters)", self.0.len())
-    }
 }
 
 /// One part of a prompt as the harness recorded it.
@@ -266,4 +249,32 @@ pub struct RecordedPartRaw {
     /// Its `influence` is the `PromptSlotInfluence` atom of AGENT-54.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,
+    /// Where the loop replaced payment card numbers in the part's words
+    /// after it accepted the evidence over the words as given (AGENT-59):
+    /// the binding it minted for the masked words (CFC §8.10.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masked: Option<MaskedWords>,
+}
+
+/// The binding the loop mints for a direct command whose card numbers it
+/// replaced (AGENT-59, CFC §8.10.5). Value-bound evidence stops matching
+/// after a transform that is not an exact copy unless trusted code mints new
+/// evidence for the transformed value, and the loop is that code: it has just
+/// accepted the evidence over the words as given. The part's `evidence` is
+/// then that evidence minted again over the masked words, which differs from
+/// the accepted evidence only in the digest of the value, and this binding
+/// names the evidence it came from.
+///
+/// The digest of the words as given is not kept: the masked words stand
+/// beside it, so the digits alone would be unknown, and a number of 13 to 19
+/// digits whose issuer is known falls to a search of a billion digests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MaskedWords {
+    /// The capture the accepted evidence named.
+    pub capture: String,
+    /// How many card numbers the loop replaced.
+    pub numbers: u32,
+    /// The SHA-256 digest, as hex, of the masked words, which the minted
+    /// evidence binds.
+    pub value_digest: String,
 }

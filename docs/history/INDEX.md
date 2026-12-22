@@ -650,6 +650,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
 - [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
 - [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.
+- [agent-browsing-sessions-typescript-runner.md](specs/agent-browsing-sessions-typescript-runner.md) — Agent browsing as the TypeScript runner built it, with contract B through the CFS relay.
 - [cfc-commit-preparation.md](specs/cfc-commit-preparation.md) — CFC commit preparation.
 - [cfc-cross-space-integrity.md](specs/cfc-cross-space-integrity.md) — Cross-space integrity.
 - [cfc-custody-seal.md](specs/cfc-custody-seal.md) — Sealed custody.

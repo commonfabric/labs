@@ -75,6 +75,9 @@ export interface Scope {
 
   /** Permission to issue a child delegation. */
   further: boolean;
+
+  /** Permission to reach the issuer's browser hosts, present only when granted. */
+  browse?: true;
 }
 
 /** Full scope of a control statement. */
@@ -83,6 +86,12 @@ export const fullScope: Scope = Object.freeze({
   role: "owner",
   verbs: "all",
   further: true,
+});
+
+/** Everything a key can do, browsing included: the bound a chain starts from. */
+export const everythingScope: Scope = Object.freeze({
+  ...fullScope,
+  browse: true,
 });
 
 /** RULING-PENDING(IDENT-5) Times are Unix milliseconds. */
@@ -213,9 +222,10 @@ function sorted<T>(items: Covered<T>, compare: (a: T, b: T) => number) {
 export function encodeScope(scope: Scope) {
   requireValid(
     Object.keys(scope).every((k) =>
-      ["spaces", "role", "verbs", "reads", "further"].includes(k)
+      ["spaces", "role", "verbs", "reads", "further", "browse"].includes(k)
     ),
   );
+  requireValid(scope.browse === undefined || scope.browse === true);
   const w = new FrameWriter("payload");
   w.bytes(scopeDomain);
   const writeDid = (id: string) => w.bytes(encoder.encode(did(id)));
@@ -244,6 +254,7 @@ export function encodeScope(scope: Scope) {
     w.list(scope.reads, writeDid);
   }
   w.bool(scope.further);
+  if (scope.browse) w.u8(1);
   return w.finish();
 }
 
@@ -258,8 +269,17 @@ export function decodeScope(bytes: Bytes): Scope {
     : "all";
   const reads = r.bool() ? r.list(readDid) : undefined;
   const further = r.bool();
+  const browse = r.remaining > 0;
+  if (browse) requireValid(r.u8() === 1);
   r.end();
-  const scope: Scope = { spaces, role, verbs, reads, further };
+  const scope: Scope = {
+    spaces,
+    role,
+    verbs,
+    reads,
+    further,
+    ...(browse ? { browse: true } : {}),
+  };
   encodeScope(scope);
   return scope;
 }
@@ -283,6 +303,7 @@ function within<T>(
 export function scopeWithin(child: Scope, parent: Scope) {
   return roles.indexOf(child.role) <= roles.indexOf(parent.role) &&
     (!child.further || parent.further) &&
+    (!child.browse || parent.browse === true) &&
     within(child.spaces, parent.spaces, utf8Compare) &&
     within(child.verbs, parent.verbs, compareVerb) &&
     within(child.reads ?? "all", parent.reads ?? "all", utf8Compare);
@@ -296,8 +317,8 @@ export function isControl(link: Unsigned) {
   const s = link.scope;
   return link.kind === "represents" && link.expires === undefined &&
     link.server === undefined && s.role === "owner" && s.further &&
-    s.spaces === "all" &&
-    s.verbs === "all" && s.reads === undefined;
+    s.spaces === "all" && s.verbs === "all" && s.reads === undefined &&
+    s.browse === undefined;
 }
 
 /**
@@ -677,7 +698,7 @@ export function verifyChain(
   let principal = issuer;
   let expected = issuer;
   let actsFor = false;
-  let scope = fullScope;
+  let scope = everythingScope;
   let expires: bigint | undefined;
   for (const [index, link] of links.entries()) {
     requireValid(
@@ -695,8 +716,8 @@ export function verifyChain(
       principal = link.delegate;
       actsFor = true;
     }
-    // RULING-PENDING(IDENT-14)
-    scope = link.scope;
+    // RULING-PENDING(IDENT-14) A control statement conveys everything.
+    scope = isControl(link) ? everythingScope : link.scope;
     expected = link.delegate;
     expires = link.expires;
   }

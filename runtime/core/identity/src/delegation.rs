@@ -70,15 +70,28 @@ pub struct Scope {
     pub verbs: Covered<(LineageId, String)>,
     pub reads: Option<LabelBound>,
     pub further: bool,
+    /// Whether the delegate may reach the issuer's browser hosts (IDENT-6).
+    pub browse: bool,
 }
 
 impl Scope {
+    /// Every space and verb, with the owner role and further delegation: the
+    /// scope a control statement and a device's delegation are written with.
+    /// It conveys no browsing of its own.
     pub const ALL: Self = Self {
         spaces: Covered::All,
         role: Role::Owner,
         verbs: Covered::All,
         reads: None,
         further: true,
+        browse: false,
+    };
+
+    /// Everything the issuer's key can do, browsing included: the bound a
+    /// chain starts from, and what a control statement conveys (IDENT-11).
+    pub const EVERYTHING: Self = Self {
+        browse: true,
+        ..Self::ALL
     };
 }
 
@@ -87,6 +100,7 @@ impl Scope {
 pub fn scope_within(child: &Scope, parent: &Scope) -> bool {
     child.role <= parent.role
         && (!child.further || parent.further)
+        && (!child.browse || parent.browse)
         && child.spaces.within(&parent.spaces)
         && child.verbs.within(&parent.verbs)
         && parent.reads.as_ref().is_none_or(|bound| {
@@ -348,6 +362,7 @@ impl Authority {
                 reads: intersect(self.scope.reads.as_deref(), grant.scope.reads.as_deref()),
                 verbs: Covered::Only(vec![]),
                 further: false,
+                browse: false,
             },
             expires: self.expires.map_or(expires, |end| end.min(expires)),
         })
@@ -384,7 +399,7 @@ pub fn verify_chain(
     let issuer = links.first().map_or(signer, |l| &l.issuer);
     let mut principal = issuer;
     let mut acts_for = false;
-    let mut scope = &Scope::ALL;
+    let mut scope = &Scope::EVERYTHING;
     let mut expires = None;
     let mut expected = issuer;
     for (index, link) in links.iter().enumerate() {
@@ -406,7 +421,11 @@ pub fn verify_chain(
             acts_for = true;
         }
         // RULING-PENDING(IDENT-14) Monotonicity makes the last bound effective.
-        scope = &link.scope;
+        scope = if link.is_control() {
+            &Scope::EVERYTHING
+        } else {
+            &link.scope
+        };
         expected = &link.delegate;
         expires = link.expires;
     }

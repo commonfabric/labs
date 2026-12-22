@@ -43,6 +43,11 @@ export class FrameReader {
     }
   }
 
+  /** The count of bytes not yet read. */
+  get remaining(): number {
+    return this.#bytes.length - this.#offset;
+  }
+
   /** Returns the next byte. */
   u8(): number {
     return this.#view.getUint8(this.#take(1));

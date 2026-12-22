@@ -22,7 +22,9 @@ seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
 and issues an acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. The delegation lasts as
+the home space with further delegation disabled, that conveys browsing. A
+deployment the command initializes relays agent browsing (`browser_host` in
+[the server guide](../../runtime/core/server/README.md)). The delegation lasts as
 long as the deployment accepts, which is 30 days unless `acts_for_ms` in
 `.cf/dev/server.json` states another limit. The command writes the matching
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
@@ -225,8 +227,10 @@ cf read "$app/count"
 - Repeat `--delegation FILE` in order from issuer to signer for a delegated
   session. `--scope JSON` narrows a session. The optional keys are `role`,
   `spaces` (space DIDs), `verbs` (pairs of hex lineage and verb name),
-  `reads` (read bound as a list of DIDs) and `further` (boolean). For
-  example, `--scope '{"role":"reader","further":false}'` caps the role.
+  `reads` (read bound as a list of DIDs), `further` (boolean) and `browse`
+  (boolean: whether the delegate may reach the issuer's browser hosts, false
+  unless given). For example, `--scope '{"role":"reader","further":false}'`
+  caps the role.
 - `--branch N` selects a numeric branch for resolution, description, views,
   calls and source installs or checks. Omit it for the main line.
 - Addresses use `cf://`. The client accepts lenient input and prints

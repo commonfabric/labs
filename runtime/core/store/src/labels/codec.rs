@@ -564,4 +564,26 @@ mod exchange_tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn resource_and_caveat_atoms_round_trip_through_the_store() {
+        let resource = Atom::Resource {
+            class: "web-account-data".into(),
+            subject: "did:key:ada".into(),
+            scope: [("site".to_string(), "https://shop.example".to_string())].into(),
+        };
+        let caveat = Atom::Caveat {
+            kind: "https://commonfabric.org/cfc/concepts/prompt-influence".into(),
+            source: commonfabric_core_kernel::CaveatSource::WebPage("https://shop.example".into()),
+        };
+        for atom in [resource, caveat].map(StoredAtom::Confidentiality) {
+            let bytes = encode_atom(&atom).unwrap();
+            let record = Record {
+                table: "atoms",
+                id: 1,
+                bytes: &bytes,
+            };
+            assert_eq!(decode_atom(record).unwrap(), atom);
+        }
+    }
 }

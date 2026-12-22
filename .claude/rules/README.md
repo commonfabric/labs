@@ -95,4 +95,4 @@ hold the ones only a reviewer will catch.
 | `skills.md`                       | `skills/`                                      |
 | `pattern-visible-declarations.md` | `base/api`, and what mirrors it                |
 | `iframe-guests.md`                | iframe guest sources and their bundles         |
-| `cfc.md`                          | the CFC runtime sources and tests, the render boundaries, the host read gate, the harness's CFC enforcement, `runtime/agent-browsing/src/`, and `docs/specs/cfc-*.md` |
+| `cfc.md`                          | the CFC runtime sources and tests, the render boundaries, the host read gate, the harness's CFC enforcement, and `docs/specs/cfc-*.md` |

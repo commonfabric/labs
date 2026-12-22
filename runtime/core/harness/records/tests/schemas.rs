@@ -263,6 +263,15 @@ fn atoms() -> Vec<kernel::Atom> {
             },
         },
         Atom::Redacted { digest: [5; 32] },
+        Atom::Resource {
+            class: "web-account-data".into(),
+            subject: "did:key:ada".into(),
+            scope: [("site".to_string(), "https://shop.example".to_string())].into(),
+        },
+        Atom::Caveat {
+            kind: "https://commonfabric.org/cfc/concepts/prompt-influence".into(),
+            source: kernel::CaveatSource::WebPage("https://shop.example".into()),
+        },
     ]
 }
 
@@ -282,6 +291,8 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
         Atom::Redacted { .. } => "redacted",
+        Atom::Resource { .. } => "resource",
+        Atom::Caveat { .. } => "caveat",
     }
 }
 
@@ -351,6 +362,16 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
             received_at: received_at(),
             value_digest: "dd".into(),
         }),
+        IntegrityAtom::NetworkProvenance {
+            host: "example.com:8443".into(),
+            tls: true,
+            code_hash: Some("abc".into()),
+        },
+        IntegrityAtom::NetworkProvenance {
+            host: "example.com".into(),
+            tls: false,
+            code_hash: None,
+        },
         IntegrityAtom::RuntimeImage {
             image_hash: "abc".into(),
         },
@@ -362,6 +383,36 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
             delegate: "did:key:agent".into(),
         },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
+        IntegrityAtom::ReleaseDecided {
+            declassifier: "site-correspondence".into(),
+            site: "https://shop.example".into(),
+            intent_id: "capture-1".into(),
+            value_digest: "ee".into(),
+        },
+        IntegrityAtom::AnswerReleased {
+            person: "did:key:ada".into(),
+            site: "https://shop.example".into(),
+            intent_id: "capture-1".into(),
+            structure_digest: "ff".into(),
+        },
+        IntegrityAtom::NeedReleased {
+            need: "{}".into(),
+            browsing_scope: "ses-1".into(),
+            intent_id: "capture-1".into(),
+            basis: "uninfluenced".into(),
+            value_digest: "aa".into(),
+        },
+        IntegrityAtom::FetchPromptCovered {
+            text_digest: "cc".into(),
+            conversation: "ses-1".into(),
+            intent_id: "capture-1".into(),
+        },
+        IntegrityAtom::Generalized {
+            level: "postal code".into(),
+            by: "code".into(),
+            input_digest: "bb".into(),
+            value_digest: "aa".into(),
+        },
     ]
 }
 
@@ -380,10 +431,16 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
             ExternalIngest::UrlFetch { .. } => "external_ingest: url_fetch",
             ExternalIngest::Tool { .. } => "external_ingest: tool",
         },
+        IntegrityAtom::NetworkProvenance { .. } => "network_provenance",
         IntegrityAtom::RuntimeImage { .. } => "runtime_image",
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
         IntegrityAtom::AuthoredFor { .. } => "authored_for",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
+        IntegrityAtom::ReleaseDecided { .. } => "release_decided",
+        IntegrityAtom::AnswerReleased { .. } => "answer_released",
+        IntegrityAtom::NeedReleased { .. } => "need_released",
+        IntegrityAtom::FetchPromptCovered { .. } => "fetch_prompt_covered",
+        IntegrityAtom::Generalized { .. } => "generalized",
     }
 }
 
@@ -409,6 +466,8 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "custody_seal",
             "runtime",
             "redacted",
+            "resource",
+            "caveat",
         ],
     );
     let mut sampled: Vec<&str> = integrity.iter().map(integrity_variant).collect();
@@ -423,10 +482,16 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "external_ingest: fetch",
             "external_ingest: url_fetch",
             "external_ingest: tool",
+            "network_provenance",
             "runtime_image",
             "represents_principal",
             "authored_for",
             "prompt_slot_influence",
+            "release_decided",
+            "answer_released",
+            "need_released",
+            "fetch_prompt_covered",
+            "generalized",
         ],
     );
 
@@ -737,9 +802,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 7 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 8 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 7);
+    assert_eq!(later.schema.revision, 8);
 }
 
 #[test]

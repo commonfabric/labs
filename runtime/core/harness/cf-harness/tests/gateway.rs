@@ -275,3 +275,34 @@ fn the_threshold_selects_service_compaction_or_a_summary_for_each_format() {
         }
     }
 }
+
+#[test]
+fn t_tool_29_search_is_a_gateway_feature_and_never_a_function_tool() {
+    for enabled in [true, false] {
+        let native = if enabled { vec!["web_search"] } else { vec![] };
+        let world = World::new(
+            vec![says("Done.")],
+            json!({"model":{"native_tools":native}}),
+        );
+        let mut serving = world.serve();
+        let client = &mut serving.client;
+        let session = client.open(None).unwrap().session;
+        client.say(&session, "Look it up.").unwrap();
+        let events = client.after_runs(&session, 1);
+        assert_eq!(
+            events.last().unwrap()["kind"],
+            "run-completed",
+            "{events:#?}"
+        );
+        assert!(serving.end().success());
+        assert!(
+            world.gateway.problems().is_empty(),
+            "{:?}",
+            world.gateway.problems()
+        );
+        let first: Value = serde_json::from_slice(&world.gateway.recorded()[0].body).unwrap();
+        let tools = first["tools"].as_array().cloned().unwrap_or_default();
+        assert_eq!(tools.iter().any(|t| t["type"] == "web_search"), enabled);
+        assert!(!tools.iter().any(|t| t["name"] == "web_search"));
+    }
+}

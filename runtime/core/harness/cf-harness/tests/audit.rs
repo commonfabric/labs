@@ -11,7 +11,6 @@ use std::{
     process::Command,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use harness_kit::{
     binary::{SUBJECT, SURFACE},
     driver::Captures,
@@ -862,6 +861,80 @@ fn audit_accepts_a_repeated_prompt_binding_only_in_its_own_turn() {
 }
 
 #[test]
+fn a_card_number_the_person_wrote_is_masked_and_the_audit_checks_the_binding_minted_for_it() {
+    let world = World::with_bakery(vec![says("Ordered.")]);
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    let digits = "4111111111111111";
+    let text = "Order two loaves and pay with 4111 1111 1111 1111.";
+    let evidence = Captures::default().evidence(SURFACE, SUBJECT, None, false, text);
+    let reply = client.raw(
+        "order",
+        "turn.start",
+        json!({"session":session,
+               "parts":[{"role":"direct-command","text":text,"evidence":evidence}]}),
+    );
+    assert!(reply["result"].is_object(), "{reply}");
+    client.after_runs(&session, 1);
+    let path = world.export_directory("card");
+    let files = client.export(&session, &path);
+    for (name, bytes) in &files {
+        let written = String::from_utf8_lossy(bytes);
+        assert!(
+            !written.contains(digits) && !written.contains("4111 1111"),
+            "{name} holds the number"
+        );
+    }
+    let events = event_lines(&files["events.jsonl"]);
+    let start = events
+        .iter()
+        .position(|e| e["kind"] == "turn-started")
+        .unwrap();
+    let part = &events[start]["body"]["parts"][0];
+    let masked = "Order two loaves and pay with \
+                  [the payment card number the person wrote, ending 1111].";
+    assert_eq!(part["text"], masked);
+    let digest = Digest::of(masked.as_bytes());
+    assert_eq!(
+        part["raw"]["masked"],
+        json!({"capture": evidence.capture().unwrap(), "numbers": 1, "value_digest": digest.as_str()})
+    );
+    assert_eq!(
+        part["raw"]["evidence"]["influence"]["value_digest"],
+        json!(digest.to_bytes()),
+        "the evidence minted again over the masked words"
+    );
+    harness_audit::audit(&path, None).unwrap();
+
+    // A binding that names another capture, more numbers than the words
+    // replaced, or other words, is a forgery; words that hold a number fail
+    // whatever their binding says.
+    let forged = |change: &dyn Fn(&mut Value)| {
+        let mut changed = events.clone();
+        change(&mut changed[start]["body"]["parts"][0]);
+        fs::write(path.join("events.jsonl"), json_lines(&changed)).unwrap();
+        harness_audit::audit(&path, None).unwrap_err()
+    };
+    assert_eq!(
+        forged(&|p| p["raw"]["masked"]["capture"] = json!("another")),
+        "AUD-22: masked binding"
+    );
+    assert_eq!(
+        forged(&|p| p["raw"]["masked"]["numbers"] = json!(2)),
+        "AUD-22: masked binding"
+    );
+    assert_eq!(
+        forged(&|p| p["raw"]["masked"]["value_digest"] = json!(Digest::of(b"x").as_str())),
+        "AUD-22: masked binding"
+    );
+    assert_eq!(
+        forged(&|p| p["text"] = json!(text)),
+        "AGENT-59: card number in a prompt"
+    );
+}
+
+#[test]
 fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
     let label = json!([[{"user":"baker"}]]);
     let secret =
@@ -1202,7 +1275,8 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
 
 #[test]
 fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
-    let photo = b"a photo of the shelf";
+    // The reference endpoint serves this image for each attachment it names.
+    let photo = include_bytes!("../../reference-endpoint/sample.png");
     let digest = Digest::of(photo);
     let mut script = bakery();
     script.tools[1].descriptor.view_bytes = Some(200);
@@ -1219,8 +1293,6 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
         .zip([json!(1), json!({"loaves":"2".repeat(200)})])
     {
         call.outcome.view = serde_json::from_value(view(fields)).unwrap();
-        call.outcome.attachment_data =
-            serde_json::from_value(json!([STANDARD.encode(photo)])).unwrap();
     }
     let world = World::with_endpoint(
         vec![

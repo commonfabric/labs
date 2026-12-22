@@ -171,6 +171,8 @@ pub struct Verified {
     pub(crate) mount_reuse: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
+    /// The caveat kinds the session's display admits (`web-disclosure`).
+    pub(crate) display_caveats: Vec<String>,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     /// The key the client signed its `open` with. A routed session has
@@ -289,6 +291,7 @@ pub(crate) fn direct(
         restore_gap: false,
         mount_reuse: false,
         description_suffix_bytes: 0,
+        display_caveats: Vec::new(),
         validity: 0,
         interaction: None,
         public_key: None,
@@ -477,6 +480,7 @@ pub(crate) fn verify_delegated(
         restore_gap: false,
         mount_reuse: false,
         description_suffix_bytes: 0,
+        display_caveats: Vec::new(),
         validity: 0,
         interaction: None,
         public_key: Some(Arc::new(public_key)),
@@ -729,6 +733,11 @@ impl Verified {
 
     pub(crate) fn acts_for(&self) -> bool {
         self.authority.acts_for
+    }
+
+    /// Whether every link of the chain conveys browsing (IDENT-6).
+    pub(crate) fn browses(&self) -> bool {
+        self.authority.scope.browse
     }
 
     pub(crate) fn covers(&self, id: &[u8; 32]) -> bool {

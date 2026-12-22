@@ -79,6 +79,11 @@ impl Scope {
         });
         list(&mut out, self.reads.as_deref(), did);
         out.push(self.further as u8);
+        // Browsing is written only where it is granted, so a scope that
+        // grants none has the encoding it had before the part existed.
+        if self.browse {
+            out.push(1);
+        }
         if out.len() > MAX_BYTES {
             return Err(Invalid);
         }
@@ -106,6 +111,14 @@ impl Scope {
                 .map_or(Covered::All, Covered::Only),
             reads: r.list(Reader::did)?,
             further: r.flag()?,
+            browse: match r.0 {
+                [] => false,
+                [1] => {
+                    r.0 = &[];
+                    true
+                }
+                _ => return Err(Invalid),
+            },
         };
         if !r.0.is_empty() {
             return Err(Invalid);

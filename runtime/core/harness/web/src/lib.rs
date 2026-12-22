@@ -8,11 +8,12 @@ mod http;
 mod network;
 
 use fluent_uri::{Uri, UriRef};
-use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
+use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Opening, Provider};
 use harness_records::{
-    Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
-    Health, IngestSource, ModelView, ProviderEntry, ProviderSource, RunsIn, Span, StatedOrigin,
-    Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
+    Attachment, Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition,
+    EffectClass, FILE_KIND, Health, IngestSource, ModelView, ProviderEntry, ProviderSource,
+    Referent, RunsIn, Span, StatedOrigin, Timestamp, ToolDescriptor, ToolEffect, ToolName,
+    ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +31,8 @@ pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAdd
 }
 
 const MAX_BYTES: usize = 1_000_000;
+/// The largest picture a fetch saves.
+const MAX_PICTURE_BYTES: usize = 20_000_000;
 const MAX_MS: u64 = 60_000;
 const REDIRECTS: usize = 5;
 
@@ -41,6 +44,10 @@ struct Input {
     timeout_ms: Option<u64>,
 }
 
+/// The tool that saves a picture, which writes a file of the session and so
+/// is a change (§18.3.4).
+const SAVE_PICTURE: &str = "web_save_picture";
+
 #[derive(Debug)]
 enum Error {
     Blocked,
@@ -50,16 +57,18 @@ enum Error {
     Network,
     Timeout,
     Canceled,
+    Saving(Fault),
 }
 
 impl Error {
-    fn outcome(self) -> ToolOutcome {
+    fn outcome(self) -> Result<ToolOutcome, Fault> {
         let class = match self {
+            Self::Saving(fault) => return Err(fault),
             Self::Network => Class::fault(),
             Self::Timeout => Class::timeout(),
             Self::Canceled => Class::interrupted(),
             _ => {
-                return ToolOutcome::of(Disposition::Refused {
+                return Ok(ToolOutcome::of(Disposition::Refused {
                     class: Class::new(match self {
                         Self::Type => "content-type",
                         Self::Size => "size",
@@ -67,24 +76,40 @@ impl Error {
                         _ => "blocked-url",
                     })
                     .unwrap(),
-                });
+                }));
             }
         };
-        ToolOutcome::of(Disposition::Failed {
+        Ok(ToolOutcome::of(Disposition::Failed {
             class,
             correctable: false,
-        })
+        }))
     }
 }
 
+/// Fetches `url`, following redirects. Where `pictures` is given, a
+/// successful reply must be a picture, which is saved there as a file of the
+/// session; the model is shown it and given a handle to the file (§18.3.4).
 async fn fetch(
     network: &impl network::Network,
     url: String,
     max: usize,
+    pictures: Option<&dyn Files>,
 ) -> Result<ToolOutcome, Error> {
+    let want = match pictures {
+        Some(_) => http::Want::Picture,
+        None => http::Want::Text,
+    };
     let mut current = url.clone();
+    // Every address the fetch was sent to after the first, the last being
+    // the one that answers.
+    let mut followed: Vec<String> = Vec::new();
     for hop in 0..=REDIRECTS {
-        match http::get(network, &current, max).await? {
+        // The request that answers is sent after this, so the time is within
+        // the fetch.
+        let received_at = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| Error::Network)?;
+        let (mut outcome, value_digest) = match http::get(network, &current, max, want).await? {
             http::Reply::Redirect(location) => {
                 if hop == REDIRECTS {
                     return Err(Error::Redirect);
@@ -95,32 +120,28 @@ async fn fetch(
                     .resolve_against(&base)
                     .map_err(|_| Error::Blocked)?;
                 current = next.to_string();
+                followed.push(current.clone());
+                continue;
+            }
+            http::Reply::Failed { status, bytes } => {
+                let mut outcome = ToolOutcome::of(failed(status));
+                outcome.view = Some(ModelView {
+                    fields: Some(json!({"status":status})),
+                    ..Default::default()
+                });
+                (outcome, Digest::of(&bytes))
             }
             http::Reply::Body {
                 status,
                 media,
                 text,
             } => {
-                let origin = StatedOrigin {
-                    origin: IngestSource::UrlFetch {
-                        url,
-                        final_url: current,
-                    },
-                    authenticated: None,
-                    received_at: OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .map_err(|_| Error::Network)?,
-                    value_digest: Digest::of(text.as_bytes()),
-                };
                 let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
                     Disposition::Ok
                 } else {
-                    Disposition::Failed {
-                        class: Class::new("http").unwrap(),
-                        correctable: (400..500).contains(&status),
-                    }
+                    failed(status)
                 });
-                outcome.origin = Some(origin);
+                let digest = Digest::of(text.as_bytes());
                 outcome.raw = Some(Content::Inline(
                     json!({"status":status,"media":media,"text":text}),
                 ));
@@ -129,11 +150,67 @@ async fn fetch(
                     fields: Some(json!({"status":status,"media":media})),
                     ..Default::default()
                 });
-                return Ok(outcome);
+                (outcome, digest)
             }
-        }
+            http::Reply::Picture { media, bytes } => {
+                let files = pictures.ok_or(Error::Type)?;
+                let file = files
+                    .put(bytes, Some(media.into()))
+                    .await
+                    .map_err(Error::Saving)?;
+                let mut outcome = ToolOutcome::of(Disposition::Ok);
+                outcome.referents = vec![Referent {
+                    identity: file.digest.as_str().into(),
+                    kind: FILE_KIND.into(),
+                    space: None,
+                    label: None,
+                    shape: media.into(),
+                }];
+                outcome.view = Some(ModelView {
+                    text: vec![
+                        Span::Text("Saved the picture as ".into()),
+                        Span::Referent(0),
+                        Span::Text(".".into()),
+                    ],
+                    attachments: vec![Attachment {
+                        digest: file.digest.clone(),
+                        media_type: media.into(),
+                        bytes: file.bytes,
+                    }],
+                    ..Default::default()
+                });
+                let digest = file.digest.clone();
+                outcome.raw = Some(Content::File(file));
+                (outcome, digest)
+            }
+        };
+        outcome.origin = Some(StatedOrigin {
+            origin: IngestSource::UrlFetch {
+                url,
+                redirects: followed
+                    .split_last()
+                    .map(|(_, r)| r.to_vec())
+                    .unwrap_or_default(),
+                // No cookie, credential, body or signature, and every hop to
+                // a public address (TOOL-27).
+                anonymous: true,
+                final_url: current,
+            },
+            authenticated: None,
+            received_at,
+            value_digest,
+        });
+        return Ok(outcome);
     }
     Err(Error::Redirect)
+}
+
+/// The failure of a reply with `status`, which is not a success.
+fn failed(status: u16) -> Disposition {
+    Disposition::Failed {
+        class: Class::new("http").unwrap(),
+        correctable: (400..500).contains(&status),
+    }
 }
 
 fn fault(message: &str) -> Fault {
@@ -188,13 +265,18 @@ impl Web {
         deadline: Timestamp,
         canceled: &Canceled,
         input: &Value,
-    ) -> ToolOutcome {
+        pictures: Option<&dyn Files>,
+    ) -> Result<ToolOutcome, Fault> {
         let Ok(input) = serde_json::from_value::<Input>(input.clone()) else {
             return Error::Blocked.outcome();
         };
-        let max = input.max_bytes.unwrap_or(200_000);
+        let (bound, default) = match pictures {
+            Some(_) => (MAX_PICTURE_BYTES, MAX_PICTURE_BYTES),
+            None => (MAX_BYTES, 200_000),
+        };
+        let max = input.max_bytes.unwrap_or(default);
         let ms = input.timeout_ms.unwrap_or(15_000);
-        if !(1..=MAX_BYTES).contains(&max) || !(1..=MAX_MS).contains(&ms) {
+        if !(1..=bound).contains(&max) || !(1..=MAX_MS).contains(&ms) {
             return Error::Size.outcome();
         }
         let now = SystemTime::now()
@@ -219,13 +301,23 @@ impl Web {
             biased;
             () = canceled.canceled() => Error::Canceled.outcome(),
             () = stop.canceled() => Error::Canceled.outcome(),
-            result = tokio::time::timeout(remaining, fetch(network, input.url, max)) =>
-                result.unwrap_or(Err(Error::Timeout)).unwrap_or_else(Error::outcome),
+            result = tokio::time::timeout(remaining, fetch(network, input.url, max, pictures)) =>
+                result.unwrap_or(Err(Error::Timeout)).or_else(Error::outcome),
         }
     }
 }
 
 impl Provider for Web {
+    fn anonymous_fetch(&self, tool: &ToolName, input: &Value) -> Option<String> {
+        // Every call of either tool is one, whatever its input holds.
+        matches!(tool.as_str(), "web_fetch" | SAVE_PICTURE)
+            .then(|| input["url"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn records_fetches(&self) -> bool {
+        true
+    }
+
     fn open<'a>(
         &'a self,
         opening: Opening<'a>,
@@ -233,28 +325,45 @@ impl Provider for Web {
         Box::pin(async move {
             validate(opening.entry)?;
             *self.active.lock().unwrap() = Some(BTreeMap::new());
+            let input = |max: usize| {
+                json!({
+                    "type": "object", "additionalProperties": false, "required": ["url"],
+                    "properties": {
+                        "url": {"type":"string","minLength":1,"maxLength":8192},
+                        "maxBytes": {"type":"integer","minimum":1,"maximum":max},
+                        "timeoutMs": {"type":"integer","minimum":1,"maximum":MAX_MS}
+                    }
+                })
+            };
             Ok(opening.entry.tools.iter()
-                .filter(|name| name.as_str() == "web_fetch")
-                .map(|name| ToolDescriptor {
-                    name: name.clone(),
-                    title: "Fetch a web page".into(),
-                    description: "Read public HTTP or HTTPS text as quoted material. Supply no credentials.".into(),
-                    input_schema: json!({
-                        "type": "object", "additionalProperties": false, "required": ["url"],
-                        "properties": {
-                            "url": {"type":"string","minLength":1,"maxLength":8192},
-                            "maxBytes": {"type":"integer","minimum":1,"maximum":MAX_BYTES},
-                            "timeoutMs": {"type":"integer","minimum":1,"maximum":MAX_MS}
-                        }
-                    }),
-                    effect: ToolEffect::Read,
-                    concurrent: true,
-                    runs_in: RunsIn::Process,
-                    repeatable_for_ms: None,
-                    owes: vec![],
-                    references: vec![],
-                    view_bytes: Some(MAX_BYTES as u64 + 1024),
-                }.into()).collect())
+                .filter_map(|name| {
+                    let (title, description, schema, effect) = match name.as_str() {
+                        "web_fetch" => ("Fetch a web page",
+                            "Read public HTTP or HTTPS text as quoted material. Supply no credentials.",
+                            input(MAX_BYTES), ToolEffect::Read),
+                        SAVE_PICTURE => ("Save a picture from the web",
+                            "Save a public PNG, JPEG, GIF or WebP picture as a file of the session, and see it. Supply no credentials.",
+                            input(MAX_PICTURE_BYTES), ToolEffect::Change),
+                        _ => return None,
+                    };
+                    Some(ToolDescriptor {
+                        name: name.clone(),
+                        title: title.into(),
+                        description: description.into(),
+                        input_schema: schema,
+                        effect,
+                        concurrent: true,
+                        runs_in: RunsIn::Process,
+                        // Repeating a save fetches the address again and keeps
+                        // what it receives under its digest, so the same bytes
+                        // are kept once.
+                        repeatable_for_ms: (effect == ToolEffect::Change).then_some(MAX_MS),
+                        owes: vec![],
+                        references: vec![],
+                        view_bytes: Some(MAX_BYTES as u64 + 1024),
+                    }.into())
+                })
+                .collect())
         })
     }
 
@@ -271,26 +380,33 @@ impl Provider for Web {
         Some("Anonymous HTTP and HTTPS GET on the open internet.".into())
     }
 
-    fn effect_of(&self, _: &ToolName, _: &Value) -> EffectClass {
-        EffectClass::Read
+    fn effect_of(&self, tool: &ToolName, _: &Value) -> EffectClass {
+        match tool.as_str() {
+            SAVE_PICTURE => EffectClass::Change,
+            _ => EffectClass::Read,
+        }
     }
 
     fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>> {
         Box::pin(async move {
-            if call.tool.as_str() != "web_fetch" {
-                return Ok(ToolOutcome::of(Disposition::Refused {
-                    class: Class::unsupported(),
-                }));
-            }
-            Ok(self
-                .run(
-                    &network::Internet,
-                    &call.context.call,
-                    call.context.deadline,
-                    call.canceled,
-                    call.input,
-                )
-                .await)
+            let pictures = match call.tool.as_str() {
+                "web_fetch" => None,
+                SAVE_PICTURE => Some(call.files),
+                _ => {
+                    return Ok(ToolOutcome::of(Disposition::Refused {
+                        class: Class::unsupported(),
+                    }));
+                }
+            };
+            self.run(
+                &network::Internet,
+                &call.context.call,
+                call.context.deadline,
+                call.canceled,
+                call.input,
+                pictures,
+            )
+            .await
         })
     }
 

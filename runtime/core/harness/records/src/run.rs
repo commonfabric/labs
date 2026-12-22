@@ -211,6 +211,31 @@ pub struct DecisionBasis {
     /// The evidence of direct commands the gate was given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<PromptEvidence>,
+    /// The caveats code discharged on what the decision let out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assessed: Vec<CaveatAssessment>,
+}
+
+/// A caveat that code discharged on one outbound action (CFC §8.10.5):
+/// the `CaveatAssessment` the harness mints for the influence caveat on the
+/// request of an anonymous fetch, which acts as no one (WF6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaveatAssessment {
+    /// The caveat's kind.
+    pub kind: String,
+    /// The web page the caveat names as its source.
+    pub source: String,
+    /// The sink the action reached, `web.fetch`.
+    pub sink: String,
+    /// The class of that sink, `action`.
+    pub sink_class: String,
+    /// The SHA-256 digest, as hex, of the request's address.
+    pub value_ref: String,
+    /// Why code may discharge it: `stateless`, an action that carries no
+    /// cookie, credential, client certificate or body.
+    pub purpose: String,
+    /// `supported`.
+    pub result: String,
 }
 
 /// A decision of the gate or of a check of a label (AGENT-34).
@@ -457,6 +482,11 @@ impl ShownView {
 /// may not be shown (AGENT-38).
 pub const HELD_KIND: &str = "held-value";
 
+/// The kind of the referent that names a file of the session. Its identity is
+/// the file's digest and its shape the file's media type, and only the
+/// provider that stored the file may name it (AGENT-48).
+pub const FILE_KIND: &str = "file";
+
 impl HeldValue {
     /// The identity of the value held for the withheld outcome of `call`. It
     /// is derived from the call and not from the value, so the handle the
@@ -544,6 +574,9 @@ pub enum HandleSource {
     Outcome(CallId),
     /// The parent named the handle in this `delegate` call (AGENT-40).
     Parent(CallId),
+    /// The mediator this call of the parent's went to stated the referent
+    /// for the child it asked for (AGENT-57).
+    Mediator(CallId),
     /// The worker admitted this named request input (EFFECT-62).
     Request(String),
 }

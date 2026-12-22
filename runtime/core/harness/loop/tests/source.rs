@@ -191,8 +191,23 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "loop_tools",
     ];
     // The members of a value the session holds for a withheld outcome, the
-    // target the crate is empty on, and the feature of its defects.
-    const OTHER: &[&str] = &["view", "referents", "wasm32", "faults"];
+    // target the crate is empty on, the feature of its defects, the fields
+    // a command's debug form shows, the words of a caveat's discharge on a
+    // request, and the scope of the release of the person's words.
+    const OTHER: &[&str] = &[
+        "view",
+        "referents",
+        "wasm32",
+        "faults",
+        "words",
+        "label",
+        "subject",
+        "capture",
+        "action",
+        "stateless",
+        "supported",
+        "conversation",
+    ];
     let lists = [INPUT_MEMBERS, SCHEMA_WORDS, PROFILE_FIELDS, OTHER];
 
     let mut found: Vec<String> = Vec::new();
@@ -235,6 +250,7 @@ fn t_agent_2_no_function_joins_labels_or_tests_a_flow_outside_the_kernel() {
         "check_flows",
         "verify_prompt_slot_bound",
         "external_ingest_label",
+        "valid_fetch_url",
     ];
     const LABEL_PARTS: &[&str] = &[".confidentiality", ".integrity", "Atom::", "IntegrityAtom"];
 

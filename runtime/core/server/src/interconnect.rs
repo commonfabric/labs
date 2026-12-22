@@ -2110,6 +2110,7 @@ mod authority_tests {
                 verbs: Covered::Only(vec![]),
                 reads: None,
                 further: false,
+                browse: false,
             },
             now_ms.saturating_sub(1_000),
             Some(now_ms + 3_600_000),
@@ -2222,6 +2223,7 @@ mod authority_tests {
             verbs: Covered::All,
             reads: None,
             further: false,
+            browse: false,
         }
         .encode()
         .unwrap();
@@ -2399,6 +2401,7 @@ mod authority_tests {
                 verbs: Covered::Only(vec![]),
                 reads: None,
                 further: false,
+                browse: false,
             },
             now_ms.saturating_sub(10_000),
             Some(now_ms.saturating_sub(1_000)),
@@ -2533,6 +2536,7 @@ mod authority_tests {
                 verbs: Covered::Only(vec![]),
                 reads: None,
                 further: false,
+                browse: false,
             },
             now_ms.saturating_sub(1_000),
             Some(now_ms + 3_600_000),

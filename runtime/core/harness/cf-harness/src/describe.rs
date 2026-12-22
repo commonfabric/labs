@@ -32,7 +32,8 @@ pub const FEATURES: &[&str] = &[
     "events.ceiling",
     // A follow is sent notices (RUN-8).
     "events.notices",
-    // A prompt part can be an image and carry its bytes (AGENT-50).
+    // A prompt part can be an image, a file the caller put first with
+    // `file.put`, whose bytes follow the request as they are (AGENT-50).
     "prompt.image",
     // `session.open` takes a profile, where the configuration lets the
     // connection send one (RUN-13).

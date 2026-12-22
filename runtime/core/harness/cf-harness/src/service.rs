@@ -18,16 +18,16 @@ use std::{
     time::Duration,
 };
 
-use base64::Engine as _;
 use commonfabric_core_kernel as kernel;
 use harness_loop::{Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
 use harness_model::{CredentialFile, ModelGateways, ProcessEnvironment};
 use harness_records::{
-    Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
-    Event, EventBody, EventsReadResult, ExportResult, Failure, Label, LoopClass, Profile,
-    ProfileChoice, ProfileName, PromptPart, ProtocolError, RunId, RunOutcome, RunState, RunStatus,
-    SentEvent, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus, SessionSummary,
-    ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams, WithheldEvent,
+    Attachment, Attribution, AttributionField, AttributionSource, AttributionValue, Boundary,
+    Class, Digest, Event, EventBody, EventsReadResult, ExportResult, Failure, FilePutParams,
+    FilePutResult, Label, LoopClass, Profile, ProfileChoice, ProfileName, ProtocolError, RunId,
+    RunOutcome, RunState, RunStatus, SentEvent, SentPart, SessionId, SessionOpenParams,
+    SessionState, SessionStatus, SessionSummary, ShownEvent, Snapshot, TurnId, TurnMessageParams,
+    TurnResult, TurnStartParams, WithheldEvent,
 };
 use harness_store::{Store, StoreError, StoreOptions, StoredSession};
 use tokio::{
@@ -351,6 +351,7 @@ impl Service {
                 home: home.path().canonicalize().map_err(|e| e.to_string())?,
                 scripts: home.skill_scripts()?,
                 destinations: configuration.destinations.clone(),
+                readings: Arc::default(),
             }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
@@ -1242,44 +1243,45 @@ impl Service {
         Ok(closed)
     }
 
-    /// Stores the images that prompt parts carry as files of the session,
-    /// each after its test against the profile's bounds (AGENT-48,
-    /// AGENT-50).
-    async fn store_images(&self, session: &SessionId, parts: &[PromptPart]) -> Refused<()> {
-        if parts.iter().all(|part| part.data.is_none()) {
-            return Ok(());
+    /// Stores `bytes` as a file of the session, where the profile's bounds
+    /// for an image of the prompt admit their type and size (AGENT-48,
+    /// AGENT-50). The bytes are those that followed the request.
+    pub(crate) async fn put_file(
+        &self,
+        params: FilePutParams,
+        bytes: Vec<u8>,
+    ) -> Refused<FilePutResult> {
+        if !self.image_bounds(&params.session, &params.media_type, params.bytes)? {
+            return Err(caller(
+                Class::invalid(),
+                "The file has a type or a size outside the profile's bounds for an image.",
+            ));
         }
-        let invalid = |message: &str| caller(Class::invalid(), message);
+        let file = self
+            .store
+            .put_file(&params.session, bytes, Some(params.media_type.clone()))
+            .await
+            .map_err(store_failed)?;
+        Ok(FilePutResult {
+            file: Attachment {
+                digest: file.digest,
+                media_type: params.media_type,
+                bytes: file.bytes,
+            },
+        })
+    }
+
+    /// Whether the profile of `session` admits an image of the prompt of
+    /// `media_type` and `bytes` bytes.
+    fn image_bounds(&self, session: &SessionId, media_type: &str, bytes: u64) -> Refused<bool> {
         let bounds = self.stored(session)?.snapshot.profile.attachments;
-        for part in parts {
-            let Some(data) = &part.data else { continue };
-            let Some(image) = part.content.as_image() else {
-                return Err(invalid(
-                    "A prompt part that is text carries an image's bytes.",
-                ));
-            };
-            let allowed = bounds.as_ref().is_some_and(|bounds| {
-                bounds.media_types.contains(&image.media_type) && image.bytes <= bounds.max_bytes
-            });
-            if !allowed {
-                return Err(invalid(
-                    "An image of the prompt has a type or a size outside the profile's bounds.",
-                ));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&data.0)
-                .map_err(|_| invalid("The bytes of an image of the prompt are not base64."))?;
-            if bytes.len() as u64 != image.bytes || Digest::of(&bytes) != image.digest {
-                return Err(invalid(
-                    "The bytes of an image of the prompt are not those its part names.",
-                ));
-            }
-            self.store
-                .put_file(session, bytes, Some(image.media_type.clone()))
-                .await
-                .map_err(store_failed)?;
-        }
-        Ok(())
+        Ok(bounds.as_ref().is_some_and(|bounds| {
+            bounds
+                .media_types
+                .iter()
+                .any(|allowed| allowed == media_type)
+                && bytes <= bounds.max_bytes
+        }))
     }
 
     pub(crate) fn check_prompt(
@@ -1378,7 +1380,6 @@ impl Service {
                 self.opened(&session).await?;
             }
         }
-        self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);
         let started = self
             .harness
@@ -1425,7 +1426,6 @@ impl Service {
         self.opened(&session).await?;
         self.go_on(&session, &slot).await?;
         let (turn, run) = self.in_flight(&session)?;
-        self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);
         self.harness
             .message(&session, parts, &grant.default_label)

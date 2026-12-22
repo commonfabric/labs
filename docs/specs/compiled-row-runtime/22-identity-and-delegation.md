@@ -189,6 +189,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Verbs | Every verb, or a list of verbs by lineage and export name |
   | Reads | The most confidential label the delegate is sent, or no bound |
   | Further delegation | Whether the delegate may issue a delegation under this one |
+  | Browse | Whether the delegate may reach the issuer's browser hosts ([agent browsing](../agent-browsing-sessions.md#the-link)). A scope written without it conveys none, and its encoding is the one it had before the part existed |
 
 - **IDENT-7.** A _chain_ is a list of delegations in which each one's issuer
   is the delegate of the one before, and the last one's delegate is the
@@ -257,6 +258,7 @@ struct Scope {
     verbs: Covered<(LineageId, ExportName)>,
     reads: Option<LabelBound>,
     further: bool,
+    browse: bool,
 }
 
 enum Covered<T> { All, Only(Vec<T>) }
@@ -296,9 +298,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   this one form. A verifier does not tell a profile from another principal.
   Any principal's statement of this form is a control statement, and
   whoever issues one has given its delegate everything the issuer's key can
-  do, until the statement is revoked (IDENT-18). A client this repository
-  ships issues one only for a key it then discards, and gives a device a
-  delegation that expires (IDENT-10).
+  do, browsing included, until the statement is revoked (IDENT-18). A chain
+  starts from that same bound. A client this repository ships issues one only
+  for a key it then discards, and gives a device a delegation that expires
+  (IDENT-10).
 - **IDENT-12.** A session is one principal and has no other principal's
   access. A session open as a profile does not read what its person may
   read, and a session open as the person does not read what the profile may

@@ -181,6 +181,30 @@ impl FactoredLabel {
             || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
     }
 
+    /// The label without its clauses of the prompt caveats alone, which
+    /// restrict no reader: each sink that reads the value checks them on the
+    /// value's own label (WF8). Every other caveat stays.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    pub fn without_caveats(&self) -> Self {
+        Self::canonicalize(
+            Label {
+                confidentiality: self
+                    .confidentiality()
+                    .iter()
+                    .filter(|clause| {
+                        !clause.iter().all(|atom| {
+                            matches!(atom, Atom::Caveat { kind, .. }
+                                if crate::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+                integrity: self.integrity().to_vec(),
+            },
+            self.exchange_units.clone(),
+        )
+    }
+
     /// Returns the canonical class with each absolute deadline replaced by a slot.
     pub fn class_shape(&self) -> Self {
         Self::canonicalize(

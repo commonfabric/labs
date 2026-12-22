@@ -557,6 +557,27 @@ pub struct ExportResult {
     pub files: Vec<String>,
 }
 
+/// The parameters of `file.put`. The file's bytes follow the request as they
+/// are: the next `bytes` bytes on a socket, or the next binary message on a
+/// WebSocket, which holds exactly `bytes` bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FilePutParams {
+    /// The session whose file it is.
+    pub session: SessionId,
+    /// The media type of the bytes.
+    pub media_type: String,
+    /// How many bytes follow.
+    pub bytes: u64,
+}
+
+/// The result of `file.put`: the file, as a prompt part that is an image
+/// names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FilePutResult {
+    /// The file.
+    pub file: crate::Attachment,
+}
+
 //
 // Requests
 //
@@ -688,6 +709,9 @@ methods!(
     EventsStop(EventsStopParams) = "events.stop" => EventsStopResult,
     /// Writes a session's records to a directory.
     Export(ExportParams) = "export" => ExportResult,
+    /// Stores bytes as a file of a session, which an image of a prompt part
+    /// may then name (AGENT-48).
+    FilePut(FilePutParams) = "file.put" => FilePutResult,
 );
 
 /// A request: an identifier, a method, and parameters (RUN-6).

@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Event",
-    "revision": 6
+    "revision": 8
   },
   "id": "evt_0010",
   "session": "ses_7f3a",
@@ -277,6 +277,17 @@
         }
       ]
     },
-    "label_assumed": true
+    "label_assumed": true,
+    "listed": [
+      {
+        "resource": {
+          "class": "web-account-data",
+          "subject": "did:key:z6MkAda",
+          "scope": {
+            "site": "https://bakery.example"
+          }
+        }
+      }
+    ]
   }
 }

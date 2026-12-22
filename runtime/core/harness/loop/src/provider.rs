@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use harness_records::{
     Boundary, CallContext, CallId, Class, DescribedTool, Digest, EffectClass, Failure, FileRef,
-    Health, HeldValue, ParentRef, ProviderEntry, Referent, SecretDigest, SessionId,
-    SnapshotProfile, ToolName, ToolOutcome,
+    Health, HeldValue, Label, ParentRef, ProfileName, ProviderEntry, Referent, SecretDigest,
+    SessionId, SnapshotProfile, ToolName, ToolOutcome,
 };
 use serde_json::Value;
 
@@ -102,6 +102,25 @@ pub struct Reference {
     /// A tool sends such a value under its own checks, with that label
     /// (AGENT-38).
     pub held: Option<HeldValue>,
+    /// For a referent that is a file of the session, each anonymous web
+    /// fetch of this run whose bytes the file holds, which a stored copy of
+    /// the file states (§18.3.4). Any other reference's is empty.
+    pub fetches: Vec<Fetch>,
+}
+
+/// An anonymous web fetch (CFC §5.6.1) the host's own web fetcher made, as
+/// the store recorded its outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    /// When the bytes were received, as RFC 3339.
+    pub received_at: String,
+    /// The address asked for.
+    pub url: String,
+    /// The target of each redirect the fetch followed, in order, the address
+    /// that answered excluded.
+    pub redirects: Vec<String>,
+    /// The address that answered.
+    pub final_url: String,
 }
 
 /// The run's clock and the views this provider has shown in this run.
@@ -122,6 +141,39 @@ pub struct Observation<'a> {
     pub label: &'a harness_records::Label,
     pub origin: &'a harness_records::StatedOrigin,
     pub raw: &'a Value,
+}
+
+/// A direct command of the turn, as a mediator reads it (AGENT-57): the
+/// part's words, its label, who gave it, as its evidence's subject, the
+/// capture its evidence names, and the digits of each payment card number
+/// its words held, in order, which the loop holds in memory alone
+/// (AGENT-59). A command of a turn this process did not accept holds no
+/// digits, so nothing can enter its numbers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Command {
+    pub words: String,
+    pub label: Label,
+    pub subject: String,
+    pub capture: String,
+    pub cards: Vec<String>,
+}
+
+/// Shows a command's card numbers by their last four digits alone.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let endings: Vec<&str> = self
+            .cards
+            .iter()
+            .map(|d| &d[d.len().saturating_sub(4)..])
+            .collect();
+        f.debug_struct("Command")
+            .field("words", &self.words)
+            .field("label", &self.label)
+            .field("subject", &self.subject)
+            .field("capture", &self.capture)
+            .field("cards ending", &endings)
+            .finish()
+    }
 }
 
 /// One call of a tool.
@@ -150,6 +202,35 @@ pub struct Call<'a> {
     pub files: &'a dyn Files,
     /// Where the tool reports its progress.
     pub progress: &'a dyn Progress,
+    /// The words of the turn's direct commands, each with its label, oldest
+    /// first, for a mediator that has to judge what the person asked
+    /// (AGENT-57). It is empty for a provider of any other trust kind.
+    pub commands: &'a [Command],
+    /// What the model context the call was made from held beside those
+    /// words and the text the harness fixed, for a mediator (AGENT-57). A
+    /// provider of any other trust kind is told that it held both.
+    pub beyond: Beyond,
+}
+
+/// What a run's model context holds beside the words of its turn's direct
+/// commands and the text the harness fixed (CFC BD33).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Beyond {
+    /// A prompt part without accepted evidence whose caller stated no label
+    /// for it, so that nothing says whose it is.
+    pub unlabeled: bool,
+    /// Anything else, which carries its own label: a part without accepted
+    /// evidence whose caller labeled it, an earlier turn's context, or a
+    /// tool's outcome.
+    pub labeled: bool,
+}
+
+impl Beyond {
+    /// What a provider that is no mediator is told.
+    pub const BOTH: Self = Self {
+        unlabeled: true,
+        labeled: true,
+    };
 }
 
 /// A tool provider, made for one session (TOOL-1).
@@ -162,6 +243,21 @@ pub trait Provider: Send + Sync {
     /// A local selection from this provider's admitted observations makes
     /// no host request. Its reference inherits the conversation's label.
     fn selects_observation(&self, _tool: &ToolName) -> bool {
+        false
+    }
+
+    /// The address a call of `tool` with `input` requests, where the call is
+    /// an anonymous fetch (CFC §5.6.1): it sends its address alone, with no
+    /// cookie, credential, client certificate or body, to public addresses
+    /// alone.
+    fn anonymous_fetch(&self, _tool: &ToolName, _input: &Value) -> Option<String> {
+        None
+    }
+
+    /// Whether this provider is the host's own web fetcher, whose outcomes
+    /// record the anonymous fetches it made itself (§18.3.4). Only such a
+    /// provider's outcomes give a file of the session a fetch's evidence.
+    fn records_fetches(&self) -> bool {
         false
     }
 
@@ -223,8 +319,98 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// The session closed and will not open again: what the provider holds
+    /// for it beyond this process ends (TOOL-1). The loop then closes it.
+    fn end(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Closes the provider for the session.
     fn close(&self) -> BoxFuture<'_, ()>;
+
+    /// Whether a call of `tool` may ask the loop for child runs. The loop
+    /// runs such a call alone, by [`Provider::consult`] (AGENT-57).
+    fn consults(&self, _tool: &ToolName) -> bool {
+        false
+    }
+
+    /// Whether a message to the run (RUN-7) interrupts a call of `tool` that
+    /// consults: a message the run's model has not read cancels each child
+    /// the call runs, and the provider is asked again with the canceled
+    /// return, so the model reads the message with the call's outcome
+    /// (AGENT-57).
+    fn yields_to_messages(&self, _tool: &ToolName) -> bool {
+        false
+    }
+
+    /// Runs a call of a tool that [`Provider::consults`]: it returns the
+    /// call's outcome, or the child runs it needs first. The loop runs those
+    /// and calls it again with their returns, in the order asked, until it
+    /// returns an outcome. `returns` is empty on the first call.
+    fn consult<'a>(
+        &'a self,
+        call: Call<'a>,
+        _returns: &'a [ChildReturn],
+    ) -> BoxFuture<'a, Result<Consulted, Fault>> {
+        Box::pin(async move { Ok(Consulted::Outcome(Box::new(self.invoke(call).await?))) })
+    }
+
+    /// The atoms a mediator lists in its session's ceiling, from the
+    /// site-typed arguments of its own operations and for the session's
+    /// person alone, which only grow (AGENT-60). The loop adds them to the
+    /// ceiling before it mediates each outcome of the provider.
+    fn listed(&self) -> Vec<commonfabric_core_kernel::Atom> {
+        Vec::new()
+    }
+}
+
+/// A child run a provider asks the loop for (AGENT-57).
+#[derive(Clone, Debug)]
+pub struct ChildRequest {
+    /// One of the session's child profiles.
+    pub profile: ProfileName,
+    /// The child's prompt, as context, each part with the label the
+    /// provider states for it as a mediator.
+    pub parts: Vec<(String, Label)>,
+    /// The references of the call, by position in [`Call::references`],
+    /// that the child is to hold as handles.
+    pub references: Vec<usize>,
+    /// Referents the provider names for the child alone, which the child
+    /// holds as handles, each with the value behind it where there is one.
+    pub referents: Vec<(Referent, Option<HeldValue>)>,
+    /// The schema the child owes in place of its profile's.
+    pub schema: Option<Value>,
+    /// Atoms added to the child's ceiling, each within the parent's but a
+    /// web page's caveats and those `exceeding` admits.
+    pub ceiling: Vec<commonfabric_core_kernel::Atom>,
+    /// Why the child may read a person's clauses beyond the parent's
+    /// ceiling, where it may: what it returns reaches the parent only
+    /// through a rule that releases it, or under its own label (CFC
+    /// §13.13.19.4). The loop starts a child for a release only where it can
+    /// do nothing but return what it read.
+    pub exceeding: Option<harness_records::Exceeding>,
+}
+
+/// What a child run that a provider asked for returned.
+#[derive(Clone, Debug)]
+pub struct ChildReturn {
+    /// The result the child submitted, checked against the schema it owed,
+    /// or `None` where it failed or returned none.
+    pub result: Option<Value>,
+    /// The text of the child's last message, where it completed with one.
+    pub message: Option<String>,
+    /// The class of the child's failure, where it failed.
+    pub failed: Option<Class>,
+    /// The child's conversation label, which its return carries.
+    pub label: Label,
+}
+
+/// What a call that consults returns to the loop.
+pub enum Consulted {
+    /// The call's outcome.
+    Outcome(Box<ToolOutcome>),
+    /// The child runs the call needs before it can have an outcome.
+    Children(Vec<ChildRequest>),
 }
 
 /// Makes the providers of a session from the configuration.

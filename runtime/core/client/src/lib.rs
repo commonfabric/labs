@@ -46,7 +46,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
-pub use blobs::UploadReceipt;
+pub use blobs::{Fetched, UploadReceipt};
 pub use calls::Confirmation;
 pub use commonfabric_core_address::{Address, Entity, parse_lenient};
 pub use commonfabric_core_kernel::Label;

@@ -23,8 +23,10 @@ import {
   encodeDelegation,
   encodeRevocation,
   encodeScope,
+  everythingScope,
   fullScope,
   holdsOn,
+  isControl,
   issueDelegation,
   PUBLIC_KEY_LENGTH,
   revokes,
@@ -158,7 +160,10 @@ function verify(test: typeof cases[number]) {
     }
   }
   expect(authority.issuer).toBe(vectors.keys[0]);
-  expect(authority.scope).toEqual(scope ?? chain.at(-1)?.scope ?? fullScope);
+  const last = chain.at(-1);
+  expect(authority.scope).toEqual(
+    scope ?? (last && !isControl(last) ? last.scope : everythingScope),
+  );
   expect(authority.actsFor).toBe(
     chain.some((link) => link.kind === "acts-for"),
   );
@@ -388,5 +393,54 @@ describe("delegation", () => {
     const data = encodeScope(fullScope);
     data[data.length - 1] = 2;
     expect(() => decodeScope(data)).toThrow();
+  });
+
+  it("adds one byte for a scope that grants browsing, as Rust writes it", () => {
+    const plain = encodeScope(fullScope);
+    const browsing = encodeScope(everythingScope);
+    expect(browsing.toHex()).toBe(plain.toHex() + "01");
+    expect(decodeScope(browsing)).toEqual(everythingScope);
+    expect(decodeScope(plain)).toEqual(fullScope);
+    expect(() => decodeScope(Uint8Array.fromHex(plain.toHex() + "00")))
+      .toThrow();
+  });
+
+  it("conveys browsing only through links that each grant it", () => {
+    const person = new SigningKey(new Uint8Array(32).fill(1));
+    const device = new SigningKey(new Uint8Array(32).fill(2));
+    const agent = new SigningKey(new Uint8Array(32).fill(3));
+    const link = (
+      from: SigningKey,
+      to: SigningKey,
+      kind: "represents" | "acts-for",
+      scope: typeof fullScope,
+    ) =>
+      issueDelegation(from, {
+        delegate: to.did,
+        kind,
+        scope,
+        notBefore: 0n,
+        expires: 10n,
+      });
+    const direct = verifyChain(
+      [link(person, agent, "acts-for", everythingScope)],
+      agent.did,
+      undefined,
+      1n,
+      () => false,
+    );
+    expect(direct.scope.browse).toBe(true);
+    expect(() =>
+      verifyChain(
+        [
+          link(person, device, "represents", fullScope),
+          link(device, agent, "acts-for", everythingScope),
+        ],
+        agent.did,
+        undefined,
+        1n,
+        () => false,
+      )
+    ).toThrow();
   });
 });

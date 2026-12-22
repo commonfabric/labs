@@ -192,6 +192,8 @@ async fn agent_18_a_call_canceled_before_the_driver_runs_returns_a_fault() {
             canceled: &canceled,
             files: &Unused,
             progress: &Unused,
+            commands: &[],
+            beyond: harness_loop::Beyond::BOTH,
         })
         .await;
     assert_eq!(result.unwrap_err(), fault("Sandbox call canceled."));
@@ -214,6 +216,8 @@ async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
             canceled: &Canceled::new(),
             files: &Unused,
             progress: &Unused,
+            commands: &[],
+            beyond: harness_loop::Beyond::BOTH,
         })
         .await
         .unwrap();

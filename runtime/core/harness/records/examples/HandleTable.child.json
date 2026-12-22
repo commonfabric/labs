@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "HandleTable",
-    "revision": 2
+    "revision": 4
   },
   "session": "ses_91c2",
   "entries": [
@@ -31,6 +31,17 @@
       },
       "source": {
         "parent": "run_1:resp_3:0"
+      }
+    },
+    {
+      "handle": "h_q7n1",
+      "referent": {
+        "identity": "browser-session:ses_91c2:s0a1b2c3d4e5f6a7b8c9d0e1f2",
+        "kind": "session",
+        "shape": "A read-only browsing session."
+      },
+      "source": {
+        "mediator": "run_1:resp_3:1"
       }
     }
   ]

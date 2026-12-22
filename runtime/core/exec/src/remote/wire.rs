@@ -458,7 +458,9 @@ impl Wire for Atom {
             Self::Redacted { .. }
             | Self::ModulePolicy(_)
             | Self::SpaceReader { .. }
-            | Self::CustodySeal => Err(Refusal),
+            | Self::CustodySeal
+            | Self::Resource { .. }
+            | Self::Caveat { .. } => Err(Refusal),
             Self::User(x) => {
                 w.put(&[0])?;
                 x.write(w)
@@ -516,6 +518,12 @@ impl Wire for IntegrityAtom {
             #[cfg(not(target_arch = "wasm32"))]
             Self::PromptSlotInfluence(_) => Err(Refusal),
             Self::TransformedBy(_) => Err(Refusal),
+            // A release's evidence stays inside the trusted harness.
+            Self::ReleaseDecided { .. }
+            | Self::AnswerReleased { .. }
+            | Self::NeedReleased { .. }
+            | Self::FetchPromptCovered { .. }
+            | Self::Generalized { .. } => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
@@ -550,6 +558,16 @@ impl Wire for IntegrityAtom {
                 principal.write(w)?;
                 delegate.write(w)
             }
+            Self::NetworkProvenance {
+                host,
+                tls,
+                code_hash,
+            } => {
+                w.put(&[6])?;
+                host.write(w)?;
+                tls.write(w)?;
+                code_hash.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -577,8 +595,31 @@ impl Wire for IntegrityAtom {
                 principal: Wire::read(r)?,
                 delegate: Wire::read(r)?,
             },
+            6 => Self::NetworkProvenance {
+                host: Wire::read(r)?,
+                tls: Wire::read(r)?,
+                code_hash: Wire::read(r)?,
+            },
             _ => return Err(Refusal),
         })
+    }
+}
+
+#[test]
+fn network_provenance_travels_between_servers() {
+    for code_hash in [None, Some("code".to_string())] {
+        let atom = IntegrityAtom::NetworkProvenance {
+            host: "a.example:8443".into(),
+            tls: true,
+            code_hash,
+        };
+        let mut writer = Writer::default();
+        atom.write(&mut writer).unwrap();
+        let mut reader = Reader {
+            bytes: &writer.bytes,
+            labels: vec![],
+        };
+        assert_eq!(IntegrityAtom::read(&mut reader).unwrap(), atom);
     }
 }
 

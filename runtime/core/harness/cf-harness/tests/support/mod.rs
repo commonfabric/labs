@@ -404,6 +404,16 @@ impl Client {
         self.connection.request(call).unwrap()
     }
 
+    /// Puts `bytes` as a file of `session`, the bytes following the request.
+    pub fn put(
+        &mut self,
+        session: &SessionId,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<harness_records::FilePutResult, ProtocolError> {
+        self.connection.put(session, media_type, bytes).unwrap()
+    }
+
     /// Sends a request as JSON and returns its whole response.
     pub fn raw(&mut self, id: &str, method: &str, params: Value) -> Value {
         let line = json!({ "id": id, "method": method, "params": params });
@@ -464,7 +474,7 @@ impl Client {
         let part = {
             let mut captures = CAPTURES.lock().unwrap();
             let captures = captures.get_or_insert_default();
-            binary::part(captures, &part, Path::new("/")).unwrap()
+            binary::part(captures, &part, Path::new("/")).unwrap().0
         };
         self.request(&Call::TurnStart(TurnStartParams {
             prompt_confidentiality: None,

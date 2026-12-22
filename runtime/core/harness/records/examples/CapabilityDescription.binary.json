@@ -20,7 +20,8 @@
     "events.read",
     "events.follow",
     "events.stop",
-    "export"
+    "export",
+    "file.put"
   ],
   "loop_tools": [
     "finish",
@@ -59,11 +60,11 @@
   "schemas": [
     {
       "name": "Message",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "Request",
-      "revision": 7
+      "revision": 8
     },
     {
       "name": "Response",
@@ -87,7 +88,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "CapabilityDescription",
@@ -95,11 +96,11 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "SessionParams",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "SessionListParams",
@@ -107,7 +108,7 @@
     },
     {
       "name": "SessionResult",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "SessionListResult",
@@ -115,11 +116,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "TurnMessageParams",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "TurnResult",
@@ -127,7 +128,7 @@
     },
     {
       "name": "EventsReadParams",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "EventsReadResult",
@@ -135,7 +136,7 @@
     },
     {
       "name": "EventsFollowParams",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "EventsFollowResult",
@@ -158,12 +159,20 @@
       "revision": 1
     },
     {
+      "name": "FilePutParams",
+      "revision": 1
+    },
+    {
+      "name": "FilePutResult",
+      "revision": 1
+    },
+    {
       "name": "Event",
-      "revision": 6
+      "revision": 9
     },
     {
       "name": "SentEvent",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Notice",
@@ -171,7 +180,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "TerminalReport",
@@ -183,7 +192,7 @@
     },
     {
       "name": "HandleTable",
-      "revision": 2
+      "revision": 4
     },
     {
       "name": "UsageLedger",
@@ -203,11 +212,11 @@
     },
     {
       "name": "Profile",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "ProfileSet",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "ToolDescriptor",
@@ -215,11 +224,11 @@
     },
     {
       "name": "CallContext",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "ToolOutcome",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Health",
@@ -227,11 +236,11 @@
     },
     {
       "name": "ToolList",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "CallRequest",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "EndpointError",

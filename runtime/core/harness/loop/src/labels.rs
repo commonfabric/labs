@@ -2,9 +2,27 @@
 //! other module of the harness reads what a label holds (AGENT-3).
 
 use commonfabric_core_kernel as kernel;
-use harness_records::{Label, PromptEvidence, PromptRole, StatedOrigin};
+use harness_records::{Digest, Label, PromptEvidence, PromptRole, StatedOrigin};
 
 use crate::config::Capture;
+use crate::provider::Fetch;
+
+/// The fetches among `fetches`, each with the digest of the bytes it
+/// received, whose bytes the file with digest `file` holds (§18.3.4). Only a
+/// fetch whose addresses are of the form a fetch receipt takes is stated.
+pub(crate) fn file_fetches(fetches: &[(Digest, Fetch)], file: &Digest) -> Vec<Fetch> {
+    fetches
+        .iter()
+        .filter(|(digest, fetch)| {
+            digest == file
+                && std::iter::once(&fetch.url)
+                    .chain(&fetch.redirects)
+                    .chain([&fetch.final_url])
+                    .all(|address| kernel::valid_fetch_url(address))
+        })
+        .map(|(_, fetch)| fetch.clone())
+        .collect()
+}
 
 /// A declaration keeps its clause and alternative multiplicities across
 /// retries. An absent declaration differs from a public one.
@@ -35,7 +53,22 @@ fn clears(value: &Label, bound: &Label) -> bool {
 /// bound is `bound`: a model under its session's ceiling (AGENT-27), or a
 /// child under its parent's (AGENT-39).
 pub(crate) fn within(value: &Label, bound: &Label) -> bool {
-    clears(value, bound)
+    clears(&observed(value), bound)
+}
+
+/// `value` as a ceiling judges it. A clause all of whose alternatives are a
+/// web page's caveats answers to the reader's observation policy, which the
+/// caveats its ceiling lists stand for, and any other clause to the ceiling
+/// alone (CFC §13.13.19.4). So such a clause is judged without its caveats,
+/// and a caveat a ceiling lists admits no clause that holds anything else.
+fn observed(value: &Label) -> Label {
+    let mut value = value.clone();
+    for clause in &mut value.0.confidentiality {
+        if !clause.iter().all(page_caveat) {
+            clause.retain(|atom| !page_caveat(atom));
+        }
+    }
+    value
 }
 
 /// Whether content with the label `value` may be sent to a destination with
@@ -71,6 +104,24 @@ pub(crate) fn join(a: &Label, b: &Label) -> Label {
 /// letting those inputs vouch for its output.
 pub fn include_inputs(label: &mut Label, inputs: &Label) {
     label.0.confidentiality = join(label, inputs).0.confidentiality;
+}
+
+/// The web-page caveats of `label`'s clauses: prompt-injection risk and
+/// prompt influence, sourced by a web page (CFC §5.6.1).
+pub(crate) fn web_page_caveats(label: &Label) -> Vec<kernel::Atom> {
+    label
+        .0
+        .confidentiality
+        .iter()
+        .flatten()
+        .filter(|atom| {
+            matches!(atom, kernel::Atom::Caveat {
+                kind,
+                source: kernel::CaveatSource::WebPage(_),
+            } if kind == kernel::PROMPT_INJECTION || kind == kernel::PROMPT_INFLUENCE)
+        })
+        .cloned()
+        .collect()
 }
 
 /// The label the kernel gives an external ingest of the origin a provider
@@ -199,6 +250,167 @@ pub(crate) fn batch<'a>(
     } else {
         SinkVerdict::Exceeds
     }
+}
+
+/// `ceiling`, with each of `atoms` as a clause of its own: what a mediator
+/// lists in a session's ceiling (AGENT-60).
+pub(crate) fn listed<'a>(
+    ceiling: &Label,
+    atoms: impl IntoIterator<Item = &'a kernel::Atom>,
+) -> Label {
+    let mut listed = ceiling.clone();
+    listed
+        .0
+        .confidentiality
+        .extend(atoms.into_iter().map(|atom| vec![atom.clone()]));
+    listed
+}
+
+/// Whether `atom` is one of a web page's caveats, which answer to an
+/// agent's observation policy rather than to its ceiling (CFC §13.13.19.4).
+pub(crate) fn page_caveat(atom: &kernel::Atom) -> bool {
+    matches!(atom, kernel::Atom::Caveat { kind, .. }
+        if kernel::WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+}
+
+/// The alternative R-fetch-prompt adds to the person's words in
+/// `conversation`, the session (CFC §18.3.4, WF6).
+pub(crate) fn fetch_task(subject: &str, conversation: &str) -> kernel::Atom {
+    kernel::Atom::Resource {
+        class: "web-fetch-task".into(),
+        subject: subject.into(),
+        scope: [("conversation".to_string(), conversation.to_string())].into(),
+    }
+}
+
+/// `label` with the `web-fetch-task` alternative of `conversation` beside
+/// each clause that admits `User(subject)`, guarded by `FetchPromptCovered`
+/// for the text whose digest is `text_digest` on the consent of `intent`:
+/// what R-fetch-prompt gives the words of a direct command, which the loop
+/// has masked of card numbers (AGENT-61, CFC §18.3.4).
+pub(crate) fn with_fetch_task(
+    label: &Label,
+    subject: &str,
+    conversation: &str,
+    text_digest: &str,
+    intent: &str,
+) -> Label {
+    let person = kernel::Atom::User(subject.into());
+    let task = fetch_task(subject, conversation);
+    let mut label = label.clone();
+    for clause in &mut label.0.confidentiality {
+        if clause.contains(&person) && !clause.contains(&task) {
+            clause.push(task.clone());
+        }
+    }
+    label
+        .0
+        .integrity
+        .push(kernel::IntegrityAtom::FetchPromptCovered {
+            text_digest: text_digest.to_owned(),
+            conversation: conversation.to_owned(),
+            intent_id: intent.to_owned(),
+        });
+    label
+}
+
+/// Whether `atom` is an alternative the public web's ceiling admits in
+/// `conversation`: the material-risk caveat of a web fetch, whatever its
+/// source, or the `web-fetch-task` alternative of `conversation`. It admits
+/// no influence caveat, which code discharges on the request first
+/// (CFC §18.3.4, WF6).
+pub(crate) fn public_web_admits(conversation: &str, atom: &kernel::Atom) -> bool {
+    match atom {
+        kernel::Atom::Caveat { kind, .. } => kind == kernel::PROMPT_INJECTION,
+        kernel::Atom::Resource { class, scope, .. } => {
+            class == "web-fetch-task"
+                && scope.get("conversation").map(String::as_str) == Some(conversation)
+        }
+        _ => false,
+    }
+}
+
+/// The influence caveats of `label`: the clauses that hold nothing else,
+/// which code discharges on the request of an anonymous fetch.
+pub(crate) fn influence_caveats(label: &Label) -> Vec<kernel::Atom> {
+    let influence = |atom: &kernel::Atom| matches!(atom, kernel::Atom::Caveat { kind, .. } if kind == kernel::PROMPT_INFLUENCE);
+    let mut caveats: Vec<kernel::Atom> = Vec::new();
+    for clause in &label.0.confidentiality {
+        if !clause.is_empty() && clause.iter().all(influence) {
+            for atom in clause {
+                if !caveats.contains(atom) {
+                    caveats.push(atom.clone());
+                }
+            }
+        }
+    }
+    caveats
+}
+
+/// The assessments by which code discharges the influence caveats of
+/// `label` on the request of an anonymous fetch of `address`, which carries
+/// no cookie, credential, client certificate or body (§8.10.5, WF6).
+pub(crate) fn request_assessments(
+    label: &Label,
+    address: &str,
+) -> Vec<harness_records::CaveatAssessment> {
+    let value_ref = harness_records::Digest::of(address.as_bytes());
+    influence_caveats(label)
+        .into_iter()
+        .filter_map(|atom| match atom {
+            kernel::Atom::Caveat {
+                kind,
+                source: kernel::CaveatSource::WebPage(page),
+            } => Some(harness_records::CaveatAssessment {
+                kind,
+                source: page,
+                sink: "web.fetch".into(),
+                sink_class: "action".into(),
+                value_ref: value_ref.as_str().to_owned(),
+                purpose: "stateless".into(),
+                result: "supported".into(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a request of an anonymous fetch may leave a node of
+/// `conversation` whose control context is `label`: once its influence
+/// caveats are discharged, each clause has an alternative the public web's
+/// ceiling admits. The ceiling is fixed: no destination's configured label
+/// widens it.
+pub(crate) fn request_may_leave(conversation: &str, label: &Label) -> bool {
+    let discharged = influence_caveats(label);
+    label
+        .0
+        .confidentiality
+        .iter()
+        .filter(|clause| !clause.iter().all(|atom| discharged.contains(atom)))
+        .all(|clause| {
+            clause
+                .iter()
+                .any(|atom| public_web_admits(conversation, atom))
+        })
+}
+
+/// `label` with `Resource{class, subject, scope: {browsingScope}}` added as
+/// an alternative to each clause that admits `User(subject)`: what R-prompt
+/// gives the words of a direct command (CFC §13.13.19.10, AGENT-58).
+pub(crate) fn with_task(label: &Label, class: &str, subject: &str, scope: &str) -> Label {
+    let person = kernel::Atom::User(subject.into());
+    let task = kernel::Atom::Resource {
+        class: class.into(),
+        subject: subject.into(),
+        scope: [("browsingScope".to_string(), scope.to_string())].into(),
+    };
+    let mut tasked = label.clone();
+    for clause in &mut tasked.0.confidentiality {
+        if clause.contains(&person) && !clause.contains(&task) {
+            clause.push(task.clone());
+        }
+    }
+    tasked
 }
 
 #[cfg(test)]

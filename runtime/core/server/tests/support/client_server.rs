@@ -8,6 +8,7 @@ use commonfabric_core_server::{
     compile::{CompileConfig, CompileMode},
     directory::CreationPolicy,
     http::serve_directory,
+    lifecycle::SessionConfig,
 };
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -25,15 +26,22 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
-        Self::recording(dir, addr, deployment, false).await
+        Self::start_with(dir, addr, deployment, Default::default(), false).await
     }
 
-    /// Starts a server that records who wrote a delegate's events when
-    /// `delegates` is set.
-    pub(super) async fn recording(
+    /// Starts a server that records who wrote a delegate's events.
+    pub(super) async fn recording(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
+        Self::start_with(dir, addr, deployment, Default::default(), true).await
+    }
+
+    /// Like [`Server::start`], except that the sessions take `config`, and
+    /// the server records who wrote a delegate's events when `delegates` is
+    /// set.
+    pub(super) async fn start_with(
         dir: &Path,
         addr: Option<SocketAddr>,
         deployment: u8,
+        config: SessionConfig,
         delegates: bool,
     ) -> Self {
         let public = dir.join("public");
@@ -46,7 +54,7 @@ impl Server {
         let task = tokio::spawn(serve_directory(
             listener,
             public,
-            Auth::new(key(deployment), Default::default()).unwrap(),
+            Auth::new(key(deployment), config).unwrap(),
             dir.join("spaces"),
             CreationPolicy {
                 creators: [(key(1).did().to_string(), 2), (key(2).did().to_string(), 1)].into(),
@@ -54,6 +62,7 @@ impl Server {
                 max_pending_file_bytes: 500_000,
                 upload_lifetime_ms: 60_000,
                 record_delegate_authors: delegates,
+                trusted_fetchers: [key(1).did().to_string()].into(),
                 ..Default::default()
             },
             CompileConfig {
@@ -78,12 +87,22 @@ impl Server {
     }
 
     pub(super) async fn connect(&self, journal: Journal, signer: u8) -> Client {
+        self.connect_with(journal, signer, ClientConfig::default())
+            .await
+    }
+
+    pub(super) async fn connect_with(
+        &self,
+        journal: Journal,
+        signer: u8,
+        config: ClientConfig,
+    ) -> Client {
         Client::connect_with_config(
             &format!("ws://{}", self.addr),
             credentials(signer, self.deployment),
             journal,
             None,
-            ClientConfig::default(),
+            config,
         )
         .await
         .unwrap()

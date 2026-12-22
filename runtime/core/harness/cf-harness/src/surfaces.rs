@@ -119,7 +119,6 @@ pub(crate) fn command(stated: &CommandLine, text: &str) -> Result<PromptPart, St
         content: text.into(),
         label: None,
         evidence: Some(evidence),
-        data: None,
     })
 }
 
