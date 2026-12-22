@@ -999,13 +999,20 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if !provider.interface.outputs.values().any(|out| {
-                out.name.accepts(&field.name)
-                    && out.fields.values().any(|column| {
-                        column.name.accepts(&field.name)
-                            && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                    })
-            }) {
+            if let Some(shape) = reader.array_result(field, &provider) {
+                crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+                continue;
+            }
+            if reader.array_type(field).is_some()
+                || !provider.interface.outputs.iter().any(|(view, out)| {
+                    !provider.interface.sequences.contains(view)
+                        && out.name.accepts(&field.name)
+                        && out.fields.values().any(|column| {
+                            column.name.accepts(&field.name)
+                                && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
+                        })
+                })
+            {
                 return Err(invalid());
             }
         }
@@ -1046,6 +1053,11 @@ fn validate_target(
         .verified();
     if !reader.accepts_minimum(expected, &provider) {
         return Err(invalid());
+    }
+    for field in expected.outputs.values() {
+        if let Some(shape) = reader.array_result(field, &provider) {
+            crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+        }
     }
     for query in expected.queries.values() {
         if let Some(binding) = reader.member_query(query, &provider) {

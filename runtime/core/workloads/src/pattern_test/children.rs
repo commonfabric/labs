@@ -144,9 +144,14 @@ impl Instance<'_> {
             }
             for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
                 let name = text(&required.name.current);
-                let Ok(value) =
-                    frame.export(&provider, &snap.identity, labels, &name, &mut counters)
-                else {
+                let Ok(value) = frame.export_member(
+                    &provider,
+                    &snap.identity,
+                    labels,
+                    &name,
+                    parent.plan.array_result(required, &provider.plan).as_ref(),
+                    &mut counters,
+                ) else {
                     let row = &host.world.rows[&key];
                     let mark = labels
                         .join_ids(&row.existence, &row.fields[&field].label)

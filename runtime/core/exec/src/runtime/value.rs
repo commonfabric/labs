@@ -244,6 +244,16 @@ impl Datum {
         }
     }
 
+    /// Record a projected occurrence without retaining provider sort fields.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
+        self.query_cursor = Some(Rc::new(QueryCursor {
+            id,
+            input_order: Rc::new(super::QueryOrder::Ordinal(position)),
+            fields: Default::default(),
+        }));
+    }
+
     /// Returns the saved order position of a row returned by a window query.
     /// The host labels an opaque cursor token with this datum's label.
     pub fn query_cursor(&self) -> Option<&QueryCursor> {

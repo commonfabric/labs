@@ -3,6 +3,7 @@
 use super::*;
 use commonfabric_core_exec::runtime::{ListingOmission, Staged};
 use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_verify::MemberResult;
 
 /// An export resolved at the same policy position as its reader.
 pub struct Projection {
@@ -34,6 +35,24 @@ pub struct ReferenceSite {
 }
 
 impl ReferenceSite {
+    pub(crate) fn windows<'a>(
+        &'a self,
+        reader: &'a VerifiedPlan<'_>,
+    ) -> impl Iterator<Item = (ExportFieldId, &'a ContractField)> {
+        reader.interface.requires[&self.interface]
+            .outputs
+            .iter()
+            .filter_map(|(&id, field)| {
+                (reader.array_type(field).is_some()
+                    && self
+                        .selected
+                        .as_ref()
+                        .is_none_or(|s| s.fields.contains(&id))
+                    && reader.reads_window(self.interface, Some(id)))
+                .then_some((id, field))
+            })
+    }
+
     pub(crate) fn methods<'a>(
         &'a self,
         reader: &'a VerifiedPlan<'_>,
@@ -75,6 +94,11 @@ impl Declaration<'_> {
             else {
                 continue;
             };
+            if self.plan.array_type(required).is_some() {
+                world
+                    .member_arrays
+                    .insert(InputId(argument), (id, interface, export));
+            }
             if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
                 arguments.insert(InputId(argument), value.clone());
             } else {
@@ -119,12 +143,19 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
+        use commonfabric_core_exec::eval::member::Member;
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
                 return Err("Mismatched provider query".into());
             }
-            queries.push(id);
+            queries.push(Member::Method(id));
+        }
+        for (id, field) in site.windows(reader) {
+            if reader.array_result(field, &provider.plan).is_none() {
+                return Err("Mismatched window source".into());
+            }
+            queries.push(Member::Window(id));
         }
         let audience = source_labels
             .as_ref()
@@ -139,9 +170,9 @@ impl Frame {
             labels,
             world,
             session,
-            |name, _, labels| {
+            |name, _, shape, labels| {
                 if let Some((source, audience)) = source_labels.as_mut() {
-                    self.export(provider, identity, source, name, &mut counters)
+                    self.export_member(provider, identity, source, name, shape, &mut counters)
                         .ok()
                         .and_then(|p| {
                             commonfabric_core_exec::across::transfer_observing(
@@ -150,7 +181,7 @@ impl Frame {
                             .ok()
                         })
                 } else {
-                    self.export(provider, identity, labels, name, &mut counters)
+                    self.export_member(provider, identity, labels, name, shape, &mut counters)
                         .ok()
                         .map(|p| p.datum)
                 }
@@ -187,7 +218,12 @@ impl Frame {
         labels: &mut LabelDictionary,
         world: &mut World,
         session: &Session,
-        mut lookup: impl FnMut(&str, &FieldType, &mut LabelDictionary) -> Option<Datum>,
+        mut lookup: impl FnMut(
+            &str,
+            &FieldType,
+            Option<&MemberResult>,
+            &mut LabelDictionary,
+        ) -> Option<Datum>,
     ) -> HostResult<()> {
         let ReferenceSite {
             selected,
@@ -204,6 +240,7 @@ impl Frame {
             return Err("Unavailable instance".into());
         }
         let mut projected = Vec::new();
+        let mut windows = Vec::new();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
             if selected
                 .as_ref()
@@ -212,6 +249,10 @@ impl Frame {
                 continue;
             }
             let slot = (handle, interface, Some(field));
+            if reader.window_only(interface, field) {
+                windows.push(slot);
+                continue;
+            }
             let optional_inner = match reader.types[required.ty.ty.0 as usize] {
                 TypeDef::Optional { value } => Some(value),
                 _ => None,
@@ -234,9 +275,9 @@ impl Frame {
                 .plan
                 .interface
                 .outputs
-                .values()
-                .find(|out| out.name.accepts(&required.name));
-            let value = if let Some(output) = output {
+                .iter()
+                .find(|(_, out)| out.name.accepts(&required.name));
+            let value = if let Some((view, output)) = output {
                 let column = output
                     .fields
                     .values()
@@ -247,14 +288,20 @@ impl Frame {
                             reader.accepts_export(inner, &provider.plan, c.ty.ty)
                         })
                 });
-                if let Some(column) = matched {
+                if let Some(shape) = reader.array_result(required, &provider.plan) {
+                    let name = String::from_utf16(&output.name.current.to_utf16())?;
+                    lookup(&name, &required.ty, Some(&shape), labels)
+                } else if let Some(column) = matched
+                    && reader.array_type(required).is_none()
+                    && !provider.plan.interface.sequences.contains(view)
+                {
                     let wrap_some = optional_inner.is_some()
                         && !matches!(
                             provider.plan.types[column.ty.ty.0 as usize],
                             TypeDef::Optional { .. }
                         );
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
-                    let datum = lookup(&name, &column.ty, labels);
+                    let datum = lookup(&name, &column.ty, None, labels);
                     datum.map(|d| {
                         if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
                             let l = d.label.clone();
@@ -292,6 +339,10 @@ impl Frame {
             );
         }
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
+        for slot in windows {
+            world.member_values.remove(&slot);
+            world.member_unavailable.remove(&slot);
+        }
         for (slot, value) in projected {
             let readable = value.as_ref().is_some_and(|v| {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
@@ -341,7 +392,24 @@ impl Frame {
         name: &str,
         counters: &mut EvalCounters,
     ) -> HostResult<Projection> {
-        let view = decl.output(name)?;
+        self.export_member(decl, identity, labels, name, None, counters)
+    }
+
+    /// Resolve both representations of an array in the provider's dictionary.
+    pub fn export_member(
+        &self,
+        decl: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        name: &str,
+        shape: Option<&MemberResult>,
+        counters: &mut EvalCounters,
+    ) -> HostResult<Projection> {
+        let view = if let Some(shape) = shape {
+            shape.view
+        } else {
+            decl.output(name)?
+        };
         let output = self.query(
             decl,
             identity,
@@ -349,13 +417,48 @@ impl Frame {
             decl.plan.views[&view].query,
             counters,
         )?;
+        if let Some(shape) = shape
+            && (shape.sequence || shape.wrap || !shape.value.direct())
+        {
+            let floor = match decl.plan.views[&view].label {
+                LabelExpr::Declared { policy } => Some(
+                    self.world
+                        .policies
+                        .get(&policy)
+                        .ok_or("Missing export policy")?,
+                ),
+                _ => None,
+            };
+            let datum = checked(commonfabric_core_exec::eval::member::result(
+                shape,
+                &output,
+                floor,
+                labels,
+                &mut 16_777_216,
+            ))?;
+            if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
+                return Err("Unavailable export".into());
+            }
+            return Ok(Projection {
+                view,
+                datum,
+                provider: self.hash,
+                instance: self.instance,
+                occurrence: self.instance,
+            });
+        }
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
         };
         let column = decl.plan.interface.outputs[&view]
             .fields
             .values()
-            .find(|f| f.name.current == Text::from(name))
+            .find(|f| {
+                shape.map_or_else(
+                    || f.name.current == Text::from(name),
+                    |s| s.column == Some(f.field),
+                )
+            })
             .ok_or("Unknown export")?;
         let mut datum = checked(row.field(column.field))?.clone();
         for shape in [&row.record.label, &output.existence] {
@@ -654,6 +757,18 @@ fn contract(
         .get(&interface)
         .and_then(|c| c.outputs.iter().find(|(_, v)| export.name.accepts(&v.name)))
         .ok_or("Missing member contract")?;
+    if reader
+        .plan
+        .array_result(expected, &provider.plan)
+        .is_some_and(|shape| shape.view == view)
+    {
+        return Ok((interface, field));
+    }
+    if reader.plan.array_type(expected).is_some()
+        || provider.plan.interface.sequences.contains(&view)
+    {
+        return Err("Mismatched array projection".into());
+    }
     let supplied = export
         .fields
         .values()

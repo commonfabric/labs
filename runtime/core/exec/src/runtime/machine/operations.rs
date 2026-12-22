@@ -540,22 +540,27 @@ impl Machine<'_, '_, '_> {
                     };
                     let handle = Self::handle(&arguments[0])?;
                     let world = self.environment.world;
-                    if kind == LibraryOpId::MEMBER_QUERY {
+                    if matches!(kind, LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW) {
                         #[cfg(target_arch = "wasm32")]
                         return Err(Failure::read_refused());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            use crate::eval::member::Member;
+                            let member = if kind == LibraryOpId::MEMBER_WINDOW {
+                                Member::Window(field)
+                            } else {
+                                Member::Method(ExportQueryId(field.0))
+                            };
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&ExportQueryId(field.0)))
+                                .and_then(|sources| sources.get(&member))
                                 .ok_or_else(Failure::read_refused)?;
                             let contract = self
                                 .plan
                                 .interface
                                 .requires
                                 .get(&interface)
-                                .and_then(|c| c.queries.get(&ExportQueryId(field.0)))
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
@@ -563,7 +568,8 @@ impl Machine<'_, '_, '_> {
                                 .call(
                                     self.environment,
                                     contract,
-                                    &arguments[1],
+                                    member,
+                                    &arguments[1..],
                                     self.labels,
                                     &mut remaining,
                                 )

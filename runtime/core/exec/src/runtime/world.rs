@@ -478,8 +478,11 @@ pub struct World {
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<
         (Id, InterfaceId),
-        PlanTable<ExportQueryId, Rc<crate::eval::member::QuerySource>>,
+        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
     >,
+    /// Bind a list input to the same projected value as a direct field read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub member_arrays: PlanTable<InputId, (Id, InterfaceId, ExportFieldId)>,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.

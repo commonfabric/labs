@@ -65,6 +65,28 @@ the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
 `rows.remove(row)`. Never reassign the collection field.
 
+## Read another instance's rows
+
+Use the same array type for an ordered view and a single array value.
+For example, declare `InstanceRef<{ activity: { title: string }[] }>` and
+read `state.board.activity.slice(0, 3)` for the first three titles. A direct
+JSX map over `state.board.activity` follows the provider's row identities
+when the provider exports keyed rows. The values can repeat. A readable
+board with no activity returns an empty array. An optional field can be
+absent.
+
+Match record fields by name. A provider can export more fields than the
+reader uses. To publish records from a stored collection, select their
+fields, for example with `state.items.map(item => ({ title: item.title }))`.
+A raw stored row reference and a record containing its title have different
+types. Recompile the provider to publish names and keyed result shapes.
+
+A direct prefix slice with a literal bound can run at the provider. A
+simple string equality before the slice can run there too, preserving
+the order of the two operations. This limits the data that crosses the
+binding. The provider can still scan the source to evaluate the filter.
+Use a query for a changing selection.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

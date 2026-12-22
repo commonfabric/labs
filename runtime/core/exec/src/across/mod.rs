@@ -108,7 +108,19 @@ pub fn transfer_observing(
         if audience != &to.public() {
             label = to.observe(&label, audience).map_err(|_| Refusal::Refused)?;
         }
-        Ok(Datum::new(data, label))
+        let result = Datum::new(data, label);
+        // An opaque occurrence can follow the record. A cursor with provider
+        // fields or sort keys can contain dictionary-local labels.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cursor) = value.query_cursor()
+            && cursor.fields.is_empty()
+            && let crate::runtime::QueryOrder::Ordinal(position) = *cursor.input_order
+        {
+            let mut retained = result;
+            retained.set_occurrence(cursor.id, position);
+            return Ok(retained);
+        }
+        Ok(result)
     }
     visit(value, from, to, audience, 0, &mut 1_000_000)
 }

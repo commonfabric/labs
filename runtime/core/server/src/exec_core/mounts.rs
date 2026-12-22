@@ -601,6 +601,7 @@ pub(crate) fn captured_world(
         reviewed_events: parent.reviewed_events.clone(),
         member_unavailable: parent.member_unavailable.clone(),
         member_queries: parent.member_queries.clone(),
+        member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
         member_text: parent.member_text.clone(),
         borrowed_text: parent.borrowed_text.clone(),

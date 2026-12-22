@@ -506,7 +506,7 @@ impl<'a> Lower<'a, '_> {
 
     // A row projection supplies a single item to an inline callback.
     // Named callbacks and callbacks that need an index or array run on the snapshot.
-    fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
+    pub(in crate::lower) fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
         let [arg] = call.arguments.as_slice() else {
             return None;
         };
@@ -1840,6 +1840,30 @@ impl<'a> Lower<'a, '_> {
         let file = base.file.clone();
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
+        }
+        // A direct array member already has a named binding. Feed it to
+        // the keyed list so its provider occurrences survive reordering.
+        if let Expression::StaticMemberExpression(member) = e.get_inner_expression()
+            && let Some(Binding::Field(name)) = self.binding(base, &member.object)
+            && let Some(&input) = self
+                .projections
+                .get(&(name.clone(), member.property.name.to_string()))
+            && let TypeDef::Array { element } =
+                self.plan.types[self.plan.inputs[&input].ty.0 as usize]
+        {
+            let slot = &self.state[&name];
+            let rel = &self.plan.relations[&slot.relation];
+            pipe.trace
+                .insert(self.influence(base, &name, e.span(), rel.policies.existence, true));
+            pipe.inputs.insert(ViewInput::Binding { input: slot.input });
+            pipe.inputs.insert(ViewInput::Binding { input });
+            return Ok(pipe.add(
+                element,
+                Operator::Input {
+                    input,
+                    arguments: Map::new(),
+                },
+            ));
         }
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];

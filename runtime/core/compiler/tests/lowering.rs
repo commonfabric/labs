@@ -10086,3 +10086,32 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
             .is_some()
     );
 }
+
+#[test]
+fn a_plain_instance_window_has_a_provider_source() {
+    let (_, consumer) = accepted(&request(
+        r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <p>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}</p>
+}));
+"#,
+    ));
+    let (_, provider) = accepted(&request(
+        r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
+    items:s.items.map(row=>({title:row.title})), [UI]: <div>{s.items.map(item=><p>{item.title}</p>)}</div>
+}));
+"#,
+    ));
+    let reader = verify_plan(&consumer).unwrap();
+    let source = verify_plan(&provider).unwrap();
+    let (&interface, contract) = consumer.interface.requires.iter().next().unwrap();
+    let (&field, required) = contract.outputs.iter().next().unwrap();
+
+    assert!(consumer.window_only(interface, field));
+    assert!(reader.array_result(required, &source).is_some());
+    assert!(reader.accepts_minimum(contract, &source));
+}

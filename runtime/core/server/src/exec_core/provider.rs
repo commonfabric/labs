@@ -135,6 +135,11 @@ impl<'a> Provider<'a> {
         input: InputId,
         collection: Id,
     ) -> HostResult<()> {
+        // Projected member arrays remain with their checked occurrence.
+        // The query resolves those inputs as it enters the corresponding node.
+        if evaluator.world.member_arrays.contains_key(&input) {
+            return Ok(());
+        }
         let array = checked(evaluator.input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
@@ -1108,7 +1113,9 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if site.methods(&consumer).next().is_some() {
+                let dictionary = if site.methods(&consumer).next().is_some()
+                    || site.windows(&consumer).next().is_some()
+                {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {

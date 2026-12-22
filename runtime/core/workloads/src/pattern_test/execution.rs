@@ -1095,7 +1095,11 @@ impl Runner<'_> {
         row_type: TypeId,
         expr: &Expr,
     ) -> Result<Datum> {
-        let Expr::Index(list, position) = expr else {
+        let (row, member) = match expr {
+            Expr::Field(source, name) => (source.as_ref(), Some(name)),
+            _ => (expr, None),
+        };
+        let Expr::Index(list, position) = row else {
             return Err("expected a row from read".into());
         };
         let Expr::Read(target, parameters) = &**list else {
@@ -1120,6 +1124,27 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
+        // A keyed view can explicitly export a row handle alongside its
+        // display columns. Only a delivered reference to this row type fits.
+        if let Some(name) = member {
+            let field = out.fields.values().find(|column| {
+                text(&column.name.current) == *name && matches!(
+                    plan.types[column.ty.ty.0 as usize],TypeDef::Reference {kind:RefKind::RowRef{row_type:ty}} if ty==row_type
+                )
+            }).ok_or("expected an exported row reference")?.field;
+            let (output, _) = self.query(actor, index, view, params)?;
+            let row = output.rows.get(i).ok_or("missing row")?;
+            let mut value = row.field(field).map_err(debug)?.clone();
+            let membership = self
+                .labels
+                .join_ids(&output.existence, &row.record.label)
+                .map_err(debug)?;
+            value.label = self
+                .labels
+                .observe(&value.label, &membership)
+                .map_err(debug)?;
+            return Ok(value);
+        }
         let view_def = &plan.views[&view];
         let scanned = (view_def.row_type == row_type).then(|| {
             let query = &plan.queries[&view_def.query];

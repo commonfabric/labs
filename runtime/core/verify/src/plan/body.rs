@@ -22,6 +22,7 @@ enum Tag {
     #[default]
     Unknown,
     Case(u32),
+    Index(u32),
     IsSome(ValueId),
 }
 
@@ -319,6 +320,15 @@ impl<'p> Body<'_, 'p> {
                 provenance = Provenance::default();
             }
             let tag = match instruction.operation {
+                Operation::Constant { constant } => {
+                    match &self.schema.plan.constants[constant.0 as usize] {
+                        Constant::Value {
+                            value: Literal::Int { value },
+                            ..
+                        } => u32::try_from(*value).map_or(Tag::Unknown, Tag::Index),
+                        _ => Tag::Unknown,
+                    }
+                }
                 Operation::OptionalSome { .. } => Tag::Case(1),
                 Operation::OptionalNone => Tag::Case(0),
                 Operation::UnionNew { tag, .. } => Tag::Case(tag),

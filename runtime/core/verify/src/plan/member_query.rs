@@ -20,12 +20,25 @@ pub struct Column {
     pub value: Translation,
 }
 
+impl Translation {
+    /// A projection can retain direct-copy evidence only when it leaves the
+    /// original scalar or scalar array intact.
+    pub fn direct(&self) -> bool {
+        match self {
+            Self::Copy => true,
+            Self::Array(value) | Self::Optional(value) => value.direct(),
+            Self::Record(_) => false,
+        }
+    }
+}
+
 /// A named value is one column. A keyed output can also expose its columns
 /// directly as the fields of each requested record.
 #[derive(Clone, Debug)]
 pub struct MemberResult {
     pub view: ViewId,
     pub sequence: bool,
+    pub wrap: bool,
     pub column: Option<FieldId>,
     pub value: Translation,
 }
@@ -107,6 +120,93 @@ impl VerifiedPlan<'_> {
         Some(MemberQuery { argument, result })
     }
 
+    /// A plain array field cannot stand in for a method that needs a caller.
+    /// The optional wrapper belongs to the reader when the export is required.
+    pub fn array_result(
+        &self,
+        field: &ContractField,
+        provider: &VerifiedPlan<'_>,
+    ) -> Option<MemberResult> {
+        let ty = self.array_type(field)?;
+        let mut shape = self
+            .member_result(&field.name, field.ty.ty, provider)
+            .or_else(|| {
+                (field.ty.ty != ty)
+                    .then(|| self.member_result(&field.name, ty, provider))
+                    .flatten()
+            })
+            .or_else(|| {
+                // A singleton array in a plan without record names can still
+                // satisfy the existing positional contract. Never retry a failed
+                // named match positionally.
+                if !self.interface.record_names.is_empty()
+                    && !provider.interface.record_names.is_empty()
+                {
+                    return None;
+                }
+                let mut outputs = provider
+                    .interface
+                    .outputs
+                    .iter()
+                    .filter(|(_, o)| o.name.accepts(&field.name));
+                let (&view, output) = outputs.next()?;
+                let column = output.fields.values().next()?;
+                (outputs.next().is_none()
+                    && !provider.interface.sequences.contains(&view)
+                    && output.fields.len() == 1
+                    && !column.ty.optional
+                    && column.name.accepts(&field.name)
+                    && self.accepts_export(ty, provider, column.ty.ty))
+                .then_some(MemberResult {
+                    view,
+                    sequence: false,
+                    wrap: false,
+                    column: Some(column.field),
+                    value: Translation::Copy,
+                })
+            })?;
+        shape.wrap = field.ty.ty != ty
+            && (shape.sequence || !matches!(shape.value, Translation::Optional(_)));
+        let query = &provider.queries[&provider.views[&shape.view].query];
+        (!query
+            .parameters
+            .iter()
+            .any(|p| p.source == ParameterSource::Caller))
+        .then_some(shape)
+    }
+
+    pub(super) fn forwarded_field(
+        &self,
+        required: &ContractField,
+        provider: &VerifiedPlan<'_>,
+        supplied: &ContractField,
+    ) -> bool {
+        if self.array_type(required).is_some()
+            && !self.interface.record_names.is_empty()
+            && !provider.interface.record_names.is_empty()
+        {
+            translate(
+                self,
+                required.ty.ty,
+                provider,
+                supplied.ty.ty,
+                0,
+                &mut 65_536,
+            )
+            .is_some()
+        } else {
+            self.accepts_export(required.ty.ty, provider, supplied.ty.ty)
+        }
+    }
+
+    pub fn array_type(&self, field: &ContractField) -> Option<TypeId> {
+        let ty = match self.types[field.ty.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => field.ty.ty,
+        };
+        matches!(self.types[ty.0 as usize], TypeDef::Array { .. }).then_some(ty)
+    }
+
     pub fn member_result(
         &self,
         name: &ExportName,
@@ -141,6 +241,7 @@ impl VerifiedPlan<'_> {
             return Some(MemberResult {
                 view,
                 sequence,
+                wrap: false,
                 column: Some(field.field),
                 value,
             });
@@ -173,6 +274,7 @@ impl VerifiedPlan<'_> {
         Some(MemberResult {
             view,
             sequence,
+            wrap: false,
             column: None,
             value: Translation::Record(columns),
         })

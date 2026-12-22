@@ -92,28 +92,47 @@ impl QueryOutput {
         input: InputId,
         array: Datum,
     ) -> Option<Self> {
+        Self::array_rows(identity, collection, input, &array, false)
+    }
+
+    // Only a direct projection carries provider occurrence identities.
+    // Ordinary arrays can repeat a copied element at several positions.
+    pub(super) fn array_rows(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: &Datum,
+        member: bool,
+    ) -> Option<Self> {
         let Value::Array(items) = &*array.value else {
             return None;
         };
         let rows = items
             .iter()
             .enumerate()
-            .map(|(index, record)| OutputRow {
-                id: mint(
-                    identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal: index as u64,
-                    },
-                ),
-                record: record.clone(),
-                order: ordinal(index),
+            .map(|(index, record)| {
+                let occurrence = record.query_cursor().filter(|_| member);
+                OutputRow {
+                    id: mint(
+                        identity,
+                        &Cause::Occurrence {
+                            collection: occurrence.map_or(collection, |cursor| cursor.id),
+                            ingress: u64::from(input.0),
+                            ordinal: if occurrence.is_some() {
+                                0
+                            } else {
+                                index as u64
+                            },
+                        },
+                    ),
+                    record: record.clone(),
+                    order: ordinal(index),
+                }
             })
             .collect();
         Some(Self {
             rows,
-            existence: array.label,
+            existence: array.label.clone(),
             cursors: Default::default(),
         })
     }
@@ -1350,6 +1369,26 @@ impl Read<'_, '_> {
                 ),
             ),
             Operator::Input { input, arguments } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(&(handle, interface, field)) =
+                    self.evaluator.world.member_arrays.get(input)
+                {
+                    let array = self
+                        .evaluator
+                        .world
+                        .member_values
+                        .get(&(handle, interface, Some(field)))
+                        .ok_or(Refusal::Refused)?;
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        handle,
+                        *input,
+                        array,
+                        true,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
                 }

@@ -1919,6 +1919,102 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
 }
 
 #[tokio::test]
+async fn an_array_window_tracks_the_other_space_and_loses_access_with_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <p>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}</p>
+}));
+"#;
+    let provider = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{items:{title:string}[];title:string}>)=>({
+    items:s.items.filter(row=>row.title===s.title).map(row=>({title:row.title})),
+}));
+"#;
+    let board = pattern(&mut owner, other, provider, 1).await;
+    let Value::Array(mut rows) = items(&board, "one") else {
+        unreachable!()
+    };
+    let Value::Array(second) = items(&board, "two") else {
+        unreachable!()
+    };
+    rows.extend(second);
+    let remote = instance(
+        &mut owner,
+        other,
+        &board,
+        2,
+        &[("items", Value::Array(rows)), ("title", text("one"))],
+    )
+    .await;
+    let page = pattern(&mut owner, target, consumer, 3).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&remote.0),
+        hex::encode(remote.1)
+    ));
+    let app = instance(&mut owner, target, &page, 4, &[("board", address)]).await;
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        other,
+        6,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = watch(&server, 2, app, &page, "one").await;
+    bind_title(&mut owner, other, remote.1, &board, 7, text("none")).await;
+    assert_value(&direct_delta(&mut reader).await, text("empty"));
+    bind_title(&mut owner, other, remote.1, &board, 8, text("two")).await;
+    assert_value(&direct_delta(&mut reader).await, text("two"));
+    commit(&mut owner, other, 9, SpaceVerb::Revoke(person(2))).await;
+    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
+    assert!(frame.deltas.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert!(matches!(
+        open(&server, 2, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+    commit(
+        &mut owner,
+        other,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    shows(open(&server, 2, app, &page).await, "two");
+    let listing = consumer.replace(
+        r#"{s.board.items.slice(0,1).at(0)?.title ?? "empty"}"#,
+        r#"{s.board.items.map(row=><span>{row.title}</span>)}"#,
+    );
+    let list = pattern(&mut owner, target, &listing, 11).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&remote.0),
+        hex::encode(remote.1)
+    ));
+    let child = instance(&mut owner, target, &list, 12, &[("board", address)]).await;
+    let mut listed = watch(&server, 2, child, &list, "two").await;
+    bind_title(&mut owner, other, remote.1, &board, 13, text("one")).await;
+    assert_value(&direct_delta(&mut listed).await, text("one"));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn query_results_follow_arguments_and_sources_across_spaces() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

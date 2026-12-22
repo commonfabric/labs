@@ -564,8 +564,9 @@ impl Live {
                         labels,
                         &mut host.world,
                         &host.session,
-                        |name, ty, labels| {
-                            exports.fields.get(name)?.restore(&pd.plan, ty, labels).ok()
+                        |name, ty, shape, labels| {
+                            let schema = if shape.is_some() { reader } else { &pd.plan };
+                            exports.fields.get(name)?.restore(schema, ty, labels).ok()
                         },
                     )
                     .ok()?;
@@ -946,7 +947,8 @@ impl Live {
         };
         let identity = live.application.identity.clone();
         let spread = target.plan.interface.delegate.is_some();
-        let queried = reader.interface.requires[&interface].has_member_queries();
+        let queried = reader.interface.requires[&interface].has_member_queries()
+            || reader.reads_window(interface, None);
         let prepared = external.is_some() && (spread || nested.provider_rows.is_none());
         // Prepared values cannot answer a later query with different
         // arguments. Keep the upstream observations for invalidation.
@@ -1010,9 +1012,16 @@ impl Live {
                 labels,
                 &mut host.world,
                 &host.session,
-                |name, ty, labels| {
+                |name, ty, shape, labels| {
                     let export = frame
-                        .export(&pd, &identity, &mut nested.labels, name, &mut counters)
+                        .export_member(
+                            &pd,
+                            &identity,
+                            &mut nested.labels,
+                            name,
+                            shape,
+                            &mut counters,
+                        )
                         .ok()?;
                     let value = commonfabric_core_exec::across::transfer_observing(
                         &export.datum,
@@ -1021,7 +1030,13 @@ impl Live {
                         &audience,
                     )
                     .ok()?;
-                    match client::views::Field::pack(&pd.plan, ty, &value, labels) {
+                    let schema = if shape.is_some() { reader } else { &pd.plan };
+                    // The scalar field cache does not encode occurrence IDs.
+                    if shape.is_some_and(|s| s.sequence) {
+                        cacheable = false;
+                        return Some(value);
+                    }
+                    match client::views::Field::pack(schema, ty, &value, labels) {
                         Ok(field) => {
                             exports.fields.insert(name.to_owned(), field);
                         }
@@ -1462,11 +1477,15 @@ impl Live {
                                 };
                                 let key =
                                     String::from_utf16(&output.name.current.to_utf16()).ok()?;
-                                if let Ok(mut value) = owner_frame.export(
+                                let shape = d
+                                    .plan
+                                    .array_result(&contract.outputs[&export], &declaration.plan);
+                                if let Ok(mut value) = owner_frame.export_member(
                                     &declaration,
                                     &self.application.identity,
                                     &mut current.labels,
                                     &key,
+                                    shape.as_ref(),
                                     &mut counters,
                                 ) {
                                     value.occurrence = id;
@@ -1510,7 +1529,8 @@ impl Live {
                     continue;
                 }
                 // Nested occurrences have no column of their own to bind.
-                if (input.is_none() && contract.has_member_queries())
+                if (input.is_none()
+                    && (contract.has_member_queries() || d.plan.reads_window(interface, None)))
                     || !matches!(
                         *host.world.rows[&row].fields[&field].value,
                         Value::Reference(Reference::Handle(_))
@@ -1600,11 +1620,13 @@ impl Live {
                         );
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16()).ok()?;
-                    let Ok(value) = frame.export(
+                    let shape = d.plan.array_result(required, &pd.plan);
+                    let Ok(value) = frame.export_member(
                         &pd,
                         &self.application.identity,
                         &mut current.labels,
                         &name,
+                        shape.as_ref(),
                         &mut counters,
                     ) else {
                         host.world
