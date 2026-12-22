@@ -35,7 +35,7 @@ import {
   withWaitForConditionTimeout,
 } from "../utils.ts";
 
-// What the toolshed answers with when its fetch to the shell dev server fails.
+// What a proxy in front of the shell answers with when its fetch fails.
 const PROXY_FAILURE_TEXT =
   "Failed to proxy to http://localhost:6000/. Is the shell dev server running?";
 
