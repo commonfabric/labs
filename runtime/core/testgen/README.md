@@ -67,4 +67,9 @@ therefore not distinguishable to the viewer.
   relations, and principals named by a `did:` address.
 - Queries other than a scan, a filter, a text search and a nearest search. The
   host answers bound reads with generated rows.
+- Direct uses of a reference that every iteration of a loop passes on unchanged.
+  The generator checks such a reference with `RowResolve` first.
+- A mutation for each check of the verifier (T-VERIFY-2). Several checks can
+  give one reason for a rejection, and `mutations` has at least one entry for
+  each reason.
 - Static verdicts at sink sites (VERIFY-22).

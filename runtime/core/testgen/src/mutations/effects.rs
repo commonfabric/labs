@@ -4,23 +4,29 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::PlanRejection;
 
 use super::{Mutant, Mutation};
-use crate::schema::{BOUND, DONE, ITEMS, MAIN};
+use crate::{
+    coverage::each_block,
+    schema::{BOUND, DONE, ITEMS, MAIN},
+};
 
 /// Where an effect summary stands.
 #[derive(Clone, Copy)]
 enum Owner {
     /// A generated function, whose body has the declared effects.
     Function,
+    /// A generated function which declares only the accesses through
+    /// references that its body needs.
+    Exact,
     /// The generated handler, whose function has them.
     Handler,
 }
-use Owner::{Function, Handler};
+use Owner::{Exact, Function, Handler};
 
 pub const MUTATIONS: &[Mutation] = &[
     ("a function that omits a relation it reads", |m| {
         omit_required(
             m,
-            Function,
+            Exact,
             |e| &mut e.reads.relations,
             |e, &relation| e.reads.queries.is_empty() || relation != ITEMS,
         )?;
@@ -33,7 +39,7 @@ pub const MUTATIONS: &[Mutation] = &[
     ("a function that omits a field it reads", |m| {
         omit_required(
             m,
-            Function,
+            Exact,
             |e| &mut e.reads.fields,
             |e, field| e.reads.queries.is_empty() || field.field != DONE,
         )?;
@@ -60,7 +66,7 @@ pub const MUTATIONS: &[Mutation] = &[
         Some(PlanRejection::UndeclaredRead)
     }),
     ("a function that omits a read through a parameter", |m| {
-        omit_parameter(m, Function, |e| &mut e.reads.through_parameters)?;
+        omit_parameter(m, Exact, |e| &mut e.reads.through_parameters)?;
         Some(PlanRejection::UndeclaredRead)
     }),
     ("a handler that omits a read through a parameter", |m| {
@@ -68,7 +74,7 @@ pub const MUTATIONS: &[Mutation] = &[
         Some(PlanRejection::UndeclaredRead)
     }),
     ("a function that omits a write through a parameter", |m| {
-        omit_parameter(m, Function, |e| &mut e.writes_through_parameters)?;
+        omit_parameter(m, Exact, |e| &mut e.writes_through_parameters)?;
         Some(PlanRejection::UndeclaredReferenceWrite)
     }),
     ("a handler that omits a write through a parameter", |m| {
@@ -76,7 +82,7 @@ pub const MUTATIONS: &[Mutation] = &[
         Some(PlanRejection::UndeclaredReferenceWrite)
     }),
     ("a function that omits a field it writes", |m| {
-        omit(m, Function, |e| &mut e.writes)?;
+        omit(m, Exact, |e| &mut e.writes)?;
         Some(PlanRejection::UndeclaredWrite)
     }),
     ("a handler that omits a field it writes", |m| {
@@ -235,14 +241,35 @@ fn summary<'a>(m: &'a mut Mutant<'_>) -> Option<&'a mut EffectSummary> {
     })
 }
 
+/// Tells whether a function with this body declares only the accesses through
+/// references that the body needs.
+///
+/// The generator assumes that a loop can receive a reference from anywhere.
+/// The verifier assumes less of a reference that every iteration passes on
+/// unchanged. For a probe, the generator declares a read through the row's
+/// parameter, as the compiler does, and the verifier does not need it.
+fn exact(body: &Block) -> bool {
+    let mut exact = true;
+    each_block(body, &mut |block| {
+        exact &= !block.instructions.iter().any(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::Loop { .. } | Operation::RowProbe { .. }
+            )
+        });
+    });
+    exact
+}
+
 /// Lists the summaries of an owner.
 fn summaries<'a>(m: &'a mut Mutant<'_>, owner: Owner) -> Vec<&'a mut EffectSummary> {
     match owner {
-        Function => {
+        Function | Exact => {
             let generated: Vec<_> = m.generated().collect();
             let first = generated[0].0 as usize;
             m.plan.functions[first..first + generated.len()]
                 .iter_mut()
+                .filter(|function| matches!(owner, Function) || exact(&function.body))
                 .map(|function| &mut function.effects)
                 .collect()
         }
