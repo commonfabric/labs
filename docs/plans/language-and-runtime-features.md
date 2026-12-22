@@ -50,27 +50,33 @@ the same pull request.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
    no rule sets the due time, and the wake fires nothing. Add one time per row,
-   and a period. A wake works in a space with nothing in memory (STORE-60). A
-   wake that was missed while the server was down fires once. A firing by the
-   clock is an event of the rule's principal (VIEW-63). VIEW-90 lets a rule name
-   a principal, or run as the writer that caused it, and no writer causes a
-   scheduled run. First say in the specification which principal the compiler
-   names for a schedule that a pattern declares.
+   written `once(remind, { task }, { at: task.due })`, and a period, written
+   `every({ hours: 1 }, check, {})`, of one minute at the least. The key of
+   `once` moves into the same options. A wake works in a space with nothing in
+   memory (STORE-60). A wake that was missed while the server was down fires
+   once. A firing by the clock is an event of the rule's principal (VIEW-63). A
+   run at a set time has the authority of the person who set the time, checked
+   again when it fires. A repeating run has the authority of the person who
+   created the instance. Write both into the specification first.
    _Done when_ a reminder fires in a parked space, a period repeats, a wake
-   missed while the server was down fires once, and a restart neither loses nor
-   repeats one. _Needs_ steps 1 and 2.
-4. [ ] **Settle time, stated by the author.** Let `once` and `agent`
-   wait for further changes before they run. That extends LANG-136, by which a
-   later change under the same key sends nothing, and
-   [EFFECT-62](../specs/compiled-row-runtime/10-effects-and-agents.md). First
-   settle which principal the run has when several writers caused it. It carries
-   the label of every change it combines (VIEW-68). Changes with different label
-   classes are combined separately, so that a private change never delays a run
-   that others can see. A longest wait keeps constant editing from postponing the
-   run without end.
+   missed while the server was down fires once, a person who lost access after
+   setting a time causes no run, and a restart neither loses nor repeats one.
+   _Needs_ steps 1 and 2.
+4. [ ] **Settle time, stated by the author.** Let `once` and `agent` wait for
+   further changes before they run, written `settle: { minutes: 5 }` in the
+   options. That extends LANG-136, by which a later change under the same key
+   sends nothing, and
+   [EFFECT-62](../specs/compiled-row-runtime/10-effects-and-agents.md). The wait
+   covers the call and its row, even when the key changes. Changes with
+   different label classes are combined separately, so that a private change
+   never delays a run that others can see. A run uses the last value of its
+   label class, has the authority of the last person who changed it, and carries
+   the label of the changes it combines (VIEW-68). A longest wait, ten times the
+   settle time by default, keeps constant editing from postponing the run
+   without end. Write these rules into the specification first.
    _Done when_ fifty changes within the settle time cause one run with the last
-   value, and constant editing still causes a run at the longest wait. _Needs_
-   step 3.
+   value, constant editing still causes a run at the longest wait, and a private
+   change does not move the time of a run over shared rows. _Needs_ step 3.
 
 ## Model calls and lookups
 
@@ -170,8 +176,8 @@ bytes from outside keep the label they arrived with.
     handles character sets and nested parts. A malformed message gives the parts
     that could be read and a list of problems. _Needs_ step 12.
 
-18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null` in
-    a function and in a stored field. The compiler refuses the type, and the
+18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
+    in a function and in a stored field. The compiler refuses the type, and the
     verifier refuses a stored null. Most JSON from services holds nulls, such as
     `"closed_at": null`. Accept null in functions first, then in stored fields,
     with the comparisons of LANG-98 in filters, grouping and indexes.
@@ -205,10 +211,15 @@ result on every target
 
 Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2,
 step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12, and
-step 17 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to #10804
-carry out the plan for [live
+step 17 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
+
+The browser module is one byte under its enforced size limit (CORE-17). Step 11
+raises the limit by the size of JSON. Every other step keeps code that only the
+server runs out of the browser build. Steps 3 and 18 add code that the browser
+needs, so a separate change first makes room by merging repeated generic code.
 
 ## After the cutover
 
