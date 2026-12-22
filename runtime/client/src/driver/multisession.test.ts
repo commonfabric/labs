@@ -191,6 +191,17 @@ describe("RowDriver", () => {
           notBefore: 0n,
           expires: 120000n,
         });
+        const elsewhere = issueDelegation(profile, {
+          kind: "represents",
+          delegate: device.did,
+          server: profile.did,
+          scope: fullScope,
+          notBefore: 0n,
+          expires: 120000n,
+        });
+        // Nothing is sent, so the next message is the request that follows.
+        await expect(a.openFurtherSession(device, { chain: [elsewhere] }))
+          .rejects.toThrow("not for this server");
         const next = a.openFurtherSession(device, { chain, readsFor });
         expect(decodeControl(await read())).toEqual({ kind: "further" });
         const proof = await challenge(2, device);

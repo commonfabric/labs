@@ -168,12 +168,13 @@ describe("row-auth-browser", () => {
       const start = BigInt(Date.now()) - 60_000n;
       await page.goto(route.href);
       await page.getByLabel("Identity key file").waitFor();
-      const identity = await page.locator("meta[name=server]")
-        .getAttribute("content");
+      const { identity } = await (await fetch(
+        new URL("/.well-known/cf-server", route),
+      )).json();
       await DeviceIdentity.link(
         disk,
         () => Promise.resolve(new SigningKey(seed)),
-        identity!,
+        identity,
         start + 1_800_000n,
         () => Promise.resolve(),
         () => start,

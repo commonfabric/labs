@@ -130,10 +130,6 @@ class Opening {
     const { chain = [], scope, readsFor } = this.options;
     const { nonce, identity, time } = challenge;
     this.clock = performance.now() - Number(time);
-    const links = readsFor ? [...chain, readsFor] : chain;
-    if (!links.every((link) => holdsOn(link, identity))) {
-      throw new Error("The delegation is not for this server");
-    }
     const actor = verifyChain(chain, this.key.did, scope, time, () => false);
     this.principal = actor.principal;
     this.bound = readsFor
@@ -142,7 +138,7 @@ class Opening {
     const proof = proveOpen(this.key, challenge, authority);
     const publicKey = this.key.publicKey;
     this.anchor = sessionAnchor(identity, nonce, this.nonce, publicKey);
-    const issued = links.filter((link) =>
+    const issued = (readsFor ? [...chain, readsFor] : chain).filter((link) =>
       link.issuer !== this.key.did && !presented.has(link.issuer)
     );
     this.presents = [this.key.did, ...issued.map((link) => link.issuer)];
@@ -305,6 +301,15 @@ export class Connection {
     if (this.#leases.size >= this.maxSessions) {
       throw new Error("Session limit reached");
     }
+    // The server waits for an `open` once it is asked for a session, so a
+    // delegation it would refuse (IDENT-27) is found before asking.
+    const { chain = [], readsFor } = options;
+    const server = this.#identity;
+    if (
+      !(readsFor ? [...chain, readsFor] : chain).every((link) =>
+        holdsOn(link, server)
+      )
+    ) throw new Error("The delegation is not for this server");
     const opening = new Opening(key, options, this.#leases.size > 0);
     if (opening.further) this.#socket.send(encodeControl({ kind: "further" }));
     this.#opening = opening;
