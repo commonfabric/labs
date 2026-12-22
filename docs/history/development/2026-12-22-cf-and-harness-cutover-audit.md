@@ -27,8 +27,8 @@ against a real model gateway, a `runsc` sandbox or a shared deployment.
 
 | What | Evidence |
 | --- | --- |
-| `cf dev --agent` prints four `CF_HARNESS_FABRIC_*` exports that the harness ignores | `runtime/core/cf/src/host.rs` prints them and `docs/development/cf.md` says to copy them into the agent's environment. The harness binary does not contain the names, and its `describe` output is the same with and without them (ran). The Fabric provider reads only profile `settings`. |
-| `cf dev --agent` stops before it prints anything | The server refuses the agent's link with class `policy` (ran). The link lasts one day plus a minute, and `cf dev` admits one day. |
+| `cf dev --agent` is written to print four `CF_HARNESS_FABRIC_*` exports, which the harness ignores | `runtime/core/cf/src/host.rs` holds the code and `docs/development/cf.md` says to copy them into the agent's environment. The harness binary does not contain the names, and its `describe` output is the same with and without them (ran). The Fabric provider reads only profile `settings`. |
+| `cf dev --agent` stops before it prints the exports and the server's URL | It reports that it signed the link, then the server refuses to record the link, with class `policy` (ran). The link lasts one day plus a minute, and `cf dev` admits one day. |
 | `cf dev` rebuilds the browser assets at every start | It expects four files in the build manifest. The builder writes five. |
 | Module 24 of the specification documents `--fabric-space`, `--fabric-identity`, `--fabric-delegation`, `--fabric-deployment` and `--max-confidentiality` | `cf-harness run --fabric-space` answers "no option of this command" (ran). None of the others is an option of the Rust command either. |
 | `scripts/start-local-dev.sh`, `restart-local-dev.sh`, `share-pattern-via-tailscale.sh` and `db_view.sh` | They use `runtime/toolshed`, which the cutover removed. `bin/cf dev` is the replacement. The start script's tests use a stand-in server, so they do not show this. |
