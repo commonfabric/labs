@@ -297,6 +297,81 @@ export const promptRoot: RootPrompt = async () => {
   return key;
 };
 
+/**
+ * Opens the first device session during enrollment. On a monolithic server
+ * (which advertises `"release-session"`), the enrollment handshake establishes
+ * the personal space synchronously. On a distributed router, `Open` terminates
+ * without creating storage, so a fresh sign-in probes the personal space and
+ * falls back to `registerHome` before reconnecting.
+ */
+export async function openEnrolledConnection(
+  server: Deployment,
+  root: Awaited<ReturnType<RootPrompt>>,
+  candidate: DeviceIdentity,
+  renewing: boolean,
+  options: {
+    end?: (message: EndSession) => Promise<void>;
+    firstView?: string;
+    connect?: typeof connectDevice;
+    establish?: typeof registerHome;
+  } = {},
+): Promise<DeviceConnection> {
+  const openDevice = options.connect ?? connectDevice;
+  const establishHome = options.establish ?? registerHome;
+  let connection: DeviceConnection | undefined;
+  const connect = () =>
+    openDevice(
+      server,
+      candidate,
+      candidate.principal,
+      (message) => options.end?.(message) ?? Promise.resolve(),
+      options.firstView,
+    );
+  const establishAndReconnect = async () => {
+    connection?.socket.close();
+    connection = undefined;
+    await establishHome(server, root);
+    connection = await connect();
+  };
+  let opened: DeviceConnection;
+  try {
+    opened = await connect();
+  } catch (error) {
+    if (
+      !renewing && error instanceof Error &&
+      error.message === "Session ended (authentication)"
+    ) {
+      await establishAndReconnect();
+      return connection!;
+    }
+    throw error;
+  }
+  connection = opened;
+  if (!renewing && !opened.welcome.offers?.includes("release-session")) {
+    let personalSpaceMissing = false;
+    try {
+      const resolved = await opened.driver.resolve(
+        `cf://${server.base.host}/${candidate.principal}/~space`,
+      );
+      personalSpaceMissing = resolved.kind === "notFound" ||
+        resolved.kind === "unavailable";
+    } catch (error) {
+      if (
+        error instanceof RowUnavailable ||
+        error instanceof RowDisconnected
+      ) {
+        personalSpaceMissing = true;
+      } else {
+        throw error;
+      }
+    }
+    if (personalSpaceMissing) {
+      await establishAndReconnect();
+    }
+  }
+  return connection;
+}
+
 /** Queues links during deployment discovery and handles later identity changes. */
 export function deviceLogin(
   initial: DeviceLinkFragment,
@@ -369,63 +444,13 @@ export function deviceLogin(
         now,
         {
           async open(candidate) {
-            const connect = () =>
-              connectDevice(
-                server,
-                candidate,
-                candidate.principal,
-                (message) => end?.(message) ?? Promise.resolve(),
-                firstView?.(candidate),
-              );
-            const establishAndReconnect = async () => {
-              connection?.socket.close();
-              connection = undefined;
-              await registerHome(server, root);
-              connection = await connect();
-            };
-            let opened: DeviceConnection;
-            try {
-              opened = await connect();
-            } catch (error) {
-              if (
-                !renewing && error instanceof Error &&
-                error.message === "Session ended (authentication)"
-              ) {
-                await establishAndReconnect();
-                return;
-              }
-              throw error;
-            }
-            connection = opened;
-            if (
-              !renewing && !opened.welcome.offers?.includes("release-session")
-            ) {
-              // A monolithic server (which advertises "release-session")
-              // establishes the personal space synchronously during the
-              // enrollment handshake. A distributed router terminates Open
-              // without creating storage; probe whether the personal space
-              // exists and fall back to registerHome if absent or refused.
-              let personalSpaceMissing = false;
-              try {
-                const resolved = await opened.driver.resolve(
-                  `cf://${server.base.host}/${candidate.principal}/~space`,
-                );
-                personalSpaceMissing = resolved.kind === "notFound" ||
-                  resolved.kind === "unavailable";
-              } catch (error) {
-                if (
-                  error instanceof RowUnavailable ||
-                  error instanceof RowDisconnected
-                ) {
-                  personalSpaceMissing = true;
-                } else {
-                  throw error;
-                }
-              }
-              if (personalSpaceMissing) {
-                await establishAndReconnect();
-              }
-            }
+            connection = await openEnrolledConnection(
+              server,
+              root,
+              candidate,
+              renewing,
+              { end, firstView: firstView?.(candidate) },
+            );
           },
         },
       );

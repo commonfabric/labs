@@ -2,10 +2,14 @@ import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 
 import {
+  type Deployment,
+  type DeviceConnection,
   DeviceIdentity,
   hostChannel,
   hostProofBytes,
+  RowDisconnected,
   RowSession,
+  RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
@@ -49,6 +53,7 @@ import {
 import { registrationStatus } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
+import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -1101,5 +1106,266 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(0);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+  });
+
+  it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {
+    const root = new SigningKey();
+    const server: Deployment = {
+      base: new URL("https://watershed.example/"),
+      identity: new SigningKey().did,
+    };
+    const candidate = { principal: root.did } as unknown as DeviceIdentity;
+
+    const makeConn = (
+      offers: string[],
+      resolveImpl: (addr: string) => Promise<unknown>,
+    ) => {
+      let closed = false;
+      const conn = {
+        socket: {
+          close() {
+            closed = true;
+          },
+        },
+        welcome: { offers },
+        driver: { resolve: resolveImpl },
+      } as unknown as DeviceConnection;
+      return { conn, isClosed: () => closed };
+    };
+
+    // 1. Monolithic server ("release-session" offered): no probe, no registerHome.
+    {
+      let probes = 0;
+      let established = 0;
+      const first = makeConn(["base", "release-session"], () => {
+        probes++;
+        return Promise.resolve({ kind: "notFound" });
+      });
+      const result = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: () => Promise.resolve(first.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      expect(result).toBe(first.conn);
+      expect(probes).toBe(0);
+      expect(established).toBe(0);
+      expect(first.isClosed()).toBe(false);
+    }
+
+    // 2. Renewing skips probe even without "release-session".
+    {
+      let probes = 0;
+      let established = 0;
+      const first = makeConn(["base"], () => {
+        probes++;
+        return Promise.resolve({ kind: "notFound" });
+      });
+      const result = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        true,
+        {
+          connect: () => Promise.resolve(first.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      expect(result).toBe(first.conn);
+      expect(probes).toBe(0);
+      expect(established).toBe(0);
+    }
+
+    // 3. Distributed router where personal space already exists ("found"): probes once, no registerHome.
+    {
+      const probed: string[] = [];
+      let established = 0;
+      const first = makeConn(["base", "d52-compact"], (addr) => {
+        probed.push(addr);
+        return Promise.resolve({ kind: "found" });
+      });
+      const result = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: () => Promise.resolve(first.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      expect(result).toBe(first.conn);
+      expect(probed).toEqual([`cf://watershed.example/${root.did}/~space`]);
+      expect(established).toBe(0);
+      expect(first.isClosed()).toBe(false);
+    }
+
+    // 4. Distributed router where probe returns notFound/unavailable or throws
+    //    RowUnavailable/RowDisconnected: closes first socket, runs registerHome, reconnects.
+    for (
+      const probeResult of [
+        () => Promise.resolve({ kind: "notFound" }),
+        () => Promise.resolve({ kind: "unavailable" }),
+        () => Promise.reject(new RowUnavailable("refused")),
+        () => Promise.reject(new RowDisconnected("closed")),
+      ]
+    ) {
+      let connects = 0;
+      let established = 0;
+      const first = makeConn(["base", "d52-compact"], probeResult);
+      const second = makeConn(["base", "d52-compact"], () => {
+        throw new Error("should not probe after reconnect");
+      });
+      const result = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: () =>
+            Promise.resolve(++connects === 1 ? first.conn : second.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      expect(result).toBe(second.conn);
+      expect(first.isClosed()).toBe(true);
+      expect(established).toBe(1);
+      expect(connects).toBe(2);
+    }
+
+    // 5. Unexpected resolve error propagates without calling registerHome.
+    {
+      let established = 0;
+      const first = makeConn(
+        ["base"],
+        () => Promise.reject(new Error("unexpected")),
+      );
+      await expect(
+        openEnrolledConnection(server, root, candidate, false, {
+          connect: () => Promise.resolve(first.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        }),
+      ).rejects.toThrow("unexpected");
+      expect(established).toBe(0);
+    }
+
+    // 6. Connect rejecting with "Session ended (authentication)" on fresh sign-in
+    //    falls back to registerHome and reconnects; non-auth errors or renewals rethrow.
+    {
+      let connects = 0;
+      let established = 0;
+      const second = makeConn(
+        ["base"],
+        () => Promise.resolve({ kind: "found" }),
+      );
+      const result = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: () =>
+            ++connects === 1
+              ? Promise.reject(new Error("Session ended (authentication)"))
+              : Promise.resolve(second.conn),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      expect(result).toBe(second.conn);
+      expect(established).toBe(1);
+      expect(connects).toBe(2);
+    }
+    {
+      let established = 0;
+      await expect(
+        openEnrolledConnection(server, root, candidate, false, {
+          connect: () =>
+            Promise.reject(new Error("Session ended (update-required)")),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        }),
+      ).rejects.toThrow("update-required");
+      expect(established).toBe(0);
+    }
+    {
+      let established = 0;
+      await expect(
+        openEnrolledConnection(server, root, candidate, true, {
+          connect: () =>
+            Promise.reject(new Error("Session ended (authentication)")),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        }),
+      ).rejects.toThrow("authentication");
+      expect(established).toBe(0);
+    }
+  });
+
+  it("reuses a valid stored device and clears pending link entropy in deviceLogin", async () => {
+    const restore = installGlobals({
+      location: new URL("https://shell.invalid/"),
+      localStorage: {
+        getItem: () => null,
+        setItem() {},
+        removeItem() {},
+      },
+    });
+    try {
+      const entropy = new Uint8Array([1, 2, 3, 4]);
+      const login = deviceLogin({ kind: "entropy", entropy }, () => {});
+      login.discardPending();
+      expect([...entropy]).toEqual([0, 0, 0, 0]);
+
+      const root = new SigningKey();
+      const device = await DeviceIdentity.link(
+        localStorage,
+        () => Promise.resolve(root),
+        { lifetimeMs: 7n * 24n * 60n * 60n * 1000n },
+        () => Promise.resolve(),
+      );
+      const server = {
+        authority: "server.invalid",
+        endpoint: "wss://server.invalid/api/storage/memory",
+        identity: { did: "did:key:zServer" },
+        now: () => BigInt(Date.now()),
+      } as unknown as Deployment;
+
+      const signed = await login.authenticate(
+        server,
+        () => Promise.resolve(),
+        () => Promise.resolve(),
+      );
+      expect(signed.device.principal).toBe(device.principal);
+      expect(signed.connection).toBeUndefined();
+      login.dispose();
+    } finally {
+      restore();
+    }
   });
 });

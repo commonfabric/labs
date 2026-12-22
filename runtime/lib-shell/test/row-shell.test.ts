@@ -1534,5 +1534,148 @@ describe("T-SHARE-14 room creation", () => {
         ),
       ).rejects.toThrow("Space operation refused");
     }
+
+    // 4. Ignores unrelated replies, aborts retry backoff on socket close or
+    //    already-closing socket, and rejects immediately when maxWaitMs <= 0.
+    {
+      const messages: unknown[] = [];
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send(bytes: Bytes) {
+          const decoded = decodeSpaceMessage(bytes);
+          if (decoded.kind !== "create") throw new Error("Expected create");
+          messages.push({ kind: "frame", seq: 1n });
+          messages.push({
+            kind: "created",
+            seq: 2n,
+            requestId: decoded.requestId - 1,
+            result: { kind: "refused" },
+          });
+          messages.push({
+            kind: "created",
+            seq: 3n,
+            requestId: decoded.requestId,
+            result: {
+              kind: "created",
+              space: decoded.genesis.space,
+              generation: 1n,
+              spaceInstance: "33".repeat(32),
+            },
+          });
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages,
+        receive: (index: number) => Promise.resolve(messages[index]),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      const reply = await exchangeGenesis(fakeSocket, fakeDriver, {
+        kind: "create",
+        requestId: 0xffff_ffff,
+        genesis: signGenesis(owner, owner.did),
+      });
+      expect(reply.result.kind).toBe("created");
+    }
+    {
+      // Immediate zero budget hits receiveWithTimeout's remainingMs <= 0 guard.
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send() {},
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages: [],
+        receive: () => new Promise<never>(() => {}),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      await expect(
+        exchangeGenesis(
+          fakeSocket,
+          fakeDriver,
+          {
+            kind: "create",
+            requestId: 0xffff_ffff,
+            genesis: signGenesis(owner, owner.did),
+          },
+          undefined,
+          { maxWaitMs: 0 },
+        ),
+      ).rejects.toThrow("Space operation refused");
+    }
+    {
+      // Already-closing socket aborts retry backoff immediately.
+      const messages: unknown[] = [];
+      const fakeSocket = {
+        readyState: WebSocket.CLOSED,
+        send(bytes: Bytes) {
+          const decoded = decodeSpaceMessage(bytes);
+          if (decoded.kind !== "create") throw new Error("Expected create");
+          messages.push({
+            kind: "refusal",
+            seq: 1n,
+            subId: 0,
+            requestId: decoded.requestId,
+            reason: "busy",
+            retryAfterMs: 1_000,
+          });
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages,
+        receive: (index: number) => Promise.resolve(messages[index]),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      await expect(
+        exchangeGenesis(fakeSocket, fakeDriver, {
+          kind: "create",
+          requestId: 0xffff_ffff,
+          genesis: signGenesis(owner, owner.did),
+        }),
+      ).rejects.toThrow("Connection closed");
+    }
+    {
+      // Socket closing mid-backoff rejects immediately and clears the timer.
+      const messages: unknown[] = [];
+      const listeners = new Set<() => void>();
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        send(bytes: Bytes) {
+          const decoded = decodeSpaceMessage(bytes);
+          if (decoded.kind !== "create") throw new Error("Expected create");
+          messages.push({
+            kind: "refusal",
+            seq: 1n,
+            subId: 0,
+            requestId: decoded.requestId,
+            reason: "busy",
+            retryAfterMs: 5_000,
+          });
+        },
+        addEventListener(type: string, fn: () => void) {
+          if (type === "close") {
+            listeners.add(fn);
+            queueMicrotask(() => {
+              for (const cb of [...listeners]) cb();
+            });
+          }
+        },
+        removeEventListener(type: string, fn: () => void) {
+          if (type === "close") listeners.delete(fn);
+        },
+      } as unknown as WebSocket;
+      const fakeDriver = {
+        messages,
+        receive: (index: number) => Promise.resolve(messages[index]),
+      } as unknown as Parameters<typeof exchangeGenesis>[1];
+      await expect(
+        exchangeGenesis(fakeSocket, fakeDriver, {
+          kind: "create",
+          requestId: 0xffff_ffff,
+          genesis: signGenesis(owner, owner.did),
+        }),
+      ).rejects.toThrow("Connection closed");
+    }
   });
 });
