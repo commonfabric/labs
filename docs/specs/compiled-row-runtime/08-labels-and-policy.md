@@ -1251,7 +1251,7 @@ builds it as proposed.
 | Declared-policy changes that are local to a branch | A rehearsal needs to test a tightened policy without changing the main line, while revocations and consumed claims stay global | M11 |
 | Rows already derived from a source that is later revoked | The engine relies on the stored label and retracts nothing. Whether that is sufficient has to be stated. | The work on changes of access |
 | Consumed claims kept per confidentiality class | LABEL-78 changes what a consume at one class can observe of another | The work on changes of access |
-| Which exchange rules run when a boundary check is given evidence bound to a value | A discharge bound to a value (LABEL-27, LABEL-76) adds a fact about that value at the commit check. The rules that the evaluation of a read applies to a value would have to run there too, or the discharge matches nothing. Which rules run at which stage is the specification's to say. | The work on changes of access |
+| Which rules can use evidence first supplied at commit | CFC §5.3 specifies exchange at observation, write and release. Only a value-intrinsic rule carries a reduction forward to a derived value. Which rules can use a discharge bound to a value (LABEL-27, LABEL-76) when the evidence arrives at commit? For a reviewed copy, the policy also needs to cover the destination and audience (§3.8.4). | The work on changes of access |
 
 ### Open
 
