@@ -493,6 +493,7 @@ exercise invalid receipts inside a test build of the host.
 Cross-pattern confirmation is a
 [proposed client profile](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#native-presentations-proposal).
 The prototype cannot prove what pixels a person saw. Release requires an
-isolated review surface, protected keys and a way to verify statements signed by
-trusted publishers over each target binding and its provider contract. Publisher
-verification and the cross-plan trust ruling remain open.
+isolated review surface and protected keys. The operator accepts a
+presentation's wording by installing it. Before anyone else can install one, the
+server needs a way to verify statements signed by trusted publishers over each
+target binding and its provider contract. Publisher verification remains open.

@@ -700,8 +700,9 @@ separate presenter returns `...page` and writes overrides such as
 `[UI.terminal]` and `[UI.swiftUI]`. The demo lowers native JSX to
 parameterized data queries and retains the spread for LANG-61. The provider
 declares its protected write once. Each target can bind its own button to
-the exported verb. Cross-plan confirmation remains a proposal under LANG-121
-and LANG-122.
+the exported verb. The two plans compile separately, so the server compares
+the names a reviewed button declares with the provider's contract (LANG-121,
+LANG-122, LABEL-103).
 
 - **LANG-52.** A view is JSX in the record a pattern returns. The `[UI]`
   property names the default view. Each static member of the imported

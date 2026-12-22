@@ -286,7 +286,8 @@ prototype follows those outputs through a shared remote session.
 | Draw a target output | READ-14, CLIENT-89 | The prototype follows a labeled export and applies deltas in order. |
 | Remove content after revocation | CLIENT-21, CLIENT-22 | A live host drops withdrawn rows and cached controls. |
 | Show a cached widget | CLIENT-127 to CLIENT-131, SPACE-11 | The application gives the widget a snapshot only if every label has empty confidentiality and everyone can read its space. |
-| Confirm a reviewed action across two pattern plans | Not served | LABEL-103 places the template in the handler's plan. D55 covers who draws the control. |
+| Confirm a reviewed action across two pattern plans | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-132 | The operator installs the presentation for its provider. The host confirms the current disclosure, and the server checks both plans and the provider's contract at commit. |
+| Install a presentation with a reviewed control as someone other than the operator | Not served | LABEL-103 admits only a presentation the operator installed, and verification of publishers is an open question of module 09. |
 
 ## Weaver
 
@@ -419,7 +420,7 @@ is undecided.
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |
 | Tell a deleted space from one the principal may not open | The shell, CFS and Loom | SPACE-23, ADDR-15. A ruling module 21 lists. |
-| Confirm a reviewed action across two pattern plans | Native presentation hosts | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-73 and CLIENT-132. |
+| Install a presentation with a reviewed control as someone other than the operator | Native presentation hosts | LABEL-103. Verification of publishers is open in [Native presentations](09-client-and-rendering.md#native-presentations-proposal). |
 | Print a rendered view from a row client | The command line | READ-12. |
 | Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |
 | Read the cause of a fault as the pattern's owner | The command line | SERVER-37. The cause is in the operator's log and in the file the inspector reads. |

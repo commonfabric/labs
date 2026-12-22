@@ -679,8 +679,10 @@ none (D6).
   subject to §8.15.9. The handler that writes must be authorized. The
   binding's action, surface and ordered integrity requirements must match
   that writer's contract. The event carries evidence that the server verified
-  (CLIENT-66) for a reviewed binding of that handler, in a template of
-  the handler's plan admitted by the deployment policy (CLIENT-70). The
+  (CLIENT-66) for a reviewed binding of that handler, in a template
+  admitted by the deployment policy (CLIENT-70). The template belongs to
+  the handler's plan, or to a [presentation](09-client-and-rendering.md#native-presentations-proposal)
+  that the deployment's operator installed for the handler's instance. The
   instance and the owning row in the evidence's record are the ones the
   event runs on (CLIENT-80).
   The commit consumes the evidence (CLIENT-69, LABEL-77), so one gesture

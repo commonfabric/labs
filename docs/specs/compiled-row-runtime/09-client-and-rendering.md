@@ -952,21 +952,30 @@ matches that delivery to the installed provider, protected verb, view and
 target template. Pattern code cannot supply the mark. It conveys neither
 publisher endorsement nor permission to commit the write.
 
-The prototype permits cross-plan confirmation only with independent
-endorsement off (CLIENT-70) and no explicit review rules for the provider
-plan. A plan endorsement alone cannot establish this cross-plan binding.
-The signed receipt names the exported verb. Its one-use claim cannot
-stand in for a template handler with the same number.
+A presentation wraps the pattern that provides its verbs, so its template
+is outside the handler's plan. LABEL-103 admits a reviewed control in such
+a template when the deployment's operator installed the presentation for
+that provider. The installation names both instances, both plan versions
+and the verbs the presentation may use. The server compares the declared
+names with the provider's contract, and it cannot judge the wording. The
+operator accepts the wording by installing the presentation.
+[D55](decisions.md) separately trusts the host to show the template and
+report the activation truthfully.
 
-LABEL-103 places the template in the handler's own plan. [D55](decisions.md)
-lets the host draw the control. It leaves the plan requirement in place.
-A proposed extension would accept a publisher's signed
-statement covering the target template and its exact provider binding,
-with a verifier that can accept new signed library entries without a client
-rebuild. Who may sign, how a statement expires or is revoked, and how the
-host isolates the control need rulings before production use. Until then
-production hosts must refuse cross-plan confirmation. SPACE-25 applies only
-to the space instance.
+The server refuses such a confirmation when independent endorsement is on
+(CLIENT-70) or the provider's plan has explicit review rules. Endorsing
+the provider's plan does not admit a separate presentation. The signed
+receipt names the exported verb. Its one-use claim cannot stand in for a
+template handler with the same number.
+
+Verification of publishers is to take the place of the operator's
+acceptance. It would check a publisher's signed statement covering the
+target template and its exact provider binding, with a verifier that can
+accept new signed library entries without a client rebuild. Who may sign,
+how a statement expires or is revoked, and how the host isolates the
+control need rulings. Only the operator may install a presentation with a
+reviewed control until that verification exists. SPACE-25 applies only to
+the space instance.
 
 **Verification for the proposal.** Extend the following scenarios when the
 profile is adopted.
