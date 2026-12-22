@@ -527,7 +527,7 @@ pub fn language() -> Table {
                 ("value", "string"),
                 (
                     "oncf-change",
-                    "(event: { value: string; detail: { value: string } }) => void",
+                    "(event: { detail: { value: string } }) => void",
                 ),
             ]),
         },

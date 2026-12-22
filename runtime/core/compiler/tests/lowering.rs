@@ -5535,10 +5535,7 @@ fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
     }
 
     // A plan from another compiler is held to the same rules.
-    let reject = |change: &dyn Fn(
-        &mut std::collections::BTreeMap<Text, EventBinding>,
-        &mut Vec<TemplateNode>,
-    )| {
+    let reject = |change: &dyn Fn(&mut TemplateNode)| {
         let mut plan = plan.clone();
         let node = plan
             .templates
@@ -5548,20 +5545,25 @@ fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
                 _ => None,
             })
             .unwrap();
-        let TemplateNode::Component {
-            events, children, ..
-        } = node
-        else {
-            panic!("{node:?}")
-        };
-        change(events, children);
+        assert!(matches!(node, TemplateNode::Component { .. }), "{node:?}");
+        change(node);
         assert!(verify_plan(&plan).is_err());
     };
-    reject(&|events, _| events.clear());
-    reject(&|events, _| {
-        events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+    reject(&|node| {
+        if let TemplateNode::Component { events, .. } = node {
+            events.clear();
+        }
     });
-    reject(&|_, children| children.push(TemplateNode::Fragment { children: vec![] }));
+    reject(&|node| {
+        if let TemplateNode::Component { events, .. } = node {
+            events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+        }
+    });
+    reject(&|node| {
+        if let TemplateNode::Component { children, .. } = node {
+            children.push(TemplateNode::Fragment { children: vec![] });
+        }
+    });
 }
 
 #[test]

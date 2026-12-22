@@ -176,9 +176,7 @@ export declare namespace JSX {
     "cf-url-param": {
       name: string;
       value: string;
-      "oncf-change": (
-        event: { value: string; detail: { value: string } },
-      ) => void;
+      "oncf-change": (event: { detail: { value: string } }) => void;
     };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.
