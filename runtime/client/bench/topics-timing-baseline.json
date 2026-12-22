@@ -1,4 +1,5 @@
 {
   "commit": "a6e1ea3d74a28f4835e24b27505c6b58357f757a",
-  "limitPercent": 15
+  "limitPercent": 15,
+  "bytesLimitPercent": 2
 }

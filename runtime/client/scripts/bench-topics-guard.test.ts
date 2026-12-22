@@ -6,63 +6,80 @@ import { compareRuns, type Run, table } from "./bench-topics-guard.ts";
 
 describe("bench-topics-guard", () => {
   /** A run in which each action takes the given time. */
-  function timed(cold: number, search = 100, generated = "a"): Run {
+  function timed(
+    cold: number,
+    search = 100,
+    generated = "a",
+    payloadBytes = 1000,
+  ): Run {
     const key = "28ms-15mbps.topics.scale.4800.";
     return {
       gitSha: "0".repeat(40),
       snapshot: { generated },
       browser: {
-        [key + "cold"]: { medianMs: cold },
-        [key + "switchCold"]: { medianMs: 200 },
-        [key + "switchNext"]: { medianMs: 100 },
-        [key + "search"]: { medianMs: search },
+        [key + "cold"]: { medianMs: cold, payloadBytes },
+        [key + "switchCold"]: { medianMs: 200, payloadBytes },
+        [key + "switchNext"]: { medianMs: 100, payloadBytes },
+        [key + "search"]: { medianMs: search, payloadBytes },
       },
     };
   }
+
+  const limits = { ms: 15, bytes: 2 };
 
   describe("compareRuns()", () => {
     it("returns the change between the fastest runs of each version", () => {
       const [cold] = compareRuns(
         [timed(1000), timed(1100)],
         [timed(1900), timed(1100)],
-        15,
+        limits,
       );
-      expect(cold).toMatchObject({
-        action: "cold",
-        before: 1000,
-        after: 1100,
-        slower: false,
-      });
-      expect(cold.percent).toBeCloseTo(10);
+      expect(cold.action).toBe("cold");
+      expect(cold.ms).toMatchObject({ before: 1000, after: 1100, over: false });
+      expect(cold.ms.percent).toBeCloseTo(10);
     });
 
     it("marks only the actions that slowed by more than the limit", () => {
       const slower = (after: Run) =>
-        compareRuns([timed(1000)], [after], 25).filter((c) => c.slower)
+        compareRuns([timed(1000)], [after], { ms: 25, bytes: 2 })
+          .filter((c) => c.ms.over)
           .map((c) => c.action);
       expect(slower(timed(1250))).toEqual([]);
       expect(slower(timed(1251))).toEqual(["cold"]);
       expect(slower(timed(500, 126))).toEqual(["search"]);
     });
 
+    it("holds socket bytes to their own limit", () => {
+      const over = (bytes: number) =>
+        compareRuns([timed(1000)], [timed(1000, 100, "a", bytes)], limits)
+          .map((c) => [c.ms.over, c.bytes.over]);
+      expect(over(1020)).toEqual(Array(4).fill([false, false]));
+      expect(over(1021)).toEqual(Array(4).fill([false, true]));
+    });
+
     it("throws when the versions generate different boards", () => {
-      expect(() => compareRuns([timed(1)], [timed(1, 100, "b")], 15))
+      expect(() => compareRuns([timed(1)], [timed(1, 100, "b")], limits))
         .toThrow("Move the baseline");
     });
 
     it("throws when a version has no runs or lacks a timing", () => {
-      expect(() => compareRuns([], [timed(1)], 15)).toThrow("Missing runs");
-      expect(() => compareRuns([timed(1)], [{ ...timed(1), browser: {} }], 15))
+      expect(() => compareRuns([], [timed(1)], limits)).toThrow("Missing runs");
+      expect(() =>
+        compareRuns([timed(1)], [{ ...timed(1), browser: {} }], limits)
+      )
         .toThrow("Missing timing 28ms-15mbps.topics.scale.4800.cold");
     });
   });
 
   describe("table()", () => {
-    it("returns a row for each action and names those over the limit", () => {
-      const text = table(compareRuns([timed(1000)], [timed(1200, 90)], 15));
+    it("returns two rows for each action and names those over the limit", () => {
+      const text = table(compareRuns([timed(1000)], [timed(1200, 90)], limits));
       expect(text).toContain("| 1000 ms | 1200 ms | +20.0% (over the limit) |");
       expect(text).toContain("| Search | 100 ms | 90 ms | -10.0% |");
-      expect(text.split("\n")).toHaveLength(6);
+      expect(text).toContain(
+        "| Search, socket bytes | 1000 B | 1000 B | +0.0% |",
+      );
+      expect(text.split("\n")).toHaveLength(10);
     });
   });
 });

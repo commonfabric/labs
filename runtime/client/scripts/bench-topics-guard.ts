@@ -1,6 +1,7 @@
 /**
  * Times the Topics page of this checkout against a baseline commit on the same
- * machine, and fails when an action takes longer than the limit allows.
+ * machine, and fails when an action takes longer, or moves more bytes over the
+ * socket, than the limits allow.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -15,13 +16,14 @@ import baseline from "../bench/topics-timing-baseline.json" with {
 
 const usage =
   `deno task bench-topics-guard [--baseline COMMIT] [--limit PERCENT]
-  [--iterations 5] [--output FILE] [--report-only]
+  [--bytes-limit PERCENT] [--iterations 5] [--output FILE] [--report-only]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order, and
 its faster run counts.
---limit is the slowdown, in percent, that fails the run. With --report-only a
-slowdown is printed and the run passes.`;
+--limit is the slowdown, in percent, that fails the run. --bytes-limit is the
+growth in socket bytes that does. With --report-only either one is printed and
+the run passes.`;
 
 /** The delay and rate at which opening a Topic takes as long as on Watershed. */
 const rtt = 28, mbps = 15;
@@ -41,26 +43,44 @@ type Action = keyof typeof actions;
 const recordSchema = z.object({
   gitSha: z.string(),
   snapshot: z.object({ generated: z.string() }),
-  browser: z.record(z.string(), z.object({ medianMs: z.number().positive() })),
+  browser: z.record(
+    z.string(),
+    z.object({
+      medianMs: z.number().positive(),
+      payloadBytes: z.number().positive(),
+    }),
+  ),
 });
 
 /** The parts of a benchmark record that the comparison reads. */
 export type Run = z.infer<typeof recordSchema>;
 
-/** One action's fastest run, by median, for each version. */
-export interface Change {
-  action: Action;
+/** A measured value in each version, and whether it grew past its limit. */
+export interface Growth {
   before: number;
   after: number;
   percent: number;
-  slower: boolean;
+  over: boolean;
+}
+
+/** One action's time and socket bytes, each from the version's lowest run. */
+export interface Change {
+  action: Action;
+  ms: Growth;
+  bytes: Growth;
+}
+
+/** The growth, in percent, that each measurement allows. */
+export interface Limits {
+  ms: number;
+  bytes: number;
 }
 
 /** Compares the runs of two versions that timed the same generated board. */
 export function compareRuns(
   before: Run[],
   after: Run[],
-  limit: number,
+  limits: Limits,
 ): Change[] {
   const shapes = new Set(
     [...before, ...after].map((run) => run.snapshot.generated),
@@ -72,38 +92,44 @@ export function compareRuns(
         "that generates the current one.",
     );
   }
-  // Other work on the machine slows a run, so the fastest one is compared.
-  const fastest = (runs: Run[], action: Action) => {
-    const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
-    return minOf(runs.map((run) => {
-      const timing = run.browser[key];
-      if (!timing) throw new Error("Missing timing " + key);
-      return timing.medianMs;
-    }));
-  };
   return (Object.keys(actions) as Action[]).map((action) => {
-    const from = fastest(before, action), to = fastest(after, action);
-    const percent = (to / from - 1) * 100;
+    const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
+    // Other work on the machine slows a run, so the lowest one is compared.
+    const growth = (
+      field: "medianMs" | "payloadBytes",
+      limit: number,
+    ): Growth => {
+      const [from, to] = [before, after].map((runs) =>
+        minOf(runs.map((run) => {
+          const metric = run.browser[key];
+          if (!metric) throw new Error("Missing timing " + key);
+          return metric[field];
+        }))
+      );
+      const percent = (to - from) / from * 100;
+      return { before: from, after: to, percent, over: percent > limit };
+    };
     return {
       action,
-      before: from,
-      after: to,
-      percent,
-      slower: percent > limit,
+      ms: growth("medianMs", limits.ms),
+      bytes: growth("payloadBytes", limits.bytes),
     };
   });
 }
 
 /** Formats the comparison as a Markdown table. */
 export function table(changes: Change[]): string {
+  const cells = ({ before, after, percent, over }: Growth, unit: string) =>
+    `${before.toFixed(0)} ${unit} | ${after.toFixed(0)} ${unit} | ` +
+    `${percent < 0 ? "" : "+"}${percent.toFixed(1)}%` +
+    (over ? " (over the limit)" : "");
   return [
     "| Action | Baseline | This version | Change |",
     "| --- | ---: | ---: | ---: |",
-    ...changes.map((c) =>
-      `| ${actions[c.action]} | ${c.before.toFixed(0)} ms | ` +
-      `${c.after.toFixed(0)} ms | ${c.percent < 0 ? "" : "+"}` +
-      `${c.percent.toFixed(1)}%${c.slower ? " (over the limit)" : ""} |`
-    ),
+    ...changes.flatMap(({ action, ms, bytes }) => [
+      `| ${actions[action]} | ${cells(ms, "ms")} |`,
+      `| ${actions[action]}, socket bytes | ${cells(bytes, "B")} |`,
+    ]),
   ].join("\n");
 }
 
@@ -133,7 +159,7 @@ async function measure(root: string, iterations: number, history: string) {
 
 async function main() {
   const flags = parseArgs(Deno.args, {
-    string: ["baseline", "limit", "iterations", "output"],
+    string: ["baseline", "limit", "bytes-limit", "iterations", "output"],
     boolean: ["report-only", "help"],
     unknown() {
       throw new Error(usage);
@@ -141,10 +167,13 @@ async function main() {
   });
   if (flags.help) return console.log(usage);
   const commit = flags.baseline ?? baseline.commit;
-  const limit = Number(flags.limit ?? baseline.limitPercent);
+  const limits = {
+    ms: Number(flags.limit ?? baseline.limitPercent),
+    bytes: Number(flags["bytes-limit"] ?? baseline.bytesLimitPercent),
+  };
   const iterations = Number(flags.iterations ?? 5);
   if (
-    !/^[0-9a-f]{40}$/.test(commit) || !(limit > 0) ||
+    !/^[0-9a-f]{40}$/.test(commit) || !(limits.ms > 0) || !(limits.bytes > 0) ||
     !Number.isSafeInteger(iterations) || iterations < 1 || flags.output === ""
   ) throw new Error(usage);
   const root = resolve(fromFileUrl(import.meta.url), "../../../..");
@@ -166,21 +195,25 @@ async function main() {
         ),
       );
     }
-    const changes = compareRuns(before, after, limit);
-    const text = `Topics page timing against ${commit}, limit ${limit}%\n\n` +
+    const changes = compareRuns(before, after, limits);
+    const text =
+      `Topics page against ${commit}, limits ${limits.ms}% for time and ` +
+      `${limits.bytes}% for socket bytes\n\n` +
       table(changes);
     console.log("\n" + text);
     if (flags.output) {
       await Deno.writeTextFile(
         flags.output,
-        JSON.stringify({ commit, limit, changes, before, after }) + "\n",
+        JSON.stringify({ commit, limits, changes, before, after }) + "\n",
       );
     }
     const summary = Deno.env.get("GITHUB_STEP_SUMMARY");
     if (summary) {
       await Deno.writeTextFile(summary, text + "\n", { append: true });
     }
-    if (changes.some((c) => c.slower) && !flags["report-only"]) {
+    if (
+      changes.some((c) => c.ms.over || c.bytes.over) && !flags["report-only"]
+    ) {
       Deno.exitCode = 1;
     }
   } finally {
