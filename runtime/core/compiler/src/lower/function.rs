@@ -323,6 +323,24 @@ impl Frame {
             .wrote_capture(first_local, before, &self.file, budget)
     }
 
+    /// Reports whether a binding holds a value that changed since `before`.
+    /// A write to an unknown allocation can reach any binding.
+    pub(super) fn changed_since(&self, key: &Key, before: usize) -> bool {
+        let value = match self.env.get(key) {
+            Some(Binding::Mutable(_, value, site)) => {
+                if self.heap.changed(*site, before) {
+                    return true;
+                }
+                value
+            }
+            Some(Binding::Local(value)) => value,
+            _ => return false,
+        };
+        let ids = &value.allocations.ids;
+        self.last_unknown_write > before && !ids.is_empty()
+            || ids.iter().any(|&id| self.heap.changed(id, before))
+    }
+
     pub(super) fn collection_write(
         &mut self,
         collection: &mut Value,
@@ -2885,6 +2903,18 @@ impl<'a> Lower<'a, '_> {
         rhs: &'a Expression<'a>,
     ) -> Result<()> {
         if f.pure {
+            if matches!(
+                self.binding(f, owner),
+                Some(Binding::Local(_) | Binding::Mutable(..))
+            ) {
+                return Err(self.graph.error(
+                    &f.file,
+                    span,
+                    "PLAN-34",
+                    "A record cannot be changed. Assign a new one, such as \
+                     `{ ...record, field: value }`, to a `let`.",
+                ));
+            }
             return Err(self
                 .graph
                 .error(&f.file, span, "PLAN-37", "write outside handler"));
@@ -2936,7 +2966,14 @@ impl<'a> Lower<'a, '_> {
             .symbol(&f.file, id)
             .ok_or_else(|| f.fail("unresolved assignment"))?;
         let Some(Binding::Mutable(local, old, site)) = f.env.get(&key).cloned() else {
-            return Err(f.fail("assign a mutable binding"));
+            return Err(self.graph.error(
+                &f.file,
+                id.span,
+                "PLAN-33",
+                "Only a `let` of this function can be assigned here. Copy a parameter into a \
+                 `let`. A nested function returns a value instead of assigning a variable of \
+                 the function around it.",
+            ));
         };
         let mut v = if let ("=", Some(e)) = (op, rhs) {
             self.expected(f, e, old.ty)?

@@ -1034,7 +1034,7 @@ impl<'a> Lower<'a, '_> {
                 ]
                 .into(),
                 result.into(),
-                false,
+                crate::types::Effect::Pure,
             );
             return self
                 .invoke_helper(

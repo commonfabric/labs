@@ -610,7 +610,10 @@ ends.
   separately (LANG-48). Code that needs a loop or a local `Map` is a
   function at module scope that the pattern function calls. It returns
   an array or a record, because a `Map` does not leave the function that
-  made it ([The standard library](#the-standard-library)). A count, a sum, a minimum, or a maximum for each
+  made it ([The standard library](#the-standard-library)). The function
+  may change its own locals. Each export is computed on its own, so a
+  call that changes an array or a `Map` which another export reads is a
+  compile error. A count, a sum, a minimum, or a maximum for each
   row of another collection is written inside the `map` over that
   collection, as `comments.filter((c) => c.topic === topic).length`,
   which the engine keeps as an aggregate. The same figures filled into

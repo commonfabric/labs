@@ -7918,6 +7918,149 @@ fn an_exported_list_carries_the_state_its_callback_reads() {
     }
 }
 
+/// A local variable and a local array each carry the value or the condition
+/// that a helper used to change them.
+#[test]
+fn a_helper_that_changes_a_local_keeps_the_labels_it_read() {
+    for body in [
+        "let n = 0; for (const x of xs) { n += secret; } return n;",
+        "let n = 0; for (const x of xs) { if (x > secret) { n += 1; } } return n;",
+        "const o: number[] = []; for (const x of xs) { o.push(secret); } return o.length;",
+        "const o: number[] = []; for (const x of xs) { if (x > secret) { o.push(1); } } return o.length;",
+        "const o: number[] = []; xs.forEach((x) => { if (x > secret) { o.push(1); } }); return o.length;",
+        "const o: number[] = []; if (secret > 0) { fill(o); } return o.length;",
+        "for (const x of xs) { if (x > secret) { return 1; } } return 0;",
+    ] {
+        let helper = format!(
+            "function fill(o: number[]): void {{ o.push(1); }}
+function run(xs: number[], secret: number): number {{ {body} }}"
+        );
+        let source = TEAM_ROWS
+            .replace("HELPER", &helper)
+            .replace("LIST", "run(s.items.map(i => i.n), s.secret)");
+        let d = refused(&request(&source), "D18");
+        assert!(d.message.contains("reads secret"), "{body} {d:?}");
+        accepted(&request(
+            &source.replace("Confidential<number, Team>", "number"),
+        ));
+    }
+}
+
+/// Exports evaluate independently, so none can observe another's change.
+#[test]
+fn an_export_cannot_change_a_value_of_the_pattern_body() {
+    let source = |helper: &str, body: &str, output: &str| {
+        format!(
+            r#"import {{pattern, type PatternState}} from '@commonfabric/pattern-language';
+{helper}
+export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
+  {body}
+  return {{ {output} }};
+}});"#
+        )
+    };
+    let add = "function add(xs: number[]): number { const ys = xs; ys.push(1); return ys.length; }";
+    let rows = "const ns = s.rows.map((r) => r.n);";
+    let d = refused(
+        &request(&source(add, rows, "added: add(ns), count: ns.length")),
+        "LANG-116",
+    );
+    assert_eq!((d.line, d.column), (5, 19));
+    accepted(&request(&source(add, rows, "added: add(ns)")));
+    for (body, output) in [
+        (
+            "const b = { ns: s.rows.map((r) => r.n) };",
+            "added: add(b.ns), count: b.ns.length",
+        ),
+        (
+            "const ns = s.rows.map((r) => r.n); const b = { ns };",
+            "added: add(ns), count: b.ns.length",
+        ),
+    ] {
+        refused(&request(&source(add, body, output)), "LANG-116");
+    }
+    let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
+    refused(
+        &request(&source(
+            keep,
+            "const m = new Map<string, number>();",
+            "kept: keep(m), found: m.has('a')",
+        )),
+        "LANG-116",
+    );
+    // Each call receives an array that nothing else reads.
+    accepted(&request(&source(
+        add,
+        "",
+        "first: add(s.rows.map((r) => r.n)), second: add(s.rows.map((r) => r.n))",
+    )));
+    let copied = add.replace("= xs;", "= [...xs];");
+    accepted(&request(&source(
+        &copied,
+        rows,
+        "added: add(ns), count: ns.length",
+    )));
+}
+
+#[test]
+fn a_pattern_body_names_the_change_that_belongs_in_a_function() {
+    let source = |helper: &str, value: &str| {
+        format!(
+            r#"import {{pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ n: number; tags: string[] }};
+{helper}
+export default pattern((s: PatternState<State>) => {{
+  return {{ value: {value} }};
+}});"#
+        )
+    };
+    let call = "[1, 2].map((x) => { let n = x; n = n + 1; return n; })";
+    let d = refused(&request(&source("", call)), "Type error");
+    assert_eq!(d.line, 5);
+    assert!(d.message.contains("function at module scope"), "{d:?}");
+    for body in ["s.n = 1; return 1;", "s.tags.push(\"a\"); return 1;"] {
+        let helper = format!("function f(s: State): number {{ {body} }}");
+        let d = refused(&request(&source(&helper, "f(s)")), "Type error");
+        assert!(d.message.contains("writes state"), "{d:?}");
+    }
+    // A local name can hold a stored row or the state itself.
+    let alias = "function f(s: State): number { const t = s; t.n = 1; return 1; }";
+    let d = refused(&request(&source(alias, "f(s)")), "Type error");
+    assert!(d.message.contains("writes state"), "{d:?}");
+    let stored = "function f(xs: string[]): number { xs.push(\"a\"); return 1; }";
+    let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
+    assert!(d.message.contains("`push` on a local array"), "{d:?}");
+}
+
+/// The helper writes the row through its own name for it, which ends the
+/// caller's narrowing.
+#[test]
+fn a_helper_that_writes_a_row_ends_a_narrowing() {
+    let source = |helper: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+interface Item {{ name: string; note?: string }}
+type State = {{ items: Item[]; log: {{ text: string }}[] }};
+{helper}
+const h = handler<{{ name: string }}, State>(({{ name }}, s) => {{
+  const it = s.items.find((i) => i.name === name);
+  if (it === undefined || it.note === undefined) return;
+  use(it);
+  s.log.push({{ text: it.note }});
+}});
+export default pattern((s: PatternState<State>) => ({{ h: h(s) }}));"#
+        ))
+    };
+    accepted(&source(
+        "function use(item: Item): string { let text = ''; text += item.name; return text; }",
+    ));
+    let d = refused(
+        &source("function use(item: Item): void { const same = item; same.note = undefined; }"),
+        "Type error",
+    );
+    assert_eq!(d.line, 9, "{d:?}");
+}
+
 #[test]
 fn identifies_the_computed_local_at_the_callback_capture() {
     let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
