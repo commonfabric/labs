@@ -683,10 +683,17 @@ export const startBrowsingTool: HarnessToolDefinition<
           });
         }
       }
+      const withdrawn = () => {
+        joinClauses(label, told);
+        return fail("refused", BROWSING_GRANT_ENDED, label);
+      };
       if (grantEnded()) {
         await record("refused", "none");
-        return fail("refused", BROWSING_GRANT_ENDED, release.confidentiality);
+        return withdrawn();
       }
+      // Once the runner accepts the start, a message interrupts that run.
+      // Its main history is then continuable even before its first model call.
+      context.signal?.throwIfAborted();
       await record(
         "started",
         release.rule === "prompt"
@@ -704,7 +711,8 @@ export const startBrowsingTool: HarnessToolDefinition<
           ),
         ],
       );
-      context.signal?.throwIfAborted();
+      // Withdrawal during storage still bars delivery under the grant.
+      if (grantEnded()) return withdrawn();
       prepared.commit();
       const outcome = await start.runMain({
         task: released.length === 0 ? taskText : [

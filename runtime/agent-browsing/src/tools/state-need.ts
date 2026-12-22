@@ -256,6 +256,7 @@ export const stateNeedTool: HarnessToolDefinition<
     // standing grant it may rest on that ends before the release releases
     // nothing.
     let grant = sessions.standingGrantEnds;
+    const grantEnded = () => grant?.aborted === true;
     if (!sessions.consented) {
       return fail("refused", BROWSING_CONSENT_ENDED);
     }
@@ -429,7 +430,7 @@ export const stateNeedTool: HarnessToolDefinition<
         leftOut: readonly SourceLeftOut[],
         searched: readonly CfcConfClause[] = [],
       ): Promise<StateNeedToolOutput> => {
-        if (grant?.aborted === true) return consentEnded(searched);
+        if (grantEnded()) return consentEnded(searched);
         reached = true;
         const named = leftOut.length === 0 ? {} : { leftOut: [...leftOut] };
         const confidentiality = outcomeLabel(searched);
@@ -441,6 +442,10 @@ export const stateNeedTool: HarnessToolDefinition<
           ? []
           : needReleased(need, task, intentId, basis, NONE_DIGEST);
         await record(confidentiality, { outcome: "none", ...named, evidence });
+        // The recorded decision keeps its count. Delivery still needs consent.
+        if (grantEnded()) {
+          return fail("refused", BROWSING_GRANT_ENDED, confidentiality);
+        }
         const { integrity = [], ...observed } = browsingInertLabel(
           confidentiality,
         );
@@ -519,6 +524,7 @@ export const stateNeedTool: HarnessToolDefinition<
           outcome: "released",
           evidence: [...released.integrity],
         });
+        if (grantEnded()) return fail("refused", BROWSING_GRANT_ENDED, whole);
         const held = heldNeedValue(
           schema,
           released.value,
@@ -581,7 +587,7 @@ export const stateNeedTool: HarnessToolDefinition<
         }
         reached = true;
         if (read.status === "none") return none([], read.observed);
-        if (grant?.aborted === true) return consentEnded(read.observed);
+        if (grantEnded()) return consentEnded(read.observed);
         const { value, evidence: generalized } = generalizeToLevel(
           site === null ? withoutCardNumbers(read.value) : read.value,
           need.level,
@@ -667,7 +673,7 @@ export const stateNeedTool: HarnessToolDefinition<
             "source-unanswered",
             "a source the search asked was not read",
           ] as const;
-        if (grant?.aborted === true) return consentEnded(searched);
+        if (grantEnded()) return consentEnded(searched);
         reached = true;
         const confidentiality = outcomeLabel(searched);
         await record(confidentiality, { outcome: "failed", reason });
@@ -713,7 +719,7 @@ export const stateNeedTool: HarnessToolDefinition<
         if (unread !== "none") return notRead(derived);
         return none(leftOut, derived);
       }
-      if (grant?.aborted === true) return consentEnded(derived);
+      if (grantEnded()) return consentEnded(derived);
       // Nothing released to the task holds a payment card number
       // (CFC §13.13.19.15), so the value is bound to its evidence without one.
       const { value, evidence: generalized } = generalizeToLevel(

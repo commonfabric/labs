@@ -1,9 +1,10 @@
 import { expect } from "@std/expect";
 
-import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { browsingPageCaveat } from "../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../src/contracts/browsing-receipt.ts";
 import { BrowsingJob, type JobHost } from "../src/job.ts";
 import { ModelFailure } from "../src/runs.ts";
@@ -717,6 +718,226 @@ describe("Weaver browsing jobs", () => {
         expect.objectContaining({ intentId: "intent-2" }),
       ]),
     });
+  });
+
+  describe("interruptions and grant withdrawal during receipt storage", () => {
+    const granted = { ...open, grant: { want: "w", text: open.task } };
+
+    /** Holds the matching receipt until the runner acknowledges it. */
+    function pauseReceipt(matches: (receipt: BrowsingReceipt) => boolean) {
+      const writing = Promise.withResolvers<BrowsingReceipt>();
+      const stored = Promise.withResolvers<void>();
+      return {
+        receipt(r: BrowsingReceipt) {
+          if (!matches(r)) return Promise.resolve();
+          writing.resolve(r);
+          return stored.promise;
+        },
+        writing: writing.promise,
+        acknowledge: stored.resolve,
+      };
+    }
+
+    it("checkpoints an interrupted run when its start receipt is already being stored", async () => {
+      const main: string[] = [];
+      const { host } = fixture((spec) => {
+        main.push(spec.task);
+        expect(spec.history).toMatchObject([{
+          role: "user",
+          content: expect.stringContaining("loaves"),
+        }]);
+        return Promise.resolve("continued");
+      });
+      const pause = pauseReceipt((r) =>
+        r.type === "start" && r.outcome === "started" && !r.continues
+      );
+      const job = new BrowsingJob(open, { ...host, receipt: pause.receipt });
+      const pending = job.start({
+        ...start,
+        input: { request: true, needs: [{ ...stockNeed, value: false }] },
+      });
+      await pause.writing;
+      job.message("Check tomorrow too", "intent-2");
+      pause.acknowledge();
+      const interrupted = await pending;
+      expect(interrupted.view.status).toBe("interrupted");
+      expect(main).toHaveLength(0);
+      expect(interrupted.checkpoint?.needs).toBe(1);
+      const continued = await job.start({
+        ...start,
+        call: "next",
+        input: { request: true, continues: true },
+      });
+      expect(continued.view).toMatchObject({ answer: "continued" });
+      expect(main).toEqual(["Check tomorrow too"]);
+    });
+
+    it("sends no start receipt when interrupted during preparation", async () => {
+      const { host, receipts } = fixture(() =>
+        Promise.reject(new Error("Unexpected main call"))
+      );
+      const pause = pauseReceipt((r) => r.type === "need");
+      const job = new BrowsingJob(open, {
+        ...host,
+        receipt: async (r) => {
+          await host.receipt(r);
+          await pause.receipt(r);
+        },
+      });
+      const pending = job.start({
+        ...start,
+        input: { request: true, needs: [{ ...stockNeed, value: false }] },
+      });
+      await pause.writing;
+      job.interrupt();
+      pause.acknowledge();
+      const interrupted = await pending;
+      expect(interrupted.view.status).toBe("interrupted");
+      expect(receipts.map((r) => r.type)).toEqual(["need"]);
+      expect(interrupted.checkpoint?.needs).toBe(0);
+    });
+
+    it("keeps the previous run when the grant ends while storing a start", async () => {
+      const main: string[] = [];
+      const { host } = fixture((spec) => {
+        main.push(spec.task);
+        return Promise.resolve("first");
+      });
+      const pause = pauseReceipt((r) =>
+        r.type === "start" && r.outcome === "started" && r.needs.length === 2
+      );
+      const job = new BrowsingJob(granted, { ...host, receipt: pause.receipt });
+      const first = await job.start({
+        ...start,
+        input: { request: true, needs: [{ ...stockNeed, value: false }] },
+      });
+      expect(first.checkpoint?.needs).toBe(1);
+      const pending = job.start({
+        ...start,
+        call: "new",
+        input: {
+          request: true,
+          needs: [
+            { ...stockNeed, value: true },
+            { ...stockNeed, what: "rolls", value: false },
+          ],
+        },
+      });
+      const receipt = await pause.writing;
+      job.revoke(false);
+      pause.acknowledge();
+      const stopped = await pending;
+      expect(stopped.view).toMatchObject({ status: "error", code: "refused" });
+      expect(stopped.label).toEqual(receipt.label);
+      expect(stopped.checkpoint).toEqual(first.checkpoint);
+      expect(main).toHaveLength(1);
+    });
+
+    it("starts under the direct request selected by the checker when the grant ends", async () => {
+      const { host } = fixture(async (spec, call) => {
+        if (spec.role === "consent-checker") {
+          await call("answer", { value: "request 1" });
+          return;
+        }
+        expect(spec.role).toBe("main");
+        return "done";
+      });
+      const pause = pauseReceipt((r) =>
+        r.type === "start" && r.outcome === "started"
+      );
+      const job = new BrowsingJob({ ...granted, givenMore: true }, {
+        ...host,
+        receipt: pause.receipt,
+      });
+      const pending = job.start(start);
+      await pause.writing;
+      job.revoke(false);
+      pause.acknowledge();
+      expect((await pending).view).toMatchObject({ answer: "done" });
+    });
+
+    for (const outcome of ["released", "none", "direct"]) {
+      it(`checks the selected consent before delivering a need (${outcome})`, async () => {
+        const direct = outcome === "direct";
+        const influence = browsingPageCaveat(
+          site,
+          CFC_CONCEPT_KIND.PromptInfluence,
+        );
+        const pause = pauseReceipt((r) =>
+          r.type === "need" && r.outcome === (direct ? "released" : outcome)
+        );
+        const { host } = fixture(async (spec, call) => {
+          if (spec.role === "consent-checker") {
+            await call("answer", { value: "request 1" });
+            return;
+          }
+          if (spec.role === "finder") {
+            const value = outcome === "none"
+              ? { found: false }
+              : { found: true, value: "rye" };
+            await call("answer", { value });
+            return;
+          }
+          expect(spec.role).toBe("main");
+          const observed = await call("state_need", {
+            ...stockNeed,
+            schema: { type: "string", maxLength: 10 },
+          });
+          if (direct) {
+            expect(observed.view).toMatchObject({
+              status: "released",
+              value: expect.any(String),
+            });
+          } else {
+            expect(observed.view).toMatchObject({
+              status: "error",
+              code: "refused",
+            });
+            expect(observed.view).not.toHaveProperty("value");
+            expect(observed.view).not.toHaveProperty("leftOut");
+            expect(observed.label.confidentiality).toContainEqual(influence);
+            expect(observed.label.integrity).toHaveLength(1);
+          }
+          return "done";
+        });
+        const job = new BrowsingJob({ ...granted, givenMore: direct }, {
+          ...host,
+          receipt: pause.receipt,
+          search: () =>
+            Promise.resolve({
+              ok: true,
+              outputs: {
+                source_status: {
+                  "apple.contacts": { status: "ok", hits: 1 },
+                  "other": { status: "note:operator_disabled" },
+                },
+                hits: [{
+                  sourceSystem: "apple.contacts",
+                  title: "Shop",
+                  snippet: "Ask for rye",
+                  ifc: {
+                    confidentiality: [{
+                      type: CFC_ATOM_TYPE.User,
+                      subject: open.person,
+                    }, influence],
+                  },
+                }],
+              },
+            }),
+        });
+        const pending = job.start(start);
+        const receipt = await pause.writing;
+        if (outcome === "none") {
+          expect(receipt).toMatchObject({ leftOut: [{ source: "other" }] });
+        }
+        job.revoke(false);
+        pause.acknowledge();
+        const result = await pending;
+        expect(result.view.status).toBe("answered");
+        expect(result.checkpoint?.needs).toBe(1);
+        expect(JSON.stringify(result.checkpoint)).not.toContain("rye");
+      });
+    }
   });
 
   it("keeps direct read-only browsing when the want scope ends", async () => {
