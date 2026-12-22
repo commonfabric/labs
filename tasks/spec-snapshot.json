@@ -1,5 +1,5 @@
 {
-  "specsCommit": "fcacd664ab1ae38b3da33705014560c20f2c9fa8",
+  "specsCommit": "9da81f888d253df87ff51e9184f4656141934fe2",
   "sections": [
     "1",
     "1.1",
@@ -860,38 +860,38 @@
     {
       "file": "05-policy-architecture.md",
       "section": "5.6.4",
-      "name": "meetsPinnedFetch",
-      "sha256": "4119d041870338914cd739a4d4e8b3a12e161d2c8b04f9e35ced5314b10b9b23"
+      "name": "meets_pinned_fetch",
+      "sha256": "cebf22ae405e7582426f9ec8ba24c4bfd28bc32a1e892018f3d93142b8fbfc2b"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.2.2",
-      "name": "processedCellId",
-      "sha256": "e6a1c0c7b268813bc3ea1281abcf416467e15427a569ad3ad169fce9ec88010e"
+      "name": "processed_cell_id",
+      "sha256": "3892fae65525d28ecb06441cdaae2602d08ba9d4912267efae27d3e5c7b97f9d"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.2.2",
-      "name": "processEventOnce",
-      "sha256": "e6a1c0c7b268813bc3ea1281abcf416467e15427a569ad3ad169fce9ec88010e"
+      "name": "process_event_once",
+      "sha256": "3892fae65525d28ecb06441cdaae2602d08ba9d4912267efae27d3e5c7b97f9d"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.3.2",
-      "name": "deriveIntentId",
-      "sha256": "f7956b45274c4315c3b87b5bd43b1f5e0030f75cd1ebe4279e442cedb2bb93c3"
+      "name": "derive_intent_id",
+      "sha256": "d2a8a7086087047c0a9000b85aba6209e71d5ce1474b39a513de39039ef4124f"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.4.2",
-      "name": "refinedCellId",
-      "sha256": "eb9c064684bca539e37d5ca72743b8b184960d9aea90ed3c606f0eefa520e9ee"
+      "name": "refined_cell_id",
+      "sha256": "52a73dab87856902487f3a698780481853b950f5fe0904029600a0e4e48c3ffc"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.4.2",
       "name": "refineIntent",
-      "sha256": "eb9c064684bca539e37d5ca72743b8b184960d9aea90ed3c606f0eefa520e9ee"
+      "sha256": "e2cb317c5bdcf0ed3745d33102b36833dc492dd09fc034a200c96bc48a4d214c"
     },
     {
       "file": "06-events-and-intents.md",
@@ -902,194 +902,194 @@
     {
       "file": "06-events-and-intents.md",
       "section": "6.4.4",
-      "name": "verifyShortIntent",
-      "sha256": "03fb84a2491595b500852bac376f2b7213cfd5c375d4c1372989f76b35c86b3b"
+      "name": "verify_short_intent",
+      "sha256": "b2ddfc96516a3ca587d7d1ba12f6e329694e3a34352bf53d47a1f0288b717616"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.4.4",
-      "name": "verifyLongIntent",
-      "sha256": "03fb84a2491595b500852bac376f2b7213cfd5c375d4c1372989f76b35c86b3b"
+      "name": "verify_long_intent",
+      "sha256": "b2ddfc96516a3ca587d7d1ba12f6e329694e3a34352bf53d47a1f0288b717616"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.4.4",
-      "name": "cancelLongIntent",
-      "sha256": "a4b49168f45f71d83d9fe8d17eb38197b78d1402e2f6e55fa67627e4bbdddd80"
+      "name": "cancel_long_intent",
+      "sha256": "ae302a6fbbd81d1b9ec72178248ce2ba0ab24253c3f969c3b64765b9cb79fbfd"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.5.1",
-      "name": "consumedCellId",
-      "sha256": "49bfb1ac9d742fd643c929c98ab6f035ffcf5b880cb1aa7be2194df53c63104a"
+      "name": "consumed_cell_id",
+      "sha256": "6ac2ef2226c3f4afac9a3510fd77573d0cee717a39ccd702b458388043970d39"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.5.1",
-      "name": "consumeIntent",
-      "sha256": "49bfb1ac9d742fd643c929c98ab6f035ffcf5b880cb1aa7be2194df53c63104a"
+      "name": "consume_intent",
+      "sha256": "6ac2ef2226c3f4afac9a3510fd77573d0cee717a39ccd702b458388043970d39"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.5.3",
-      "name": "attemptCellId",
-      "sha256": "7b88dccf6997c4f703a1c74f6ea6785669e3afb3c41023425ce96ea1ce0cba3a"
+      "name": "attempt_cell_id",
+      "sha256": "5795c4dbe4ab5906623113056dd8d57861dd1240dabf7d69e78be9a7e7c1e696"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.5.4",
-      "name": "commitWithRetries",
-      "sha256": "f80d4dba83c6e7eb7e770b9f1470e055eadc334bb0eb76287fe8a9dc7ce171c1"
+      "name": "commit_with_retries",
+      "sha256": "3022907d0d8a573f12c4db40b0c4b87d09fc519ade08270a9c8c4656fb830fdb"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.6.2",
-      "name": "transformationCellId",
-      "sha256": "45aff39fcaa874fa4c1b70373339d31726d63ccd62bf3aede190561651da927e"
+      "name": "transformation_cell_id",
+      "sha256": "6d9c4c9a9d3255dc1075c1e8fd944065e8bdde9d29c369d6dc2ce0ba6170360f"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.7.1",
-      "name": "accumulateIntegrity",
-      "sha256": "3f294265f4151a34dfa81282116e1e8044582acbae6f778cfb1dade3e085d11d"
+      "name": "accumulate_integrity",
+      "sha256": "9df45322b8de8dc6aa8c6209cf43a8233751421d25c08245426ed1ab04342aba"
     },
     {
       "file": "06-events-and-intents.md",
       "section": "6.7.3",
-      "name": "verifyIntentIntegrity",
-      "sha256": "606322bbbbeb7c3e00fbb509ba8b12d7aa58a0ce38603ec79f91e4496f890380"
+      "name": "verify_intent_integrity",
+      "sha256": "e6dd07b863637a2224dd3e65a4371eb7f9328aba4254638903b40499f8dec3a2"
     },
     {
       "file": "07-write-actions.md",
       "section": "7.3.6.4",
-      "name": "verifyAudienceAtCommit",
-      "sha256": "edf2088e76d516e32b3590af871e50cd462bdb62e1a8b1d20d52f829cd04cfdc"
+      "name": "verify_audience_at_commit",
+      "sha256": "8ef705bdf5dd8839617a920d17f13b3dc04bd41a4a1b42b4d044e6a0c1c9ac97"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.2",
-      "name": "scopeIntegrity",
-      "sha256": "cf468098239030b8aa2ed007e3a384bdaaa54ad4091672fc7485e07592413afd"
+      "name": "scope_integrity",
+      "sha256": "ee1b0fa67293b2e81ad965d4e78ba5ce2b1423743f73b5c2f04102fd5cd089a4"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.4",
-      "name": "scopeIntegrityFrom",
-      "sha256": "aec930e7680ec78a25b39e7f82a5c07e8be5d1517b2306ac754578c8fce0c54a"
+      "name": "scope_integrity_from",
+      "sha256": "7f9a31290c7989fc33a2545866ba6f088d9f50042f1b330d1beaf4933110642e"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.4",
-      "name": "hasScopedIntegrity",
-      "sha256": "aec930e7680ec78a25b39e7f82a5c07e8be5d1517b2306ac754578c8fce0c54a"
+      "name": "has_scoped_integrity",
+      "sha256": "7f9a31290c7989fc33a2545866ba6f088d9f50042f1b330d1beaf4933110642e"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.4",
-      "name": "verifyRecomposeCoverage",
-      "sha256": "aec930e7680ec78a25b39e7f82a5c07e8be5d1517b2306ac754578c8fce0c54a"
+      "name": "verify_recompose_coverage",
+      "sha256": "7f9a31290c7989fc33a2545866ba6f088d9f50042f1b330d1beaf4933110642e"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.4",
-      "name": "verifyRecomposeProjections",
-      "sha256": "aec930e7680ec78a25b39e7f82a5c07e8be5d1517b2306ac754578c8fce0c54a"
+      "name": "verify_recompose_projections",
+      "sha256": "7f9a31290c7989fc33a2545866ba6f088d9f50042f1b330d1beaf4933110642e"
     },
     {
       "file": "08-03-projection-semantics.md",
       "section": "8.3.4",
-      "name": "recomposeFromProjections",
-      "sha256": "aec930e7680ec78a25b39e7f82a5c07e8be5d1517b2306ac754578c8fce0c54a"
+      "name": "recompose_from_projections",
+      "sha256": "7f9a31290c7989fc33a2545866ba6f088d9f50042f1b330d1beaf4933110642e"
     },
     {
       "file": "08-04-exact-copy-verification.md",
       "section": "8.4.2",
-      "name": "verifyExactCopy",
-      "sha256": "d54438b85d82b6bdc9eb8d75b9d03524e528a4a66cf87180690c089e7bb8f7b9"
+      "name": "verify_exact_copy",
+      "sha256": "787aa638b3094f56be261e535b1c6b81c52441724531fdca7b680c71375b289e"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.2",
-      "name": "verifySubset",
-      "sha256": "3767b2b6d51a4e922927af16580e3083503f50ef47af2ae4a204fb6d305059f9"
+      "name": "verify_subset",
+      "sha256": "40f170e54ab1049fb2702a76ff7a690026ae2342493f856781a60d2efc2d07bb"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.3",
-      "name": "verifyPermutation",
-      "sha256": "0c1b19f31c960fff30dffc381021a51c8b1149aade024529acdbc9edddf38d96"
+      "name": "verify_permutation",
+      "sha256": "ccd5ba742c71063989cf2b6d6ffe54225ca58f779d96ad05dd9650945eeffaa0"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.4",
-      "name": "verifyLengthPreserved",
-      "sha256": "e61485be079c18e144538077fadfc1da2c488f50e76cedfa3c645b5f5b8e2f72"
+      "name": "verify_length_preserved",
+      "sha256": "82ac7b4ff661b723d9d2a7ce78ea835d9a409ac0454fde9e63fa1c00c7a6100f"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.5",
-      "name": "verifyFilteredFrom",
-      "sha256": "db15b3153df980d07943bceeccac29d34e507cca885ce5d759ebb1a6291d2df7"
+      "name": "verify_filtered_from",
+      "sha256": "66115c72e361f2747b5097d43245e0763117ce6274d8576ffe131a51394c2b52"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "stripCollectionIntegrity",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "strip_collection_integrity",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "indexMemberLabels",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "index_member_labels",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "verifySubsetByRefs",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "verify_subset_by_refs",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "verifyPermutationByRefs",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "verify_permutation_by_refs",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "propagateCollectionConstraint",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "propagate_collection_constraint",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.6.2",
-      "name": "propagateLengthPreserved",
-      "sha256": "f20a7533ee5cb5f771c583aff2e7b5e5fcfdd275b5c3bd74f02ddcef58d28dcd"
+      "name": "propagate_length_preserved",
+      "sha256": "c9f4270108b6dc348b6037ccac9baa86064153e15976ccc27b8fa622369d2816"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.7",
-      "name": "taintCollectionStructureConf",
-      "sha256": "1f4f3ed121bd2c8136f04ca099f06ae0e05f73298157b279a7af1f6b3025c289"
+      "name": "taint_collection_structure_conf",
+      "sha256": "4d360fbf15b0990c9cf1b6f88f70f7a11fb6e4c8fd09d7a317cfda1d67ad1ebe"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.7",
-      "name": "canClearSelectionDecisionConf",
-      "sha256": "1f4f3ed121bd2c8136f04ca099f06ae0e05f73298157b279a7af1f6b3025c289"
+      "name": "can_clear_selection_decision_conf",
+      "sha256": "4d360fbf15b0990c9cf1b6f88f70f7a11fb6e4c8fd09d7a317cfda1d67ad1ebe"
     },
     {
       "file": "08-05-collection-transitions.md",
       "section": "8.5.7",
-      "name": "clearCollectionStructureConf",
-      "sha256": "1f4f3ed121bd2c8136f04ca099f06ae0e05f73298157b279a7af1f6b3025c289"
+      "name": "clear_collection_structure_conf",
+      "sha256": "4d360fbf15b0990c9cf1b6f88f70f7a11fb6e4c8fd09d7a317cfda1d67ad1ebe"
     },
     {
       "file": "08-06-combination-rules.md",
       "section": "8.6.2",
-      "name": "combineLabels",
-      "sha256": "74a90e9e97554a6ca31e2659adc8ebda526d57164a35ef2ef4e3a4e822648d4a"
+      "name": "combine_labels",
+      "sha256": "3a634620549b22114ac6daadda8b38e22c2033e1a303846f1f983dabe096c634"
     },
     {
       "file": "08-07-transformation-rules.md",
@@ -1352,26 +1352,26 @@
     {
       "file": "08-13-opaque-inputs.md",
       "section": "8.13.1",
-      "name": "routeEmail",
-      "sha256": "59dc7ba27c9c047666be37cbf7159bb6af14cfc48cffa1a7143bbb0d71db3905"
+      "name": "route_email",
+      "sha256": "7f80d927d32ed882ed7cd7e773d67fc3d8d13ebcafd2bfc9f3cd60fb318e28cc"
     },
     {
       "file": "08-13-opaque-inputs.md",
       "section": "8.13.3",
-      "name": "routeEmail",
-      "sha256": "176bf30637d31940cfdaf5a9267661f74d61e4e54e7f4c34cce91a3395e2a67a"
+      "name": "route_email",
+      "sha256": "14093a87deba22c76df7f5024add13c132daee35faafa83e8921df8ae7ed9244"
     },
     {
       "file": "08-13-opaque-inputs.md",
       "section": "8.13.8",
-      "name": "badHandler",
-      "sha256": "2ee2382b50f0a81ae71c113c03a3d4cccb3533800afca2eb69fa5f30cf70fcae"
+      "name": "bad_handler",
+      "sha256": "b6684440fc97e0b29d1e33f78e6006d24a4b0a62611d59a50b624c86bd57f5af"
     },
     {
       "file": "08-13-opaque-inputs.md",
       "section": "8.13.8",
-      "name": "riskyHandler",
-      "sha256": "2ee2382b50f0a81ae71c113c03a3d4cccb3533800afca2eb69fa5f30cf70fcae"
+      "name": "risky_handler",
+      "sha256": "12da7b2e1a40407cbb1e9085c7ec1444106b067c4a4b965b4c09c7c79462c4b8"
     },
     {
       "file": "08-15-write-authority.md",
@@ -1389,31 +1389,31 @@
       "file": "10-safety-invariants.md",
       "section": "10.1",
       "name": "to_city",
-      "sha256": "9627b07e0e383b717b97e685316f2892239f8f9332678aec30ca4903442be1ce"
+      "sha256": "4d165a51f0c937a3683ae16061c60e758d5fcac388a2541a64179ee6f239578e"
     },
     {
       "file": "18-runtime-implementation-profiles.md",
       "section": "18.3.4",
-      "name": "originName",
-      "sha256": "593b983a0281dd02c5bfd5c7a1f6e3546af2973ea3102c1f475bc8a56e509320"
+      "name": "origin_name",
+      "sha256": "72cd7098b7d90b19d76e4bea3ce93b98789ce59fff5d4aced742a345c406154d"
     },
     {
       "file": "18-runtime-implementation-profiles.md",
       "section": "18.3.4",
-      "name": "webFetchLabel",
-      "sha256": "593b983a0281dd02c5bfd5c7a1f6e3546af2973ea3102c1f475bc8a56e509320"
+      "name": "web_fetch_label",
+      "sha256": "72cd7098b7d90b19d76e4bea3ce93b98789ce59fff5d4aced742a345c406154d"
     },
     {
       "file": "18-runtime-implementation-profiles.md",
       "section": "18.3.4",
-      "name": "pictureRecord",
-      "sha256": "2fa9ca32e4936b61cb2dc0b8184e7792ab5db1aa73776d26ab39297b61bed3ef"
+      "name": "picture_record",
+      "sha256": "f74b5dc52922c22fc7c1c94baf7fec706e40de4948fa6c213723ebb41f793aea"
     },
     {
       "file": "18-runtime-implementation-profiles.md",
       "section": "18.3.4",
-      "name": "storedPictureEvidence",
-      "sha256": "4ff56fe647ad19d5d327f55eaa4e47c79d9e65664eb58a861ba8564e83b8a4a7"
+      "name": "stored_picture_evidence",
+      "sha256": "fdc51c1c02e49d25e7a02932a59593e39b03f9fa7d410a9097cd0b87e6972457"
     }
   ]
 }
