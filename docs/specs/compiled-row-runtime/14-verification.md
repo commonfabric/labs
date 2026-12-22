@@ -258,7 +258,7 @@ code it tests.
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-9` | 9 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8), H.16 for person evidence (T-READ-9) |
 | [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-15` | 15 | The contracts lane: C.7 from M3 (with C.5 for address arguments, C.8 for authorized second principals and space member removal in T-CALL-2, T-CALL-3, and T-CALL-6, and C.12 for the command line), M7.12 and M11.2 for live plan upgrades (T-CALL-9, T-CALL-11), M8.6 for live reviewed-gesture and speculative-burst cases (T-CALL-8, T-CALL-11), M9 for effects (T-CALL-10), and M10.5 for the remote freshness fence (T-CALL-14) |
 | [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-13` | 13 | The contracts lane: C.8 at M6.4 (with C.9 to C.12 and M7.12 for delegations, `sender` and invitations, saves, and terminal prompts), M8.2 and M8.6 for shell evidence and views (T-SPACE-7, T-SPACE-13), C.14 at M10 across servers (T-SPACE-11), and M11.3 for point-in-time recovery (T-SPACE-5, T-SPACE-8, T-SPACE-12) |
-| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-16` | 16 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9 |
+| [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-17` | 17 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9. T-IDENT-17 runs in the product that holds a person's root key, against this engine's server |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 | [The agent harness](26-agent-harness.md#tests) | `T-AGENT-1` to `T-AGENT-20` | 20 | The harness lane: H.3 for the readings of the source, H.5, H.6 and H.8 for the parts that need a sandbox or a space, H.10 for the research profile |
@@ -267,7 +267,7 @@ code it tests.
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 544 tests in all. The six tests of this module run for every
+There are 545 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
