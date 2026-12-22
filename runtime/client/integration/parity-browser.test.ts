@@ -260,6 +260,62 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           }
           await option.getByRole("button", { name: "green", pressed: true })
             .waitFor();
+
+          // The host edits the option that already holds a vote.
+          const card = alice.page.locator("article").filter({
+            has: alice.page.getByRole("heading", {
+              name: "Noodles",
+              exact: true,
+            }),
+          });
+          await alice.commit(() =>
+            card.getByRole("button", { name: "Manage option" }).click()
+          );
+          const title = alice.input("Edit option title");
+          await title.fill("Udon");
+          await alice.commit(() => title.press("Enter"));
+          for (const viewer of viewers) {
+            await viewer.page.getByText("Udon: 1 green, 0 yellow, 0 red", exact)
+              .waitFor();
+          }
+          await alice.click("Reset votes");
+          await alice.click("Confirm reset");
+          for (const viewer of viewers) {
+            await viewer.page.getByText("Udon: 0 green, 0 yellow, 0 red", exact)
+              .waitFor();
+          }
+          const renamed = bob.page.locator("article").filter({
+            has: bob.page.getByRole("heading", { name: "Udon", exact: true }),
+          });
+          for (const name of ["yellow", "red"]) {
+            await bob.commit(() =>
+              renamed.getByRole("button", { name }).click()
+            );
+            await renamed.getByRole("button", { name, pressed: true })
+              .waitFor();
+            expect(
+              await renamed.getByRole("button", { pressed: true }).count(),
+            ).toBe(1);
+          }
+          expect(
+            await alice.page.getByRole("button", { name: "Confirm reset" })
+              .count(),
+          ).toBe(0);
+          await alice.commit(() =>
+            alice.page.locator("article").filter({
+              has: alice.page.getByRole("heading", {
+                name: "Udon",
+                exact: true,
+              }),
+            }).getByRole("button", { name: "Manage option" }).click()
+          );
+          await alice.click("Confirm removal · Udon");
+          await bob.page.getByRole("heading", { name: "Udon", exact: true })
+            .waitFor({
+              state: "detached",
+            });
+          expect(await bob.page.locator("article h2").allTextContents())
+            .toEqual(["Soup", "Rice"]);
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })
@@ -315,6 +371,83 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await alice.reload();
       await read(alice);
       await reply(alice);
+    });
+  });
+
+  it("links, mentions, retitles and retracts from the Topics discussion", async () => {
+    await exercise("apps/topics/ui.tsx", [], async (alice, bob) => {
+      const file = async (title: string, total: number) => {
+        await alice.input("Title").fill(title);
+        await alice.click("File Topic");
+        await bob.page.getByText(total + " filed", exact).waitFor();
+      };
+      const card = (viewer: Viewer, name: RegExp) =>
+        viewer.commit(() =>
+          viewer.page.locator("aside").getByRole("button", { name }).click()
+        );
+      const article = (viewer: Viewer) => viewer.page.locator("article");
+      const inbound = (viewer: Viewer, name: string) =>
+        article(viewer).getByRole("button", { name, exact: true });
+      await alice.page.getByText("New Topic", exact).click();
+      await alice.input("Display name").fill("Alice");
+      await file("Alpha", 1);
+      await file("Beta", 2);
+      await card(alice, /^#2 Beta/);
+      await card(bob, /^#1 Alpha/);
+
+      // The edge appears on its target and nowhere else.
+      await alice.page.getByText("Mention a topic", exact).click();
+      await alice.click("Mention #1 Alpha");
+      await inbound(bob, "#2 Beta").waitFor();
+      expect(await inbound(alice, "#1 Alpha").count()).toBe(0);
+      await alice.page.getByText("Edit from the title and body fields above")
+        .click();
+      await alice.input("Title").fill("New beta");
+      await alice.click("Update title");
+      await inbound(bob, "#2 New beta").waitFor();
+      await article(alice).getByText("Title edited by Alice", exact).waitFor();
+      await alice.input("Body").fill("Blue sky");
+      await alice.click("Update body");
+      await article(alice).getByText(/^Body edited by Alice at [0-9]+$/)
+        .waitFor();
+      await article(alice).getByText("Blue sky", exact).waitFor();
+      await bob.commit(() => inbound(bob, "#2 New beta").click());
+      await article(bob).getByRole("heading", { name: "#2 New beta" })
+        .waitFor();
+
+      // Both members read the link and the comment from the same topic.
+      await alice.input("Link URL").fill("https://example.org/one");
+      await alice.click("Add link");
+      const link = article(bob).getByText("https://example.org/one", exact);
+      await link.waitFor();
+      await alice.input("Comment").fill("First");
+      await alice.click("Post Comment");
+      const comment = article(bob).locator("ol").getByText("First", exact);
+      await comment.waitFor();
+      await alice.click("Retract link");
+      await link.waitFor({ state: "detached" });
+      await article(bob).getByText("Link retracted by Alice", exact).waitFor();
+      await alice.click("Retract comment");
+      await comment.waitFor({ state: "detached" });
+      await article(bob).getByText("Comment retracted by Alice", exact)
+        .waitFor();
+      await alice.click("Unmention #1");
+      await card(bob, /^#1 Alpha/);
+      await article(bob).getByRole("heading", { name: "#1 Alpha" }).waitFor();
+      expect(await inbound(bob, "#2 New beta").count()).toBe(0);
+
+      // A comment raises its topic above the one with older activity.
+      const first = (viewer: Viewer) =>
+        viewer.page.locator("aside li button").first();
+      await first(alice).filter({ hasText: /^#2 New beta/ }).waitFor();
+      // Activity times have a resolution of one second.
+      await bob.page.waitForTimeout(1_100);
+      await bob.input("Comment").fill("Newest");
+      await bob.click("Post Comment");
+      for (const viewer of [alice, bob]) {
+        await first(viewer).filter({ hasText: "#1 Alpha · 1 comments" })
+          .waitFor();
+      }
     });
   });
 
@@ -553,6 +686,28 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           expect(await bob.page.locator("article").count()).toBe(2);
           const last = (name: string) =>
             alice.page.getByRole("button", { name, exact: true }).last();
+          await alice.commit(() => last("Edit").click());
+          const revision = "Also bring a hose.";
+          await alice.commit(() => draft.fill(revision));
+          await alice.click("Save");
+          const edited = bob.page.locator("article").last();
+          await edited.getByText(revision, exact).waitFor();
+          expect(await edited.locator("small").innerText()).toContain(
+            "(edited)",
+          );
+          await alice.commit(() => last("0 replies").click());
+          const drawer = alice.page.locator("aside");
+          const reply = "I have one.";
+          await alice.commit(() =>
+            drawer.locator("cf-textarea textarea").fill(reply)
+          );
+          await alice.click("Reply in thread");
+          await drawer.getByText(reply, exact).waitFor();
+          await bob.page.getByRole("button", { name: "1 reply", exact: true })
+            .waitFor();
+          expect(await bob.page.getByText(reply, exact).count()).toBe(0);
+          await alice.click("Close thread");
+          await drawer.waitFor({ state: "detached" });
           await alice.commit(() => last("Delete").click());
           await alice.click("Delete message and keep author name");
           const removed = bob.page.locator("article").last();
@@ -567,6 +722,29 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             state: "attached",
           });
           expect(await removed.locator("strong").innerText()).toBe("");
+          const question = "Who has the ladder?";
+          await alice.commit(() => draft.fill(question));
+          await alice.click("Send");
+          await bob.page.locator("article").last().getByText(question, exact)
+            .waitFor();
+          await bob.commit(() =>
+            bob.page.getByRole("button", { name: "Quote", exact: true }).last()
+              .click()
+          );
+          await bob.commit(() =>
+            bob.page.locator("footer cf-textarea textarea").fill("I do.")
+          );
+          await bob.click("Send");
+          const answer = alice.page.locator("article").last();
+          await answer.getByText("I do.", exact).waitFor();
+          expect(await answer.locator("strong").innerText()).toBe("Member 2");
+          expect(await answer.locator("blockquote").innerText()).toBe(question);
+          await alice.commit(() => last("Delete").click());
+          await alice.click("Delete message and keep author name");
+          for (const viewer of [alice.page, bob.page]) {
+            await viewer.locator("article").last().locator("blockquote")
+              .getByText("Message deleted", exact).waitFor();
+          }
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })
@@ -616,6 +794,85 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await visitor.reload();
       await unavailable();
       for (const value of [label, name]) {
+        expect(owner.frames.some((frame) => contains(frame, value))).toBe(true);
+        expect(visitor.frames.some((frame) => contains(frame, value))).toBe(
+          false,
+        );
+      }
+    });
+  });
+
+  it("shows the Home owner's refusals, pieces and shared spaces on their cards", async () => {
+    // The fixture loader applies the owner's label to rows with this marker.
+    const own = (relation: string, fields: SeedRow["fields"]) => ({
+      relation,
+      fields,
+      private: true,
+      singleton: false,
+    });
+    const space = (title: string, did: string, membership: string) =>
+      own("shared", {
+        title,
+        did,
+        host: "South",
+        kind: "chat",
+        membership,
+        revision: 1,
+        receipt: "",
+      });
+    const rows = [
+      {
+        relation: "/PerSpace",
+        subject: 0,
+        fields: { owner: { context: "principal" } },
+      },
+      own("refusals", {
+        code: "inbox-access-refused",
+        noticed: "Monday",
+        own: false,
+      }),
+      own("spaces", {
+        did: "workspace",
+        name: "Office",
+        membershipId: "",
+        role: "",
+      }),
+      space("Studio", "social-0", "saved"),
+      space("Book club", "social-1", "offered"),
+    ];
+    await exercise("system/home/main.tsx", rows, async (owner, visitor) => {
+      const { page } = owner;
+      const notice = page.locator("aside");
+      await notice.getByText("Home was refused access to it.", exact).waitFor();
+      expect(await notice.innerText()).toContain("First noticed Monday.");
+      expect(await notice.locator("code").innerText()).toBe(
+        "inbox-access-refused",
+      );
+      await owner.click("Office");
+      await page.getByText("No pieces yet.", exact).waitFor();
+      await owner.commit(() => owner.input("Piece title").fill("Buy tea"));
+      await owner.click("New task");
+      const task = page.locator("cf-card");
+      await task.getByText("Buy tea", exact).waitFor();
+      await task.getByText("To do", exact).waitFor();
+      await owner.click("Complete");
+      await task.getByText("Done", exact).waitFor();
+      await page.getByText("Social spaces", exact).click();
+      const list = page.locator("#home-social-space-list article");
+      await list.getByText("Studio", exact).waitFor();
+      expect(await list.count()).toBe(1);
+      await owner.click("Archive");
+      await list.waitFor({ state: "detached" });
+      await owner.click("Other states");
+      await list.getByText("Book club", exact).waitFor();
+      expect(await list.innerText()).toContain("chat · offered");
+      expect(await list.locator("code").innerText()).toBe("social-1");
+      expect(await list.locator("button").count()).toBe(0);
+      expect(await visitor.page.locator("main").innerText()).toBe(
+        "Home unavailable",
+      );
+      // The plan holds every reason code, so check values stored in this Home.
+      for (const value of ["Studio", "Buy tea", "Monday"]) {
         expect(owner.frames.some((frame) => contains(frame, value))).toBe(true);
         expect(visitor.frames.some((frame) => contains(frame, value))).toBe(
           false,

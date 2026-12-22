@@ -373,8 +373,6 @@ defined once, here or in the module that owns it, and the module is named.
   the rewritten pattern's verbs. Both belong to the transition tool.
 - **Transition principal.** The principal the transition tool acts as. It
   is the issuer of everything the tool carries.
-- **Parity map.** For a rewritten pattern, which test of the original each
-  of its tests answers.
 - **History floor.** The oldest batch whose log record a space keeps.
 
 ## Measurement

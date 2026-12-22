@@ -675,7 +675,7 @@ directories. The record parser every reader shares drops a record whose
 The parser cannot tell every fixture's record from a real one: a run given
 the fixture's own directory as its root names its files inside that root.
 Neither check reaches a fixture kept inside
-the repository, such as those under `runtime/core/cf/tests/fixtures`. For those,
+the repository, such as those under `runtime/deno-web-test/test/bundle-project`. For those,
 the caller's decision not to record is the only thing that keeps them out of
 the store.
 

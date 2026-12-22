@@ -176,12 +176,10 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the upgrade tests reject unavailable profiles on handler plans,
          source roots and imports. Trimming the last event that needs
          the unavailable profile lets the upgrade proceed.
-4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
-       in plain evaluation (LANG-2). Reconcile compound keys with the
-       operation library's scalar input restriction. Replay the Map and
-       Set vectors in native and WebAssembly builds.
-5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
-6. [x] Round-trip the following values through the native client (CONN-2).
+4. [ ] Reconcile compound keys in the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
+       with the operation library's scalar input restriction. Replay the Map
+       and Set vectors in native and WebAssembly builds.
+5. [x] Round-trip the following values through the native client (CONN-2).
    - [x] Preserve nonfinite numbers and signed zero in [client JSON](../development/cf.md#read-and-call).
          At [`cc296e1155`](https://github.com/commonfabric/labs/commit/cc296e115557fe06a39cac89a4a53f62521bc0cf),
          the client tests compare event and query bytes with typed
@@ -198,16 +196,16 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          The event bytes match for signed 64-bit limits, integers just
          outside the JavaScript safe range, empty and nonempty bytes
          and both forms of same-space row reference.
-7. [ ] Complete the value inventory in module 05 with per-type encodings,
+6. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
-8. [x] Compare all nine orderable field types across store scans, indexes
+7. [x] Compare all nine orderable field types across store scans, indexes
        and windows (CORE-91). At [`346b32e177`](https://github.com/commonfabric/labs/commit/346b32e17725e9a8b5b6ec43bdea92789472ba18),
        the store tests promote packed fields, reopen SQLite and compare
        full rows from SQLite and in-memory windows against a scan.
        Both sort directions put missing fields last and break ties by
        ascending row ID. The checks cover a limit inside a tie and
        lookups by value and by absence.
-9. [ ] Specify mixed sends, verb failure details and result checking for
+8. [ ] Specify mixed sends, verb failure details and result checking for
        `once<Result>` across patterns (CORE-102, LANG-136).
 
 ### Security, parity and performance

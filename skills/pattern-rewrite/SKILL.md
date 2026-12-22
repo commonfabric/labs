@@ -40,27 +40,18 @@ unchecked escape.
   tests. Compilation includes static flow checking and verification of the root
   and linked plans. A flow deferred to runtime still needs a refusal test. The
   task checks a sibling `root.lock` when present.
-- **Plain evaluation.** Use `runPlainProbe` in
-  `base/pattern-language/test/harness/plain-module.ts` with the rewrite's source
-  and deterministic viewer, event, row and integrity fixtures.
-  `base/pattern-language/test/harness/lunch-poll.test.ts` shows the binding.
-  Pass the actual rewrite from `patterns/` to `createPatternProgram` in
-  `base/pattern-language/test/plain-eval/program.ts`. The example loads a
-  survey. For individual expressions see `base/pattern-language/test/README.md`.
-  Run the focused fixture with
-  `deno test -A --frozen --shuffle=$(deno task -q test-seed) <test-file>`. Plain
-  evaluation exercises logic. The installed plan decides access.
-- **Parity.** Commit a map beside the rewrite covering every original test with
-  its counterpart or an explicit decision and reason for dropping it. Run the
-  M11.1 harness command in the pattern brief against the entire map. Each
-  counterpart must pass on the plan without a browser and through the rendered
-  control in a browser. Verify delivery and resulting state, including refusals.
+- **Behavior.** Run `bin/cf test` on the rewrite's tests, as
+  `docs/development/pattern-tests.md` describes. They send events, activate
+  rendered controls and read what each viewer sees.
+- **Parity.** Write a pattern test for each behavior the original's tests check,
+  or record the decision and reason for dropping it. Reach the behavior by a
+  send and by an activation of the rendered control, and include refusals.
   `runtime/core/server/tests/gesture_delivery.rs` exercises a mounted listener
   in a test DOM. For browser coverage see
-  `runtime/client/integration/rust-compiled.browser.test.ts`. A missing harness
-  or unmapped test leaves parity open. See LIFE-39 through LIFE-44 and T-LIFE-9
-  in `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and
-  T-LANG-16 in the language spec.
+  `runtime/client/integration/rust-compiled.browser.test.ts`. See LIFE-39
+  through LIFE-44 and T-LIFE-9 in
+  `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and T-LANG-16
+  in the language spec.
 
 Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`
 and `deno task check-host-boundary`. Report parity per whole pattern.

@@ -966,7 +966,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-29. An integrity a reader requires.** Over rows whose field
   carries the integrity a reader requires and rows whose field does not, a
   strict read is refused and a `skip` read returns the first set where the
-  schema permits `skip`, in the engine and in plain evaluation. A handler
+  schema permits `skip`. A handler
   that requires the integrity runs for an input that carries it and is not
   run for one that does not, with the event refused and nothing written. A
   derived value over an input that lacks it is unavailable and refused,

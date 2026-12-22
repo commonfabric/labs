@@ -7,6 +7,7 @@ import {
   expression,
   type FixtureCase,
   rejected,
+  stepped,
 } from "./fixtures.ts";
 
 /** One fixture can cover multiple nodes that occur together in authored source. */
@@ -39,7 +40,13 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "NumericLiteral BigIntLiteral StringLiteral FalseKeyword TrueKeyword",
-    expression('[1 + 0.5, 2n, "x", false, true]', [1.5, 2n, "x", false, true]),
+    expression('({ n: 1 + 0.5, big: 2n, text: "x", no: false, yes: true })', {
+      n: 1.5,
+      big: 2n,
+      text: "x",
+      no: false,
+      yes: true,
+    }),
   ),
   syntax("RegularExpressionLiteral", expression('/a+/u.test("baa")', true)),
   syntax("NoSubstitutionTemplateLiteral", expression("`literal`", "literal")),
@@ -85,8 +92,8 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     "QuestionDotToken",
     admitted(
       `function read(row: { value: number } | undefined) { return row?.value; }
-      export function probe() { return [read({ value: 0 }), read(undefined)]; }`,
-      [0, undefined],
+      export function probe() { return { present: read({ value: 0 }), absent: read(undefined) }; }`,
+      { present: 0, absent: undefined },
     ),
   ),
   syntax(
@@ -105,8 +112,8 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
       `function fallback(): never { throw new Error("unreachable"); }
       function skip(value: boolean) { return value && fallback(); }
       function take(value: boolean) { return value && 7; }
-      export function probe() { return [skip(false), take(true)]; }`,
-      [false, 7],
+      export function probe() { return { skipped: skip(false), taken: take(true) }; }`,
+      { skipped: false, taken: 7 },
     ),
   ),
   syntax(
@@ -115,8 +122,8 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
       `function fallback(): never { throw new Error("unreachable"); }
       function skip(value: boolean) { return value || fallback(); }
       function take(value: number) { return value || 7; }
-      export function probe() { return [skip(true), take(0)]; }`,
-      [true, 7],
+      export function probe() { return { skipped: skip(true), taken: take(0) }; }`,
+      { skipped: true, taken: 7 },
     ),
   ),
   syntax(
@@ -139,8 +146,8 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
         value &&= 7;
         return value;
       }
-      export function probe() { return [assign(false), assign(true)]; }`,
-      [false, 7],
+      export function probe() { return { kept: assign(false), assigned: assign(true) }; }`,
+      { kept: false, assigned: 7 },
     ),
   ),
   syntax(
@@ -157,7 +164,10 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "TypeOfExpression VoidExpression",
-    expression("[typeof 1, void 1]", ["number", undefined]),
+    expression("({ kind: typeof 1, nothing: void 1 })", {
+      kind: "number",
+      nothing: undefined,
+    }),
   ),
   syntax(
     "IfStatement EmptyStatement",
@@ -197,25 +207,14 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "ThrowStatement NewExpression",
-    admitted(`export function probe() { throw new Error("refusal"); }`, {
-      refused: "refusal",
-    }, {
-      probes: [{
-        name: "refusal",
-        observe: ({ probe }) => {
-          if (typeof probe !== "function") {
-            throw new Error("Missing refusal probe");
-          }
-          try {
-            probe();
-          } catch (error) {
-            if (error instanceof Error) return { refused: error.message };
-            throw error;
-          }
-          throw new Error("Expected the authored function to refuse");
-        },
-      }],
-    }),
+    stepped(
+      `import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+      type State = { count: number };
+      const stop = handler<void, State>((_, state) => { state.count = 1; if (state.count === 1) throw new Error("refusal"); });
+      export default pattern((state: PatternState<State>) => ({ count: state.count, stop: stop(state) }));`,
+      `ada.sends(app.stop, undefined).refused("handler"), ada.sees(app.count, 0)`,
+      { inputs: "{ count: 0 }" },
+    ),
   ),
   syntax(
     "InterfaceDeclaration HeritageClause ExpressionWithTypeArguments PropertySignature TypeAliasDeclaration TypeReference TypeParameter TypeLiteral IntersectionType ParenthesizedType",
@@ -294,38 +293,28 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "ExportAssignment ExportDeclaration NamedExports NamespaceExport ExportSpecifier",
-    admitted(
-      `export { value as renamed } from "./helper.ts"; export * as helpers from "./helper.ts";
-      export default 7; export function probe() { return 3; }`,
-      [3, 7, { n: 2 }, { n: 2 }],
+    stepped(
+      `import { pattern, type PatternState } from "@commonfabric/pattern-language";
+      import { value } from "./helper.ts";
+      export { value as renamed } from "./helper.ts";
+      export * as helpers from "./helper.ts";
+      export default pattern((_: PatternState<{}>) => ({ total: value() }));`,
+      `ada.sees(app.total, 2)`,
       {
-        ...moduleOptions,
-        probes: [{
-          name: "exports",
-          observe: (exports) => [
-            typeof exports.probe === "function" ? exports.probe() : undefined,
-            exports.default,
-            exports.renamed,
-            Object.getOwnPropertyDescriptor(exports.helpers as object, "value")
-              ?.value,
-          ],
-        }],
+        modules: {
+          "/helper.ts": "export function value(): number { return 2; }",
+        },
       },
     ),
   ),
   syntax(
-    "JsxElement JsxOpeningElement JsxClosingElement JsxSelfClosingElement JsxFragment JsxOpeningFragment JsxClosingFragment JsxAttribute JsxAttributes JsxExpression JsxText JsxSpreadAttribute",
-    admitted(
-      'export function probe() { const props = { title: "tip" }; return <><div>Hello {3}</div><button {...props} disabled /></>; }',
-      {
-        tag: "fragment",
-        props: {
-          children: [
-            { tag: "div", props: { children: ["Hello ", 3] } },
-            { tag: "button", props: { title: "tip", disabled: true } },
-          ],
-        },
-      },
+    "JsxElement JsxOpeningElement JsxClosingElement JsxSelfClosingElement JsxFragment JsxOpeningFragment JsxClosingFragment JsxAttribute JsxAttributes JsxExpression JsxText",
+    stepped(
+      `import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+      export default pattern((_: PatternState<{}>) => {
+        return { [UI]: <><div role="status" aria-label="greeting">Hello {3}</div><button disabled /></> };
+      });`,
+      `ada.sees(control("status", "greeting").all.textContent, ["Hello 3"])`,
     ),
   ),
   syntax(
@@ -502,17 +491,17 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "ExportKeyword DefaultKeyword",
-    admitted("export default function probe() { return 3; }", 3, {
-      probes: [{
-        name: "defaulted function",
-        observe: ({ default: fn }) => {
-          if (typeof fn !== "function") {
-            throw new Error("Missing default function");
-          }
-          return fn();
+    stepped(
+      `import { pattern, type PatternState } from "@commonfabric/pattern-language";
+      import probe from "./probe.ts";
+      export default pattern((_: PatternState<{}>) => ({ value: probe() }));`,
+      `ada.sees(app.value, 3)`,
+      {
+        modules: {
+          "/probe.ts": "export default function probe() { return 3; }",
         },
-      }],
-    }),
+      },
+    ),
   ),
   syntax(
     "DeclareKeyword",
@@ -525,6 +514,17 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     rejected(
       'function probe() { return import("./helper.ts"); }',
       moduleOptions,
+    ),
+  ),
+  syntax(
+    "JsxSpreadAttribute",
+    stepped(
+      `import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+      export default pattern((_: PatternState<{}>) => {
+        const props = { title: "tip" };
+        return { [UI]: <button {...props} aria-label="spread">Go</button> };
+      });`,
+      `ada.sees(control("button", "spread").all.textContent, ["Go"])`,
     ),
   ),
 ];

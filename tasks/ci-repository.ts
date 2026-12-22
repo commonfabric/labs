@@ -177,10 +177,6 @@ const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
       "read-only Cell pattern porting reference kept outside the workspace",
   },
   {
-    path: "runtime/core/cf/tests/fixtures/",
-    reason: "pattern test modules run by the native CLI tests",
-  },
-  {
     path: "runtime/core/compiler/tests/fixtures/",
     reason: "authored modules compiled by the native compiler tests",
   },

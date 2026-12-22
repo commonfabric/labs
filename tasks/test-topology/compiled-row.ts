@@ -4,7 +4,6 @@
  */
 
 const native = [
-  "base/pattern-language/parity/parity.test.ts",
   "base/pattern-language/test/table-parity.test.ts",
   "base/pattern-language/test/harness/",
   "runtime/client/",

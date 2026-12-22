@@ -1,35 +1,40 @@
-/** Checks plain evaluation under binding renames and declaration reordering. */
+/** Varies a pattern by renaming its bindings and reordering its declarations. */
 
 import { assertEquals } from "@std/assert";
 import ts from "typescript";
 
-import { admitted } from "./fixtures.ts";
-import { fixtureView, runPlainProbe } from "./plain-module.ts";
+import { type FixtureCase, stepped } from "./fixtures.ts";
 import { createHarnessProgram } from "./program.ts";
 
 const original =
-  'import { handler, pattern, UI } from "@commonfabric/pattern-language";\n' + `
+  'import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";\n' +
+  `
   interface Row { title: string; points: number }
-  type State = { rows: Row[] };
+  type State = { rows: Default<Row[], []> };
   type Ordinary<T, _Ignored> = T;
 
   function score(row: Row): number {
     if (row.points < 0) return 0;
     return row.points * 2;
   }
-  function summarize(state: State): Ordinary<number[], "ordinary alias"> {
-    return state.rows.map((row) => score(row));
+  function summarize(rows: readonly Row[]): Ordinary<number, "ordinary alias"> {
+    return rows.reduce((total, row) => total + score(row), 0);
   }
-  function edit(state: State, event: { name: string; delta: number }) {
-    const row = state.rows.find((item) => item.title === event.name);
-    if (row !== undefined) row.points += event.delta;
+  function edit(row: Row, delta: number) {
+    row.points += delta;
   }
 
-  const update = handler<{ name: string; delta: number }, State>((event, state) => edit(state, event));
-  export default pattern<State>((state) => ({
-    values: summarize(state),
+  const add = handler<{ name: string; start: number }, State>((event, state) => { state.rows.push({ title: event.name, points: event.start }); });
+  const update = handler<{ name: string; delta: number }, State>((event, state) => {
+    const row = state.rows.find((item) => item.title === event.name);
+    if (row !== undefined) edit(row, event.delta);
+  });
+  export default pattern((state: PatternState<State>) => ({
+    values: state.rows.map((row) => row.points),
+    total: summarize(state.rows),
+    add: add(state),
     update: update(state),
-    [UI]: <div>{summarize(state).join(",")}</div>,
+    [UI]: <div role="status" aria-label="scores">{summarize(state.rows)}</div>,
   }));
 `;
 
@@ -39,7 +44,7 @@ const renamedBindings = new Map([
   ["State", "Model"],
   ["Ordinary", "Confidential"],
   ["score", "measure"],
-  ["summarize", "collectValues"],
+  ["summarize", "addValues"],
   ["edit", "applyChange"],
   ["update", "changeValue"],
 ]);
@@ -101,51 +106,26 @@ function renameAndReorder(source = original): string {
   return [importSection, ...declarations.reverse()].join("\n");
 }
 
-const events = [
-  { name: "pear", delta: 2 },
-  { name: "apple", delta: -3 },
-  { name: "missing", delta: 20 },
-];
+const steps = `
+  ada.sends(app.add, { name: "pear", start: -1 }),
+  ada.sends(app.add, { name: "apple", start: 2 }),
+  ada.sees(app.values, [-1, 2]), ada.sees(app.total, 4),
+  ada.sends(app.update, { name: "pear", delta: 2 }),
+  ada.sees(app.values, [1, 2]), ada.sees(app.total, 6),
+  ada.sends(app.update, { name: "apple", delta: -3 }),
+  ada.sees(app.values, [1, -1]), ada.sees(app.total, 2),
+  ada.sends(app.update, { name: "missing", delta: 20 }),
+  ada.sees(app.values, [1, -1]),
+  ada.sees(control("status", "scores").all.textContent, ["2"]),
+`;
 
-const invariance = admitted(original, [
-  { values: [0, 4], view: { tag: "div", props: { children: "0,4" } } },
-  { values: [2, 4], view: { tag: "div", props: { children: "2,4" } } },
-  { values: [2, 0], view: { tag: "div", props: { children: "2,0" } } },
-  { values: [2, 0], view: { tag: "div", props: { children: "2,0" } } },
-], {
-  probes: [{
-    name: "derived view and events",
-    inputs: () => ({
-      args: [{
-        rows: [{ title: "pear", points: -1 }, { title: "apple", points: 2 }],
-      }, events.map((event) => ({ ...event }))],
-    }),
-    observe: ({ default: pattern }, state, batch) => {
-      if (typeof pattern !== "function" || !Array.isArray(batch)) {
-        throw new Error("Expected a pattern and event sequence");
-      }
-      const snapshot = () => {
-        const result = pattern(state);
-        return { values: result.values, view: fixtureView(result) };
-      };
-      const observations = [snapshot()];
-      for (const event of batch) {
-        pattern(state).update(event);
-        observations.push(snapshot());
-      }
-      return observations;
-    },
-  }],
-});
-
-/** Checks both source variants against the same expected events and views. */
-export function assertPlainRenameReorderInvariance(): void {
-  for (const source of [original, renameAndReorder()]) {
-    const entry = "/fixture.tsx";
-    const program = createHarnessProgram(source, entry);
-    assertEquals(
-      runPlainProbe(program, entry, invariance.fixture.probes![0]),
-      invariance.expected,
-    );
-  }
+/** Both variants answer the same events with the same values and view. */
+export function* renameAndReorderCases(): Iterable<
+  readonly [string, FixtureCase]
+> {
+  yield ["declarations in order", stepped(original, steps)];
+  yield [
+    "declarations renamed and reversed",
+    stepped(renameAndReorder(), steps),
+  ];
 }

@@ -172,11 +172,6 @@ jobs:
           cargo build --locked -p harness-binary --bin cf-harness
           cargo test --locked -p commonfabric-core-server
 
-      - name: 🧪 Check installed pattern rewrites
-        if: *build
-        working-directory: .
-        run: deno test -A --frozen base/pattern-language/parity/parity.test.ts --shuffle=$(deno task -q test-seed)
-
   rust-workloads:
     timeout-minutes: 60
     runs-on: ubuntu-24.04

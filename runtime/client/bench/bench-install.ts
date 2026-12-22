@@ -3,11 +3,7 @@
 import { dirname, join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import {
-  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
-  type ExecutablePlan,
-  parsePlanLockForTestingOnly as parsePlanLock,
-} from "@commonfabric/pattern-language/for-testing-only";
+import type { PlanLock } from "@commonfabric/pattern-language/for-testing-only";
 
 import { openSession } from "../demo/session.ts";
 import { root, run } from "../integration/browser.ts";
@@ -112,7 +108,7 @@ export type SeedRow = {
   subject?: number;
 };
 
-/** Follows only executable dependencies reachable from the selected root. */
+/** Compiles an entry and reads its manifest and lock. */
 export async function compile(
   dir: string,
   release: string,
@@ -139,62 +135,94 @@ export async function compile(
       join(dir, "instance." + suffix),
     );
   }
-  const lock = parsePlanLock(
+  const lock: PlanLock = JSON.parse(
     await Deno.readTextFile(join(dir, "instance.lock")),
   );
-  const read = async (file: string) =>
-    decodeExecutablePlan(await Deno.readFile(join(dir, file)));
-  // A standalone executable needs only its lock for binding singleton fields.
-  const plan = manifest.links.length ? await read("root.plan") : undefined;
-  const plans = [join(dir, "root.plan")];
-  const reachable = new Set<string>();
-  function dependencies(p: Awaited<ReturnType<typeof read>>) {
-    for (const { target } of p.subPlans.values()) {
-      if (target.variant === "Plan") reachable.add(target.hash.toHex());
-    }
-  }
-  if (plan) dependencies(plan);
-  for (const link of manifest.links.toReversed()) {
-    if (!reachable.has(link.planHash)) continue;
-    dependencies(await read(link.plan));
-    plans.splice(1, 0, join(dir, link.plan));
-  }
-  const inputs: number[][] = [];
-  const members: Record<number, unknown> = {};
-  if (plan) {
-    for (const [id, def] of plan.inputs) {
-      const type = plan.types[def.ty];
-      if (type.variant === "Reference" && type.kind.variant === "Members") {
-        const order = plan.interface.requires.get(type.kind.interface)?.outputs
-          .keys().next().value;
-        if (order === undefined) throw new Error("Missing member ordering");
-        members[id] = {
-          order,
-          collection: Array.from(
-            sha256(new TextEncoder().encode(lock.lineage + "/" + id)),
-          ),
-        };
-      }
-    }
-  }
-  for (const [name, relation] of Object.entries(lock.relations.active)) {
-    if (!name.startsWith(root + "/")) continue;
-    for (const [key, field] of Object.entries(lock.fields[relation].active)) {
-      if (lock.exports.active["input:" + root + "." + key] in members) continue;
-      for (const prefix of ["state", "input"]) {
-        const id = lock.exports.active[prefix + ":" + root + "." + key];
-        if (id !== undefined && (!plan || plan.inputs.has(id))) {
-          inputs.push([id, relation, field]);
-        }
-      }
-    }
-  }
   const relation = (name: string) => {
     const id =
       lock.relations.active[root + (name.startsWith("/") ? "" : ".") + name];
     if (id === undefined) throw new Error("Unknown relation " + name);
     return id;
   };
+  return {
+    dir,
+    sourceRoot: sourceRoot ?? dirname(entry),
+    entry: manifest.entry,
+    links: manifest.links,
+    lock,
+    relation,
+    root,
+    hash: manifest.root.planHash,
+  };
+}
+
+/** Facts that the native fixture tool reads from one compiled plan. */
+export type PlanFacts = {
+  /** Hashes of the plans that this plan links. */
+  links: string[];
+
+  inputs: number[];
+
+  /** Each member collection's input and the field that orders its members. */
+  collections: [input: number, order: number][];
+
+  fields: Record<string, number[]>;
+};
+
+/** Reads facts from compiled plans in the order of their paths. */
+export async function planFacts(
+  fixture: string,
+  paths: string[],
+): Promise<PlanFacts[]> {
+  return JSON.parse(await run(fixture, ["--facts"], undefined, paths));
+}
+
+/**
+ * Selects the plans reachable from the root and binds its inputs to the
+ * columns of the lock.
+ */
+export async function bindPlans(
+  fixture: string,
+  app: Awaited<ReturnType<typeof compile>>,
+) {
+  const { dir, links, lock, relation, root } = app;
+  const [plan, ...linked] = await planFacts(
+    fixture,
+    ["root.plan", ...links.map((link) => link.plan)].map((file) =>
+      join(dir, file)
+    ),
+  );
+
+  // The manifest lists a dependency before each plan that links it.
+  const plans = [join(dir, "root.plan")];
+  const reachable = new Set(plan.links);
+  for (const [i, link] of [...links.entries()].toReversed()) {
+    if (!reachable.has(link.planHash)) continue;
+    for (const hash of linked[i].links) reachable.add(hash);
+    plans.splice(1, 0, join(dir, link.plan));
+  }
+
+  const members: Record<number, unknown> = {};
+  for (const [id, order] of plan.collections) {
+    members[id] = {
+      order,
+      collection: Array.from(
+        sha256(new TextEncoder().encode(lock.lineage + "/" + id)),
+      ),
+    };
+  }
+  const known = new Set(plan.inputs);
+  const inputs: number[][] = [];
+  for (const [name, relation] of Object.entries(lock.relations.active)) {
+    if (!name.startsWith(root + "/")) continue;
+    for (const [key, field] of Object.entries(lock.fields[relation].active)) {
+      if (lock.exports.active["input:" + root + "." + key] in members) continue;
+      for (const prefix of ["state", "input"]) {
+        const id = lock.exports.active[prefix + ":" + root + "." + key];
+        if (known.has(id)) inputs.push([id, relation, field]);
+      }
+    }
+  }
   function bootstrap(rows: SeedRow[], owner: string) {
     return {
       inputs,
@@ -228,16 +256,7 @@ export async function compile(
       ),
     };
   }
-  return {
-    dir,
-    sourceRoot: sourceRoot ?? dirname(entry),
-    entry: manifest.entry,
-    plans,
-    lock,
-    bootstrap,
-    relation,
-    hash: manifest.root.planHash,
-  };
+  return { plans, bootstrap };
 }
 
 /** Adds the other signed writers to a newly created benchmark space. */
@@ -295,46 +314,6 @@ function stop(child: Deno.ChildProcess) {
   }
 }
 
-/** Finds the main composer's title in the template that owns the send.
- * Hole numbers are local to each conditional arm of the same view. */
-function composerTitle(
-  plan: ExecutablePlan,
-  handler: number,
-  action: string,
-  hole: number,
-) {
-  for (const template of plan.templates.values()) {
-    const nodes = [template.root];
-    while (nodes.length) {
-      const node = nodes.pop()!;
-      if ("children" in node) {
-        for (const child of node.children) nodes.push(child);
-      }
-      if (!("events" in node)) continue;
-      for (const event of node.events.values()) {
-        const { target } = event;
-        if (
-          target.variant !== "Reviewed" || target.handler !== handler ||
-          String(target.node) !== action || !target.discloses.has(hole)
-        ) continue;
-        // The composer sets both erase and inThread to false.
-        if (
-          event.arguments.size !== 2 ||
-          ![...event.arguments.values()].every((arg) => {
-            if (arg.variant !== "Constant") return false;
-            const c = plan.constants[arg.value];
-            return c.variant === "Value" && c.value.variant === "Bool" &&
-              !c.value.value;
-          })
-        ) continue;
-        const column = template.holes.get(hole)?.field;
-        if (column !== undefined) return { view: template.view, column };
-      }
-    }
-  }
-  throw new Error("Missing composer title binding");
-}
-
 /** Keeps each parked directory immutable while a measured server owns its copy. */
 export async function install(
   base: string,
@@ -348,6 +327,8 @@ export async function install(
   profile?: Awaited<ReturnType<typeof compile>>,
 ) {
   const source = join(base, "parked"), data = join(base, "sample");
+  const bound = await bindPlans(build.fixture, app);
+  const boundHome = home && await bindPlans(build.fixture, home);
   await Deno.mkdir(source, { recursive: true });
   const seed = join(base, "deployment.seed");
   const random = () => crypto.getRandomValues(new Uint8Array(32));
@@ -538,19 +519,19 @@ export async function install(
   const load = (bootstrap: object | null) =>
     run(build.fixture, [], undefined, [
       db,
-      app.plans,
+      bound.plans,
       [],
       viewers,
       bootstrap,
       false,
     ]);
-  if (home) {
+  if (boundHome) {
     for (const [user, id] of homes.entries()) {
       const viewer = viewers[user];
       const path = spaceDatabase(source, id);
-      const args = [path, home.plans, [], [viewer]];
+      const args = [path, boundHome.plans, [], [viewer]];
       await run(build.fixture, ["--import"], undefined, [...args, null, false]);
-      const seed = home.bootstrap([{
+      const seed = boundHome.bootstrap([{
         relation: "/PerSpace",
         subject: 0,
         fields: { owner: { context: "principal" } },
@@ -712,7 +693,7 @@ export async function install(
     return Number(before);
   }
   const original = rows.length > 1000 ? await resize(65536) : undefined;
-  const bootstrap = app.bootstrap(rows, viewers[0]);
+  const bootstrap = bound.bootstrap(rows, viewers[0]);
   const submit = app.lock.handlers.active["fabrichat/rows.tsx#submit"];
   let chat;
   if (home && submit !== undefined) {
@@ -722,29 +703,20 @@ export async function install(
       actions: object[];
       rows: string[];
       holes: number[];
+      title: { view: number; column: number };
     } = JSON.parse(
       await run(build.fixture, ["--chat"], undefined, [
         db,
-        app.plans[0],
+        bound.plans[0],
         session,
         submit,
         viewers,
         bootstrap.rows,
       ]),
     );
-    if (metadata.holes.length !== 1) {
-      throw new Error("Expected the room title disclosure");
-    }
     const fields = app.lock.fields[session].active;
-    const plan = decodeExecutablePlan(await Deno.readFile(app.plans[0]));
     chat = {
       ...metadata,
-      title: composerTitle(
-        plan,
-        submit,
-        metadata.send.action,
-        metadata.holes[0],
-      ),
       session,
       draft: fields.draft,
       editing: fields.editing,

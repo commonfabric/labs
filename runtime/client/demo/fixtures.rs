@@ -206,7 +206,7 @@ fn chat() -> HostResult<()> {
     let actions = reviews::reviewed_actions(&plan);
     // Delete and reply share this handler. Select a binding for the
     // main composer by its two reviewed constants (erase, inThread).
-    let (send, binding) = actions
+    let (send, template, binding) = actions
         .iter()
         .filter(|a| a["verb"] == submit)
         .find_map(|send| {
@@ -221,19 +221,69 @@ fn chat() -> HostResult<()> {
                         Constant::Value {value: Literal::Bool {value:false},..}
                     ))
                 }))
-            .then_some((send, binding))
+            .then_some((send, template, binding))
         })
         .ok_or("Missing reviewed room send")?;
     let EventBindingTarget::Reviewed { discloses, .. } = &binding.target else {
         unreachable!()
     };
+    // The room's title is the only value that this action discloses. Hole
+    // numbers are local to each conditional arm of the same view.
     let holes = discloses.iter().map(|id| id.0).collect::<Vec<_>>();
+    let [title] = holes[..] else {
+        return Err("Expected the room title disclosure".into());
+    };
+    let column = template.holes[&HoleId(title)].field.0;
     println!(
         "{}",
-        serde_json::json!({"rows": rows, "actions": actions, "send": send, "holes": holes})
+        serde_json::json!({
+            "rows": rows,
+            "actions": actions,
+            "send": send,
+            "holes": holes,
+            "title": {"view": template.view.0, "column": column},
+        })
     );
     store.park()?;
     Ok(())
+}
+
+/// Reads what a caller needs to bind a plan's dependencies, inputs and fields.
+fn facts(path: PathBuf) -> HostResult<Json> {
+    let plan = decode_executable(&std::fs::read(path)?)?;
+    let links: Vec<_> = plan
+        .sub_plans
+        .values()
+        .filter_map(|child| match child.target {
+            SubPlanTarget::Plan { hash } => Some(commonfabric_core_server::auth::hex(&hash.0)),
+            _ => None,
+        })
+        .collect();
+    let mut collections = Vec::new();
+    for (id, def) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } = plan.types[def.ty.0 as usize]
+        {
+            let contract = plan.interface.requires.get(&interface);
+            let order = contract
+                .and_then(|contract| contract.outputs.keys().next())
+                .ok_or("Missing member ordering")?;
+            collections.push((id.0, order.0));
+        }
+    }
+    let inputs: Vec<_> = plan.inputs.keys().map(|id| id.0).collect();
+    let fields: BTreeMap<_, Vec<_>> = plan
+        .relations
+        .iter()
+        .map(|(id, relation)| (id.0, relation.fields.keys().map(|field| field.0).collect()))
+        .collect();
+    Ok(serde_json::json!({
+        "links": links,
+        "inputs": inputs,
+        "collections": collections,
+        "fields": fields,
+    }))
 }
 
 fn main() {
@@ -241,6 +291,12 @@ fn main() {
         let (root, entry): (PathBuf, String) = serde_json::from_reader(io::stdin()).unwrap();
         let source = source::source_bundle(root.join(entry), Some(root)).unwrap();
         println!("{}", source["modules"]);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--facts") {
+        let paths: Vec<PathBuf> = serde_json::from_reader(io::stdin()).unwrap();
+        let facts: Vec<_> = paths.into_iter().map(|path| facts(path).unwrap()).collect();
+        println!("{}", Json::from(facts));
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--chat") {
