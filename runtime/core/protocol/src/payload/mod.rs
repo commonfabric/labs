@@ -256,6 +256,14 @@ pub use schema::projection::Edit;
 pub use schema::projection::Field;
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
+    read_edits_with(input, |_| Ok(()))
+}
+
+pub(crate) fn read_edits_with<F: From<Field>>(
+    input: &mut Reader,
+    mut update: impl FnMut(std::ops::Range<usize>) -> Result<()>,
+) -> Result<Changes<F>> {
+    let len = input.remaining().len();
     let mut classes = Vec::<Label>::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
@@ -275,6 +283,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     table(input, 12, |input| {
         let view = (ViewId(input.u32()?), input.u32()?);
         let edits = list(input, |r| {
+            let start = len - r.remaining().len();
             let tag = r.byte()?;
             if tag == 3 {
                 return Ok(Edit::Existence(label(r)?));
@@ -318,6 +327,7 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                         })?;
                         Ok((key, value))
                     })?;
+                    update(start..len - r.remaining().len())?;
                     Edit::Update {
                         support,
                         id,

@@ -266,7 +266,10 @@ of `first`. Its one empty delta identifies the request and subscription
 and states the confirmed positions. The frame supplies the current
 dictionaries. The client rechecks the generation, positions and binding
 and decodes its retained projection as a complete baseline. A journal
-gap requiring notice always uses `first`.
+gap requiring notice always uses an ordinary `first`. At advanced positions
+a reader that also offered individual update digests can receive a
+compressed `first` (READ-12). The reader verifies the reconstructed
+projection before giving it to either the host or the replica.
 
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and

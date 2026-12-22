@@ -953,18 +953,21 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
     Ok(())
 }
 
-/// Resolves one instance with an empty verb and a query backed by a separate view.
-async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+async fn resolve_target(peer: &mut Socket, space: Id, seq: u64) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
-    use commonfabric_core_protocol::{
-        describe::{Callable, Describe, Described, Export, ExportKind, Type},
-        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
-    };
-    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    use commonfabric_core_protocol::resolve::{Kind, Resolve, Resolved, ResolvedMessage};
+    let mut request = binary(peer).await?;
+    if matches!(
+        ClientMessage::decode(&request),
+        Ok(ClientMessage::Unsubscribe(_))
+    ) {
+        request = binary(peer).await?;
+    }
+    let target = Resolve::decode(&request).unwrap();
     let lineage = LineageId([4; 32]);
     let plan = PlanHash([5; 32]);
     let resolved = ResolvedMessage {
-        seq: 1,
+        seq,
         request_id: target.request_id,
         result: Resolved::Found {
             kind: Kind::Instance { lineage, plan },
@@ -973,7 +976,18 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
             canonical: target.address,
         },
     };
-    send(peer, 0, resolved.encode().unwrap()).await?;
+    send(peer, 0, resolved.encode().unwrap()).await
+}
+
+/// Resolves one instance with an empty verb and a query backed by a separate view.
+async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::describe::{
+        Callable, Describe, Described, Export, ExportKind, Type,
+    };
+    resolve_target(peer, space, 1).await?;
+    let lineage = LineageId([4; 32]);
+    let plan = PlanHash([5; 32]);
     let request = Describe::decode(&binary(peer).await?).unwrap();
     let query = items_query();
     let verb = Export {
@@ -999,7 +1013,10 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         lineage,
         plan_hash: plan,
         exports: vec![query, verb, view],
-        existence: None,
+        existence: Some(commonfabric_core_protocol::outcome::ObservationLabel {
+            id: 1,
+            label: Default::default(),
+        }),
         indexes: vec![],
     };
     send(peer, 0, description.encode().unwrap()).await

@@ -120,6 +120,7 @@ enum Work {
     #[cfg(feature = "engine")]
     Remove(Id, Option<Withdrawal>),
     Flush(mpsc::Sender<()>),
+    Checkpoint(tokio::sync::oneshot::Sender<u64>),
     Retire,
 }
 
@@ -387,6 +388,10 @@ impl Replica {
                             }
                             #[cfg(feature = "engine")]
                             Work::Remove(id, version) => lock()?.withdraw(id, version),
+                            Work::Checkpoint(ack) => {
+                                let _ = ack.send(lock()?.checkpoint()?);
+                                Ok(())
+                            }
                             Work::Flush(ack) => {
                                 let _ = ack.send(());
                                 Ok(())
@@ -672,7 +677,9 @@ impl Hold {
                     user: state["userPosition"].as_u64(),
                 },
                 projection: hex::decode(state["projection"].as_str()?).ok()?,
-                plan: state["plan"].as_str()?.into(),
+                plan: commonfabric_core_ir::plan::PlanHash(
+                    hex::decode(state["plan"].as_str()?).ok()?.try_into().ok()?,
+                ),
                 address: state["address"].as_str()?.into(),
             })
         })
@@ -707,6 +714,20 @@ impl Hold {
         if error.is_not_found() || error.is_refused() {
             self.remove();
         }
+    }
+
+    // The writer withdraws a failed transfer before the replacement
+    // subscribes. Its checkpoint must include that withdrawal. A busy
+    // writer can cost a cache hit, but cannot delay the live retry.
+    pub(crate) async fn recover(&mut self) {
+        self.restart();
+        let (ack, ready) = tokio::sync::oneshot::channel();
+        let _ = self.replica.writer.try_send(Work::Checkpoint(ack));
+        self.checkpoint = tokio::time::timeout(std::time::Duration::from_millis(100), ready)
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or(0);
     }
 
     // Busy replaces a subscription. A delayed host callback keeps its

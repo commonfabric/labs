@@ -3726,23 +3726,41 @@ impl Shared {
                                 && branch.is_none()
                                 && !(peer.verified.restore_gap && live.journal_gap_gen != 0)
                                 && options.generation == Some(live.generation)
-                                && page.positions == position
                                 && page.support_rows.is_empty()
-                                && page.changes.is_none()
-                                && commonfabric_core_identity::sha256(&page.rows) == image =>
+                                && page.changes.is_none() =>
                         {
-                            ServerMessage::Frame(crate::protocol::FrameMessage {
-                                seq: page.seq,
-                                dictionaries: page.dictionaries.clone(),
-                                deltas: vec![crate::protocol::SubscriptionDelta {
-                                    sub_id: page.sub_id,
-                                    request_id: Some(page.request_id),
-                                    positions: page.positions,
-                                    delta: vec![],
-                                }],
-                                ..Default::default()
-                            })
-                            .encode()?
+                            if page.positions == position
+                                && commonfabric_core_identity::sha256(&page.rows) == image
+                            {
+                                ServerMessage::Frame(crate::protocol::FrameMessage {
+                                    seq: page.seq,
+                                    dictionaries: page.dictionaries.clone(),
+                                    deltas: vec![crate::protocol::SubscriptionDelta {
+                                        sub_id: page.sub_id,
+                                        request_id: Some(page.request_id),
+                                        positions: page.positions,
+                                        delta: vec![],
+                                    }],
+                                    ..Default::default()
+                                })
+                                .encode()?
+                            } else if let Some(rows) = options
+                                .row_offer
+                                .as_ref()
+                                .and_then(|offer| offer.compress(page, position))
+                            {
+                                // Record the full release in the session's ID ledger.
+                                ServerMessage::First(FirstMessage {
+                                    rows,
+                                    dictionaries: page.dictionaries.clone(),
+                                    support_rows: vec![],
+                                    changes: None,
+                                    ..*page
+                                })
+                                .encode()?
+                            } else {
+                                first.encode()?
+                            }
                         }
                         _ => first.encode()?,
                     };

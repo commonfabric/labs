@@ -66,7 +66,7 @@ Named data windows and on-disk holds use separate storage.
 | The refresh after a commit | `runtime/core/server/src/directory/routing.rs` | A held view is computed again only when it reads the written instance or depends on it |
 | A journal of sent events on disk | `runtime/core/client/src/journal.rs` | A directory with mode `0700` per principal. Ordinary row clients need no engine |
 | Native output windows | `runtime/core/client/src/replica.rs`, `runtime/core/store/src/replica.rs` | SQLite stores encrypted labeled output per deployment and reader. A bounded one-shot preload can supply a smaller window offline. The native engine can also reconstruct a single public text-only notice from a verified layout and one complete row |
-| Reopening a named export | `runtime/core/server/src/directory/routing.rs` | The server can confirm an unchanged complete window with fresh dictionaries and an empty delta. A restore gap that needs reporting requires a full first delivery |
+| Reopening a named export | `runtime/core/server/src/directory/routing.rs` | The server can confirm an unchanged complete window with fresh dictionaries and an empty delta. At advanced positions the server can transfer a new baseline using matching updates from the reader's copy (READ-12). A restore gap that needs reporting requires a full first delivery |
 | Native queued calls | `runtime/core/client/src/journal/queued.rs` | One sender checks the recorded outcome of uncertain calls and confirms dependency receipts in the same generation before sending. Reviewed actions stay online |
 
 For retained outputs the session registers each subscription before sending
@@ -897,8 +897,11 @@ process.
 
 Two items are rows of
 [Rulings needed](08-labels-and-policy.md#rulings-needed) and are open.
-Each is built as proposed, behind a setting that is off by default
-(REPLICA-38).
+[CFC proposal 143](https://github.com/commonfabric/specs/pull/143) covers
+the same-device deadline and policy veto in §8.17.7 and the strict input
+read in §8.17.8. Pending a ruling, persistence requires an explicit
+deployment offer (REPLICA-38). The native client retains only public or
+expiry-bounded output and does not evaluate input holds.
 
 | Item | Why it needs a ruling |
 | --- | --- |

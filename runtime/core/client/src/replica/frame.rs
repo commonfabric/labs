@@ -20,7 +20,6 @@ struct Binding {
 pub(crate) struct Tracking {
     id: Id,
     space: Id,
-    checkpoint: u64,
     lifetime: u64,
     until: u64,
     named: bool,
@@ -41,7 +40,6 @@ impl Hold {
         let tracking = Tracking {
             id: self.id,
             space: self.space,
-            checkpoint: self.checkpoint,
             lifetime: self.lifetime,
             until: self.replica.until,
             named: self.named,
@@ -73,6 +71,7 @@ impl Tracking {
             ended: hold.ended.clone(),
             reader: Arc::new(Mutex::new(Some(Reader {
                 tracking: self.clone(),
+                checkpoint: hold.checkpoint,
                 initial: true,
                 retained,
                 window: OutputWindow::default(),
@@ -84,6 +83,7 @@ impl Tracking {
 // Only the ordered replica writer touches this state. It owns no sender
 // back to the writer and holds no session credentials.
 struct Reader {
+    checkpoint: u64,
     tracking: Arc<Tracking>,
     initial: bool,
     retained: Option<Arc<Retained>>,
@@ -136,14 +136,15 @@ impl Frame {
             let Some(reader) = state.as_mut() else {
                 continue;
             };
-            let change = match reader.apply(id, &mut message, generation, self.confirmed) {
-                Ok(change) => change,
-                Err(_) => {
-                    // A malformed delta cannot be a base for the next one.
-                    *state = None;
-                    sub.withdraw()
-                }
-            };
+            let change =
+                match reader.apply(id, &mut message, generation, self.confirmed, &self.bytes) {
+                    Ok(change) => change,
+                    Err(_) => {
+                        // A malformed delta cannot be a base for the next one.
+                        *state = None;
+                        sub.withdraw()
+                    }
+                };
             changes.push(change);
         }
         changes.extend(self.removed.iter().map(Subscription::withdraw));
@@ -158,10 +159,11 @@ impl Reader {
         message: &mut ServerMessage,
         generation: Option<u64>,
         confirmed: u64,
+        wire: &[u8],
     ) -> Result<OutputChange> {
         let first = std::mem::take(&mut self.initial);
         if let Some(held) = self.retained.take() {
-            restore_message(id, message, generation, &held)?;
+            restore_message(id, message, generation, &held, wire)?;
         }
         let packet = Packet::take_rows(id, message, generation, first)?;
         let b = &self.tracking.binding;
@@ -185,7 +187,7 @@ impl Reader {
             &HoldKey {
                 id: t.id,
                 space: t.space,
-                checkpoint: t.checkpoint,
+                checkpoint: self.checkpoint,
                 confirmed,
                 until: t.until.min(confirmed.saturating_add(t.lifetime)),
                 preload: None,

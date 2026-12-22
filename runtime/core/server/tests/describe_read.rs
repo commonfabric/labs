@@ -80,6 +80,7 @@ fn shared_subscribe_vectors() {
                     projection: Some(vec![0, 4]),
                     rows: false,
                     row_image: None,
+                    row_offer: None,
                 }
             );
             assert_eq!(
@@ -678,6 +679,94 @@ async fn a_retained_export_only_saves_the_rows_of_an_identical_release() {
             ServerMessage::First(replacement) if !hit => assert_eq!(replacement.rows, first.rows),
             _ => panic!("Unexpected resume response for epoch {epoch}"),
         }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn changed_export_reuses_only_updates_in_the_fresh_release() {
+    use commonfabric_core_server::protocol::catch_up::{RowOffer, compressed, expand};
+    let server = Server::start(plan(), 100, None).await;
+    let mut request = server.request(1);
+    request.window.count = 120;
+    let mut reader = server.connect().await;
+    let original = exchange(
+        &mut reader,
+        request.encode_read(&Default::default()).unwrap(),
+    )
+    .await;
+    let (ServerMessage::First(before), Some(generation)) =
+        ServerMessage::decode_positioned(&original).unwrap()
+    else {
+        panic!("Expected a positioned baseline");
+    };
+    let event =
+        Core::encode_event(&socket::browser_event(&reader, 1, server.hash, &[42; 32])).unwrap();
+    let update = exchange(&mut reader, event).await;
+    assert!(matches!(
+        ServerMessage::decode(&update),
+        Ok(ServerMessage::Frame(_))
+    ));
+    drop(reader);
+
+    let mut peer = server.connect_kind(engine_kind()).await;
+    let options = ReadOptions {
+        rows: true,
+        ..Default::default()
+    };
+    let cold = request.encode_read(&options).unwrap();
+    let fresh = exchange(&mut peer, cold.clone()).await;
+    let ServerMessage::First(after) = ServerMessage::decode(&fresh).unwrap() else {
+        panic!("Expected a fresh baseline");
+    };
+    assert_ne!(before.positions, after.positions);
+    assert_ne!(before.rows, after.rows);
+    drop(peer);
+    request.positions = Some(before.positions);
+    let mut options = ReadOptions {
+        generation: Some(generation),
+        row_image: Some(commonfabric_core_identity::sha256(&before.rows)),
+        row_offer: Some(RowOffer::new(server.hash, &before.rows).unwrap()),
+        ..options
+    };
+    let mut peer = server.connect_kind(engine_kind()).await;
+    let warm = request.encode_read(&options).unwrap();
+    let reply = exchange(&mut peer, warm.clone()).await;
+    let ServerMessage::First(mut page) = ServerMessage::decode(&reply).unwrap() else {
+        panic!("Expected a replacement window");
+    };
+    assert!(compressed(&page));
+    assert!(warm.len() + reply.len() < cold.len() + fresh.len());
+    let first_index = 44 + u32::from_le_bytes(page.rows[40..44].try_into().unwrap()) as usize;
+    let next = first_index + 4;
+    let second_index =
+        next + 4 + u32::from_le_bytes(page.rows[next..next + 4].try_into().unwrap()) as usize;
+    for offset in [4, 36, 40, first_index, second_index] {
+        let mut damaged = page.clone();
+        if offset == second_index {
+            damaged
+                .rows
+                .copy_within(first_index..first_index + 4, second_index);
+        } else {
+            damaged.rows[offset..offset + 4].fill(255);
+        }
+        assert!(expand(&damaged, server.hash, before.positions, &before.rows).is_err());
+    }
+    assert!(expand(&page, PlanHash([0; 32]), before.positions, &before.rows).is_err());
+    assert!(expand(&page, server.hash, after.positions, &before.rows).is_err());
+    page.rows = expand(&page, server.hash, before.positions, &before.rows).unwrap();
+    assert_eq!(page, after);
+    drop(peer);
+
+    for (plan, epoch) in [
+        (PlanHash([0; 32]), generation),
+        (server.hash, generation + 1),
+    ] {
+        options.row_offer = RowOffer::new(plan, &before.rows);
+        options.generation = Some(epoch);
+        let mut peer = server.connect_kind(engine_kind()).await;
+        let reply = exchange(&mut peer, request.encode_read(&options).unwrap()).await;
+        assert_eq!(fresh, reply);
     }
     server.stop().await;
 }

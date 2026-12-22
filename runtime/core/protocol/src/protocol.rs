@@ -1,5 +1,6 @@
 //! The CRAB v1 session envelope. Core payloads are opaque byte strings.
 
+pub mod catch_up;
 mod wire;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,6 +107,8 @@ pub struct ReadOptions {
     pub rows: bool,
     /// Digest of a retained full row projection. It never authorizes a read.
     pub row_image: Option<[u8; 32]>,
+    /// Offers individual updates as a dictionary for a new baseline.
+    pub row_offer: Option<catch_up::RowOffer>,
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
@@ -215,6 +218,11 @@ fn decode_extended<T>(
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
+            } else if kind == 0 && tag == 11 {
+                if options.row_offer.is_some() {
+                    return Err(CodecError("Duplicate row offer").into());
+                }
+                options.row_offer = Some(catch_up::RowOffer::decode(&value)?);
             } else if kind == 0 && tag == 10 {
                 if options.row_image.is_some() {
                     return Err(CodecError("Duplicate row image").into());
@@ -638,6 +646,12 @@ impl SubscribeMessage {
             }
             fields.push((10, image.to_vec()));
         }
+        if let Some(offer) = &options.row_offer {
+            if options.row_image.is_none() || branch.is_some() {
+                return Err(CodecError("A row offer requires a mainline row image"));
+            }
+            fields.push((11, offer.encode()));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -779,6 +793,9 @@ impl ClientMessage {
             && (!options.rows || options.once || options.generation.is_none())
         {
             return Err(CodecError("A row image requires a resumed row subscription").into());
+        }
+        if options.row_offer.is_some() && (options.row_image.is_none() || branch.is_some()) {
+            return Err(CodecError("A row offer requires a mainline row image").into());
         }
         Ok((message, options, branch.or(event_branch)))
     }

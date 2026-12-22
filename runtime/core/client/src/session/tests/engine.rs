@@ -766,3 +766,184 @@ async fn held_plans_yield_to_the_routed_message_limit() -> Result<()> {
     assert!(request.held_plan_hashes.is_empty());
     Ok(())
 }
+
+#[cfg(feature = "replica")]
+fn retained_projection(count: u8) -> Vec<u8> {
+    let mut out = Writer::payload();
+    for word in [0, 1, 17, 0, 1 + 2 * u32::from(count)] {
+        out.u32(word).unwrap();
+    }
+    out.byte(3).unwrap();
+    out.u32(0).unwrap();
+    commonfabric_core_protocol::payload::evidence::encode(
+        &mut out,
+        &commonfabric_core_kernel::Label::default(),
+    )
+    .unwrap();
+    for index in 0..count {
+        let id = [index + 10; 32];
+        out.byte(1).unwrap();
+        out.bytes(&id).unwrap();
+        out.u32(u32::from(index)).unwrap();
+        out.byte(2).unwrap();
+        out.bytes(&id).unwrap();
+        out.byte(1).unwrap();
+        out.u32(0).unwrap();
+        // One labeled optional title with no value.
+        out.u32(1).unwrap();
+        out.u32(1).unwrap();
+        out.bytes(&[1, 0, 0]).unwrap();
+        out.u32(1).unwrap();
+        out.u32(0).unwrap();
+        out.u32(0).unwrap();
+    }
+    out.finish()
+}
+
+#[cfg(feature = "replica")]
+#[tokio::test]
+async fn a_corrupt_reopen_retries_once_and_the_new_window_survives_restart() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{Positions, SubscribeMessage, with_generation};
+    let dir = tempfile::tempdir()?;
+    for round in 0..5u8 {
+        let (mut client, mut peer) = signed_session(Journal(dir.path().to_owned()), true).await?;
+        let mut person = credentials(1);
+        person.deployment = Some(SigningKey::from_seed(&[2; 32]).did().clone());
+        client.credentials = Arc::new(person);
+        client.retention_ms = Some(60000);
+        let replica = crate::Replica::open(dir.path(), &client.credentials, None, [4; 32], 65536)?;
+        assert!(client.attach_replica(replica.clone())?);
+        let space = client.principal().digest();
+        let target = at(
+            &client.home_address()?,
+            Entity::Row([6; 32]),
+            vec!["items".into()],
+        )?;
+        let count = 40 - round;
+        let page = |request: &SubscribeMessage, seq| {
+            let mut ids = Writer::payload();
+            ids.u32(request.sub_id).unwrap();
+            ids.bytes(&[6; 32]).unwrap();
+            ids.bytes(&[5; 32]).unwrap();
+            ids.u32(request.view).unwrap();
+            ids.byte(0).unwrap();
+            FirstMessage {
+                seq,
+                sub_id: request.sub_id,
+                request_id: request.request_id,
+                positions: Positions {
+                    space: u64::from(round) + 1,
+                    user: None,
+                },
+                dictionaries: Dictionaries {
+                    identifiers: ids.finish(),
+                    ..Default::default()
+                },
+                rows: retained_projection(count),
+                support_rows: vec![],
+                changes: None,
+            }
+        };
+        let respond = async {
+            describe_target(&mut peer, space).await?;
+            let (ClientMessage::Subscribe(request), options) =
+                ClientMessage::decode_read(&binary(&mut peer).await?)?
+            else {
+                panic!("Expected subscription")
+            };
+            let mut first = page(&request, 3);
+            if round > 0 {
+                let offer = options.row_offer.expect("Complete retained window");
+                first.rows = offer.compress(&first, request.positions.unwrap()).unwrap();
+                if matches!(round, 2 | 3) {
+                    first.rows[4] ^= 1;
+                }
+            } else {
+                assert!(options.row_offer.is_none());
+            }
+            send(
+                &mut peer,
+                0,
+                with_generation(ServerMessage::First(first).encode()?, 1)?,
+            )
+            .await?;
+            if matches!(round, 2 | 3) {
+                resolve_target(&mut peer, space, 4).await?;
+                let next = binary(&mut peer).await?;
+                let (ClientMessage::Subscribe(retry), opts) = ClientMessage::decode_read(&next)?
+                else {
+                    panic!("Expected cold retry")
+                };
+                assert_ne!(retry.sub_id, request.sub_id);
+                assert!(
+                    retry.positions.is_none()
+                        && opts.row_offer.is_none()
+                        && opts.row_image.is_none()
+                );
+                let (retry, seq) = if round == 3 {
+                    let busy = RefusalMessage {
+                        seq: 5,
+                        sub_id: retry.sub_id,
+                        request_id: retry.request_id,
+                        reason: commonfabric_core_protocol::protocol::Refusal::Busy {
+                            retry_after_ms: 1,
+                        },
+                    };
+                    send(&mut peer, 0, ServerMessage::Refusal(busy).encode()?).await?;
+                    resolve_target(&mut peer, space, 6).await?;
+                    let again = subscription(&mut peer).await?;
+                    assert!(again.positions.is_none());
+                    (again, 7)
+                } else {
+                    (retry, 5)
+                };
+                send(
+                    &mut peer,
+                    0,
+                    with_generation(ServerMessage::First(page(&retry, seq)).encode()?, 1)?,
+                )
+                .await?;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(request.sub_id)
+        };
+        let receive = async {
+            let mut follow = client
+                .read_export(&target, &json!({}), Read::default(), false)
+                .await?;
+            let actual = follow.labeled().await?;
+            assert_eq!(
+                actual.json["projection"],
+                hex::encode(retained_projection(count))
+            );
+            Ok(follow)
+        };
+        let (sub, _follow) = tokio::try_join!(respond, receive)?;
+        replica.flush()?;
+        let snapshot = replica
+            .load(&target, &json!({}), &Read::default())?
+            .unwrap()
+            .snapshot;
+        assert_eq!(snapshot["position"], round + 1);
+        assert_eq!(
+            snapshot["rows"].as_array().unwrap().len(),
+            usize::from(count)
+        );
+        if round == 4 {
+            let ended = FrameMessage {
+                seq: 4,
+                ..Default::default()
+            };
+            let mut sequence = 3;
+            client
+                .routes
+                .dispatch(ended.encode_batch(1, &[(sub, sub)])?.into(), &mut sequence)?;
+            replica.flush()?;
+            assert!(
+                replica
+                    .load(&target, &json!({}), &Read::default())?
+                    .is_none()
+            );
+        }
+    }
+    Ok(())
+}
