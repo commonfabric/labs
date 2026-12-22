@@ -2,7 +2,7 @@
 
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import { decodeExecutablePlan, parsePlanLock } from "../plan/mod.ts";
+import type { PlanLock } from "../plan/lock.ts";
 
 const core = fromFileUrl(new URL("../../../../runtime/core/", import.meta.url));
 const output = resolve(
@@ -59,15 +59,14 @@ if (Deno.args[0] === "--prepare") {
 /** Resolves each output through the lock of the same executable. */
 function fixtures(name: string, scenarios: string[]) {
   const bytes = Deno.readFileSync(join(output, name, "root.plan"));
-  const plan = decodeExecutablePlan(bytes);
-  const lock = parsePlanLock(
+  const lock: PlanLock = JSON.parse(
     Deno.readTextFileSync(join(output, name, "root.lock")),
   );
   const relation = lock.relations.active[`entry#${name}.topics`];
   const fields = lock.fields[relation].active;
   return scenarios.map((scenario) => {
     const query = lock.exports.active[`output:entry#${name}.${scenario}`];
-    if (!plan.queries.has(query)) throw new Error("Missing scale query");
+    if (query === undefined) throw new Error("Missing scale query");
     return { plan: bytes.toHex(), query, relation, fields, scenario };
   });
 }

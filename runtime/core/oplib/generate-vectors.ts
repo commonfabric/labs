@@ -590,7 +590,7 @@ for (
 }
 
 // Use distinct row identities and existing anchors. Durable admission and
-// duplicate-occurrence behavior are outside the plain-evaluation adapter.
+// duplicate-occurrence behavior are outside the JavaScript reference.
 const initialRows = [{ id: "a", value: 10 }, { id: "b", value: 20 }, {
   id: "c",
   value: 30,

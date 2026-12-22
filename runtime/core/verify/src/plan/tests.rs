@@ -6421,6 +6421,50 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
 }
 
 #[test]
+fn each_case_of_a_tagged_shape_is_charged_for_the_tag() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let case = TypeId(first);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING))].into(),
+    });
+    plan.types.push(TypeDef::Union {
+        cases: (0..100).map(|id| (id, case)).collect(),
+    });
+    let base = plan.constants.len() as u32;
+    // The limit on the work of one plan is 1,048,576 units.
+    for (length, result) in [(10_000, Ok(())), (100_000, Err(SizeLimit))] {
+        let tag = Text::from("t".repeat(length).as_str());
+        plan.constants.truncate(base as usize);
+        plan.constants.extend([
+            Constant::Json {
+                ty: STRING,
+                shape: JsonShape::Literals {
+                    values: vec![Literal::String { value: "a".into() }],
+                },
+            },
+            Constant::Json {
+                ty: case,
+                shape: JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: tag.clone(),
+                        shape: ConstantId(base),
+                    }],
+                },
+            },
+            Constant::Json {
+                ty: TypeId(first + 1),
+                shape: JsonShape::Tagged {
+                    tag,
+                    cases: vec![ConstantId(base + 1); 100],
+                },
+            },
+        ]);
+        assert_eq!(verify_plan(&plan).map(|_| ()), result);
+    }
+}
+
+#[test]
 fn a_json_shape_describes_exactly_the_type_it_names() {
     let mut plan = fixture();
     let mut ty = |def| {
@@ -6441,11 +6485,25 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
     let either = ty(TypeDef::Union {
         cases: PlanTable::from([(0, STRING), (1, NUMBER)]),
     });
+    let case = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING))]),
+    });
+    let tagged = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, case), (1, case)]),
+    });
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
     let base = plan.constants.len() as u32;
     let shape = |offset| ConstantId(base + offset);
     let named = |name: &str, offset| JsonField {
         name: name.into(),
         shape: shape(offset),
+    };
+    let one_field = |offset| JsonShape::Record {
+        fields: vec![named("a", offset)],
     };
     plan.constants.extend(
         [
@@ -6475,6 +6533,16 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
                 either,
                 JsonShape::Union {
                     cases: vec![shape(0), shape(1)],
+                },
+            ),
+            // Shapes 6 to 9 are two records that `a` tells apart.
+            (STRING, tag("x")),
+            (case, one_field(6)),
+            (
+                tagged,
+                JsonShape::Tagged {
+                    tag: "a".into(),
+                    cases: vec![shape(7), shape(7)],
                 },
             ),
         ]
@@ -6566,8 +6634,69 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
                 cases: vec![shape(1), shape(0)],
             },
         ),
+        // A union of scalars holds no record, and no other union.
+        (
+            8,
+            JsonShape::Union {
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        // Each case of a tagged union has the tag, with listed texts.
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "b".into(),
+                cases: vec![shape(7), shape(7)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(7)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Tagged {
+                tag: "a".into(),
+                cases: vec![shape(0), shape(1)],
+            },
+        ),
+        (7, one_field(0)),
     ] {
         mutation(&plan, InvalidConstant, |plan| set(plan, offset, wrong));
+    }
+    let types_at = |plan: &mut ExecutablePlan, id: TypeId, def| plan.types[id.0 as usize] = def;
+    for (id, def) in [
+        // The slots and the tags of the type follow the order of the shape.
+        (
+            pair,
+            TypeDef::Record {
+                fields: [(0, field(STRING)), (2, field(NUMBER))].into(),
+            },
+        ),
+        (
+            either,
+            TypeDef::Union {
+                cases: [(0, STRING), (2, NUMBER)].into(),
+            },
+        ),
+        (
+            tagged,
+            TypeDef::Union {
+                cases: [(1, case), (2, case)].into(),
+            },
+        ),
+        // The tag is always there.
+        (
+            case,
+            TypeDef::Record {
+                fields: [(0, optional(STRING))].into(),
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| types_at(plan, id, def));
     }
     // A principal, a reference or a policy has no JSON form.
     for def in [TypeDef::Principal, TypeDef::Opaque, TypeDef::Bytes] {
@@ -6610,5 +6739,8 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
             2,
             call(LibraryOpId::JSON_STRINGIFY, 0, Some(shape(3))),
         );
+    });
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(NUMBER);
     });
 }

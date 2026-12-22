@@ -1,11 +1,10 @@
 //! Converts between JSON text and the values of a type with a JSON shape.
 
-use std::fmt::Write;
-
 use commonfabric_core_oplib::{
     Fault, Fuel,
     collections::{self, Data, Error, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
     numeric,
+    text::MAX_STRING_UNITS,
     value::ScalarValue,
 };
 
@@ -14,7 +13,7 @@ use super::*;
 /// The most alternatives that one message lists.
 const MAX_LISTED: usize = 8;
 
-/// The most characters in one message. Its end can be cut, not its place.
+/// The most characters in one message.
 const MAX_MESSAGE: usize = 500;
 
 /// The reason that a JSON conversion gave no value.
@@ -49,13 +48,15 @@ impl ExecutablePlan {
             let problem = match error {
                 Error::Fault(Fault::Syntax) => "the text is not valid JSON".into(),
                 Error::Fault(Fault::Range) => format!(
-                    "the value exceeds a limit of {MAX_ELEMENTS} entries in one array or object, \
-                     {MAX_DEPTH} levels of nesting, or {} MiB",
+                    "the value exceeds a limit of {MAX_STRING_UNITS} characters, {MAX_ELEMENTS} \
+                     entries in one array or object, {MAX_DEPTH} levels of nesting, or {} MiB",
                     MAX_VALUE_BYTES >> 20
                 ),
                 error => return JsonError::Operation(error),
             };
-            refusal("", &format!("{problem} near character {}", read + 1))
+            let mut message = Message::new();
+            message.push(&format!(": {problem} near character {}", read + 1));
+            JsonError::Refused(message.text.as_str().into())
         })?;
         Reader {
             plan: self,
@@ -88,17 +89,22 @@ impl ExecutablePlan {
         }
     }
 
-    /// Reports whether a record always has this field, with a literal value.
-    fn is_tag(&self, record: &TypeDef, slot: usize, field: &JsonField) -> Result<bool, Error> {
-        let TypeDef::Record { fields } = record else {
+    /// Returns the shape of the field that tells one case of a tagged union
+    /// from the others.
+    fn tag(
+        &self,
+        case: ConstantId,
+        name: &Text,
+        fuel: &mut Fuel,
+    ) -> Result<(&TypeDef, &JsonShape), Error> {
+        let JsonShape::Record { fields } = self.json(case)?.1 else {
             return Err(Error::InvalidOperands);
         };
-        Ok(
-            matches!(self.json(field.shape)?.1, JsonShape::Literals { .. })
-                && fields
-                    .get(&(slot as u32))
-                    .is_some_and(|field| !field.optional),
-        )
+        fuel.charge(steps(fields.len()) * (1 + name.index_key().len() as u64 / 8))?;
+        let slot = fields
+            .binary_search_by(|field| field.name.cmp(name))
+            .map_err(|_| Error::InvalidOperands)?;
+        self.json(fields[slot].shape)
     }
 
     fn json_data(&self, id: ConstantId, value: Literal, fuel: &mut Fuel) -> Result<Data, Error> {
@@ -131,18 +137,28 @@ impl ExecutablePlan {
                     })
                     .collect::<Result<_, Error>>()?,
             ),
-            (JsonShape::Tuple { elements }, Literal::Record { fields })
-                if elements.len() == fields.len() =>
-            {
-                Data::Array(
-                    elements
-                        .iter()
-                        .zip(fields)
-                        .map(|(shape, entry)| self.json_data(*shape, entry.value, fuel))
-                        .collect::<Result<_, _>>()?,
-                )
+            (JsonShape::Tuple { elements }, Literal::Record { fields }) => {
+                // An absent element leaves out its slot. JSON keeps the place.
+                let mut fields = fields.into_iter().peekable();
+                let items = elements
+                    .iter()
+                    .zip(0..)
+                    .map(
+                        |(shape, slot)| match fields.next_if(|entry| entry.field == slot) {
+                            Some(entry) => self.json_data(*shape, entry.value, fuel),
+                            None => Ok(collections::UNDEFINED),
+                        },
+                    )
+                    .collect::<Result<_, _>>()?;
+                if fields.next().is_some() {
+                    return Err(Error::InvalidOperands);
+                }
+                Data::Array(items)
             }
-            (JsonShape::Union { cases }, Literal::Union { tag, payload }) => {
+            (
+                JsonShape::Union { cases } | JsonShape::Tagged { cases, .. },
+                Literal::Union { tag, payload },
+            ) => {
                 let case = cases.get(tag as usize).ok_or(Error::InvalidOperands)?;
                 self.json_data(*case, *payload, fuel)?
             }
@@ -164,6 +180,11 @@ impl ExecutablePlan {
             _ => return Err(Error::InvalidOperands),
         })
     }
+}
+
+/// The comparisons of a binary search among this many names.
+fn steps(names: usize) -> u64 {
+    1 + u64::from(usize::BITS - names.leading_zeros())
 }
 
 enum Step<'a> {
@@ -218,22 +239,61 @@ impl<'a> Reader<'a, '_> {
                     fields: self.fields(fields, types, entries)?,
                 }
             }
-            (JsonShape::Union { cases }, data) => {
-                for (tag, case) in cases.iter().enumerate() {
-                    if self.accepts(*case, &data)? {
-                        return Ok(Literal::Union {
-                            tag: tag as u32,
-                            payload: Box::new(self.read(*case, data)?),
-                        });
+            (JsonShape::Tagged { tag, cases }, Data::Record(entries)) => {
+                self.fuel
+                    .charge((entries.len() + tag.index_key().len()) as u64)?;
+                let name = tag.to_utf16();
+                let found = entries.iter().find(|(key, _)| *key == name);
+                let mut matching = None;
+                if let Some((_, Data::Scalar(ScalarValue::String(units)))) = found {
+                    let found = Literal::String {
+                        value: Text::from_utf16(units),
+                    };
+                    for (index, case) in (0..).zip(cases) {
+                        let (ty, shape) = plan.tag(*case, tag, self.fuel)?;
+                        if self.admits(ty, shape, &found)?.is_some() {
+                            matching = Some((index, *case));
+                            break;
+                        }
                     }
                 }
-                return Err(self.mismatch(id, Some(&data)));
-            }
-            (JsonShape::Scalar | JsonShape::Literals { .. }, Data::Scalar(value)) => {
-                match self.scalar(ty, shape, &value)? {
-                    Some(value) => value,
-                    None => return Err(self.mismatch(id, Some(&Data::Scalar(value)))),
+                let data = Data::Record(entries);
+                let Some((tag, case)) = matching else {
+                    return Err(self.mismatch(id, Some(&data)));
+                };
+                Literal::Union {
+                    tag,
+                    payload: Box::new(self.read(case, data)?),
                 }
+            }
+            (
+                JsonShape::Scalar | JsonShape::Literals { .. } | JsonShape::Union { .. },
+                Data::Scalar(value),
+            ) => {
+                let found = match &value {
+                    ScalarValue::Bool(value) => Literal::Bool { value: *value },
+                    ScalarValue::Number(bits) => Literal::Number {
+                        value: Number::new(f64::from_bits(*bits)),
+                    },
+                    ScalarValue::String(units) => Literal::String {
+                        value: Text::from_utf16(units),
+                    },
+                    _ => return Err(Error::InvalidOperands.into()),
+                };
+                if let JsonShape::Union { cases } = shape {
+                    for (tag, case) in (0..).zip(cases) {
+                        let (ty, shape) = plan.json(*case)?;
+                        if let Some(choice) = self.admits(ty, shape, &found)? {
+                            return Ok(Literal::Union {
+                                tag,
+                                payload: Box::new(choice.unwrap_or(found)),
+                            });
+                        }
+                    }
+                } else if let Some(choice) = self.admits(ty, shape, &found)? {
+                    return Ok(choice.unwrap_or(found));
+                }
+                return Err(self.mismatch(id, Some(&Data::Scalar(value))));
             }
             (_, data) => return Err(self.mismatch(id, Some(&data))),
         })
@@ -255,9 +315,8 @@ impl<'a> Reader<'a, '_> {
         self.fuel.charge(fields.len() as u64)?;
         let mut found: Vec<Option<Data>> = fields.iter().map(|_| None).collect();
         for (name, data) in entries {
-            // A binary search compares the name with one field per bit.
-            let comparisons = 1 + u64::from(usize::BITS - fields.len().leading_zeros());
-            self.fuel.charge((1 + name.len() as u64) * comparisons)?;
+            self.fuel
+                .charge(steps(fields.len()) * (1 + name.len() as u64))?;
             let name = Text::from_utf16(&name);
             if let Ok(slot) = fields.binary_search_by(|field| field.name.cmp(&name)) {
                 found[slot] = Some(data);
@@ -279,215 +338,262 @@ impl<'a> Reader<'a, '_> {
         Ok(values)
     }
 
-    /// Decides a union case without a full read. A record case accepts an
-    /// object that has each of its required literal fields, such as its tag.
-    fn accepts(&mut self, id: ConstantId, data: &Data) -> Result<bool> {
-        self.fuel.charge(1)?;
-        let plan = self.plan;
-        let (ty, shape) = plan.json(id)?;
-        Ok(match (shape, data) {
-            (JsonShape::Record { fields }, Data::Record(entries)) => {
-                for (slot, field) in fields.iter().enumerate() {
-                    if !plan.is_tag(ty, slot, field)? {
-                        continue;
-                    }
-                    self.fuel.charge(entries.len() as u64)?;
-                    let name = field.name.to_utf16();
-                    let Some((_, value)) = entries.iter().find(|(key, _)| *key == name) else {
-                        return Ok(false);
-                    };
-                    if !self.accepts(field.shape, value)? {
-                        return Ok(false);
-                    }
-                }
-                true
-            }
-            (JsonShape::Array { .. } | JsonShape::Tuple { .. }, Data::Array(_)) => true,
-            (JsonShape::Scalar | JsonShape::Literals { .. }, Data::Scalar(value)) => {
-                self.scalar(ty, shape, value)?.is_some()
-            }
-            _ => false,
-        })
-    }
-
-    fn scalar(
+    /// Reports whether a scalar shape has this value. An enum value has its
+    /// own literal. Any other value is the literal that was read.
+    fn admits(
         &mut self,
         ty: &TypeDef,
         shape: &JsonShape,
-        value: &ScalarValue,
-    ) -> Result<Option<Literal>> {
-        let value = match (ty, value) {
-            (TypeDef::Bool, ScalarValue::Bool(value)) => Literal::Bool { value: *value },
-            (TypeDef::Number, ScalarValue::Number(bits)) => Literal::Number {
-                value: Number::new(f64::from_bits(*bits)),
-            },
-            (TypeDef::String, ScalarValue::String(units)) => Literal::String {
-                value: Text::from_utf16(units),
-            },
-            (TypeDef::Enum { cases }, ScalarValue::String(units)) => {
-                self.fuel.charge(cases.len() as u64)?;
-                let name = Text::from_utf16(units);
-                let tag = cases.iter().find(|(_, case)| **case == name);
-                return Ok(tag.map(|(&tag, _)| Literal::Enum { tag }));
-            }
-            _ => return Ok(None),
-        };
-        if let JsonShape::Literals { values } = shape {
-            self.fuel.charge(values.len() as u64)?;
-            if !values.iter().any(|literal| same(literal, &value)) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(value))
-    }
-
-    fn mismatch(&self, id: ConstantId, found: Option<&Data>) -> JsonError {
-        let mut place = String::new();
-        for step in &self.path {
-            match step {
-                Step::Element(index) => write!(place, "[{index}]"),
-                Step::Field(name) => {
-                    let dot = if place.is_empty() { "" } else { "." };
-                    let quoted = quoted(name);
-                    let name = &quoted[1..quoted.len() - 1];
-                    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        write!(place, "{dot}{name}")
-                    } else {
-                        write!(place, "[{quoted}]")
+        found: &Literal,
+    ) -> Result<Option<Option<Literal>>> {
+        self.fuel.charge(1)?;
+        Ok(match (shape, ty, found) {
+            (JsonShape::Literals { values }, ..) => {
+                for value in values {
+                    if self.same(value, found)? {
+                        return Ok(Some(None));
                     }
                 }
+                None
             }
-            .expect("writing to a string succeeds");
-        }
-        if !place.is_empty() {
-            place.insert_str(0, " at ");
-        }
-        let expected = match self.expected(id) {
-            Ok(expected) => expected,
-            Err(error) => return error.into(),
-        };
-        let same_kind = found.is_some_and(|data| self.kind(id) == Some(kind(data)));
-        let found = match found.map(kind) {
-            None => "nothing".into(),
-            Some(kind) if same_kind => format!("another {kind}"),
-            Some("null") => "null".into(),
-            Some(kind @ ("array" | "object")) => format!("an {kind}"),
-            Some(kind) => format!("a {kind}"),
-        };
-        refusal(&place, &format!("expected {expected}, found {found}"))
-    }
-
-    /// Returns the JSON kind when every value of the shape has it.
-    fn kind(&self, id: ConstantId) -> Option<&'static str> {
-        let (ty, shape) = self.plan.json(id).ok()?;
-        Some(match shape {
-            JsonShape::Array { .. } | JsonShape::Tuple { .. } => "array",
-            JsonShape::Record { .. } => "object",
-            JsonShape::Optional { value } => return self.kind(*value),
-            JsonShape::Union { cases } => {
-                let first = self.kind(*cases.first()?)?;
-                return cases
-                    .iter()
-                    .all(|case| self.kind(*case) == Some(first))
-                    .then_some(first);
+            (JsonShape::Scalar, TypeDef::Enum { cases }, Literal::String { value }) => {
+                for (&tag, case) in cases {
+                    if self.same_text(case, value)? {
+                        return Ok(Some(Some(Literal::Enum { tag })));
+                    }
+                }
+                None
             }
-            JsonShape::Scalar | JsonShape::Literals { .. } => match ty {
-                TypeDef::Bool => "boolean",
-                TypeDef::Number => "number",
-                _ => "string",
-            },
+            (JsonShape::Scalar, TypeDef::Bool, Literal::Bool { .. })
+            | (JsonShape::Scalar, TypeDef::Number, Literal::Number { .. })
+            | (JsonShape::Scalar, TypeDef::String, Literal::String { .. }) => Some(None),
+            _ => None,
         })
     }
 
-    /// Names a union case by what tells it from the others.
-    fn expected_case(&self, id: ConstantId) -> Result<String, Error> {
-        let mut text = self.expected(id)?;
-        let (ty, shape) = self.plan.json(id)?;
-        if let JsonShape::Record { fields } = shape {
-            let mut join = " with";
-            for (slot, field) in fields.iter().enumerate() {
-                if self.plan.is_tag(ty, slot, field)? {
-                    let name = quoted(&field.name);
-                    write!(text, "{join} {name} set to {}", self.expected(field.shape)?)
-                        .expect("writing to a string succeeds");
-                    join = " and";
+    fn same(&mut self, left: &Literal, right: &Literal) -> Result<bool> {
+        match (left, right) {
+            (Literal::String { value: left }, Literal::String { value: right }) => {
+                self.same_text(left, right)
+            }
+            (Literal::Number { value: left }, Literal::Number { value: right }) => {
+                self.fuel.charge(1)?;
+                Ok(f64::from_bits(left.bits()) == f64::from_bits(right.bits()))
+            }
+            _ => {
+                self.fuel.charge(1)?;
+                Ok(left == right)
+            }
+        }
+    }
+
+    /// Texts of different lengths compare without reading either.
+    fn same_text(&mut self, left: &Text, right: &Text) -> Result<bool> {
+        let length = left.index_key().len();
+        let compare = length == right.index_key().len();
+        self.fuel
+            .charge(1 + if compare { length as u64 / 8 } else { 0 })?;
+        Ok(compare && left == right)
+    }
+
+    fn mismatch(&mut self, id: ConstantId, found: Option<&Data>) -> JsonError {
+        match self.describe(id, found) {
+            Ok(message) => JsonError::Refused(message.text.as_str().into()),
+            Err(error) => error,
+        }
+    }
+
+    /// Names the place, the values that fit there, and the kind that was found.
+    fn describe(&mut self, id: ConstantId, found: Option<&Data>) -> Result<Message> {
+        self.fuel.charge(MAX_MESSAGE as u64)?;
+        let mut message = Message::new();
+        for (index, step) in self.path.iter().enumerate() {
+            message.push(if index == 0 { " at " } else { "" });
+            match step {
+                Step::Element(index) => message.push(&format!("[{index}]")),
+                Step::Field(name) if simple(name) => {
+                    message.push(if index == 0 { "" } else { "." });
+                    message.name(name, self.fuel)?;
+                }
+                Step::Field(name) => {
+                    message.push("[");
+                    message.quote(name, self.fuel)?;
+                    message.push("]");
                 }
             }
         }
-        Ok(text)
-    }
-
-    fn expected(&self, id: ConstantId) -> Result<String, Error> {
-        let (ty, shape) = self.plan.json(id)?;
-        Ok(match shape {
-            JsonShape::Array { .. } => "an array".into(),
-            JsonShape::Tuple { elements } => format!("an array of length {}", elements.len()),
-            JsonShape::Optional { value } => self.expected(*value)?,
-            JsonShape::Record { .. } => "an object".into(),
-            JsonShape::Union { cases } => alternatives(
-                cases
-                    .iter()
-                    .map(|case| self.expected_case(*case))
-                    .collect::<Result<_, _>>()?,
-            ),
-            JsonShape::Literals { values } => alternatives(
-                values
-                    .iter()
-                    .map(|value| {
-                        Ok(match value {
-                            Literal::Bool { value } => value.to_string(),
-                            Literal::Number { value } => {
-                                let value = f64::from_bits(value.bits());
-                                plain(&numeric::to_decimal(value, &mut Fuel::new(4096))?)
-                            }
-                            Literal::String { value } => quoted(value),
-                            _ => return Err(Error::InvalidOperands),
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?,
-            ),
-            JsonShape::Scalar => match ty {
-                TypeDef::Bool => "a boolean".into(),
-                TypeDef::Number => "a number".into(),
-                TypeDef::Enum { cases } => alternatives(cases.values().map(quoted).collect()),
-                _ => "a string".into(),
-            },
-        })
-    }
-}
-
-fn refusal(place: &str, problem: &str) -> JsonError {
-    let message: String = format!("JSON.parse{place}: {problem}")
-        .chars()
-        .take(MAX_MESSAGE)
-        .collect();
-    JsonError::Refused(message.as_str().into())
-}
-
-fn plain(text: &Text) -> String {
-    String::from_utf16_lossy(&text.to_utf16())
-}
-
-fn quoted(text: &Text) -> String {
-    format!("\"{}\"", plain(text))
-}
-
-fn alternatives(mut names: Vec<String>) -> String {
-    if names.len() > MAX_LISTED {
-        let rest = names.len() - MAX_LISTED;
-        names.truncate(MAX_LISTED);
-        names.push(format!("{rest} more"));
-    }
-    names.join(" or ")
-}
-
-fn same(left: &Literal, right: &Literal) -> bool {
-    match (left, right) {
-        (Literal::Number { value: left }, Literal::Number { value: right }) => {
-            f64::from_bits(left.bits()) == f64::from_bits(right.bits())
+        message.push(": expected ");
+        let mut expected = Expected::default();
+        self.expected(id, &mut expected)?;
+        for (index, name) in expected.names.iter().enumerate() {
+            message.push(if index == 0 { "" } else { " or " });
+            match name {
+                Name::Kind(kind) => message.push(kind),
+                Name::Tuple(length) => message.push(&format!("an array of length {length}")),
+                Name::Text(text) => message.quote(text, self.fuel)?,
+                Name::Tag(tag, text) => {
+                    if index == 0 {
+                        message.push("an object with ");
+                        message.quote(tag, self.fuel)?;
+                        message.push(" set to ");
+                    }
+                    message.quote(text, self.fuel)?;
+                }
+                Name::Literal(Literal::Bool { value }) => message.push(&value.to_string()),
+                Name::Literal(Literal::Number { value }) => {
+                    let value = f64::from_bits(value.bits());
+                    message.name(&numeric::to_decimal(value, self.fuel)?, self.fuel)?;
+                }
+                Name::Literal(Literal::String { value }) => message.quote(value, self.fuel)?,
+                Name::Literal(_) => return Err(Error::InvalidOperands.into()),
+            }
         }
-        _ => left == right,
+        if expected.total > expected.names.len() {
+            let rest = expected.total - expected.names.len();
+            message.push(&format!(" or {rest} more"));
+        }
+        let found = found.map_or("nothing", kind);
+        message.push(", found ");
+        message.push(match found {
+            "nothing" | "null" => "",
+            kind if expected.kind == Some(kind) => "another ",
+            "array" | "object" => "an ",
+            _ => "a ",
+        });
+        message.push(found);
+        Ok(message)
     }
+
+    /// Collects the values that fit a shape. A union holds no other union, so
+    /// this visits each of its cases once.
+    fn expected(&mut self, id: ConstantId, expected: &mut Expected<'a>) -> Result<(), Error> {
+        let plan = self.plan;
+        let (ty, shape) = plan.json(id)?;
+        match shape {
+            JsonShape::Optional { value } => return self.expected(*value, expected),
+            JsonShape::Array { .. } => expected.add("array", 1, [Name::Kind("an array")]),
+            JsonShape::Tuple { elements } => {
+                expected.add("array", 1, [Name::Tuple(elements.len())])
+            }
+            JsonShape::Record { .. } => expected.add("object", 1, [Name::Kind("an object")]),
+            JsonShape::Union { cases } => {
+                self.fuel.charge(cases.len() as u64)?;
+                for case in cases {
+                    let (ty, shape) = plan.json(*case)?;
+                    expected.scalar(ty, shape);
+                }
+            }
+            JsonShape::Tagged { tag, cases } => {
+                for case in cases {
+                    let (_, JsonShape::Literals { values }) = plan.tag(*case, tag, self.fuel)?
+                    else {
+                        return Err(Error::InvalidOperands);
+                    };
+                    expected.add(
+                        "object",
+                        values.len(),
+                        values.iter().filter_map(|value| match value {
+                            Literal::String { value } => Some(Name::Tag(tag, value)),
+                            _ => None,
+                        }),
+                    );
+                }
+            }
+            JsonShape::Scalar | JsonShape::Literals { .. } => expected.scalar(ty, shape),
+        }
+        Ok(())
+    }
+}
+
+/// One value or kind of value that fits a shape.
+enum Name<'a> {
+    Kind(&'static str),
+    Tuple(usize),
+    Text(&'a Text),
+    Literal(&'a Literal),
+    /// A value of the field that tells the cases of a union apart.
+    Tag(&'a Text, &'a Text),
+}
+
+/// The first values that fit a shape, and how many there are.
+#[derive(Default)]
+struct Expected<'a> {
+    names: Vec<Name<'a>>,
+    total: usize,
+    /// The JSON kind, when every value has the same one.
+    kind: Option<&'static str>,
+}
+
+impl<'a> Expected<'a> {
+    fn add(&mut self, kind: &'static str, count: usize, names: impl IntoIterator<Item = Name<'a>>) {
+        self.kind = (self.total == 0 || self.kind == Some(kind)).then_some(kind);
+        let room = MAX_LISTED - self.names.len();
+        self.names.extend(names.into_iter().take(room));
+        self.total += count;
+    }
+
+    fn scalar(&mut self, ty: &'a TypeDef, shape: &'a JsonShape) {
+        let (kind, article) = match ty {
+            TypeDef::Bool => ("boolean", "a boolean"),
+            TypeDef::Number => ("number", "a number"),
+            _ => ("string", "a string"),
+        };
+        match (shape, ty) {
+            (JsonShape::Literals { values }, _) => {
+                self.add(kind, values.len(), values.iter().map(Name::Literal))
+            }
+            (_, TypeDef::Enum { cases }) => {
+                self.add(kind, cases.len(), cases.values().map(Name::Text))
+            }
+            _ => self.add(kind, 1, [Name::Kind(article)]),
+        }
+    }
+}
+
+/// The text of a refusal. It stops growing at `MAX_MESSAGE` characters, so its
+/// end can be cut, not its place.
+struct Message {
+    text: String,
+    room: usize,
+}
+
+impl Message {
+    fn new() -> Self {
+        let mut message = Self {
+            text: String::new(),
+            room: MAX_MESSAGE,
+        };
+        message.push("JSON.parse");
+        message
+    }
+
+    fn push(&mut self, part: &str) {
+        for character in part.chars().take(self.room) {
+            self.text.push(character);
+            self.room -= 1;
+        }
+    }
+
+    fn name(&mut self, text: &Text, fuel: &mut Fuel) -> Result<(), Fault> {
+        if self.room > 0 {
+            fuel.charge(text.index_key().len() as u64 / 8)?;
+            self.push(&String::from_utf16_lossy(&text.to_utf16()));
+        }
+        Ok(())
+    }
+
+    fn quote(&mut self, text: &Text, fuel: &mut Fuel) -> Result<(), Fault> {
+        self.push("\"");
+        self.name(text, fuel)?;
+        self.push("\"");
+        Ok(())
+    }
+}
+
+/// Reports whether a path can name the field without quotes.
+fn simple(name: &Text) -> bool {
+    let name = name.index_key();
+    !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn kind(data: &Data) -> &'static str {

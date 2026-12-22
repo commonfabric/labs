@@ -1171,6 +1171,12 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
+                        if obj.owner() == "JSON" && n == "stringify" && holds_null(&t) {
+                            return Err(self.error(
+                                s,
+                                "JSON.stringify cannot write a null. Leave the field out of the record",
+                            ));
+                        }
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
@@ -1370,6 +1376,12 @@ impl<'a> Checker<'a, '_> {
                 let decoded = expected
                     .cloned()
                     .ok_or_else(|| self.bad(s, "write the decoded type"))?;
+                if holds_null(&decoded) {
+                    return Err(self.error(
+                        s,
+                        "JSON.parse cannot give a null. Leave the field out of the declared type, and JSON.parse ignores it",
+                    ));
+                }
                 if !json_input(&decoded) {
                     return Err(self.error(
                         s,
@@ -1527,17 +1539,27 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// Reports whether a value of the type can hold a null, which no plan type has.
+fn holds_null(t: &Ty) -> bool {
+    match t {
+        T::Null | T::Nullable(_) => true,
+        T::Record(fields) | T::Row(_, fields) => fields.values().any(|f| holds_null(&f.ty)),
+        T::Tuple(items) | T::Union(items) => items.iter().any(holds_null),
+        T::Optional(t) | T::Array(t, _) => holds_null(t),
+        _ => false,
+    }
+}
+
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
-        T::Null => true,
+        // An absent field is left out.
+        T::Undefined => true,
         T::Record(fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_value),
-        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
-            json_value(t)
-        }
+        T::Optional(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => json_value(t),
         _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
     }
 }
@@ -1550,10 +1572,7 @@ fn json_input(t: &Ty) -> bool {
             .values()
             .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
-        T::Null => true,
-        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
-            json_input(t)
-        }
+        T::Optional(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => json_input(t),
         _ => decodable(t) && !matches!(t, T::Array(..)),
     }
 }

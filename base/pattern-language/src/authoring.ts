@@ -4,13 +4,6 @@ import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 import type { GuestContract, GuestGrant, Profile } from "../guest/contract.ts";
-import {
-  checkPlainEvalIntegrity,
-  readPlainMembers,
-  readPlainPresence,
-  readPlainPrincipal,
-  readPlainRole,
-} from "./plain-eval.ts";
 
 declare const blob: unique symbol;
 declare const principal: unique symbol;
@@ -89,7 +82,7 @@ export type Opened<T extends RowRef | InstanceRef<object>> = T & {
   readonly [opened]: true;
 };
 
-/** Returns the reference unchanged in plain evaluation. */
+/** Returns the reference unchanged when the source runs as JavaScript. */
 export function open<T extends RowRef | InstanceRef<object>>(
   target: T,
 ): Opened<T> {
@@ -148,17 +141,13 @@ export declare function guest<C extends GuestContract>(files: {
 }): (props: GuestProps<C>) => JSXElement;
 
 /** All current entries of this field, including the viewer's own tab. */
-export function present<T extends NonNullValue>(field: Presence<T>): readonly {
+export declare function present<T extends NonNullValue>(
+  field: Presence<T>,
+): readonly {
   readonly principal: Principal;
   readonly own: boolean;
   readonly value: Exclude<T, undefined>;
-}[] {
-  return readPlainPresence(field) as readonly {
-    principal: Principal;
-    own: boolean;
-    value: Exclude<T, undefined>;
-  }[];
-}
+}[];
 
 /** A field whose value starts at `Value`. */
 export type Default<
@@ -312,17 +301,15 @@ export type Verb<Event> = IsStoredType<Event> extends true
  * A reader, writer, or owner gets the space's label. A sender's role and
  * a refusal are confidential to the viewer. The label of `ref` also applies.
  */
-export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
-  return readPlainRole(ref);
-}
+export declare function myRole(
+  ref?: object,
+): "sender" | "reader" | "writer" | "owner";
 
 /** Reads the current entries in the space containing the reference or this instance. */
-export function members(ref?: object): readonly {
+export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
   readonly role: ReturnType<typeof myRole>;
-}[] {
-  return readPlainMembers(ref);
-}
+}[];
 
 /** Runs a bound handler once for each new entry in the current space. */
 export declare function onInsert(
@@ -331,12 +318,10 @@ export declare function onInsert(
 ): void;
 
 /** Reads the one subject attested by the projected label. */
-export function principalOf(
+export declare function principalOf(
   value: unknown,
   kind: "authored-by" | "represents-principal",
-): Principal | undefined {
-  return readPlainPrincipal(value, kind);
-}
+): Principal | undefined;
 
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
@@ -347,11 +332,9 @@ type IntegrityEvidence<Requirement extends readonly unknown[]> = {
 
 // Ruling needed (LABEL-92): An integrity a reader requires.
 /** Tests whether the read value carries the requested integrity. */
-export function hasIntegrity<Requirement extends readonly unknown[]>(
-  value: unknown,
-): value is IntegrityEvidence<Requirement> {
-  return checkPlainEvalIntegrity(value);
-}
+export declare function hasIntegrity<
+  Requirement extends readonly unknown[],
+>(value: unknown): value is IntegrityEvidence<Requirement>;
 
 /**
  * Declares a synchronous handler with a caller-supplied event and runtime-supplied
@@ -505,7 +488,7 @@ export type Unavailable<
 /** An input or interface field that can report unavailability. */
 export type Available<T> = T | Unavailable;
 
-/** Represents a viewer-visible reason in a plain evaluation fixture. */
+/** Represents a viewer-visible reason when a fixture runs as JavaScript. */
 export function unavailable<const Detail extends UnavailableReason>(
   detail: Detail,
 ): Unavailable<Detail["reason"]>;
@@ -822,11 +805,6 @@ export function listWithSkip<T>(rows: readonly T[]): readonly T[] {
 }
 
 /** Withholds a projected value when its source lacks the required evidence. */
-export function requireIntegrity<Requirement extends readonly unknown[]>(
-  value: string,
-): string {
-  if (!hasIntegrity<Requirement>(value)) {
-    throw new Error("Missing integrity evidence.");
-  }
-  return value;
-}
+export declare function requireIntegrity<
+  Requirement extends readonly unknown[],
+>(value: string): string;

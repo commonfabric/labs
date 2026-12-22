@@ -7790,18 +7790,18 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     let mut plan = fixture();
     let string = plan_type(&mut plan, TypeDef::String);
     let number = plan_type(&mut plan, TypeDef::Number);
-    let numbers = plan_type(&mut plan, TypeDef::Array { element: number });
     let either = plan_type(
         &mut plan,
         TypeDef::Union {
-            cases: [(0, string), (1, numbers)].into(),
+            cases: [(0, string), (1, number)].into(),
         },
     );
+    let list = plan_type(&mut plan, TypeDef::Array { element: either });
     let record = plan_type(
         &mut plan,
         TypeDef::Record {
             fields: [
-                (0, field(either)),
+                (0, field(list)),
                 (
                     1,
                     FieldType {
@@ -7819,20 +7819,20 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     };
     let text = shape(string, JsonShape::Scalar);
     let count = shape(number, JsonShape::Scalar);
-    let list = shape(numbers, JsonShape::Array { element: count });
     let part = shape(
         either,
         JsonShape::Union {
-            cases: vec![text, list],
+            cases: vec![text, count],
         },
     );
+    let parts = shape(list, JsonShape::Array { element: part });
     let whole = shape(
         record,
         JsonShape::Record {
             fields: vec![
                 JsonField {
                     name: "a".into(),
-                    shape: part,
+                    shape: parts,
                 },
                 JsonField {
                     name: "b".into(),
@@ -7865,13 +7865,13 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     for (source, expected) in [
         (
-            r#"{"b":2,"a":[1,-0.5],"c":null}"#,
-            Ok(r#"{"a":[1,-0.5],"b":2}"#),
+            r#"{"b":2,"a":[1,"x",-0.5],"c":null}"#,
+            Ok(r#"{"a":[1,"x",-0.5],"b":2}"#),
         ),
-        (r#"{"a":"x"}"#, Ok(r#"{"a":"x"}"#)),
+        (r#"{"a":[]}"#, Ok(r#"{"a":[]}"#)),
         (
-            r#"{"a":["x"]}"#,
-            Err("JSON.parse at a[0]: expected a number, found a string"),
+            r#"{"a":["x",true]}"#,
+            Err("JSON.parse at a[1]: expected a string or a number, found a boolean"),
         ),
         (
             "{",

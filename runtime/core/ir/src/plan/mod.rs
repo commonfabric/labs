@@ -580,8 +580,10 @@ tagged! {
         4 => Record { fields: Vec<JsonField> },
         // A JSON array with one element for each record slot.
         5 => Tuple { elements: Vec<ConstantId> },
-        // The first case that accepts a value reads it.
+        // The first case that has a scalar value reads it.
         6 => Union { cases: Vec<ConstantId> },
+        // Records that a required string field tells apart.
+        7 => Tagged { tag: Text, cases: Vec<ConstantId> },
     }
 }
 

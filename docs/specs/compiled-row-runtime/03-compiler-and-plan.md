@@ -947,8 +947,7 @@ the language and counts which ones compile to a plan that runs.
 - **PLAN-74.** The census reports acceptance or rejection per module and
   groups rejected constructs by class.
 - **PLAN-75.** For each module it accepts, the language census runs the
-  plan verifier and the plain-evaluation test, so "accepted" means the plan
-  runs and agrees with its source.
+  plan verifier, so "accepted" means the plan can be installed.
 
 ## Failure modes this design rules out
 
@@ -1002,7 +1001,7 @@ the language and counts which ones compile to a plan that runs.
 
 - **T-PLAN-1. Every construct lowers or is an error.** For each syntax kind
   of TypeScript and JSX, and each member of the standard-library types,
-  there is a fixture. The fixture compiles and passes plain evaluation, or
+  there is a fixture. The fixture compiles and gives its stated value, or
   it fails with an error of the stated class at the stated location. A
   generator of well-typed programs runs the same test on programs nobody
   wrote. The fixtures include an array literal, element access, a `switch`,
@@ -1010,7 +1009,7 @@ the language and counts which ones compile to a plan that runs.
   early return, `1 + 0.5`, and a mixed `number` and `bigint` sum.
 - **T-PLAN-2. The corpus.** Every pattern in the tree that is written in
   the language is given to the compiler. Each is rejected with errors, or
-  its plan passes the verifier and plain evaluation. No pattern compiles to
+  its plan passes the verifier. No pattern compiles to
   a plan that does not run. A pattern of the Cell runtime given to the
   compiler is rejected with an error at its first import that is neither a
   module of its bundle nor the authoring module.
@@ -1056,7 +1055,7 @@ the language and counts which ones compile to a plan that runs.
   its predicates, join keys, and order keys.
 - **T-PLAN-11. A pattern from outside.** A set of patterns written by a
   tester from this specification alone, with no knowledge of the compiler's
-  source, compiles and passes plain evaluation, or fails with errors the
+  source, compiles and passes its pattern tests, or fails with errors the
   specification predicts. Changing only a ranking term in a pattern's
   source, with the same stored rows and the same core, changes the order
   the view returns.

@@ -305,6 +305,13 @@ impl<'a> Lower<'a, '_> {
                 return self.convert_scalar_cases(f, v, ty);
             }
         }
+        if self.variants.contains_key(&v.ty)
+            && let TypeDef::Union { cases } = &self.plan.types[v.ty.0 as usize]
+            && cases.values().any(|&case| case == ty)
+        {
+            let cases = cases.clone();
+            return self.union_case(f, v, ty, cases);
+        }
         let payload = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,
@@ -364,6 +371,39 @@ impl<'a> Lower<'a, '_> {
             self.type_name(ty),
             self.type_name(v.ty)
         )))
+    }
+
+    /// Reads the record that a guard left as the only case of a tagged union.
+    /// The verifier needs the proof at the read.
+    fn union_case(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        cases: PlanTable<u32, TypeId>,
+    ) -> Result<Value> {
+        let mut arms = Map::new();
+        let mut allocations = Allocations::empty();
+        for (tag, case) in cases {
+            let mut arm = self.branch_frame(f, tag)?;
+            if case == ty {
+                let read = Operation::UnionGet { union: v.id, tag };
+                let record = arm.push(ty, read, v.trace.clone());
+                allocations.merge(&f.project(&v.allocations, Projection::Variant(tag)));
+                arms.insert(tag, arm.arm(ty, Some(record.id)));
+            } else {
+                arm.block.exit = Exit::InvalidValue;
+                let mut arm = arm.into_arm();
+                arm.body.result = Some(ty);
+                arms.insert(tag, arm);
+            }
+        }
+        let read = Operation::Switch {
+            value: v.id,
+            arms,
+            default: None,
+        };
+        Ok(f.push(ty, read, v.trace).with_allocations(allocations))
     }
 
     /// The verifier needs a local proof even when an earlier guard returned.
