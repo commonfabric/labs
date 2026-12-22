@@ -2,7 +2,7 @@
 
 import { expect } from "@std/expect";
 // deno-lint-ignore no-external-import -- Matches the row client's pinned Chrome driver without a workspace manifest change.
-import { chromium, type Page } from "npm:playwright-core@1.56.1";
+import { chromium, type Page } from "npm:playwright-core@1.66.1";
 
 import { when } from "./time.ts";
 

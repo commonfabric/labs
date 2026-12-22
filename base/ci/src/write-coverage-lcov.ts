@@ -156,10 +156,12 @@ function parseDroppedFiles(stderr: string, message: RegExp): string[] {
  * exit status stays zero and the report carries every one of them, so the loss
  * is invisible to anything reading only the report — and a consumer that scores
  * a file absent from the report as fully uncovered, which the coverage-debt
- * metric does, reads the drop as a coverage regression. The usual cause is a
+ * metric does, reads the drop as a coverage regression. One cause is a
  * profile collected by one Deno version and reported by another, because the
  * two share a cache directory but read transpiled sources only from their own
- * part of it.
+ * part of it. Another is a module compiled under other compiler options, which
+ * file its transpiled form under another key; `convertProfiles()` looks again
+ * under none for a module a child Deno ran with `--no-config`.
  */
 export function parseFilesMissingTranspiledSource(stderr: string): string[] {
   return parseDroppedFiles(
@@ -187,10 +189,10 @@ export function parseFilesWithNoSource(stderr: string): string[] {
  * not part of the measurement at all, and a file outside the repository has an
  * ordinary reason to be missing from the cache the report is built from: the
  * cache key covers the Deno configuration in scope where the file was compiled,
- * so a module a test compiled from a working directory outside the repository
- * is filed under a scope the conversion never looks in. Tests that copy a
- * fixture project into a temporary directory and run Deno there produce exactly
- * that.
+ * so a module a test compiled under a configuration of its own is filed under
+ * a scope the conversion never looks in. Tests that copy a fixture project
+ * holding its own configuration into a temporary directory and run Deno there
+ * produce exactly that.
  */
 export function isTrackedFile(
   url: string,
@@ -301,17 +303,21 @@ async function convertProfiles(
     return { ok: true, lcov: "" };
   }
 
-  const result = await new Deno.Command(Deno.execPath(), {
-    args: ["coverage", "--lcov", profileDir],
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  const stderr = new TextDecoder().decode(result.stderr);
-
-  const missingTranspiled = parseFilesMissingTranspiledSource(stderr);
-  const lost = missingTranspiled.filter((url) =>
-    isTrackedFile(url, root, tracks)
+  const configured = await denoCoverage(profileDir);
+  const missingTranspiled = parseFilesMissingTranspiledSource(
+    configured.stderr,
   );
+  const unconfigured = await convertUnconfigured(
+    profileDir,
+    missingTranspiled.filter((url) => isTrackedFile(url, root, tracks)),
+  );
+  const lost = unconfigured.missing;
+  const result = {
+    success: configured.success ||
+      (convertedNothing(configured) && unconfigured.lcov !== ""),
+    stdout: configured.stdout + unconfigured.lcov,
+  };
+  const stderr = configured.stderr + unconfigured.stderr;
   const untracked = [
     ...missingTranspiled.filter((url) => !isTrackedFile(url, root, tracks)),
     ...parseFilesWithNoSource(stderr),
@@ -331,7 +337,7 @@ async function convertProfiles(
       }`,
     );
     console.error(
-      "Every line of those files reads as uncovered downstream. They are missing from the Deno cache the report is built from, which happens when the profiles were collected under a different Deno version, or from a working directory under a different Deno configuration, than the one reporting them.",
+      "Every line of those files reads as uncovered downstream. They are missing from the Deno cache the report is built from, which happens when the profiles were collected under a different Deno version than the one reporting them, or under a Deno configuration other than the working directory's or none.",
     );
   };
 
@@ -340,10 +346,7 @@ async function convertProfiles(
     // covering nothing else convert to nothing and it calls that an error. With
     // no tracked file lost, nothing downstream is charged for the emptiness, so
     // it is honest.
-    if (
-      lost.length === 0 &&
-      stderr.includes("No covered files included in the report")
-    ) {
+    if (lost.length === 0 && convertedNothing(configured)) {
       console.warn(`deno coverage found nothing to report in ${profileDir}.`);
       return { ok: true, lcov: "" };
     }
@@ -357,7 +360,7 @@ async function convertProfiles(
   }
 
   const lcov = relativeLcovSourcePaths(
-    normalizeLcovInstancePaths(new TextDecoder().decode(result.stdout)),
+    normalizeLcovInstancePaths(result.stdout),
     root,
   );
 
@@ -367,11 +370,77 @@ async function convertProfiles(
   if (lost.length > 0) {
     console.error(`Wrote the LCOV report that did convert to ${outputPath}.`);
     reportLostFiles();
+    if (unconfigured.stderr !== "") console.error(unconfigured.stderr.trim());
     return { ok: false, lcov };
   }
 
   console.log(`Wrote LCOV coverage report to ${outputPath}`);
   return { ok: true, lcov };
+}
+
+/** One `deno coverage --lcov` over `profileDir`, run from `cwd`. */
+async function denoCoverage(
+  profileDir: string,
+  cwd?: string,
+): Promise<{ success: boolean; stdout: string; stderr: string }> {
+  const result = await new Deno.Command(Deno.execPath(), {
+    args: ["coverage", "--lcov", profileDir],
+    ...(cwd === undefined ? {} : { cwd }),
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+  return {
+    success: result.success,
+    stdout: decode(result.stdout),
+    stderr: decode(result.stderr),
+  };
+}
+
+/** Whether a run of `deno coverage` failed only for having nothing to report. */
+function convertedNothing(run: { success: boolean; stderr: string }): boolean {
+  return !run.success &&
+    run.stderr.includes("No covered files included in the report");
+}
+
+/**
+ * Helper for `convertProfiles()`, which converts `profileDir` again under no
+ * configuration and keeps the records of the files `lost` names, those the
+ * conversion under the working directory's configuration found no transpiled
+ * form for. It answers with those records, which of `lost` are missing still,
+ * and, where the run failed for another reason, what it said.
+ *
+ * A child Deno a test runs with `--no-config` compiles what it runs under the
+ * default options, which file its transpiled form where only a report under no
+ * configuration looks. The run is from a directory whose own configuration is
+ * empty, so that no configuration in a directory above it is found instead.
+ */
+async function convertUnconfigured(
+  profileDir: string,
+  lost: string[],
+): Promise<{ lcov: string; missing: string[]; stderr: string }> {
+  if (lost.length === 0) return { lcov: "", missing: lost, stderr: "" };
+  const bare = await Deno.makeTempDir({ prefix: "coverage-unconfigured-" });
+  try {
+    await Deno.writeTextFile(path.join(bare, "deno.json"), "{}\n");
+    const run = await denoCoverage(path.resolve(profileDir), bare);
+    const wanted = new Set(lost.map((url) => path.fromFileUrl(url)));
+    const records = [
+      ...normalizeLcovInstancePaths(run.stdout).matchAll(
+        /^SF:(.*)\n[\s\S]*?^end_of_record\n/gm,
+      ),
+    ].flatMap(([record, file]) =>
+      file !== undefined && wanted.has(file) ? [{ record, file }] : []
+    );
+    const found = new Set(records.map(({ file }) => file));
+    return {
+      lcov: records.map(({ record }) => record).join(""),
+      missing: lost.filter((url) => !found.has(path.fromFileUrl(url))),
+      stderr: run.success || convertedNothing(run) ? "" : run.stderr,
+    };
+  } finally {
+    await Deno.remove(bare, { recursive: true });
+  }
 }
 
 /**

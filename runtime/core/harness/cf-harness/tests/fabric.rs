@@ -327,6 +327,196 @@ fn t_run_9_a_new_plan_keeps_the_name_and_replaces_its_schema() {
     assert_eq!(b.orders_of(other["instance"].as_str().unwrap()), 1);
 }
 
+const LONG_LIST: &str = r#"import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Order {bread:string; place:number; done:boolean}
+interface State {orders: Default<Order[], []>}
+const placeOrders = handler<{breads: string[]}, State>(({breads}, state) => { for (const bread of breads) state.orders.push({bread, place:0, done:false}); });
+const finishOrder = handler<{bread: string}, State>(({bread}, state) => { for (const o of state.orders.filter((o) => o.bread === bread)) o.done = true; });
+const moveOrder = handler<{bread: string; place: number}, State>(({bread, place}, state) => { for (const o of state.orders.filter((o) => o.bread === bread)) o.place = place; });
+export const Bakery = pattern((state: PatternState<State>) => ({
+  orders: state.orders,
+  openOrders: state.orders.filter((o) => !o.done).toSorted((a, b) => a.place - b.place),
+  placeOrders: placeOrders(state), finishOrder: finishOrder(state), moveOrder: moveOrder(state)}));"#;
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_4_a_changing_list_is_read_in_pages_with_each_row_once() {
+    let mut b = Bakery::start();
+    fs::write(b.dir.path().join("long.tsx"), LONG_LIST).unwrap();
+    let saved = b.owner(&["save", &b.home, "long.tsx", "--first"]);
+    b.app = b.owner(&["instantiate", &b.home, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .into();
+    let bread = |i: usize| format!("bread {i}");
+    let breads: Vec<_> = (0..500).map(bread).collect();
+    b.owner(&[
+        "call",
+        &format!("{}/placeOrders", b.app),
+        &json!({ "breads": breads }).to_string(),
+    ]);
+
+    // Each page after the first is read from the handle of the page before
+    // it, which is the output of the call at `page`.
+    let next = |page: usize| {
+        let name = format!("page{page}");
+        let mut step = calls(
+            "openOrders",
+            json!({"more":format!("{{{{capture.{name}}}}}")}),
+        );
+        step["capture"] = json!([{"name":name,"output_of":page,"pointer":"/more"}]);
+        step
+    };
+    let steps = vec![
+        calls("openOrders", json!({})),
+        // The last row that was shown leaves the list.
+        calls("finishOrder", json!({"bread":bread(99)})),
+        next(0),
+        // The last row that was shown moves behind every other row.
+        calls("moveOrder", json!({"bread":bread(199),"place":1})),
+        next(2),
+        calls("placeOrders", json!({"breads":["bread 500"]})),
+        // A row that was not shown moves ahead of every other row.
+        calls("moveOrder", json!({"bread":bread(450),"place":-1})),
+        next(4),
+        next(7),
+        next(8),
+        // A page continues its own read and is nothing else.
+        calls("orders", json!({"more":"{{capture.page0}}"})),
+        calls("fabric_read", json!({"target":"{{capture.page0}}"})),
+        says("Read."),
+    ];
+    let world = World::new(
+        steps,
+        b.profile(&[
+            "orders",
+            "openOrders",
+            "placeOrders",
+            "finishOrder",
+            "moveOrder",
+            "fabric_read",
+        ]),
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Read every open order.").unwrap();
+    let events = c.after_runs(&id, 1);
+    let states = states(&events);
+    let (read, misused) = states.split_at(10);
+    assert_eq!(read, ["ok"; 10], "{events:#?}");
+    assert_eq!(misused, ["failed"; 2], "{events:#?}");
+    for event in events
+        .iter()
+        .filter(|e| e.pointer("/body/record/outcome/disposition/state") == Some(&json!("failed")))
+    {
+        let disposition = event.pointer("/body/record/outcome/disposition").unwrap();
+        assert_eq!(disposition["class"], "invalid", "{event}");
+        assert_eq!(disposition["correctable"], true, "{event}");
+    }
+    let reasons: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.pointer("/body/record/outcome"))
+        .filter(|outcome| outcome["disposition"]["state"] == "failed")
+        .map(|outcome| outcome["view"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "The handle in `more` continues a read of another query or with other arguments.",
+            "Expected a handle in a reference position"
+        ]
+    );
+    let pages: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.pointer("/body/record/outcome/view/fields"))
+        .filter(|fields| fields["rows"].is_array())
+        .collect();
+    let read: Vec<Vec<_>> = pages
+        .iter()
+        .map(|page| {
+            let rows = page["rows"].as_array().unwrap().iter();
+            rows.map(|row| {
+                let fields = row["fields"].as_object().unwrap();
+                fields.values().find_map(Value::as_str).unwrap().to_owned()
+            })
+            .collect()
+        })
+        .collect();
+    assert_eq!(
+        read.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 100, 100, 100, 100, 1]
+    );
+    let expected: Vec<_> = (0..=500).map(bread).collect();
+    let mut shown = read.concat();
+    shown.sort_by_key(|bread| bread["bread ".len()..].parse::<usize>().unwrap());
+    assert_eq!(shown, expected);
+    let more: Vec<_> = pages.iter().map(|page| page["more"].is_string()).collect();
+    assert_eq!(more, [true, true, true, true, true, false]);
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_4_a_read_by_handle_continues_with_its_next_page() {
+    let b = Bakery::start();
+    let orders: Vec<_> = (0..101)
+        .map(|i| format!(r#"{{bread:"bread {i}";place:0;done:false}}"#))
+        .collect();
+    let source = LONG_LIST.replace(
+        "Default<Order[], []>",
+        &format!("Default<Order[], [{}]>", orders.join(",")),
+    );
+    fs::write(b.dir.path().join("long.tsx"), source).unwrap();
+    let saved = b.owner(&["save", &b.home, "long.tsx", "--first"]);
+    let owner = b.home.split('/').next_back().unwrap();
+    let mut profile = b.profile(&["fabric_instantiate", "fabric_call", "fabric_read"]);
+    profile["ceiling"] = json!({"confidentiality":[[{"user":owner}]],"integrity":[]});
+    let shop = "{{capture.shop}}";
+    let mut read = calls("fabric_read", json!({"target":shop,"query":"openOrders"}));
+    read["capture"] = json!([{"name":"shop","output_of":0,"pointer":"/instance"}]);
+    let mut next = calls(
+        "fabric_read",
+        json!({"target":shop,"query":"openOrders","more":"{{capture.page}}"}),
+    );
+    next["capture"] = json!([{"name":"page","output_of":1,"pointer":"/more"}]);
+    let world = World::new(
+        vec![
+            calls(
+                "fabric_instantiate",
+                json!({"lineage":saved["lineage"],"bindings":{},"root":false}),
+            ),
+            read,
+            next,
+            // A verb is called only after its instance is described.
+            calls(
+                "fabric_call",
+                json!({"instance":shop,"verb":"finishOrder","args":{"bread":"bread 0"}}),
+            ),
+            says("Read."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Open a shop and read its orders.").unwrap();
+    let events = c.after_runs(&id, 1);
+    assert_eq!(states(&events), ["ok", "ok", "ok", "failed"], "{events:#?}");
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.pointer("/body/record/outcome"))
+        .collect();
+    let rows = |outcome: &Value| outcome["view"]["fields"]["rows"].as_array().unwrap().len();
+    assert_eq!(
+        outcomes[1..3].iter().map(|o| rows(o)).collect::<Vec<_>>(),
+        [100, 1]
+    );
+    assert_eq!(
+        outcomes[3]["view"]["text"],
+        "Describe the instance before calling a verb"
+    );
+}
+
 #[path = "fabric/peer.rs"]
 mod peer;
 

@@ -567,6 +567,21 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             state: "attached",
           });
           expect(await removed.locator("strong").innerText()).toBe("");
+          // The remaining live message has a card. Its deletion replaces the
+          // region around the mounted preview on both clients.
+          await bob.click("Quote");
+          const composer = bob.page.locator("footer");
+          await composer.getByText("Replying to " + text).waitFor();
+          await alice.click("Delete");
+          await alice.click("Delete message and keep author name");
+          await composer.getByText("Replying to Message deleted").waitFor();
+          for (const { page } of [alice, bob]) {
+            await page.locator("article").first()
+              .getByText("Message deleted", exact).waitFor();
+            await page.getByText("Saturday or Sunday", exact).waitFor({
+              state: "detached",
+            });
+          }
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })

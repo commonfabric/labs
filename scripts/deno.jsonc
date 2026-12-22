@@ -13,7 +13,7 @@
     "@viz-js/viz": "npm:@viz-js/viz@3.26.0",
     "htmlparser2": "npm:htmlparser2@^12.0.0",
     "marked": "npm:marked@^18.0.6",
-    "playwright-core": "npm:playwright-core@1.56.1",
+    "playwright-core": "npm:playwright-core@1.66.1",
     "typescript": "npm:typescript@6.0.3"
   },
   "tasks": {
