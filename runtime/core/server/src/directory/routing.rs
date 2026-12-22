@@ -5127,12 +5127,12 @@ impl Shared {
         use commonfabric_core_exec::space_instance::SpaceVerb;
         let actor = peer.session.principal;
         let mut result = Admission::default();
-        let Request::View(message, _) = request else {
+        let Request::View(message, options) = request else {
             return Some(result);
         };
-        let (space, instance) = match message {
-            ClientMessage::Subscribe(m) if m.view == 5 => (&m.space, &m.instance),
-            ClientMessage::Event(m) => (&m.space, &m.instance),
+        let space = match message {
+            ClientMessage::Subscribe(m) if m.view == 5 => &m.space,
+            ClientMessage::Event(m) => &m.space,
             _ => return Some(result),
         };
         let Ok(space) = SpaceId::try_from(space.as_slice()) else {
@@ -5147,11 +5147,20 @@ impl Shared {
             result.deferred = true;
             return Some(result);
         }
-        let reserved = q.as_ref().is_none_or(|q| instance.as_slice() == q.instance);
+        // A one-shot invitation preview can address ~space before the guest
+        // has permission to resolve it. Only a successful preview returns its ID.
+        if let ClientMessage::Subscribe(m) = message
+            && options.once
+            && m.instance.is_empty()
+            && let Some(queue) = &q
+        {
+            m.instance.extend_from_slice(&queue.instance);
+        }
+        let reserved = |instance: &[u8]| q.as_ref().is_none_or(|q| instance == q.instance);
         let now = crate::lifecycle::now();
         let retry_after_ms = peer.limits.retry_after_ms;
         let reservation = match message {
-            ClientMessage::Subscribe(m) if reserved => {
+            ClientMessage::Subscribe(m) if reserved(&m.instance) => {
                 let params = std::mem::take(&mut m.parameters);
                 let Some((id, secret)) = preview(&params) else {
                     peer.refuse(request);
@@ -5179,7 +5188,7 @@ impl Shared {
                     })
             }
             ClientMessage::Event(m) => {
-                if reserved && m.handler == 8 {
+                if reserved(&m.instance) && m.handler == 8 {
                     let args = std::mem::take(&mut m.arguments);
                     let Some(SpaceVerb::Redeem(id, secret)) = space_verb(8, &args) else {
                         peer.refuse(request);
