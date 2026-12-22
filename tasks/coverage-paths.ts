@@ -20,6 +20,13 @@ const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".rs"]);
 const RUST_WORKSPACE = "runtime/core";
 
 /**
+ * The crates of that workspace whose code is all for wasm32. The host's
+ * build of such a crate, which is what a lane's tests run and measure, holds
+ * none of it, so nothing counts their lines and no measured set holds them.
+ */
+export const WASM_ONLY_CRATES: readonly string[] = ["runtime/core/wasm"];
+
+/**
  * The names of the directories, and of the files, nothing in which a Rust
  * crate counts: what Cargo builds, examples and benchmarks, and the build
  * script, none of which is the crate's code that its tests measure.
@@ -92,11 +99,13 @@ export function isTrackedSourcePath(relativePath: string): boolean {
 
   // Only the runtime's workspace builds Rust that coverage measures, so a
   // Rust file anywhere else, such as a fixture a test compiles, is not
-  // counted. Nor is a module of tests, `tests.rs` or `*_tests.rs`, which is
-  // to a crate what a `.test.ts` file is to a package.
+  // counted, and nor is a crate built only for wasm32. Nor is a module of
+  // tests, `tests.rs` or `*_tests.rs`, which is to a crate what a `.test.ts`
+  // file is to a package.
   if (
     path.extname(relativePath) === ".rs" &&
     (!relativePath.startsWith(`${RUST_WORKSPACE}/`) ||
+      WASM_ONLY_CRATES.some((crate) => relativePath.startsWith(`${crate}/`)) ||
       parts.some((part) => RUST_EXCLUDED.has(part)) ||
       /(^|_)tests\.rs$/.test(parts.at(-1)!))
   ) {

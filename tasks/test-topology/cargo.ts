@@ -32,7 +32,7 @@ import {
 import { existsSync } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
-import { isTrackedSourcePath } from "../coverage-paths.ts";
+import { isTrackedSourcePath, WASM_ONLY_CRATES } from "../coverage-paths.ts";
 import { filesIn } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
@@ -392,12 +392,15 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
   const server = built.filter(({ package: name }) =>
     name === "commonfabric-core-server"
   );
-  // Each crate's lines, measured by its own targets' tests.
-  const measured: MeasuredSet[] = [...byCrate].map(([crate, own]) => ({
-    member: crate,
-    reachedBy: [`${crate}/`],
-    units: own.filter(builds).map(({ unit }) => unit),
-  })).filter(({ units }) => units.length > 0);
+  // Each crate's lines, measured by its own targets' tests, but for a crate
+  // whose lines nothing counts.
+  const measured: MeasuredSet[] = [...byCrate]
+    .filter(([crate]) => !WASM_ONLY_CRATES.includes(crate))
+    .map(([crate, own]) => ({
+      member: crate,
+      reachedBy: [`${crate}/`],
+      units: own.filter(builds).map(({ unit }) => unit),
+    })).filter(({ units }) => units.length > 0);
   return [
     fileSuite({
       id: "ci-cargo",

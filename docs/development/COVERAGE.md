@@ -232,8 +232,10 @@ measured set is the targets of that crate that build without features the
 suite leaves off, which the `cargo` suite's driver builds with
 `-C instrument-coverage` and reports as LCOV (`base/ci/README.md`, "Rust
 suites"). Only Rust files inside `runtime/core` are counted, less modules of
-tests (`tests.rs` and `*_tests.rs`), build scripts, examples and benchmarks.
-The `cargo` suite is the only one that measures them, so a target needing a
+tests (`tests.rs` and `*_tests.rs`), build scripts, examples and benchmarks,
+and less a crate whose code is all for wasm32 (`WASM_ONLY_CRATES` in
+`tasks/coverage-paths.ts`), since the host's build of it, which is what the
+tests run, holds none of that code. The `cargo` suite is the only one that measures them, so a target needing a
 feature, such as the harness's fault tests, counts towards no crate: the ignored and fault tests, the
 runtime's checks, the suites of `tasks/test-topology/native.ts`, the
 repository gates and the binary build collect no coverage.

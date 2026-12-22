@@ -53,6 +53,10 @@ describe("cargo", () => {
         expect([member, crates.has(member)]).toEqual([member, true]);
         expect(units.every((unit) => unit.startsWith(`${member}/`))).toBe(true);
       }
+      // The host's build of a crate written for wasm32 alone holds none of it.
+      expect(measured.map(({ member }) => member)).not.toContain(
+        "runtime/core/wasm",
+      );
     });
 
     it("reaches a build through the crates it builds and a lint through nothing", async () => {
