@@ -158,6 +158,9 @@ interface HoleWriter {
   readonly node: DomNode;
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
+
+  /** Names the declaration a style sink refuses in a value. */
+  readonly refused?: ReturnType<typeof makeWriter>["refused"];
 }
 
 /** One mounted editor's most recent local edit. */
@@ -704,7 +707,7 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } =
+          const { write, dispose, refused }: ReturnType<typeof makeWriter> =
             (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
               name === "href"
               ? bindLink(
@@ -738,6 +741,7 @@ export class Renderer {
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
             write,
+            refused,
           };
         }),
       );
@@ -909,20 +913,27 @@ export class Renderer {
       });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
-      const { write, dispose } = proposed(atPath(fragment, path), name) ??
-        makeWriter(
-          atPath(fragment, path),
-          name,
-          sink,
-          components,
-          component,
-          styleChanged,
-        );
+      const { write, dispose, refused }: ReturnType<typeof makeWriter> =
+        proposed(atPath(fragment, path), name) ??
+          makeWriter(
+            atPath(fragment, path),
+            name,
+            sink,
+            components,
+            component,
+            styleChanged,
+          );
       if (dispose) cleanups.push(dispose);
-      if (!write(value)) report({ kind: "sink-violation", templateKey });
+      if (!write(value)) {
+        report({
+          kind: "sink-violation",
+          templateKey,
+          ...naming(refused?.(value, true)),
+        });
+      }
     }
-    if (blueprint.rejectedConstants) {
-      report({ kind: "sink-violation", templateKey });
+    for (const declaration of blueprint.rejectedConstants) {
+      report({ kind: "sink-violation", templateKey, ...naming(declaration) });
     }
 
     for (const { path, output, attributes } of blueprint.displays) {
@@ -1067,8 +1078,9 @@ export class Renderer {
     } as const;
     const deferredIssue = { ...issue, changeIndex };
     let accepted = true;
+    let declaration: string | undefined;
     for (const writer of writers) {
-      const { node, editingValue, write } = writer;
+      const { node, editingValue, write, refused } = writer;
       // Other destinations of this hole still need the prediction.
       if (editingValue && edit && edit.editor === this.#editors.get(node)) {
         continue;
@@ -1077,9 +1089,12 @@ export class Renderer {
         this.#deferredWrites.set(writer, { value, issue: deferredIssue });
         continue;
       }
-      if (!write(value)) accepted = false;
+      if (!write(value)) {
+        accepted = false;
+        declaration ??= refused?.(value, false);
+      }
     }
-    if (!accepted) report(issue);
+    if (!accepted) report({ ...issue, ...naming(declaration) });
     if (
       accepted &&
       ["boolean", "string", "number", "bigint"].includes(typeof value)
@@ -1477,6 +1492,11 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
       globalThis.reportError(error);
     }
   }
+}
+
+/** The part of an issue that names a refused declaration, when there is one. */
+function naming(declaration: string | undefined) {
+  return declaration === undefined ? {} : { declaration };
 }
 
 /** Reads a declared event argument without consulting other DOM properties. */

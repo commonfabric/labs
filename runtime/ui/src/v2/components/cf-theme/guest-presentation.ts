@@ -9,7 +9,7 @@
 import { debugStr } from "@commonfabric/data-model";
 import type { IframePresentation } from "@commonfabric/iframe-sandbox";
 
-import { themePropertyNames } from "../theme-context.ts";
+import { selfContainedValue, themePropertyNames } from "../theme-context.ts";
 import { GUEST_BASE_SHEET } from "./guest-base-sheet.ts";
 
 /** A custom property's name and its value. */
@@ -18,10 +18,7 @@ export type ThemeValue = readonly [name: string, value: string];
 /** Only declared, self-contained theme values may cross into guest CSS. */
 export function safeThemeValue(name: string, value: unknown): boolean {
   return typeof value === "string" && themeVariableNames().includes(name) &&
-    !!value.trim() &&
-    // deno-lint-ignore no-control-regex -- Guest CSS excludes ASCII controls.
-    !/[\u0000-\u001f\u007f;{}<>@\\!]|\/\*|\b(?:url|src|image|image-set|attr)\s*\(/iu
-      .test(value);
+    selfContainedValue(value);
 }
 
 const THEME_PREFIX = "--cf-theme-";

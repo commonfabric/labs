@@ -119,7 +119,8 @@ jobs:
   test:
     needs: build
     if: *release
-    runs-on: ubuntu-24.04
+    # The lanes' runner, so the WebKit this checks is the one they test.
+    runs-on: ubuntu-latest
     steps:
       - *checkout
       - *deno
