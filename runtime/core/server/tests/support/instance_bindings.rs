@@ -2851,3 +2851,26 @@ export default Page;
     ));
     server.stop().await;
 }
+
+// A literal property belongs to the page's own template. A condition that
+// reads another space decides whether the element appears and adds nothing
+// to the property.
+#[tokio::test]
+async fn a_condition_on_another_space_keeps_literal_component_properties() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let card = pattern(&mut owner, middle, CARD, 1).await;
+    let title = [("title", text("heading"))];
+    let card = instance(&mut owner, middle, &card, 2, &title).await;
+    let body = r#"<div>{s.card.title==="heading" && <cf-heading level={2}>{s.card.title}</cf-heading>}</div>"#;
+    let lock = pattern(&mut owner, near, &page("{title:string}", body), 3).await;
+    let app = instance(
+        &mut owner,
+        near,
+        &lock,
+        4,
+        &[("card", address(&server, card))],
+    )
+    .await;
+    shows(open(&server, 2, app, &lock).await, "heading");
+    server.stop().await;
+}
