@@ -916,7 +916,9 @@ impl Run {
                 )
             },
         };
-        self.end(interrupted, restored)
+        // A superseded run asks no provider for an outcome (RUN-27).
+        let ask = restored && !self.flight.canceled.superseded();
+        self.end(interrupted, ask)
             .await?
             .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
