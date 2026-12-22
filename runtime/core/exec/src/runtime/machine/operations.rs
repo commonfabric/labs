@@ -172,7 +172,9 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            fields.push((entry.field, self.arg(frame, entry.value)?));
+            let value = self.datum(frame.slot(entry.value)?)?;
+            let value = if self.row { value } else { self.available(value)? };
+            fields.push((entry.field, value));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -250,7 +252,12 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.arg(frame, id)?;
+        let value = self.datum(frame.slot(id)?)?;
+        let value = if matches!(op, ReasonIs { .. }) {
+            value
+        } else {
+            self.available(value)?
+        };
         if matches!(
             op,
             IntNegate { .. }
@@ -520,6 +527,14 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if *op == LibraryOpId::UNAVAILABLE
+                    && let [value] = arguments.as_slice()
+                    && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
+                {
+                    self.branch_on()?;
+                    self.charge(1)?;
+                    return self.immutable_result(Value::Bool(true));
+                }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
                 if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
@@ -529,10 +544,7 @@ impl Machine<'_, '_, '_> {
                     self.inspect(argument, false)?;
                 }
                 if *op == LibraryOpId::UNAVAILABLE {
-                    return self.immutable_result(Value::Bool(matches!(
-                        *arguments[0].value,
-                        Value::Reason(_)
-                    )));
+                    return self.immutable_result(Value::Bool(false));
                 }
                 if let Some((kind, receiver, field)) = op.member_parts() {
                     let TypeDef::Reference {
@@ -1242,7 +1254,7 @@ impl Machine<'_, '_, '_> {
         input: ParameterId,
         calls: usize,
     ) -> Step<Slot> {
-        let argument = self.arg(root, ValueId(input.0))?;
+        let argument = self.datum(root.slot(ValueId(input.0))?)?;
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler

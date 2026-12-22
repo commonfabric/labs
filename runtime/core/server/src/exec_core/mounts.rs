@@ -816,6 +816,7 @@ mod tests {
         let view = ViewId(3);
         let input = views::Field {
             wrapped: false,
+            reason: None,
             value: Some(Stored::Record([(0, Stored::Bool(true))].into())),
             references: Default::default(),
             labels: vec![

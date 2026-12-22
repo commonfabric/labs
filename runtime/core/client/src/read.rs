@@ -820,8 +820,12 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
                 Edit::Update { id, fields, .. } => {
                     let mut decoded = serde_json::Map::new();
                     let mut removed = Vec::new();
+                    let mut unavailable = serde_json::Map::new();
                     for (key, field) in fields {
                         if let Some(field) = field {
+                            if let Some(reason) = field.reason {
+                                unavailable.insert(key.to_string(), json!(format!("{reason:?}").to_lowercase()));
+                            }
                             let value = field
                                 .value
                                 .as_ref()
@@ -833,10 +837,11 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
                             removed.push(key);
                         }
                     }
-                    (
-                        id,
-                        json!({"op":"update","fields":decoded,"removed":removed}),
-                    )
+                    let mut item = json!({"op":"update","fields":decoded,"removed":removed});
+                    if !unavailable.is_empty() {
+                        item["unavailable"] = unavailable.into();
+                    }
+                    (id, item)
                 }
             };
             item["address"] = json!(at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string());

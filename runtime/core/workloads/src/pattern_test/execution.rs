@@ -781,14 +781,16 @@ impl Runner<'_> {
         let bindings = Default::default();
         let authority = Default::default();
         let snapshot = || {
-            Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 &plan,
                 &snap.world,
                 &snap.session,
                 &snap.identity,
                 &bindings,
                 &authority,
-            )
+            );
+            evaluator.isolated = true;
+            evaluator
         };
         let collection = Id::from_bytes(self.instances[index].id);
         let mut inputs = ProjectionInputs {

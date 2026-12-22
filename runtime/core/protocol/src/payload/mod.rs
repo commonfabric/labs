@@ -254,6 +254,18 @@ use commonfabric_core_kernel::Label;
 pub use schema::projection::Edit;
 
 pub use schema::projection::Field;
+
+fn reason(input: &mut Reader) -> Result<UnavailableReason> {
+    Ok(match input.byte()? {
+        0 => UnavailableReason::Pending,
+        1 => UnavailableReason::Syncing,
+        2 => UnavailableReason::Refused,
+        3 => UnavailableReason::Error,
+        4 => UnavailableReason::Obsolete,
+        _ => return Err(Error::Encoding),
+    })
+}
+
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
@@ -293,13 +305,16 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                     let fields = table(r, 5, |r| {
                         let key = r.u32()?;
                         let value = optional(r, |r| {
-                            let wrapped = match r.byte()? {
-                                0 => false,
-                                1 => true,
+                            let state = r.byte()?;
+                            let (reason, value) = match state {
+                                0 | 1 => (None, optional(r, |r| stored(r, 0))?),
+                                2 => (Some(reason(r)?), None),
                                 _ => return Err(Error::Encoding),
                             };
-                            let value = optional(r, |r| stored(r, 0))?;
                             let labels = list(r, &mut label)?;
+                            if reason.is_some() && labels.len() != 1 {
+                                return Err(Error::Encoding);
+                            }
                             let mut previous = None;
                             let references = table(r, 36, |r| {
                                 let id = r.fixed::<32>()?;
@@ -310,7 +325,8 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                                 Ok((id, RelationId(r.u32()?)))
                             })?;
                             Ok(F::from(Field {
-                                wrapped,
+                                wrapped: state == 1,
+                                reason,
                                 value,
                                 labels,
                                 references,

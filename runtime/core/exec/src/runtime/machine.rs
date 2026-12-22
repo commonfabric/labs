@@ -35,6 +35,8 @@ enum FailureKind {
     Run(RunFault),
     /// A resource fault that names its bound.
     Bound(Limit, u64),
+    /// An operand without a value. It carries the reason and its label.
+    Unavailable(Datum),
     Policy,
 }
 
@@ -267,6 +269,35 @@ impl InputFuel {
     }
 }
 
+/// Reports whether the current instruction makes a row of the query's result:
+/// a record that every enclosing block returns, alone or in an array literal.
+fn builds_row(stack: &[Frame<'_>]) -> bool {
+    use Operation::*;
+    let returned = |frame: &Frame<'_>| {
+        let mut value = ValueId(frame.slots.len() as u32);
+        if let Some(next) = frame.block.instructions.get(frame.next)
+            && matches!(&next.operation, ArrayNew { elements } if elements.contains(&value))
+        {
+            value.0 += 1;
+        }
+        matches!(
+            frame.block.exit,
+            Exit::Return { value: Some(id) } | Exit::Yield { value: Some(id) } if id == value
+        )
+    };
+    stack.last().is_some_and(|frame| {
+        frame.next.checked_sub(1).is_some_and(|at| {
+            matches!(
+                frame.block.instructions.get(at),
+                Some(Instruction {
+                    operation: RecordNew { .. } | RecordWith { .. },
+                    ..
+                })
+            )
+        })
+    }) && stack.iter().all(returned)
+}
+
 struct Machine<'p, 'e, 'k> {
     plan: &'p ExecutablePlan,
     environment: &'e Evaluator<'e>,
@@ -294,6 +325,10 @@ struct Machine<'p, 'e, 'k> {
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
     legacy_reasons: bool,
+    /// A failed expression leaves the others of the same view available.
+    isolated: bool,
+    /// The record under construction is a row, so its fields may hold reasons.
+    row: bool,
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
@@ -305,6 +340,7 @@ struct Machine<'p, 'e, 'k> {
 pub(crate) struct QueryInputs {
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
+    pub isolated: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -396,6 +432,8 @@ pub(crate) fn execute(
         #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
         legacy_reasons,
+        isolated: query.isolated,
+        row: false,
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -434,7 +472,9 @@ pub(crate) fn execute(
         Ok(value) => Ok(value),
         Err(Failure(cause)) => {
             let (fault, bound) = match *cause {
-                FailureKind::Policy => return Err(crate::Refusal::Refused),
+                FailureKind::Policy | FailureKind::Unavailable(_) => {
+                    return Err(crate::Refusal::Refused);
+                }
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
                 }
@@ -576,7 +616,16 @@ impl<'p> Machine<'p, '_, '_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        self.datum(frame.slot(id)?)
+        let value = self.datum(frame.slot(id)?)?;
+        self.available(value)
+    }
+
+    /// Stops a computation whose input is unavailable (VIEW-80).
+    fn available(&self, value: Datum) -> Step<Datum> {
+        if self.isolated && matches!(*value.value, Value::Reason(_)) {
+            return Err(Failure(Box::new(FailureKind::Unavailable(value))));
+        }
+        Ok(value)
     }
 
     /// Reads both operands in instruction order before any control observation.
@@ -666,6 +715,9 @@ impl<'p> Machine<'p, '_, '_> {
             }
             let selected = inherited || value.selected;
             self.branch_on()?;
+            if self.isolated && matches!(*value.value, Value::Reason(_)) {
+                return Err(Failure(Box::new(FailureKind::Unavailable(value.clone()))));
+            }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
                 Value::Bytes(bytes) | Value::Opaque(bytes) => bytes.0.len(),
@@ -983,6 +1035,109 @@ impl<'p> Machine<'p, '_, '_> {
             None
         };
         loop {
+            let step = self.run(
+                function,
+                &mut stack,
+                calls,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut prefix,
+            );
+            match step {
+                Err(failure) if self.isolated && calls == self.environment.depth => {
+                    self.isolate(&mut stack, failure, calls)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        prefix = None;
+                    }
+                }
+                step => return step,
+            }
+        }
+    }
+
+    /// Makes the failed instruction's result unavailable (VIEW-79), and with
+    /// it every collection and variable that the instruction could have
+    /// changed. A failure passes to the enclosing instruction where this one
+    /// could have left its block, since what follows may then not run.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn isolate(
+        &mut self,
+        stack: &mut Vec<Frame<'_>>,
+        mut failure: Failure,
+        calls: usize,
+    ) -> Step<()> {
+        if matches!(*failure.0, FailureKind::Unavailable(_)) && builds_row(stack) {
+            let frame = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
+            let instruction = &frame.block.instructions[frame.next - 1];
+            self.operands = None;
+            self.row = true;
+            let record = self.operation(frame, instruction, calls + 1);
+            self.row = false;
+            match record {
+                Ok(record) => return self.publish(frame, record),
+                Err(next) => failure = next,
+            }
+        }
+        let reason = match &*failure.0 {
+            FailureKind::Unavailable(datum) => (*datum.value).clone(),
+            FailureKind::Run(fault) if fault.is_computation() => {
+                Value::Reason(UnavailableReason::Error)
+            }
+            _ => return Err(failure),
+        };
+        // What follows in this function depends on where the work stopped.
+        self.branch_on()?;
+        let result = self.result(reason, false)?;
+        let mut nested = false;
+        while let Some(frame) = stack.last_mut() {
+            let failed = frame
+                .next
+                .checked_sub(1)
+                .and_then(|at| frame.block.instructions.get(at))
+                .filter(|instruction| !instruction.operation.may_leave_block());
+            let Some(instruction) = failed else {
+                stack.pop();
+                nested = true;
+                continue;
+            };
+            for id in instruction.operation.changes() {
+                self.spoil(frame.slot(id)?, &result.datum)?;
+            }
+            if nested {
+                for local in frame.locals.borrow_mut().iter_mut().flatten() {
+                    *local = result.clone();
+                }
+            }
+            return self.publish(frame, Some(result));
+        }
+        Err(failure)
+    }
+
+    /// Replaces a collection, and each collection it holds, by a reason.
+    fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<()> {
+        let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
+        while let Some(cell) = cells.pop() {
+            let spoiled = LocalCollection::new(reason.clone());
+            let before = cell.replace(spoiled).datum;
+            let mut held = vec![&before];
+            while let Some(datum) = held.pop() {
+                self.charge(1)?;
+                cells.extend(datum.alias.as_ref().and_then(std::rc::Weak::upgrade));
+                held.extend(datum.value.children());
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs until the function returns or an instruction fails.
+    fn run<'a>(
+        &mut self,
+        function: FunctionId,
+        stack: &mut Vec<Frame<'a>>,
+        calls: usize,
+        #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
+    ) -> Step<Datum> {
+        loop {
             self.operands = None;
             self.charge(1)?;
             let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
@@ -1058,6 +1213,9 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
+                    for input in &inputs {
+                        self.available(input.datum.clone())?;
+                    }
                     let result = self.nested_call(
                         *callee,
                         inputs,
@@ -1080,6 +1238,8 @@ impl<'p> Machine<'p, '_, '_> {
                 self.publish(top, output)?;
                 continue;
             }
+            // A failure from here on belongs to the block and not to an instruction.
+            top.next = top.block.instructions.len() + 1;
             let exit = &top.block.exit;
             let target = match exit {
                 Exit::BranchIf { condition, yes, no } => {
@@ -1201,6 +1361,7 @@ impl<'p> Machine<'p, '_, '_> {
         let evaluator = Evaluator {
             world: &world,
             depth,
+            isolated: self.isolated,
             ..*self.environment
         };
         let mut counters = EvalCounters {
@@ -1222,6 +1383,12 @@ impl<'p> Machine<'p, '_, '_> {
         if let Some(label) = counters.query_fault_label {
             self.operand(&label)?;
             self.branch_on()?;
+        }
+        if let Some(outcome) = counters.unavailable
+            && self.isolated
+        {
+            let reason = Datum::new(Value::Reason(outcome.reason.kind()), outcome.label);
+            return Err(Failure(Box::new(FailureKind::Unavailable(reason))));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

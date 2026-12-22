@@ -277,6 +277,8 @@ impl<'a> Tree<'a> {
                     Value::Int(n) => u32::try_from(*n).map_err(debug)?,
                     Value::Some(_) => 1,
                     Value::Undefined => 0,
+                    // An unavailable condition selects neither branch (LANG-92).
+                    Value::Reason(_) => return Ok(String::new()),
                     _ => return Err("invalid region selector".into()),
                 };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {

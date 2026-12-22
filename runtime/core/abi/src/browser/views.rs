@@ -62,8 +62,13 @@ pub(crate) fn write(
                         out.u32(*id)?;
                         out.byte(u8::from(field.is_some()))?;
                         if let Some(field) = field {
-                            out.byte(u8::from(field.wrapped))?;
-                            server::optional_value(out, field.value.as_ref(), 0)?;
+                            if let Some(reason) = field.reason {
+                                out.byte(2)?;
+                                super::reason(out, reason)?;
+                            } else {
+                                out.byte(u8::from(field.wrapped))?;
+                                server::optional_value(out, field.value.as_ref(), 0)?;
+                            }
                             count(out, field.labels.len())?;
                             for v in &field.labels {
                                 label(out, v)?;

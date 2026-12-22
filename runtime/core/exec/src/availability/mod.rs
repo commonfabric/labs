@@ -14,6 +14,17 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The form in which a row carries this reason.
+    pub(crate) fn kind(&self) -> UnavailableReason {
+        match self {
+            Self::Pending => UnavailableReason::Pending,
+            Self::Syncing => UnavailableReason::Syncing,
+            Self::Refused => UnavailableReason::Refused,
+            Self::Error { .. } => UnavailableReason::Error,
+            Self::Obsolete { .. } => UnavailableReason::Obsolete,
+        }
+    }
+
     fn priority(&self) -> u8 {
         match self {
             Self::Error { .. } | Self::Obsolete { .. } | Self::Refused => 0,

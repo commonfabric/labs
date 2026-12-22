@@ -155,6 +155,10 @@ pub struct Evaluator<'a> {
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
+    /// Set for a reader that shows each expression by itself, as a view does.
+    /// A failed expression then gives a reason in its place (VIEW-79). For a
+    /// handler, an effect or a rule the whole query fails.
+    pub isolated: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -224,6 +228,7 @@ impl<'a> Evaluator<'a> {
             delivered: None,
             empty_rooms: None,
             depth: 0,
+            isolated: false,
         }
     }
 

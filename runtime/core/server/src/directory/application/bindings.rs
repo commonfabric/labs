@@ -2189,6 +2189,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             };
             let control = views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(Value::number(n as f64)),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -3145,6 +3146,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         );
         let packed = views::Field {
             wrapped: false,
+            reason: None,
             value: None,
             labels: vec![],
             references: Default::default(),

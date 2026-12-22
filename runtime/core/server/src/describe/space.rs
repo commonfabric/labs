@@ -236,6 +236,7 @@ impl ReferencedRow {
                     key,
                     Some(Field {
                         wrapped: false,
+                        reason: None,
                         value: Some(value.clone()),
                         labels: vec![label.clone()],
                         references: Default::default(),

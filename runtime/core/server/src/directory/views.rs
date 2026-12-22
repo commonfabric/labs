@@ -1021,6 +1021,7 @@ impl Demand {
                         id,
                         views::Field {
                             wrapped: false,
+                            reason: None,
                             value: Some(value?),
                             labels: vec![Default::default()],
                             references: Default::default(),

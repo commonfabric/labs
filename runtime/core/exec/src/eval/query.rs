@@ -2282,6 +2282,7 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
+        inputs.isolated = self.evaluator.isolated;
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -2351,7 +2352,25 @@ impl Read<'_, '_> {
         if let Some((limit, value)) = run.bound {
             self.bound(limit, value);
         }
-        let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
+        let value = run.result.map_err(|fault| {
+            if self.evaluator.isolated && fault.fault.is_computation() {
+                self.counts.unavailable = Some(crate::availability::Unavailable {
+                    label: fault.label,
+                    reason: crate::availability::Reason::Error {
+                        kind: "computation".into(),
+                        message: String::new(),
+                    },
+                });
+            }
+            cfc::query_fault(fault.fault)
+        })?;
+        // No query can place a row, or tell whether it has one, without this result.
+        if self.evaluator.isolated
+            && let Some(outcome) = crate::availability::Unavailable::from_datum(&value)
+        {
+            self.counts.unavailable = Some(outcome);
+            return Err(Refusal::Refused);
+        }
         Ok((value, shared))
     }
 

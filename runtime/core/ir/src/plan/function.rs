@@ -136,6 +136,67 @@ impl Operation {
         false
     }
 
+    /// Reports whether a block of this instruction can end one that encloses
+    /// it, so that the instruction after this one is not reached.
+    pub fn may_leave_block(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut depth = 1;
+        while !pending.is_empty() {
+            let mut inner = Vec::new();
+            for block in pending {
+                let leaves = |branch: &Branch| branch.depth >= depth;
+                if match &block.exit {
+                    Exit::Return { .. } => true,
+                    Exit::Branch { target } => leaves(target),
+                    Exit::BranchIf { yes, no, .. } => leaves(yes) || leaves(no),
+                    Exit::Yield { .. } | Exit::Fault { .. } | Exit::InvalidValue => false,
+                } {
+                    return true;
+                }
+                for instruction in &block.instructions {
+                    instruction.operation.push_blocks(&mut inner);
+                }
+            }
+            pending = inner;
+            depth += 1;
+        }
+        false
+    }
+
+    /// The operands whose collection this instruction, or a block or function
+    /// that it runs, can change.
+    pub fn changes(&self) -> Vec<ValueId> {
+        match self {
+            Self::Block { arm } => arm.arguments.clone(),
+            Self::If { yes, no, .. } => [&yes.arguments[..], &no.arguments].concat(),
+            Self::Switch { arms, default, .. } => arms
+                .values()
+                .chain(default.iter().map(Box::as_ref))
+                .flat_map(|arm| arm.arguments.iter().copied())
+                .collect(),
+            Self::Loop { initial, .. } => initial.clone(),
+            Self::Call { arguments, .. } => arguments.clone(),
+            Self::ArraySort {
+                array, captures, ..
+            } => [std::slice::from_ref(array), captures].concat(),
+            Self::ArrayPush { array: id, .. }
+            | Self::ArraySet { array: id, .. }
+            | Self::ArrayPop { array: id }
+            | Self::ArrayShift { array: id }
+            | Self::ArraySplice { array: id, .. }
+            | Self::ArrayReverse { array: id }
+            | Self::ArrayFill { array: id, .. }
+            | Self::MapSet { map: id, .. }
+            | Self::MapDelete { map: id, .. }
+            | Self::MapClear { map: id }
+            | Self::SetAdd { set: id, .. }
+            | Self::SetDelete { set: id, .. }
+            | Self::SetClear { set: id } => vec![*id],
+            _ => Vec::new(),
+        }
+    }
+
     fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {
             Self::Block { arm } => pending.push(&arm.body),

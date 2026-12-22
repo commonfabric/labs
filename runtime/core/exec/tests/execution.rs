@@ -3347,6 +3347,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3438,6 +3439,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),

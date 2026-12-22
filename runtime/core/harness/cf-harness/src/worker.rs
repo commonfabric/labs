@@ -1583,6 +1583,7 @@ mod stock_tests {
             value: Some(Value::Record(row)),
             labels,
             wrapped: false,
+            reason: None,
             references: Default::default(),
         }
     }

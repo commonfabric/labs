@@ -77,6 +77,7 @@ impl LocalCollection {
         let capacity = match &*datum.value {
             Value::Array(items) | Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
+            Value::Reason(_) => 0,
             _ => unreachable!(),
         };
         Self {
@@ -317,6 +318,14 @@ impl Datum {
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
+    }
+
+    /// Gives the reason that this value, or one that it holds, is unavailable.
+    pub fn reason(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason) => Some(reason),
+            _ => self.children().find_map(Self::reason),
+        }
     }
 }
 

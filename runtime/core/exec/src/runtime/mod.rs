@@ -127,6 +127,21 @@ pub enum RunFault {
     PolicyUnavailable,
 }
 
+impl RunFault {
+    /// Reports whether the function's own data caused the fault. A bound that
+    /// was reached, a refused read and an invalid plan have other causes.
+    pub(crate) fn is_computation(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedAssertion(_)
+                | Self::DivisionByZero
+                | Self::IntegerOverflow
+                | Self::Range
+                | Self::Syntax
+        )
+    }
+}
+
 /// A raw result, accessible to trusted differential tests and replay tools.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
