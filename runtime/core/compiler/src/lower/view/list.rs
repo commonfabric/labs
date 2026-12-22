@@ -1201,6 +1201,12 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
+        // A sort with no comparator orders the values as an array.
+        if outer.is_some_and(|(_, sort)| sort.arguments.is_empty())
+            || inner.is_some_and(|sort| sort.arguments.is_empty())
+        {
+            return Ok(None);
+        }
         let from = self.list_source(pipe, source, source.span(), 0)?;
         let projected = self.project(pipe, from.clone(), projection, None)?;
         let Some(QueryNode {
