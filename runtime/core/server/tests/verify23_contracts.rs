@@ -328,22 +328,19 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
 async fn t_ident_13_only_ml_dsa_65_opens_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let server = Deployment::launch(dir.path(), false);
-    let vectors: serde_json::Value = serde_json::from_str(include_str!(
-        "../../identity/tests/vectors/hybrid-identity.json"
-    ))
-    .unwrap();
-    for kind in ["ed25519", "bound"] {
+    // Two proofs made from the open's own valid one: cut to the length of a
+    // bare Ed25519 signature, and followed by 64 more bytes. The listener
+    // accepts neither.
+    for extend in [false, true] {
         let (mut s, open) = challenge(server.addr).await;
-        let vector = vectors["signatures"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["proof"] == kind)
-            .unwrap();
-        let proof = hex::decode(vector["signature"].as_str().unwrap()).unwrap();
         // The canonical encoder rejects both proof widths. Replace the proof
         // on an encoded open so the listener has to decide for itself.
         let signature = open.signature.clone();
+        let proof = if extend {
+            [signature.as_slice(), &[0; 64]].concat()
+        } else {
+            signature[..64].to_vec()
+        };
         let mut bytes = Control::Open(open).encode().unwrap();
         let at = bytes
             .windows(signature.len())

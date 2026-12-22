@@ -5,7 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { rowPath } from "../../src/address/mod.ts";
 import { avatarSource, linkPath } from "../../src/bindings/controls.ts";
 import { componentBindings } from "../../src/bindings/mod.ts";
-import { didFromDigest } from "../../src/identity/principal.ts";
+import { didFromDigest } from "@commonfabric/identity/peer";
 import { makeWriter } from "../../src/render/sinks.ts";
 import { testDom } from "../dom.ts";
 import { fixture, key, mount, setHole, template } from "../fixtures.ts";

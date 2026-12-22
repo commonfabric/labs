@@ -11,7 +11,6 @@
     "./browser-process": "./browser-process.ts",
     "./shell-utils": "./shell-utils.ts",
     "./row-key": "./row-key.ts",
-    "./temp-identity": "./temp-identity.ts",
     "./test-space": "./test-space.ts"
   }
 }
