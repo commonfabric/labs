@@ -1,6 +1,6 @@
 /** Runs staged pattern modules through `cf test` and groups what it reports. */
 
-import { dirname, fromFileUrl, join } from "@std/path";
+import { dirname, fromFileUrl, join, resolve } from "@std/path";
 
 /** Files of one compiled case, keyed by path relative to its directory. */
 export interface CompiledCase {
@@ -41,13 +41,17 @@ const groupSize = 40;
 /** Builds `cf` unless the environment names a directory that has it. */
 async function binary(): Promise<string> {
   const prebuilt = Deno.env.get("CF_TEST_BIN_DIR");
-  if (prebuilt) return join(prebuilt, "cf");
+  if (prebuilt) return resolve(prebuilt, "cf");
   const { success } = await new Deno.Command("cargo", {
     cwd: core,
     args: ["build", "--quiet", "--locked", "--bin", "cf"],
   }).spawn().status;
   if (!success) throw new Error("Building `cf` failed");
-  return join(core, Deno.env.get("CARGO_TARGET_DIR") || "target", "debug/cf");
+  return resolve(
+    core,
+    Deno.env.get("CARGO_TARGET_DIR") || "target",
+    "debug/cf",
+  );
 }
 
 async function cfTest(
