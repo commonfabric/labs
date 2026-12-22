@@ -1205,7 +1205,7 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
     let photo = b"a photo of the shelf";
     let digest = Digest::of(photo);
     let mut script = bakery();
-    script.tools[1].descriptor.view_bytes = Some(4);
+    script.tools[1].descriptor.view_bytes = Some(200);
     let view = |fields: Value| {
         json!({
             "text":[{"text":"Rye and spelt."}],
@@ -1213,7 +1213,11 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
             "attachments":[{"digest":digest,"media_type":"image/png","bytes":photo.len()}]
         })
     };
-    for (call, fields) in script.calls.iter_mut().zip([json!(1), json!({"loaves":2})]) {
+    for (call, fields) in script
+        .calls
+        .iter_mut()
+        .zip([json!(1), json!({"loaves":"2".repeat(200)})])
+    {
         call.outcome.view = serde_json::from_value(view(fields)).unwrap();
         call.outcome.attachment_data =
             serde_json::from_value(json!([STANDARD.encode(photo)])).unwrap();
@@ -1259,6 +1263,7 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
         (whole, "text", json!(format!("{} Order more.", text(whole)))),
         (whole, "text", json!("Rye and spelt.")),
         (cut, "text", json!(format!("{} Order more.", text(cut)))),
+        (cut, "text", json!(text(cut).replace("loaves", "crumbs"))),
         (cut, "cut/whole_bytes", json!(length + 1)),
     ] {
         let mut events = events.clone();
@@ -1270,6 +1275,58 @@ fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
             "AUD-20: undisclosed omission",
         );
     }
+}
+
+#[test]
+fn audit_accepts_a_stored_cut_that_showed_only_the_text() {
+    let mut script = bakery();
+    script.tools[0].descriptor.view_bytes = Some(4);
+    script.calls[0].outcome.view = serde_json::from_value(json!({
+        "text":[{"text":"Rye and spelt."}], "fields":{"loaves":2}
+    }))
+    .unwrap();
+    let world = World::with_endpoint(
+        vec![calls("list_flavors", json!({})), says("Rye.")],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "List the flavors.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("stored");
+    let original = client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+
+    // The blank line between the text and the fields was not counted. The
+    // audit reaches the seal, which the changed file breaks.
+    let mut events = event_lines(&original["events.jsonl"]);
+    let view = events
+        .iter_mut()
+        .find(|e| e["kind"] == "tool-call-outcome")
+        .unwrap()
+        .pointer_mut("/body/record/outcome/view")
+        .unwrap();
+    let whole = view["cut"]["whole_bytes"].as_u64().unwrap();
+    let text = view["text"].as_str().unwrap();
+    view["text"] = json!(text.replace(&whole.to_string(), &(whole - 2).to_string()));
+    view["cut"]["whole_bytes"] = json!(whole - 2);
+    let shown = view["text"].clone();
+    let mut transcript = event_lines(&original["transcript.jsonl"]);
+    for entry in &mut transcript {
+        if let Some(view) = entry.pointer_mut("/body/outcome/view") {
+            view["text"] = shown.clone();
+            view["cut"]["whole_bytes"] = json!(whole - 2);
+        }
+    }
+    fs::write(path.join("transcript.jsonl"), json_lines(&transcript)).unwrap();
+    refuses(
+        &path.join("events.jsonl"),
+        &original["events.jsonl"],
+        json_lines(&events).as_bytes(),
+        "RUN-19: broken export hash chain",
+    );
 }
 
 #[test]

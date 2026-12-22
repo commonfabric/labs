@@ -372,6 +372,15 @@ pub struct Cut {
 }
 
 impl Cut {
+    /// The text a view is cut from: its text, a blank line, and its fields.
+    pub fn whole(text: String, fields: Option<&Value>) -> String {
+        match fields {
+            None => text,
+            Some(fields) if text.is_empty() => fields.to_string(),
+            Some(fields) => format!("{text}\n\n{fields}"),
+        }
+    }
+
     /// The text a cut view ends with. It is not counted in `shown_bytes`.
     pub fn note(&self) -> String {
         let (shown, whole) = (self.shown_bytes, self.whole_bytes);

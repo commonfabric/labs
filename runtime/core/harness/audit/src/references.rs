@@ -187,11 +187,17 @@ pub(super) fn complete(
         match &view.cut {
             None => view.fields == fields && view.text == text,
             Some(cut) => {
-                let measured = text.len() + fields.map_or(0, |fields| fields.to_string().len());
-                cut.whole_bytes == measured as u64
-                    && text
+                let starts = |whole: &str| {
+                    whole
                         .get(..cut.shown_bytes as usize)
                         .is_some_and(|shown| view.text == format!("{shown}{}", cut.note()))
+                };
+                // A stored session can hold cuts that counted the fields
+                // and showed only the text.
+                let written = fields.as_ref().map_or(0, |fields| fields.to_string().len());
+                let apart = cut.whole_bytes == (text.len() + written) as u64 && starts(&text);
+                let whole = Cut::whole(text, fields.as_ref());
+                apart || cut.whole_bytes == whole.len() as u64 && starts(&whole)
             }
         },
         clause,
