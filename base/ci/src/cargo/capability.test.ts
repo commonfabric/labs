@@ -69,6 +69,7 @@ describe("cargoCapability()", () => {
       await Deno.mkdir(bin, { recursive: true });
       await Deno.writeTextFile(path.join(bin, "llvm-profdata"), "");
       await Deno.writeTextFile(path.join(bin, "llvm-cov"), "");
+      await Deno.writeTextFile(path.join(bin, "llvm-objdump"), "");
       expect(await missing({ root: "/r", exec })).toBeUndefined();
     } finally {
       await removeDirectory(sysroot);

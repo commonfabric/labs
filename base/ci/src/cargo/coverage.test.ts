@@ -24,9 +24,11 @@ describe("coverage", () => {
         await Deno.mkdir(bin, { recursive: true });
         await Deno.writeTextFile(path.join(bin, "llvm-profdata"), "");
         await Deno.writeTextFile(path.join(bin, "llvm-cov"), "");
+        await Deno.writeTextFile(path.join(bin, "llvm-objdump"), "");
         expect(await coverageTools("/workspace", rustcAt(sysroot))).toEqual({
           profdata: path.join(bin, "llvm-profdata"),
           cov: path.join(bin, "llvm-cov"),
+          objdump: path.join(bin, "llvm-objdump"),
         });
       } finally {
         await removeDirectory(sysroot);
@@ -60,6 +62,13 @@ describe("coverage", () => {
         const calls: string[][] = [];
         const exec: Exec = (command, args) => {
           calls.push([command, ...args]);
+          if (command === "objdump") {
+            return Promise.resolve(
+              args[1] === "unmapped"
+                ? " 1 .text"
+                : " 1 .text\n 2 __llvm_covmap",
+            );
+          }
           return Promise.resolve(
             command !== "cov" ? "" : [
               `SF:${root}/src/lib.rs`,
@@ -73,17 +82,18 @@ describe("coverage", () => {
           );
         };
         const report = await lcovOf(
-          { profdata: "profdata", cov: "cov" },
+          { profdata: "profdata", cov: "cov", objdump: "objdump" },
           ["a.profraw", "b.profraw"],
-          ["test-binary", "server"],
+          ["test-binary", "unmapped", "server"],
           root,
           root,
           exec,
         );
         expect(report).toBe("SF:src/lib.rs\nDA:1,3\nend_of_record\n");
-        const [merge, report_] = calls;
+        const [, , , merge, report_] = calls;
         const inputs = merge![merge!.indexOf("-f") + 1]!;
         expect(await Deno.readTextFile(inputs)).toBe("a.profraw\nb.profraw\n");
+        // A binary without a coverage mapping is left out.
         expect(report_!.slice(-3)).toEqual([
           "test-binary",
           "-object",
@@ -94,9 +104,34 @@ describe("coverage", () => {
       }
     });
 
+    it("returns an empty report where no binary holds a coverage mapping", async () => {
+      const calls: string[] = [];
+      const exec: Exec = (command) => {
+        calls.push(command);
+        return Promise.resolve(" 1 .text\n");
+      };
+      expect(
+        await lcovOf(
+          { profdata: "p", cov: "c", objdump: "o" },
+          ["a.profraw"],
+          ["test-binary"],
+          "/",
+          "/",
+          exec,
+        ),
+      ).toBe("");
+      expect(calls).toEqual(["o"]);
+    });
+
     it("throws where there is no binary to report on", async () => {
       await expect(
-        lcovOf({ profdata: "p", cov: "c" }, ["a.profraw"], [], "/", "/"),
+        lcovOf(
+          { profdata: "p", cov: "c", objdump: "o" },
+          ["a.profraw"],
+          [],
+          "/",
+          "/",
+        ),
       ).rejects.toThrow("no binary to report coverage of");
     });
   });

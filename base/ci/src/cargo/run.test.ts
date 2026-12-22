@@ -132,6 +132,7 @@ function scripted(machine: Machine, signal?: (stop: () => void) => void) {
       }
       if (command.endsWith("llvm-cov")) return ended(0, machine.coverage);
       if (command.endsWith("llvm-profdata")) return ended(0);
+      if (command.endsWith("llvm-objdump")) return ended(0, " 3 __llvm_covmap");
       const unit = Object.keys(machine.tests).find((u) =>
         binaryOf(u) === command
       );
@@ -304,6 +305,7 @@ async function withCoverageTools(machine: Machine): Promise<void> {
   await Deno.mkdir(bin, { recursive: true });
   await Deno.writeTextFile(path.join(bin, "llvm-profdata"), "");
   await Deno.writeTextFile(path.join(bin, "llvm-cov"), "");
+  await Deno.writeTextFile(path.join(bin, "llvm-objdump"), "");
 }
 
 /** A planned target of the scripted machine. */

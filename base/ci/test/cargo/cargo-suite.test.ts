@@ -378,21 +378,15 @@ describe("cargo-suite", () => {
       expect(hits(lineOf("a * 3"))).toBe("0");
     });
 
-    it("writes the coverage of a measured target none of whose tests ran as covering nothing", async () => {
+    it("writes the coverage of a measured target without tests as covering nothing", async () => {
       const root = await fixture();
-      const batch = await runBatch(root, {
-        units: [LIB],
-        measured: true,
-        skip: {
-          [LIB]: [
-            "tests::adds",
-            "tests::doubles",
-            "tests::fails_when_asked",
-            "tests::reads_its_manifest_directory",
-            "tests::waits_where_asked",
-          ],
-        },
-      });
+      const lib = path.join(root, LIB);
+      const text = await Deno.readTextFile(lib);
+      await Deno.writeTextFile(
+        lib,
+        text.slice(0, text.indexOf("#[cfg(test)]")),
+      );
+      const batch = await runBatch(root, { units: [LIB], measured: true });
       expect(batch.status.code).toBe(0);
       const directory = measuringInto({
         coverageDir: path.join(path.dirname(root), "coverage"),
@@ -402,8 +396,7 @@ describe("cargo-suite", () => {
       const report = await Deno.readTextFile(
         path.join(directory, reports[0]!.name),
       );
-      const lib = await Deno.readTextFile(path.join(root, LIB));
-      const line = lib.split("\n").findIndex((text) => text.includes("a + b")) +
+      const line = text.split("\n").findIndex((one) => one.includes("a + b")) +
         1;
       expect(new RegExp(`^DA:${line},(\\d+)$`, "m").exec(report)?.[1])
         .toBe("0");

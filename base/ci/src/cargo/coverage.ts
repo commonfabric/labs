@@ -17,6 +17,7 @@ import {
 export interface CoverageTools {
   profdata: string;
   cov: string;
+  objdump: string;
 }
 
 /**
@@ -41,6 +42,7 @@ export async function coverageTools(
   const tools = {
     profdata: path.join(bin, "llvm-profdata"),
     cov: path.join(bin, "llvm-cov"),
+    objdump: path.join(bin, "llvm-objdump"),
   };
   for (const tool of Object.values(tools)) {
     if (!await exists(tool, { isFile: true })) {
@@ -62,6 +64,11 @@ export async function coverageTools(
  *
  * `scratch` is a directory the merged profile may be written in.
  *
+ * A binary that holds none of the workspace's instrumented code, as a test
+ * binary of a crate whose code is all for another architecture does, has
+ * no coverage mapping for `llvm-cov` to read, which refuses it. The report
+ * leaves such a binary out, and is empty where every binary is one.
+ *
  * @throws where a tool fails.
  */
 export async function lcovOf(
@@ -72,8 +79,14 @@ export async function lcovOf(
   scratch: string,
   exec: Exec = run,
 ): Promise<string> {
-  const [first, ...rest] = objects;
-  if (first === undefined) throw new Error("no binary to report coverage of");
+  if (objects.length === 0) throw new Error("no binary to report coverage of");
+  const mapped: string[] = [];
+  for (const object of objects) {
+    const sections = await exec(tools.objdump, ["--section-headers", object]);
+    if (/__llvm_covmap\b/.test(sections)) mapped.push(object);
+  }
+  const [first, ...rest] = mapped;
+  if (first === undefined) return "";
   // A batch writes a profile per test process, so they are named in a file
   // rather than on a command line that thousands of them would overrun.
   const stem = path.join(scratch, crypto.randomUUID());
