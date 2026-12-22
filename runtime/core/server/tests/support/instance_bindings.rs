@@ -2874,3 +2874,44 @@ async fn a_condition_on_another_space_keeps_literal_component_properties() {
     shows(open(&server, 2, app, &lock).await, "heading");
     server.stop().await;
 }
+
+// VIEW-80. A list longer than one array value can hold is unavailable. The
+// provider's other members and a direct prefix of the list stay readable.
+#[tokio::test]
+async fn an_oversized_list_is_unavailable_on_its_own() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let body = r#"<div>
+        <p>{isUnavailable(s.card.items) ? "gone" : `${s.card.items.length}`}</p>
+        <p>{s.card.title}</p>
+    </div>"#;
+    let contract = "{title:string,items:{title:string}[]}";
+    let guarded = pattern(&mut owner, near, &page(contract, body), 1).await;
+    let body = r#"<p>{s.card.items.slice(0,1).at(0)?.title ?? "none"}</p>"#;
+    let prefix = pattern(&mut owner, near, &page(contract, body), 2).await;
+    let mut pages = vec![];
+    for (n, space) in (10..).step_by(10).zip([near, middle]) {
+        let leaf = pattern(&mut owner, space, LEAF, n).await;
+        let Value::Array(one) = items(&leaf, "row") else {
+            unreachable!()
+        };
+        let rows = Value::Array(vec![one[0].clone(); 4097]);
+        let bindings = [("title", text("row")), ("items", rows)];
+        let made = instance(&mut owner, space, &leaf, n + 1, &bindings).await;
+        for (n, lock) in (n + 2..).zip([&guarded, &prefix]) {
+            let card = if space == near {
+                Value::Ref(made.1)
+            } else {
+                address(&server, made)
+            };
+            let app = instance(&mut owner, near, lock, n, &[("card", card)]).await;
+            pages.push((app, lock));
+        }
+    }
+    for (app, lock) in pages {
+        let first = shows(open(&server, 2, app, lock).await, "row");
+        let table = [first.rows, first.dictionaries.identifiers].concat();
+        let gone = contains_value(&table, text("gone"));
+        assert_eq!(gone, std::ptr::eq(lock, &guarded));
+    }
+    server.stop().await;
+}

@@ -118,8 +118,6 @@ impl<'a> Provider<'a> {
                     )
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
-                    && (evaluator.world.inputs.contains_key(input)
-                        || plan.inputs[input].default.is_some())
                 {
                     provider.array(evaluator, labels, *input, collection)?;
                 }
@@ -137,7 +135,12 @@ impl<'a> Provider<'a> {
     ) -> HostResult<()> {
         // Projected member arrays remain with their checked occurrence.
         // The query resolves those inputs as it enters the corresponding node.
-        if evaluator.world.member_arrays.contains_key(&input) {
+        // A withheld member has no value here, and only the query knows whether
+        // a guard covers the read.
+        if evaluator.world.member_arrays.contains_key(&input)
+            || !evaluator.world.inputs.contains_key(&input)
+                && evaluator.plan().inputs[&input].default.is_none()
+        {
             return Ok(());
         }
         let array = checked(evaluator.input(input, labels))?;

@@ -1,6 +1,7 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
+use commonfabric_core_exec::availability::{Reason, Unavailable};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged};
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_verify::MemberResult;
@@ -548,13 +549,31 @@ impl Frame {
                 ),
                 _ => None,
             };
-            let datum = checked(commonfabric_core_exec::eval::member::result(
+            let datum = match commonfabric_core_exec::eval::member::result(
                 shape,
                 &output,
                 floor,
                 labels,
                 &mut 16_777_216,
-            ))?;
+            ) {
+                // The size of the list decided this, so the reason has the
+                // label of every row that was counted.
+                Err(commonfabric_core_exec::Refusal::Limit) => {
+                    let mut label = output.existence.clone();
+                    let rows = output.rows.iter().map(|row| &row.record.label);
+                    for part in floor.into_iter().chain(rows) {
+                        label = labels.join_ids(&label, part)?;
+                    }
+                    let reason = Reason::Error {
+                        kind: "Limit".into(),
+                        message: String::new(),
+                    };
+                    let reason =
+                        Unavailable { label, reason }.deliver(self.session.clearance(), labels);
+                    return Ok(Err(reason.label));
+                }
+                value => checked(value)?,
+            };
             if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
                 return Ok(Err(labels.public()));
             }
