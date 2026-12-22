@@ -409,6 +409,28 @@ export const snapshotSyncAndAllViewsRender = test(
       }),
       owner.presses(button("PR Pipeline", app)),
       owner.sees(app.activeView, "prs"),
+      // Opening the PR annotator preloads existing priority & note (so Save never erases them).
+      owner.sends(app.toggleEditor, {
+        id: "commonfabric/cfs#13510",
+        status: "",
+        note: "",
+      }),
+      owner.sees(field("Status or priority", app).value, "high"),
+      owner.sees(
+        field("Item note", app).value,
+        "Ready for Gideon review on wake-up.",
+      ),
+      owner.presses(button("Save PR note", app)),
+      owner.sends(app.toggleEditor, {
+        id: "commonfabric/cfs#13510",
+        status: "",
+        note: "",
+      }),
+      owner.sees(field("Status or priority", app).value, "high"),
+      owner.sees(
+        field("Item note", app).value,
+        "Ready for Gideon review on wake-up.",
+      ),
       owner.presses(button("Topics Pulse", app)),
       owner.sees(app.activeView, "topics"),
       owner.presses(button("Decision Queue", app)),

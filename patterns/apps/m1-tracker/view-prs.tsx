@@ -16,7 +16,6 @@ import {
   semanticPillStyle,
   trackShortLabel,
 } from "./helpers.ts";
-import type { RemoveWatchedPrEvent } from "./mutations.ts";
 import {
   classifyPrBucketFromScalars,
   isAstraVerdictStale,
@@ -41,7 +40,7 @@ export interface PrPipelineViewInput {
   trackFilter: string;
   needle: string;
   editingPrKey: string;
-  removeWatchedPr: Verb<RemoveWatchedPrEvent>;
+  removeWatchedPr: Verb<{ key: string }>;
   onToggleAnnotator: Verb<{ id: string; status: string; note: string }>;
 }
 
@@ -57,10 +56,20 @@ function rowMatchesFilter(
     .includes(needle);
 }
 
-function snapshotStatusLine(
+export function prStatusLineForRow(
   row: SnapshotPrRow,
+  githubStoreLive: boolean,
+  liveStoreMarkdown: string,
   annotations: readonly PrAnnotationRow[],
 ): string {
+  const liveOverridden = githubStoreLive &&
+    liveStoreMarkdown.includes(`**${row.key}**`);
+  const ann = findAnnotation(annotations, row.key);
+  const pri = ann.priority === "high" ? " · high" : "";
+  const noteStr = ann.note !== "" ? ` · Note: ${ann.note}` : "";
+  if (liveOverridden) {
+    return `live (see Live cf-github-store PRs above)${pri}${noteStr}`;
+  }
   const stale = isAstraVerdictStale(
     row.astraVerdict,
     row.astraUpdatedAt,
@@ -78,10 +87,7 @@ function snapshotStatusLine(
     row.cubicUnresolvedThreads,
     row.mergeable,
   );
-  const ann = findAnnotation(annotations, row.key);
   const conflict = row.mergeable === "CONFLICTING" ? " · conflict" : "";
-  const pri = ann.priority === "high" ? " · high" : "";
-  const noteStr = ann.note !== "" ? ` · Note: ${ann.note}` : "";
   const ci = ciBadgeText(row.checkRollup, row.failedChecks.length);
   const astra = astraVerdictLabel(row.astraVerdict, stale);
   const cubic = row.cubicThreadsUnknown
@@ -178,9 +184,15 @@ export const PrPipelineView = pattern(
                       </cf-button>
                     </cf-hstack>
                     <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
-                      <span style={PILL_NEUTRAL}>
-                        {snapshotStatusLine(
+                      <span
+                        role="status"
+                        aria-label={`Status for ${row.key}`}
+                        style={PILL_NEUTRAL}
+                      >
+                        {prStatusLineForRow(
                           row,
+                          s.githubStoreLive,
+                          s.liveStoreMarkdown,
                           s.prAnnotations,
                         )}
                       </span>

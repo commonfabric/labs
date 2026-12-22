@@ -149,6 +149,7 @@ export const M1Tracker = pattern(
       toggleTopicQuestion,
       addDecision,
       updateDecision,
+      toggleEditor,
 
       [UI]: (
         <cf-theme theme={{ density: "comfortable", borderRadius: "8px" }}>
