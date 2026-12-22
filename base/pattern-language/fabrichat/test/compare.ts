@@ -3,7 +3,7 @@
 import { expect } from "@std/expect";
 import { dirname, join } from "@std/path";
 
-import { decodeExecutablePlan } from "../../test/plan/mod.ts";
+import type { PlanLock } from "../../test/plan/lock.ts";
 
 const here = dirname(import.meta.dirname!);
 const work = join(here, ".work");
@@ -29,62 +29,75 @@ async function verify(frames: string[], args: string[]) {
   return result.success;
 }
 
-// A verified text hole can still be the wrong lowering for a member view.
-function occurrences(value: unknown, variant: string): number {
-  if (!value || typeof value !== "object" || value instanceof Uint8Array) {
-    return 0;
-  }
-  const children = value instanceof Map
-    ? [...value.values()]
-    : Object.values(value);
-  return Number(Reflect.get(value, "variant") === variant) +
-    children.reduce(
-      (sum: number, child: unknown) => sum + occurrences(child, variant),
-      0,
-    );
+type Facts = {
+  handlers: Record<string, { bound: boolean }>;
+  memberSends: number;
+  memberViews: number;
+
+  /** Each policy's writers as clauses of alternatives of parameters. */
+  policies: Record<string, { authorizedWriters: unknown[][] | null }>;
+
+  verbs: number[];
+};
+
+/** Reads one plan with the compiler's `plan_facts` example. */
+async function readFacts(path: string): Promise<Facts> {
+  const { success, stdout, stderr } = await new Deno.Command("cargo", {
+    args: [
+      "run",
+      "--quiet",
+      "--locked",
+      "--offline",
+      "-p",
+      "commonfabric-core-compiler",
+      "--example",
+      "plan_facts",
+      "--",
+      path,
+    ],
+    cwd: join(here, "../../../runtime/core"),
+  }).output();
+  if (!success) throw new Error(decoder.decode(stderr));
+  return JSON.parse(decoder.decode(stdout))[0];
 }
 
-function inspect(entry: string, bytes: Uint8Array, dir: string) {
-  const plan = decodeExecutablePlan(bytes);
-  const views = occurrences(plan.templates, "MemberView");
-  const sends = occurrences(plan.functions, "SendMember");
-  console.log({ views, sends });
+// A verified text hole can still be the wrong lowering for a member view.
+async function inspect(entry: string, path: string, dir: string) {
+  const plan = await readFacts(path);
+  console.log({ views: plan.memberViews, sends: plan.memberSends });
   if (entry === "main.tsx") {
-    expect(views).toBe(3);
-    expect(sends).toBe(1);
-    expect(plan.interface.verbs.size).toBe(0);
-    expect([...plan.handlers.values()].every((h) => h.bound)).toBe(true);
-    const lock = JSON.parse(Deno.readTextFileSync(join(dir, "root.lock")));
+    expect(plan.memberViews).toBe(3);
+    expect(plan.memberSends).toBe(1);
+    expect(plan.verbs).toEqual([]);
+    const handlers = Object.values(plan.handlers);
+    expect(handlers.every((h) => h.bound)).toBe(true);
+    const lock: PlanLock = JSON.parse(
+      await Deno.readTextFile(join(dir, "root.lock")),
+    );
     const text = "entry#FabriChat.bodies.text:";
-    const policy = plan.policies.get(
-      lock.policies.active[text + "authorizedWriters"],
-    );
-    const clauses = Array.from(policy!.authorizedWriters!.clauses);
+    const policy = plan.policies[
+      lock.policies.active[text + "authorizedWriters"]
+    ];
+    const clauses = policy.authorizedWriters!;
     expect(clauses).toHaveLength(1);
-    const writers = Array.from(
-      clauses[0].alternatives,
-      (a) =>
-        a.parameters.map((v) =>
-          v.variant === "Int" ? Number(v.value) : undefined
-        ),
-    );
+    const [writers] = clauses;
     expect(writers).toHaveLength(2);
     for (const name of ["submit", "obliterate"]) {
       expect(writers).toContainEqual([
         lock.handlers.active["rows.tsx#" + name],
       ]);
     }
-    expect(plan.policies.has(lock.policies.active[text + "authorship"])).toBe(
-      true,
+    expect(plan.policies).toHaveProperty(
+      String(lock.policies.active[text + "authorship"]),
     );
-    console.log("Bound handlers", plan.handlers.size, "body writers", writers);
+    console.log("Bound handlers", handlers.length, "body writers", writers);
   }
 }
 
 const refusals = new Map([
   [
     "probes/availability.tsx",
-    "[PLAN-14] unsupported value type Available(String)",
+    "[PLAN-14] Unsupported value type `Available`",
   ],
   ["probes/flow.tsx", "[D18] write to publicCount"],
 ]);
@@ -109,7 +122,7 @@ async function compare(entry: string) {
       );
       const plans = [...manifest.links, manifest.root];
       console.log("Rust", plans.map((p) => [p.root, p.flows, p.planHash]));
-      inspect(entry, Deno.readFileSync(join(dir, manifest.root.plan)), dir);
+      await inspect(entry, join(dir, manifest.root.plan), dir);
       const verified = await verify(
         plans.map((p) =>
           p.planHash + Deno.readFileSync(join(dir, p.plan)).toHex()
