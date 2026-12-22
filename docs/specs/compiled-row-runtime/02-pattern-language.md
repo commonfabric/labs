@@ -1258,7 +1258,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   the call is in the user scope, and for each value of `key` where a third
   argument gives one, as `once(verb, event, { key })`. A key is a scalar, a
   reference, or a record of those. The same argument can hold the time before
-  which the event is not sent (LANG-141). A call has a scope, as a field has
+  which the event is not sent (LANG-145). A call has a scope, as a field has
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
@@ -1281,7 +1281,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.
-- **LANG-141.** `once(verb, event, { at })` sends the event no earlier than
+- **LANG-145.** `once(verb, event, { at })` sends the event no earlier than
   the time `at`, in milliseconds since the start of 1970 in UTC. The time is an
   expression, as the event is, and while it is `undefined` nothing is sent. A
   time that has passed when the call first has it sends the event at once. Until
@@ -1313,7 +1313,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   })
   ```
 
-- **LANG-142.** `every(period, verb, event)` sends `event` to `verb` once in
+- **LANG-146.** `every(period, verb, event)` sends `event` to `verb` once in
   each period for as long as the instance exists. `period` is a literal record
   of whole `days`, `hours`, and `minutes`, which are added, and a day is 24
   hours. The shortest period is one minute, and a shorter one is a compile

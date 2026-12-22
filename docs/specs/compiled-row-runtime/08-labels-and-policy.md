@@ -309,7 +309,7 @@ Checks run in four places:
   composes has the integrity of the handler's plan and no person's. A request
   to an agent harness is judged by this
   ([EFFECT-62](10-effects-and-agents.md)).
-- **LABEL-112.** A firing at a time (VIEW-71) is an event of the principal that
+- **LABEL-113.** A firing at a time (VIEW-71) is an event of the principal that
   VIEW-96 gives it, and LABEL-108 holds for it. It carries the label of the
   event, the key, and the time as they are when it runs, joined with the label
   of each earlier time it was held for, because that it was not sent then

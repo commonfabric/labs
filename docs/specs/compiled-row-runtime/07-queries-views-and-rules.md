@@ -780,7 +780,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   sets that number when it creates the firing, and no caller supplies it. A
   firing past a stated limit is refused and recorded.
 - **VIEW-71.** A rule comes due at a time in one of two ways: its issue names
-  one ([LANG-141](02-pattern-language.md)), or it has a period (LANG-142). The
+  one ([LANG-145](02-pattern-language.md)), or it has a period (LANG-146). The
   space's store holds a row for each due time: the rule, the key, the time, its
   label, and the record that fixes the principal (VIEW-96). The evaluation that
   a commit asks for writes these rows before the request for it is settled, so

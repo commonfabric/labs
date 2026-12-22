@@ -803,7 +803,7 @@ know about a plan without reading its body.
   type and the response relation, and the handler's one request is to the
   harness's sink (EFFECT-62). An issue may name a time, which is part of what
   the derived value computes and is held to the same rules. A period
-  (LANG-142) is an issue without a key whose rule has a schedule of at least
+  (LANG-146) is an issue without a key whose rule has a schedule of at least
   one minute and runs as the instance's creator. A plan in which any other rule
   runs as its
   writer, or in which a derived value requests from a sink that is not
