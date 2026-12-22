@@ -254,15 +254,28 @@ result on every target
     and tested with two members who see different rows. The skills for writing
     patterns point to it.
 
+## Asking a model again
+
+22. [ ] **A key for model calls.** A model call replays its stored answer while
+    the request and its label class are the same (EFFECT-24, EFFECT-25). An
+    author can limit how long an answer stays fresh (EFFECT-27), but cannot ask
+    again on demand, as a "Try again" button does. Accept an optional `key` in
+    `generateText` and `generateObject`, as in `generateText({ prompt:
+    review.text, key: review.attempt })`, with the types of key that `once`
+    takes (LANG-136). A change of the prompt or of the key asks again. This
+    differs from `once` and `agent`, where a change under the same key sends
+    nothing. The key is not sent to the model, and its label joins the request's
+    label.
+    _Done when_ the same prompt and key replay the stored answer, a changed key
+    causes one call, the key does not reach the model service, and in a list
+    only the row whose key changed asks again. _Needs_ step 5.
+
 ## Order
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, and step 20 follows 1 and 2. Step 10 waits for a
-ruling.
-
-Pull requests #10798 to
-#10804 carry out the plan for [live
+step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22 follows 5. Step 10
+waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
