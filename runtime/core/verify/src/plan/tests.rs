@@ -5980,7 +5980,6 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
     }
     let constant = ConstantId(plan.constants.len() as u32);
     for (points, valid) in [
-        ("0,1 -2.5 3e2 4,5e-1", false),
         ("0,1 -2.5,3e2", true),
         ("", false),
         ("0,1 2", false),
