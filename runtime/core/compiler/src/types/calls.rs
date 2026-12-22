@@ -1174,7 +1174,7 @@ impl<'a> Checker<'a, '_> {
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
-                                "JSON.stringify requires plain data without references. Use cf-principal to display a principal",
+                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }). Use cf-principal to display a principal",
                             ));
                         }
                         if obj.owner() == "JSON"

@@ -1662,6 +1662,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - `JSON.stringify(value)` writes the fields of a record in ascending order
     of their names, because a record has no order of its own. Names that are
     array indexes come first, as in JavaScript. Absent fields are left out.
+    A value of a row type is refused, because it can be a reference to a
+    stored row. The author copies the fields into a record.
   - Text over 1,048,576 UTF-16 code units, more than 4,096 entries in one
     array or object, or more than 32 levels of nesting is refused, and the
     message names the limits. The work follows the length of the text.

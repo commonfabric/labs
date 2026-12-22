@@ -1,0 +1,302 @@
+//! Parses and writes JSON in compiled handlers, and checks who may read the
+//! message of a refusal.
+
+use super::*;
+use commonfabric_core_compiler::CompiledPlan;
+use commonfabric_core_exec::runtime::{Change as Edit, Run};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
+use commonfabric_core_verify::InstalledPlan;
+
+const JSON_PAGE: &str = r#"
+    import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+    type Note = { type: "text"; body: string } | { type: "image"; width: number };
+    type Page = {
+        items: { id: string; "unit price": number; paid?: boolean }[];
+        kind: "page" | "end";
+        size: 10 | 20;
+        edge: [number, boolean];
+        note: Note;
+        limit: "all" | number;
+    };
+    type State = { written: Default<string, "">; body: Default<string, ""> };
+    const load = handler<{text: string}, State>(({text}, s) => {
+        const page: Page = JSON.parse(text);
+        s.written = JSON.stringify(page);
+        s.body = page.note.type === "text" ? page.note.body : String(page.note.width);
+    });
+    export default pattern((s: PatternState<State>) => ({written: s.written, body: s.body, load: load(s)}));
+"#;
+
+/// One instance of a compiled pattern whose state fields all hold text.
+struct App {
+    compiled: Box<CompiledPlan>,
+    installed: InstalledPlan,
+    labels: LabelDictionary,
+    world: World,
+    row: RowKey,
+}
+
+impl App {
+    fn new(source: &str) -> Self {
+        let compiled = compile_pattern(source);
+        let installed =
+            InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
+        let plan = installed.verified().executable();
+        let row = RowKey {
+            relation: *plan.relations.keys().next().unwrap(),
+            id: Id::from_bytes([11; 32]),
+        };
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let mut world = World::default();
+        commonfabric_core_exec::cfc::resolve(
+            plan,
+            &Default::default(),
+            &Default::default(),
+            &mut labels,
+            &mut world,
+        )
+        .unwrap();
+        let lock = &compiled.updated_lock;
+        let mut fields = BTreeMap::new();
+        for (name, &id) in &lock.fields[&row.relation.0].active {
+            fields.insert(FieldId(id), Datum::new(text(""), public.clone()));
+            for prefix in ["state", "input"] {
+                let input = lock.exports.active[&format!("{prefix}:{}.{name}", compiled.root)];
+                world
+                    .inputs
+                    .insert(InputId(input), (row.clone(), FieldId(id)));
+            }
+        }
+        world.rows.insert(
+            row.clone(),
+            Row {
+                existence: public,
+                fields,
+            },
+        );
+        Self {
+            compiled,
+            installed,
+            labels,
+            world,
+            row,
+        }
+    }
+
+    fn field(&self, name: &str) -> FieldId {
+        FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
+    }
+
+    fn handler(&self, name: &str) -> HandlerId {
+        HandlerId(self.compiled.updated_lock.handlers.active[&format!("entry#{name}")])
+    }
+
+    /// Runs a handler as Alice. Returns the run, and the refusal that `viewer`
+    /// receives.
+    fn send(&mut self, handler: &str, event: Value, viewer: &str) -> (Run, Option<Disposition>) {
+        let handler = self.handler(handler);
+        let verified = self.installed.verified();
+        let sender = session(&self.labels, "alice", 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &sender,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let mut args = vec![Datum::new(event, self.labels.public())];
+        for input in verified.executable().handlers[&handler].state.values() {
+            args.push(eval.input(*input, &mut self.labels).unwrap());
+        }
+        let run = eval
+            .trace_handler(handler, args.clone(), 1, &mut self.labels, 1_000_000)
+            .unwrap();
+        let clearance = Clearance::new(
+            &make_principal(0, &[Atom::User(viewer.into())]),
+            &[],
+            MemoPosition::default(),
+        );
+        let outcome = eval
+            .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
+            .err();
+        (run, outcome)
+    }
+
+    fn load(&mut self, source: &str) -> Run {
+        let event = Datum::new(text(source), self.labels.public());
+        self.send("load", Value::Record([(0, event)].into()), "alice")
+            .0
+    }
+
+    /// The text that a run wrote to a field.
+    fn written(&self, run: &Run, name: &str) -> Value {
+        let field = self.field(name);
+        run.changes
+            .iter()
+            .find_map(|staged| match &staged.change {
+                Edit::Set(_, id, value) if *id == field => Some((*value.value).clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+#[test]
+fn json_text_converts_to_and_from_a_declared_type() {
+    let mut app = App::new(JSON_PAGE);
+    let run = app.load(
+        r#"{"size":20,"note":{"width":1e2,"type":"image"},"limit":-0.5,"kind":"end",
+            "extra":[null],"edge":[1,true],
+            "items":[{"unit price":2,"id":"\ud800\"","paid":false},{"id":"b","unit price":0}]}"#,
+    );
+    assert_eq!(app.written(&run, "body"), text("100"));
+    assert_eq!(
+        app.written(&run, "written"),
+        text(
+            r#"{"edge":[1,true],"items":[{"id":"\ud800\"","paid":false,"unit price":2},{"id":"b","unit price":0}],"kind":"end","limit":-0.5,"note":{"type":"image","width":100},"size":20}"#
+        )
+    );
+}
+
+#[test]
+fn json_that_does_not_match_its_declared_type_names_the_place() {
+    let mut app = App::new(JSON_PAGE);
+    let valid = r#"{"items":[{"id":"a","unit price":1}],"kind":"page","size":10,"edge":[1,true],"note":{"type":"text","body":"b"},"limit":"all"}"#;
+    assert!(app.load(valid).result.is_ok());
+    for (from, to, message) in [
+        (
+            "1}]",
+            "\"1\"}]",
+            r#" at items[0]["unit price"]: expected a number, found a string"#,
+        ),
+        (
+            "\"id\":\"a\",",
+            "",
+            " at items[0].id: expected a string, found nothing",
+        ),
+        (
+            "\"a\"",
+            "null",
+            " at items[0].id: expected a string, found null",
+        ),
+        (
+            "\"unit price\":1",
+            "\"unit price\":1,\"paid\":null",
+            " at items[0].paid: expected a boolean, found null",
+        ),
+        (
+            "\"page\"",
+            "\"other\"",
+            r#" at kind: expected "end" or "page", found another string"#,
+        ),
+        (
+            "10",
+            "30",
+            " at size: expected 10 or 20, found another number",
+        ),
+        (
+            ",true]",
+            "]",
+            " at edge: expected an array of length 2, found another array",
+        ),
+        (
+            "\"text\"",
+            "\"link\"",
+            r#" at note: expected an object with "type" set to "text" or an object with "type" set to "image", found another object"#,
+        ),
+        (
+            "\"b\"",
+            "2",
+            " at note.body: expected a string, found a number",
+        ),
+        (
+            "\"all\"",
+            "\"some\"",
+            r#" at limit: expected "all" or a number, found a string"#,
+        ),
+        (valid, "[]", ": expected an object, found an array"),
+        (
+            "\"all\"}",
+            "\"all\",}",
+            ": the text is not valid JSON near character 126",
+        ),
+    ] {
+        assert!(valid.contains(from), "{from}");
+        let run = app.load(&valid.replacen(from, to, 1));
+        assert_eq!(
+            run.result.unwrap_err().fault,
+            RunFault::FailedAssertion(format!("JSON.parse{message}").as_str().into())
+        );
+        assert!(run.changes.is_empty(), "{message}");
+    }
+}
+
+#[test]
+fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
+    let mut app = App::new(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { raw: Default<string, "[]">; count: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const page: { count: number } = JSON.parse(text);
+            s.count = String(page.count);
+        });
+        const reload = handler<void, State>((_, s) => {
+            const page: { count: number } = JSON.parse(s.raw);
+            s.count = String(page.count);
+        });
+        export default pattern((s: PatternState<State>) => ({count: s.count, load: load(s), reload: reload(s)}));
+    "#,
+    );
+    let message = "JSON.parse: expected an object, found an array";
+    let raw = app.field("raw");
+    // The text is readable by its owner only.
+    for (owner, viewer) in [
+        ("alice", "alice"),
+        ("alice", "bob"),
+        ("bob", "alice"),
+        ("bob", "bob"),
+    ] {
+        let private = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(owner.into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let secret = Datum::new(text("[]"), private.clone());
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        row.fields.insert(raw, secret.clone());
+        for (name, event) in [
+            ("load", Value::Record([(0, secret)].into())),
+            ("reload", Value::Record(BTreeMap::new())),
+        ] {
+            let (run, outcome) = app.send(name, event, viewer);
+            assert_eq!(run.branch_label, private, "{name}");
+            assert_eq!(run.result.unwrap_err().label, private, "{name}");
+            let expected = if owner != viewer {
+                Disposition::Undisclosed
+            } else if (owner, name) == ("bob", "reload") {
+                // Alice cannot read the field that her event names.
+                Disposition::Refused {
+                    reason: Reason::new(ReasonClass::NotFound),
+                }
+            } else {
+                Disposition::Refused {
+                    reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),
+                }
+            };
+            assert_eq!(outcome, Some(expected), "{owner} {viewer} {name}");
+        }
+    }
+}

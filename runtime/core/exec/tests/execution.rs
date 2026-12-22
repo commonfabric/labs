@@ -6229,6 +6229,10 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/json.rs"]
+mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 

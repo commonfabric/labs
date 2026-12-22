@@ -100,9 +100,12 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field is missing or has another type, the event is refused
 and changes nothing. The message names the place, for example
-`JSON.parse at [2].loaves: expected a number, found a string`. In a derived
-value the result is unavailable instead. An array or object with more than
-4,096 entries is refused.
+`JSON.parse at [2].loaves: expected a number, found a string`. An array or
+object with more than 4,096 entries is refused.
+
+Parse text in the handler that receives it, and store the result. The sender
+then learns at once that the text does not match, and a view reads the stored
+value instead of parsing the text again.
 
 ## Choose the lifetime and the readers
 
