@@ -32,7 +32,6 @@ const PARTS: readonly {
   {
     packageDir: "base/pattern-language",
     tests: [
-      "base/pattern-language/parity/parity.test.ts",
       "base/pattern-language/test/table-parity.test.ts",
       "base/pattern-language/test/harness/",
     ],

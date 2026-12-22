@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "lineage": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "relations": {
+    "active": {},
+    "retired": []
+  },
+  "fields": {},
+  "derivedSites": {
+    "active": {},
+    "retired": []
+  },
+  "handlers": {
+    "active": {},
+    "retired": []
+  },
+  "views": {
+    "active": {},
+    "retired": []
+  },
+  "templates": {
+    "active": {},
+    "retired": []
+  },
+  "exports": {
+    "active": {},
+    "retired": []
+  },
+  "policies": {
+    "active": {},
+    "retired": []
+  }
+}

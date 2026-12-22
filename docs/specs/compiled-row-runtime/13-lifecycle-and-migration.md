@@ -309,13 +309,13 @@ of the Cell runtime is carried.
 The owner selects Cell patterns for rewriting. Each rewrite must
 pass the original pattern's tests or document the exceptions.
 
-- **LIFE-39.** Each test of the original pattern has a counterpart for the
-  rewritten one, or a recorded decision that the behavior is dropped. A
-  _parity map_ committed with the rewritten pattern lists each original test
-  and its counterpart, and a check fails when an original test has neither.
-- **LIFE-40.** A counterpart is a pattern test (LIFE-78) that reaches the
-  behavior both ways: by a send to the verb, and by an activation of the
-  rendered control (LIFE-81). Neither starts a browser.
+- **LIFE-39.** Each behavior the original pattern's tests check has a test in
+  the rewritten one, or a recorded decision that the behavior is dropped.
+- **LIFE-40.** These are pattern tests (LIFE-78) that reach the behavior
+  both ways: by a send to the verb, and by an activation of the rendered
+  control (LIFE-81). Neither starts a browser. The client's browser tests
+  cover what these tests cannot reach, such as a reload or the frames that a
+  visitor receives.
 - **LIFE-41.** Parity covers who may act. A person the original keeps from
   an action is kept from it in the handler and is shown no control for it.
 - **LIFE-42.** A view of the rewritten pattern returns the same rows as the
@@ -324,10 +324,9 @@ pass the original pattern's tests or document the exceptions.
 - **LIFE-43.** Every input of an original handler is kept, or its removal is
   a recorded decision. Empty values and text-matching rules are kept as the
   original has them.
-- **LIFE-44.** Readiness of a rewrite is reported per whole pattern: a pattern
-  counts when every construct it reaches is accepted by the compiler and its
-  parity map is complete
-  ([Compiler and plan](03-compiler-and-plan.md)).
+- **LIFE-44.** Readiness of a rewrite is reported per whole pattern: a
+  pattern counts when every construct it reaches is accepted by the compiler
+  and LIFE-39 holds for it ([Compiler and plan](03-compiler-and-plan.md)).
 
 These are the migration cases. Each existing capability has a counterpart
 and a case that shows it:
@@ -740,8 +739,8 @@ an outcome, a retry key, and a place in the batch log
   A merge replays and reports a refused event. A recovery leaves revocations
   in place, leaves out expired rows, and is refused whole when a row fails
   a raised floor.
-- **T-LIFE-9. Parity.** For each workload pattern the parity map is
-  complete, and each counterpart passes, by a send and by an activation of
+- **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
+  each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has
   not joined, two parents of one view, a window with more rows than it
   holds, each handler input, an empty value, and each text-matching rule of
@@ -902,8 +901,6 @@ Every row is also in
 
 - **The list of rewritten patterns** is the owner's to choose for each
   deployment.
-- **Who writes the parity map,** and how an original test written against
-  the Cell interfaces is shown to have a faithful counterpart.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.

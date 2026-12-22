@@ -94,3 +94,23 @@ export const threadSwitch =
       ada.fills(field("Thread reply", room), "Back on first"),
     ];
   });
+
+/** A quote selected before a deletion stays in its viewer's composer. */
+export const deletedQuote =
+  test("names a deleted message in another viewer's quote preview", (t) => {
+    const ada = t.owner("Ada");
+    const bea = t.writer("Bea");
+    const profile = Profile({});
+    const room = FabriChat({ attachments: [], profile });
+    return [
+      ada.sends(profile.rename, { displayName: "Ada" }),
+      ada.fills(field("Message", room), "Bring basil."),
+      ada.presses(button("Send", room)),
+      bea.sees(room.quoted, ""),
+      bea.presses(button("Quote", room)),
+      bea.sees(room.quoted, "Bring basil."),
+      ada.presses(button("Delete", room)),
+      ada.presses(button("Delete message and keep author name", room)),
+      bea.sees(room.quoted, "Message deleted"),
+    ];
+  });
