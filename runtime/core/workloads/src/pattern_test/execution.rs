@@ -2234,6 +2234,27 @@ fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
     );
 }
 
+/// Only a division shows the sign of a zero.
+#[test]
+fn both_engines_keep_a_negative_zero_key_as_zero() {
+    check_created_titles(
+        r#"const zero = -0;
+  const listed = new Set([zero, 0]);
+  const added = new Set<number>();
+  added.add(zero);
+  const map = new Map<number, number>();
+  map.set(zero, zero);
+  const keys = [...listed, ...added, ...map.keys()];
+  const kept = keys.length === 3 && keys.every(key => 1 / key > 0);
+  const signed = [zero, ...map.values()].every(value => 1 / value < 0);
+  const optional = new Set<number | undefined>();
+  optional.add(zero);
+  const present = [...optional];
+  const nested = present.length === 1 && present.every(key => 1 / (key ?? -1) > 0);
+  s.items.push({ titles: [kept && signed && nested ? "open" : "missing"] });"#,
+    );
+}
+
 #[test]
 fn both_engines_match_optional_scalar_keys_from_map_get() {
     check_created_titles(

@@ -66,6 +66,7 @@ source commands and `init`, `serve`, `dev` and `home setup`.
 | List members, leave, and redeem an invitation | SPACE-16, SPACE-19, SHARE-9 | Each is a read or a verb of the space instance that needs no evidence of a gesture. |
 | Issue, list, and revoke a delegation | IDENT-5, IDENT-10, IDENT-18, IDENT-19 | The command signs a delegation with a root key it asks for at that moment, records it in the home space, and revokes it by a verb there. |
 | Change members, issue an invitation, delete a space, or recover, from a terminal | SPACE-18, SPACE-25, SHARE-5, LIFE-69, LIFE-75 | The command shows the verb's arguments at a prompt, signs zero-round-trip evidence of the kind `terminal` over them and the session anchor, and sends nothing when its input is not a terminal. |
+| Retire an identity with nobody present | SPACE-24, SPACE-26 | On a session of the principal's own key, the command reads the spaces the home space lists and its role in each, deletes with no evidence each one it owns that the server admits, keeps and names every other one, and deletes the home space last. A run that stops part-way leaves the home space, and a second run carries on. |
 | Write a field or a label by its address | Not served | LIFE-73 lets a tool change a row only through an exported verb, and a label follows from the pattern's declarations. |
 | Name a space by a word that derives a key | Not served | ADDR-20 refuses a space written as a name, and a person's label for a space is a row in the home space (SPACE-24). |
 | List the spaces of a server or of a principal | Not served | SPACE-24 defines no message that lists them. |
@@ -141,7 +142,7 @@ that the operator's backup produced (LIFE-74).
 | Show effects in flight | LIFE-51, EFFECT-11, EFFECT-12 | It shows the outbox with each attempt's reservation and egress record. |
 | Accept and print addresses | ADDR-13, LIFE-52 | It calls the one reader and writer of addresses that every tool calls. |
 | Obtain the file | LIFE-74, SERVER-46 | The operator takes a backup at a durable position and hands the file to whoever may hold it (READ-18). |
-| Try an upgrade on a copy | LIFE-16, LIFE-38, LIFE-70 | A rehearsal runs on a branch or a writable copy and writes nothing to the original. |
+| Try an upgrade on a copy | LIFE-16, LIFE-70 | A rehearsal runs on a branch or a writable copy and writes nothing to the original. |
 | Fetch a space's file from a running server | Not served | LIFE-74 has the server serve no route that returns a space's file or its tables. |
 | Filter what is shown for a reader who is not the operator | Not served | READ-18 gives the whole file to whoever the operator lets hold it, and no requirement has the inspector apply a reader's access. |
 | Change a store offline | Not served | LIFE-50 makes the inspector read-only, and a change is an event (LIFE-49) or a host operation of the operator (SPACE-14). |
@@ -310,7 +311,7 @@ Swift decoder of CONN-2.
 | Confirm a reviewed space action in a native control | SPACE-18, SPACE-25 (proposed, pending Q22), IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
 | Confirm a pattern's reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell. |
 | Copy the root key to a new device by a code or a link | Not served | IDENT-10 gives each device a key of its own and keeps the root key out of storage. |
-| Open an address or identifier of the runtime this engine replaces | Not served | LIFE-31 mints a new identifier for every carried entity, and ADDR-20 refuses the earlier forms. |
+| Open an address or identifier of the runtime this engine replaces | Not served | LIFE-27 carries nothing of that runtime, LIFE-31 resolves none of its identifiers, and ADDR-20 refuses the earlier forms. |
 
 ## Web Weaver
 
@@ -381,7 +382,7 @@ is undecided.
 | Fetch a space's file from a running server | The inspector | LIFE-74. |
 | Filter the inspector's output for a reader who is not the operator | The inspector | READ-18 gives the file to whoever the operator lets hold it. No requirement covers a filter. |
 | Change a store offline | The inspector | LIFE-50, LIFE-49, SPACE-14. |
-| Open an address or identifier of the runtime this engine replaces | Weaver, and any surface that stores one | LIFE-31, ADDR-20. A product writes new addresses where it kept the earlier ones. |
+| Open an address or identifier of the runtime this engine replaces | Weaver, and any surface that stores one | LIFE-27, LIFE-31, ADDR-20. A product keeps no earlier address, because nothing of that runtime is carried. |
 | Give a space a kind | CFS and Loom | SPACE-3. The root lineage says which product draws a space. |
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |

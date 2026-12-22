@@ -30,6 +30,10 @@ mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 mod releases;
 #[cfg(not(target_arch = "wasm32"))]
+mod retire;
+#[cfg(not(target_arch = "wasm32"))]
+mod revisions;
+#[cfg(not(target_arch = "wasm32"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod space;
@@ -62,7 +66,8 @@ use args::{Cli, Command, View};
 fn code(reply: &Value) -> u8 {
     match reply["status"].as_str() {
         Some(
-            "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity",
+            "committed" | "checked" | "found" | "described" | "first" | "journal" | "identity"
+            | "retired",
         ) => 0,
         Some("usage") => 2,
         Some("refused") => match reply["class"].as_str() {
@@ -158,7 +163,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
         Index(args) => return index::run(&cli, args).await,
-        Identity => {
+        Identity { action: None } => {
             return Ok(
                 json!({"status":"identity","did":keys::signer(cli.key.as_deref())?.did().as_str()}),
             );
@@ -186,6 +191,12 @@ async fn run(cli: Cli) -> Result<Value> {
     if let Journal { pending } = cli.command {
         return Ok(json!({"status":"journal","entries":journal.list(pending)?}));
     }
+    // A session with a scope reads a space outside it as missing.
+    if matches!(cli.command, Identity { action: Some(_) })
+        && (cli.scope.is_some() || !cli.delegation.is_empty())
+    {
+        return Err(usage("This command does not accept --scope or --delegation").into());
+    }
     if cli.branch.is_some()
         && matches!(
             cli.command,
@@ -197,6 +208,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 | Preview { .. }
                 | Redeem(_)
                 | Delegation(_)
+                | Identity { .. }
                 | Publish { .. }
                 | Retract { .. }
                 | Deprecate { .. }
@@ -219,7 +231,7 @@ async fn run(cli: Cli) -> Result<Value> {
     match &cli.command {
         Test { .. }
         | Keygen { .. }
-        | Identity
+        | Identity { action: None }
         | RecoveryPhrase
         | Journal { .. }
         | Index(_)
@@ -235,6 +247,9 @@ async fn run(cli: Cli) -> Result<Value> {
                 )
                 .await
         }
+        Identity {
+            action: Some(args::Identity::Retire { confirm }),
+        } => retire::run(&mut client, confirm).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }

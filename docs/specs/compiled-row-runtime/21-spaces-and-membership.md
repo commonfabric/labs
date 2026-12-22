@@ -60,12 +60,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   to decide which product draws a space reads the root lineage from the
   `space` view (SPACE-16), and a lineage cannot be claimed by a space that
   does not run a plan of it.
-- **SPACE-4.** A space is created by the `create` message and by nothing else.
-  The transition tool sends it as any client does
-  ([LIFE-77](13-lifecycle-and-migration.md#the-transition)). Opening, resolving,
-  subscribing to, or sending an event to an identifier that no space has creates
-  nothing and returns the refusal of [DATA-61](05-data-model.md#references). A
-  server's configuration lists no space into existence: the setup tool
+- **SPACE-4.** A space is created by the `create` message and by nothing
+  else. Opening, resolving, subscribing to, or sending an event to an
+  identifier that no space has creates nothing and returns the refusal of
+  [DATA-61](05-data-model.md#references). A server's configuration lists no
+  space into existence: the setup tool
   ([LIFE-49](13-lifecycle-and-migration.md#tools)) sends `create` like any
   client.
 - **SPACE-5.** `create` is sent on a session that is open with the server
@@ -250,7 +249,9 @@ struct MembershipChange {
   carries such evidence, so an agent or a service changes no membership.
   An invitation's redemption
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
-  way an entry is added.
+  way an entry is added. SPACE-26 is the one exception to the evidence
+  this requires: a `delete`, with no evidence, of a space that nobody else
+  can read.
 - **SPACE-25.** The space instance has no template, so evidence for one of
   its reviewed verbs is not the template evidence of
   [CLIENT-65](09-client-and-rendering.md#trusted-actions).
@@ -341,7 +342,28 @@ struct MembershipChange {
   principal has a role in, or the spaces a principal created. A person's
   list of spaces is rows in the person's home space, written by the
   clients and products that create a space or redeem an invitation for
-  that person.
+  that person. The root of a home space exports two views of that list,
+  which a host may read: `spaces`, with one record for each space the
+  person created or joined, and `profiles`, with one for each of the
+  person's profiles. The first field of each record, in the order of the
+  fields' names, is a space's identifier in `spaces` and the address of a
+  profile's root in `profiles`.
+- **SPACE-26.** A `delete` that carries no evidence is admitted from a
+  session of the principal's own key, meaning one the principal opened
+  with its own key, with no delegation and no scope, when no subject other
+  than the acting principal has an entry of any role in the member
+  relation, the space has no publication, and no invitation to it is
+  active. A `sender` entry in a
+  home space does not count, since a sender there only delivers to its
+  person (SPACE-13). Any other `delete` that carries no evidence is refused
+  with class `evidence`, before the check for another owner, and so is one
+  whose evidence cannot be read. A space that anyone else can read keeps
+  the protection of SPACE-18. The server cannot check that a person made a
+  gesture, since a session that holds the principal's key can sign the
+  evidence with nobody present. What the evidence protects is everyone
+  else, and deleting a space that nobody else can read affects only its
+  owner. This lets a person's identity be retired with nobody present, as
+  [Surfaces](24-surfaces.md#the-command-line) describes.
 
 ## Failure modes this design rules out
 
@@ -362,6 +384,7 @@ struct MembershipChange {
 | A member added to a space reads what was shared there earlier, and nobody who shared it was told | SPACE-18 | T-SPACE-7 | E-057 |
 | A deleted space is told apart from a missing one by a principal with no role, or its identifier is taken by a new space | SPACE-23 | T-SPACE-9 | E-026 |
 | A server lists its spaces or a principal's spaces to a caller | SPACE-24 | T-SPACE-10 | E-043 |
+| Removing a person whose host is torn down with nobody present needs a gesture nobody can make, or deletes a space that another principal reads | SPACE-26 | T-SPACE-9 | |
 
 ## Tests
 
@@ -404,9 +427,10 @@ struct MembershipChange {
   and a third member's session keep their subscriptions and receive the
   batch. The reader is granted again and subscribes on the same
   connection. The same sequence holds for a role held through `everyone`.
-- **T-SPACE-7. Reviewed changes.** `grant`, `revoke`, and `delete` without
-  evidence are refused. A `grant` whose evidence names another subject or
-  a lower role than the event asks for is refused. A session that acts
+- **T-SPACE-7. Reviewed changes.** `grant` and `revoke` without evidence
+  are refused, and so is `delete` while another principal reads the space.
+  A `grant` whose evidence names another subject or a lower role than the
+  event asks for is refused. A session that acts
   for an owner under a delegation with the widest scope sends a `grant`
   and is refused. Evidence used once is refused a second time
   (LABEL-77), and a redelivery of the first event returns its recorded
@@ -423,7 +447,23 @@ struct MembershipChange {
   and from a principal that never had a role returns equal bytes, which
   are the bytes for an identifier that never had a space. A `create` with
   the original genesis is refused. A second server given the directory
-  refuses it too.
+  refuses it too. A `delete` with no evidence from the only owner, on a
+  session of its own key, is refused with class `evidence` while another
+  principal holds `owner`, while another holds `reader`, while
+  `everyone` does, while another principal holds `sender`, while an
+  invitation is active, and while the space has a publication with
+  audience `everyone`. It is refused when its evidence cannot be read, on a session of the owner's key with a scope,
+  and on a device's session and an agent's session under the owner's
+  delegations. It commits once nothing else remains. A principal's home
+  space names a `sender` and lists a space only the principal reads, a
+  space with a publication, a space where the principal is now a reader,
+  and a profile on another server, and the principal owns a fifth space
+  the home space does not list. The command line retires the identity with
+  its input not a terminal. The first space and the home space then read
+  as missing, the second, third and fourth are kept and named, and the
+  fifth is unchanged. A confirmation that names another identity, and a
+  session with a scope, delete nothing. A second run deletes nothing,
+  names the home space as missing, and succeeds.
 - **T-SPACE-10. No listing.** Every message kind and every route of the
   server is called by a principal with roles in two spaces: no response
   contains the identifier of a space the request did not name.
@@ -512,7 +552,9 @@ The owner has ruled on who reads the member list and on the label of
 and a pattern reads both `members()` and `myRole()` as its reader, labeled
 with the space (SPACE-16, SPACE-21, LANG-125, LANG-129), while `myRole(ref)`
 for a `sender` stays confidential to that principal alone. The record of
-changes stays with owners.
+changes stays with owners. The owner has also ruled that a session of the
+principal's own key deletes, with no evidence of a gesture, a space that
+nobody else can read (SPACE-26).
 
 ## Open questions
 

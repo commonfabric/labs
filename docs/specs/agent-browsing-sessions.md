@@ -4,19 +4,16 @@
 
 ## Why
 
-An agent run in the Weaver that does not browse in sessions browses through one web
-view, with one operation outstanding at a time, and it cannot sign in to
-anything. Research
-wants several pages open at once. Work on the person's behalf wants the
-person's own sign-in on one site, with no way for a page to steer the agent
-into acting beyond what the person asked. This design gives a run any number
-of separate WebKit sessions. Read-only sessions keep nothing and may visit any
-site. Locked-down sessions are each bound to one site and may hold the
-person's sign-in for it. The top-level agent acts on pages without seeing
-them. Its actions pass code checks, the person's consent and checker agents.
-Every observation carries CFC labels. The person's data reaches a site only
-through declassifiers that the harness runs, as trusted code, over the hits
-of `loom search`.
+Research wants several pages open at once. Work on the person's behalf wants the
+person's own sign-in on one site, with no way for a page to steer the agent into
+acting beyond what the person asked. This design gives a run any number of
+separate WebKit sessions. Read-only sessions keep nothing and may visit any
+site. Locked-down sessions are each bound to one site and may hold the person's
+sign-in for it. The top-level agent acts on pages without seeing them. Its
+actions pass code checks, the person's consent and checker agents. Every
+observation carries CFC labels. The person's data reaches a site only through
+declassifiers that the harness runs, as trusted code, over the hits of `loom
+search`.
 
 The person who asked for this work made its decisions. Their brief is the
 source of every decision in this document, and serves as its proposal and as
@@ -35,20 +32,16 @@ Where the CFC specification's `agent-browser/` proposal and §13.13 do not
 contradict this document, they add detail to it, most of all on which CFC
 labels to use.
 
-A job browses in sessions only when its host declares that it keeps them, CFS
-names the person, and the runner that added it read the person's consent (one
-that predates sessions never did). The Weaver sends `"browserHost": {"sessions": true}` with the
-conversation's first job, and CFS sends `context.person`. Any other job with a
-browser host browses as it would without this design, through a `browser` child on the
-unnamed session, and so does every console turn. The runner chooses once, as the
-job starts, between sessions and that child. So no combination of an older or
-newer Weaver, CFS and runner loses what works today. With all three new, a job
-whose words the person consented to may start browsing runs, and its own agent
-judges whether to ("Which runs browse", below); a job without consent has no
-browser. A need read at a site works only where the Weaver also sends
-`"scopes": true`, which says it keeps the browsing scopes the harness mints
-for reading runs (contract B, "Minted scopes"). The child's path is deleted when no supported Weaver lacks sessions and console
-turns browse in sessions too.
+Agents browse a browser host's pages only in sessions. A host declares that it
+keeps them: the Weaver sends `"browserHost": {"sessions": true}` with the
+conversation's first job, and the runner refuses a job whose host declares
+anything else. A job may start browsing runs when CFS names the person
+(`context.person`) and the runner read the person's consent as it added the job,
+and its own agent judges whether to ("Which runs browse", below). A job without
+consent has no browser. A console turn is the person's own typed words, and
+browses under the same rules. A need read at a site works only where the Weaver
+also sends `"scopes": true`, which says it keeps the browsing scopes the harness
+mints for reading runs (contract B, "Minted scopes").
 
 Revisit this design when any of the following changes: the Weaver gains a
 public WebKit API that removes the need for one of the rules below, the CFC
@@ -514,9 +507,8 @@ gains a source that a declassifier reports as missing today.
     it enters payment details it has as it enters any value (rule 6). The person
     signs in through `sign-in` (rule 10), in their own profile, and never in a
     hand-off. So the reason the main agent gives is one of the Weaver's fixed
-    reasons other than `sign-in`: `one-time-code`, `challenge` or `choice`. It
-    also gives a purpose that the judges see and the person does not. The
-    `browser` child of the older path keeps all four reasons.
+    reasons: `one-time-code`, `challenge` or `choice`. It also gives a purpose
+    that the judges see and the person does not.
     - The steps of a sign-in (rule 6, steps 1, 2 and 4) pass before the person
       is asked, and the session holds the person's account data before the
       checkers start (rule 9).
@@ -652,7 +644,7 @@ gains a source that a declassifier reports as missing today.
 
 Section "Terms" defines the site. Only the Weaver computes sites, and only
 the Weaver keeps a copy of the Public Suffix List (weaver #2627, with its
-weekly refresh workflow). The Weaver reports the sites of every page in
+monthly refresh workflow). The Weaver reports the sites of every page in
 results. When the harness needs the site of any other host, for example a
 mail sender's domain in a declassifier, it asks the Weaver with `site-of`
 (contract B). CFS computes no sites. Nothing else holds a copy of the list.
@@ -664,18 +656,17 @@ and [host implementation](../../runtime/core/harness/browsing/src/host.rs).
 The [Labs session companion](../../runtime/agent-browsing/README.md)
 implements the harness side of the Weaver contract. It exchanges requests
 and withdrawals with the job runner over private pipes. CFS must bridge these to
-`apple/PillCore/AgentBrowserProtocol.swift` and `AgentBrowserPump` through
+`shared/AgentBrowserProtocol.swift` and `AgentBrowserPump` through
 the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`).
 
 **Requests.**
 `{ "id": string, "scope"?: string, "session"?: string, "holdsAccount"?: true, "operation": Operation }`.
 The harness chooses the `session` name, which must match
-`^[A-Za-z0-9_-]{1,64}$`. A request with no `session` addresses the run's
-unnamed session. The unnamed session behaves exactly as today's single
-session does, so an older harness keeps working. The harness always names
-a session. Each `id` is unique across all sessions of a run. A malformed
-`session` makes the request unreadable as an operation, and the Weaver
-refuses it as `invalid`. `withdraw` keeps its shape.
+`^[A-Za-z0-9_-]{1,64}$`. Every request names a session, except `session-list`
+and `site-of`, which name none. Each `id` is unique across all sessions of a
+run. A malformed `session`, or a missing one, makes the request unreadable as
+an operation, and the Weaver refuses it as `invalid`. `withdraw` keeps its
+shape.
 
 **Minted scopes.** A request with no `scope` is in the job's own browsing
 scope, the one CFS reports as `context.browsingScope`, else the job's want. A
@@ -725,7 +716,7 @@ harness starts a reading run only for a host that declares
   Public Suffix List is the only one.
 - `{ "action": "session-close" }` ends the session and frees its name.
 - `{ "action": "session-list" }` is sent with no `session`. It is a request
-  about the scope, not about the unnamed session. The host responds to it
+  about the scope, not about any one session. The host responds to it
   at once, and never queues it behind any session's outstanding operation. It
   returns `"sessions": [{ "name", "kind", "site", "away" }]` for every open
   session in the browsing scope. The harness does not send it: what it would
@@ -748,7 +739,7 @@ harness starts a reading run only for a host that declares
 **Page operations in sessions.**
 
 - In a locked-down session, rule 5 applies.
-- Every ok `get url` in a named session carries `"urlRef": UrlRef`, minted
+- Every ok `get url` carries `"urlRef": UrlRef`, minted
   for the committed address. Its `text` carries the address too, except
   while the session is away. This is how a research agent's answer gets a
   URL reference for the page it found, for example a product page that the
@@ -816,10 +807,9 @@ harness starts a reading run only for a host that declares
 - The contract fixes these shapes:
   - a page in an away session keeps `url` and `title` as empty strings, and
     the result carries no text and no image;
-  - `urlRef` appears on every ok `get url` of a named session, and on no
-    other result;
+  - `urlRef` appears on every ok `get url`, and on no other result;
   - results to `session-list` and `session-close` carry no page;
-  - every page of a named session has `site` and `sites`, where `sites` is
+  - every page has `site` and `sites`, where `sites` is
     strictly ascending and contains `site` when `site` is not null;
   - `sites` contains the string `"null"` whenever any of those frames has no
     site (the CFC specifications). The
@@ -832,8 +822,6 @@ harness starts a reading run only for a host that declares
   The Weaver checks a session name against the pattern anchored with `\z`,
   because ICU's `$` also matches before a final line feed.
 - The contract also fixes these:
-  - A `session-close` with no `session` is refused as `invalid`, so the
-    unnamed session cannot be closed.
   - In a `session-open` or `session-list` result, a locked-down session's
     site is an `https` site.
   - A site's label may hold `_`, but starts and ends with a letter or digit.
@@ -841,10 +829,8 @@ harness starts a reading run only for a host that declares
   - In a `session-open` result for a locked-down session, `session.site`
     equals `page.site`, unless the first load went straight to another site
     and the page is away.
-- A Weaver older than sessions ignores the `session` field. It refuses
-  `session-open` and `session-list` as `invalid`, so no named session ever
-  exists there. The harness therefore addresses only sessions it opened, or
-  found through `session-list`.
+- The harness addresses only sessions it opened, or found through
+  `session-list`.
 
 **Detach.** A host that ends a job's browser on its own, for example after a
 line it cannot read, tells the runner so. The Weaver sends the CFS command
@@ -855,8 +841,9 @@ every later operation the same way at once, as the console does when its
 stream ends. A detach for a job that has no browser, or that has already
 been detached, succeeds and changes nothing.
 
-**Channels.** Every channel allows one operation outstanding per session,
-where the unnamed session counts as one session. A resumed stream sends again
+**Channels.** Every channel allows one operation outstanding per session.
+A request with no session that is neither `session-list` nor `site-of` is
+answered `invalid` without reaching the host. A resumed stream sends again
 every operation that is still outstanding in every session. The harness
 interface is `perform(request: { scope?: string; session?: string; operation }, signal)`.
 Each session of each minted scope is a queue of its own, apart from the
@@ -1274,8 +1261,8 @@ policy admit that label.
   `direct-command`, and CFS names the person. The person must have consented to
   the job's words: an intent was minted over them, or they are the text of the
   want its standing grant names. Such a job has the `start_browsing` tool
-  beside its profile's tools, and no other browser. Any other job in sessions
-  has no browser at all.
+  beside its profile's tools, and no other browser. Any other job has no
+  browser at all.
 - The starter's guidance is fixed text: look in the person's data first where
   the answer may be there; start a run where the web would help, whether or
   not the person asked for the web in words; do not start one where the task
@@ -1372,7 +1359,21 @@ policy admit that label.
   before a job started did: it goes on from the run of the nearest job before
   it whose run did not, and the harness refuses to continue or resume such a
   run as a job.
-- A console turn has no consent, so it never browses in sessions.
+- **Console turns.** A `/cf-harness` console turn's text is the person's own
+  typed words, the console's direct command. A console its operator launched
+  with `--allow-browser-host` takes a task whose `browserHost` declares
+  sessions, and gives that turn the `start_browsing` tool under an intent the
+  harness mints over exactly the turn's words. The person is the identity the
+  console's fabric session signs as, and the console refuses such a task when it
+  cannot read that identity. The turn is its own browsing scope, so no session
+  outlives it, and no standing grant covers it. The model reads each payment
+  card number of the turn's words as a reference, and each in the session's
+  earlier turns, which no consent of the turn covers, as words that say what it
+  was; the console stores the turn's words with each number so described. The
+  session's earlier turns, the operator's system prompt, and what the caller
+  handed the turn beside its words are more than the person's words. A turn that
+  declares a host in a session whose prompt slot is not a direct command is
+  refused.
 
 #### The declassifiers and the release
 
@@ -1668,19 +1669,18 @@ or a child's for a child's step. A run that tracks no label stores none.
   host (contract B).
 - **The Public Suffix List.** The Weaver's shared core holds the list and the
   site rule of "Terms". A scheduled CI workflow fetches the latest list from
-  `https://publicsuffix.org/list/public_suffix_list.dat` once a week, and
+  `https://publicsuffix.org/list/public_suffix_list.dat` once a month, and
   opens a pull request when its rules have changed; a publication that
   changes only the list's comment lines proposes nothing. The pull request
   contains the regenerated data and nothing else.
 
-  The site rule is checked against `site_vectors.tsv`, 140 cases: every case
-  of the list project's own test file (`tests/test_psl.txt` in the
+  The site rule is checked by the Weaver's `shared/Tests/SiteTests.swift`:
+  every case of the list project's own test file (`tests/test_psl.txt` in the
   `publicsuffix/list` repository), and cases of IP literals in several
   forms, IPv6, empty labels, the PRIVATE section, wildcard and exception
   rules, IDN hosts, symbol domains, the bidirectional and joiner rules,
   punycode that does not decode or is not canonical, forbidden code points,
-  and labels that start or end with `-` or `_`. Each row gives a host as
-  written, in ASCII, and its registrable domain or none. The Weaver gives no
+  and labels that start or end with `-` or `_`. The Weaver gives no
   site to a host with an `xn--` label over 63 bytes, or to a host over 253
   bytes, although WebKit would; DNS resolves neither, so no page loads from
   such a host.

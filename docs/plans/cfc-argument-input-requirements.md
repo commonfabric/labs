@@ -1,5 +1,11 @@
 # Input requirements on an endorsed computation's arguments
 
+This plan concerns evidence on the inputs of a trusted computation.
+For the [module rules the compiler accepts](../../runtime/core/compiler/README.md#module-exchange-declarations),
+declaring a rule and endorsing the computation are separate steps.
+A signed UI action supplies neither a host measurement of that computation
+nor permission to remove a reader restriction.
+
 ## Why
 
 A policy that releases a decision because its own code computed it guards the

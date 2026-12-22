@@ -73,9 +73,9 @@ comments:
 A pull request's labels say how much its run runs, in one vocabulary every
 repository uses: `ci: full` runs everything, and `ci: <n>x` multiplies the tests
 chosen by score by n, which are none on a `nightly` platform. The `ci:`
-namespace holds these run-size labels alone. A repository adds no other `ci:`
-label, and the lane-count job refuses any label beginning `ci:` in another form.
-A need such as "run this lane when that file changes" or "always run this suite"
+namespace holds these and the labels a repository lists in `ownLabels`, which
+the lane-count job passes over; it refuses any other label beginning `ci:`. A
+need such as "run this lane when that file changes" or "always run this suite"
 is expressed in the topology, as a suite, a variant, or a `reachedBy`
 declaration, not as a label.
 
