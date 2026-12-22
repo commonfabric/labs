@@ -69,9 +69,10 @@ interface RoomState {
 }
 ```
 
-`AnyOf` lists alternative readers, and several entries in the list must all be
-satisfied, as in any other `Confidential` type. `ReleasedByAction` takes no
-audience of its own, so a field has one place that says who can read it.
+`Confidential` takes a list of clauses, and a reader has to satisfy every one.
+An `AnyOf` is a single clause, and satisfying any one of its entries is enough.
+`ReleasedByAction` takes no audience of its own, so a field has one place that
+says who can read it.
 
 ### Passing the value
 
@@ -122,12 +123,17 @@ What follows from the rule:
 - **Other private values stay private.** If the handler also reads a second
   private value, the write is refused.
 - **The handler can check the text first.** The new label applies before the
-  handler runs, so rejecting an empty note does not block the post.
+  handler runs. The check for an empty note above therefore reads the released
+  value, and a note that passes it can still be posted. For an empty note the
+  handler returns and nothing is posted.
 - **The source does not change.** The draft keeps its label, and later edits to
   it need another press.
-- **A stale press releases nothing.** The server already refuses a gesture when
-  the displayed values have changed, and uses each gesture once (CLIENT-72,
-  LABEL-77).
+- **A stale press releases nothing.** The browser cancels a press if the
+  control, its row, or a disclosed value, label or provenance changes before the
+  press completes, even if the original value returns (CLIENT-65). The server
+  refuses the action if a disclosed value or label has changed by the time it
+  commits (CLIENT-72), and uses each gesture once (CLIENT-69, LABEL-77). The
+  person can then press again.
 - **The release cannot be undone.** Deleting the note does not make people
   unread it.
 
