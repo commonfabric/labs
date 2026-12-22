@@ -15,6 +15,10 @@ import {
 } from "../bench/bench-install.ts";
 import { checkVotes, type Scenario, seedPoll } from "./bench-stress.ts";
 import {
+  generatedShape,
+  generateTopics,
+} from "../bench/bench-generated-topics.ts";
+import {
   parseTopics,
   seed,
   type SnapshotTopic,
@@ -61,40 +65,8 @@ async function snapshot(path?: string, quick = false) {
   return {
     topics: generateTopics(200),
     source: "synthetic",
-    digest: "synthetic-200",
+    digest: generatedShape + "-200",
   };
-}
-
-/** Mixed threads keep a long discussion and its neighbors in the activity window. */
-export function generateTopics(length: number): SnapshotTopic[] {
-  const author = { name: "Taylor" };
-  return Array.from({ length }, (_, i) => {
-    const number = i + 1;
-    // Tied filing times can put the start of a batch ahead of the last topic.
-    const replies = number % 50 === 0 ? 87 : i % 4;
-    return {
-      numericId: number,
-      id: "top/" + number,
-      author,
-      confidentiality: "public",
-      title: (i % 2 ? "SQLite" : "Topics") + " meeting " + number,
-      body: ("Meeting agenda " + number + ". ").repeat(48).trim(),
-      comments: Array.from({ length: replies }, (_, j) => ({
-        author,
-        body: ("Reply " + (j + 1) + " to meeting " + number + ". ").repeat(24)
-          .trim(),
-      })),
-      links: i % 10
-        ? [{
-          url: "https://example.org/meeting/" + number,
-          kind: "web",
-          label: "Minutes",
-          addedBy: author,
-        }]
-        : [],
-      mentions: i % 2 ? ["top/" + i] : [],
-    };
-  });
 }
 
 const home = [
@@ -197,6 +169,7 @@ export async function prepare(
   quick = false,
   suite = "all",
   rebuild = false,
+  sizes = quick ? [100] : [100, 1000, 10000],
 ) {
   const board = await snapshot(path, quick && !path);
   Deno.env.set("ROW_FIXTURE_RELEASE", "1");
@@ -347,7 +320,7 @@ export async function prepare(
     }
   }
   if (suite !== "core") {
-    for (const size of quick ? [100] : [100, 1000, 10000]) {
+    for (const size of sizes) {
       demos.push(await create("topics", { kind: "scale", size }));
     }
   }
@@ -357,6 +330,7 @@ export async function prepare(
       source: board.source,
       digest: board.digest,
       count: board.topics.length,
+      generated: generatedShape,
     },
     jsBytes: build.jsBytes,
     wasmBytes: build.wasmBytes,

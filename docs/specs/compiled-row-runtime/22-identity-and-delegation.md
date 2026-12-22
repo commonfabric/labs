@@ -132,7 +132,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
   | Kind | Comes to act by |
   | --- | --- |
-  | Person | Keys the person holds: a root key, and device keys the root key delegates to |
+  | Person | Keys the person holds: a root key, or a service that holds it for them (IDENT-27), and device keys the root key delegates to |
   | Profile | Its person, through the profile's control statement (IDENT-11) |
   | Agent | Its own key, with access a person or a profile delegates to it |
   | Service | Its own key, with roles in member relations or access delegated to it |
@@ -245,7 +245,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   time. The browser shell issues a 30-day device delegation locally and
   presents it with the device's first `open` (CONN-8). The root key signs
   the delegation and the personal genesis. Only the device opens a
-  session, and the browser saves its key after verifying `welcome`.
+  session, and the browser saves its key after verifying `welcome`. A
+  service that holds a person's root key for them (IDENT-27) is not one
+  of the person's devices, and a device it links holds no copy of the
+  root key.
 - **IDENT-11.** A profile is a principal with a _control statement_: a
   `represents` delegation, issued by the profile's key to a person, with
   every space and verb in scope, the `owner` role, further delegation
@@ -288,6 +291,79 @@ enum Covered<T> { All, Only(Vec<T>) }
   profile's role, and nothing is written as the person. It is revoked as any
   delegation is (IDENT-18), and the server shows it to nobody (IDENT-12). It
   holds in every deployment, with no setting (D37).
+
+### Linking a device through the root key's holder
+
+A person's root key may be made and kept for them by a service, such as a
+host that runs the person's own instance. The person then has no root key
+to enter on a device, and IDENT-10 alone would let them link none.
+
+- **IDENT-27.** A service that holds a person's root key links a device
+  by issuing a `represents` delegation to a key the device made, with the
+  scope the browser shell gives a device (IDENT-10): every space and verb,
+  the `owner` role, and no further delegation. It signs the delegation
+  with the root key and records it in the person's home space in a
+  session the root key opens, as IDENT-19 has a client record what it
+  issues. It records every delegation it issues, renewals included, so
+  the person's list of delegations shows each linked device. The service
+  uses the root key for nothing else that this module describes: it
+  issues, records and revokes device delegations, and acts as the person
+  in no other way on its own account. The device asks with a request that
+  its own key signs over the request itself, naming the service, and that
+  holds for minutes at most; renewals are asked for the same way. A
+  request whose signature does not verify is refused before anything
+  else is judged and spends nothing, so a delegation goes only to a key
+  whose holder asked for it, and a copied request is good for nothing
+  later. The first request from a device carries a one-time code that
+  the service made for the person and that reached them by another
+  route, and the identifier of the principal the device expects. A code
+  is drawn at random from at least 2^50 values. It holds until a time the
+  service sets, which the deployment's configuration bounds, and a new
+  code for the person ends the one before. A code links one device: the
+  first request it admits spends it, and it admits no other. A service
+  that others than the person's own devices can reach limits how many
+  requests carrying a code it judges, counting every one it refuses, so
+  that a code is not found by guessing within its lifetime. Once the code
+  matches, a request whose expected principal is not the root key's is
+  refused before anything is issued or spent, so a device given a code
+  meant for another person, or for another service, learns that and
+  loses nothing. A code that matches nothing is refused the same way
+  whatever else the request holds. The code is the only thing that tells
+  the person's device from another, and whoever presents it first is
+  linked, so the person's list of delegations is how they check that a
+  linked device is theirs. The device keeps a delegation only after
+  checking that the delegate is its own key, that the issuer is the
+  principal it expected, and that the signature verifies.
+- **IDENT-28.** A linked device renews its delegation with neither the
+  person nor the root key. While the device is linked, a request its key
+  signs gets a new delegation from the service, of the same kind and
+  scope and to the same key, with an expiry within the deployment's
+  bound (IDENT-8). The device asks before its delegation expires, and may
+  ask after while its link holds. A link lapses when its device has not
+  renewed for a period that the deployment's configuration bounds, as it
+  bounds a delegation's lifetime, and the service then removes the device
+  (IDENT-29). A device that keeps renewing stays linked until it is
+  removed: removal, not expiry, is what stops a device that someone else
+  holds and uses.
+- **IDENT-29.** Removing a device ends its link. The person removes a
+  device at the service, or the device removes itself. To remove a
+  device, the service records a revocation of the device's key
+  (IDENT-18) and refuses every later request that key signs, so the
+  device's sessions under each of its delegations end at their next use
+  (IDENT-20) and it cannot renew. A device is linked again only by a new
+  code and under a key it makes anew. A client this repository ships
+  stops a device by revoking its key, not one delegation. A revocation of
+  one of a linked device's delegations by its identifier ends that
+  delegation alone; the service, finding it in the person's home when the
+  device next asks, removes the device. A service that does not hold the
+  person's home space reads revocations as IDENT-21 says.
+
+  RULING-PENDING(IDENT-27) A service that is not the person holds the
+  person's root key, and its signature counts as the person's: once on a
+  one-time code, and then each time the linked device asks, with nobody
+  present, until the device is removed or its link lapses. It uses the
+  key for device delegations alone. Whether the
+  specification admits that custody is owner question Q28.
 
 ### Acting for a principal
 
@@ -367,7 +443,9 @@ enum Covered<T> { All, Only(Vec<T>) }
   from a session whose principal is the issuer and whose chain has no
   `acts-for` link. Revocations are part of the monotone plane of that
   space ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A
-  revoked delegation never holds again.
+  revoked delegation never holds again. A revocation that names a key
+  ends every delegation from the issuer to that key, those issued after
+  the revocation included.
 - **IDENT-19.** A delegation is valid without being recorded anywhere.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
@@ -455,6 +533,11 @@ social space, and a profile exists so that it does not.
 | A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
 | Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
 | The engine accepts a signature by a key of the earlier kind, so whoever can forge one acts as any principal that ever had such a key | IDENT-23 | T-IDENT-13 | E-065 |
+| A person whose root key a host keeps can link no device, or each device is given a copy of the root key | IDENT-27, IDENT-28 | T-IDENT-17 | |
+| A code meant for one host, or a stolen code, links a device as another principal, or links a second device | IDENT-27 | T-IDENT-17 | |
+| A removed device, or one with a revoked delegation, renews its delegation from the host that linked it, or keeps acting under another of its delegations | IDENT-29 | T-IDENT-17 | |
+| A lost device that nobody uses acts as the person for as long as its key exists | IDENT-28 | T-IDENT-17 | |
+| A code that was never used links whoever finds it, long after it was made | IDENT-27 | T-IDENT-17 | |
 
 ## Tests
 
@@ -566,6 +649,32 @@ social space, and a profile exists so that it does not.
   private read bound, a write of the argument to a public field fails
   and a write to a field that admits the bound succeeds with that label.
   Omit the bound and repeat the public write successfully.
+- **T-IDENT-17. Linking through the root key's holder.** Run by a
+  product that holds a person's root key, against this engine's server. A
+  service holds a person's root key and has made a code. A request signed
+  by a device's key, with the code and the person's identifier, gets a
+  `represents` delegation to that key, issued by the person and recorded
+  in the person's home, and a session from the key with it opens as the
+  person. The same code is refused a second time, from that key and from
+  another, a code ended by a newer one is refused, and a request whose
+  signature does not verify spends nothing. A request with the code and
+  another principal's identifier is refused, and the code then still
+  links a device. A request with a wrong code is refused with the same
+  answer whichever identifier it holds, a code past its lifetime is
+  refused, and a service others can reach stops judging codes once it has
+  refused its limit of them. A request the linked key signs
+  gets a new delegation, with the same scope and a later expiry, which
+  the person's list of delegations shows, after the first has expired as
+  well as before, and the same request from a key that was never linked
+  is refused. A device that has not renewed for longer than its link's
+  period, and then asks, is refused, and its sessions end. After the
+  person revokes one of the device's delegations by its identifier, the
+  device's next request is refused, and then a session under another of
+  its delegations ends. After the device
+  removes itself, and after the person removes it at the service, a
+  request its key signs is refused, a session with its earlier
+  delegation is refused, and a delegation issued to that key after the
+  removal is refused when it opens a session.
 
 ## Interfaces to other modules
 
@@ -608,6 +717,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
 | When a revocation takes effect | IDENT-20: at the next use. IDENT-21: within the lease on another server | At acknowledgment by every server |
 | A session's stated bound on reads | IDENT-17: enforced by the server | A client-side filter |
+| A service that holds a person's root key signs as the person | IDENT-27 to IDENT-29: a one-time code, the expected principal checked before the code is spent, a request signed by the key that receives the delegation, renewal on that key's signed request with nobody present, a link that lapses within a configured bound when the device is not used, and removal by revoking the key (pending Q28) | Only the person's own client issues a device's delegation, with the root key entered at that moment (IDENT-10), so a person whose host keeps the root key links no device. The service renews only with the person's gesture. The service renews only before the delegation expires, so a device not used within the deployment's bound is linked again by a new code |
 | The acting principal of an upgrade under a follow | IDENT-25, FOLLOW-27: the follow's issuer, with the publisher in the event's record. The owner ruled this, and it holds after the issuer leaves the space (FOLLOW-12) | The principal whose session was the occasion. A principal that stands for the space. The publisher |
 
 ## Open questions

@@ -250,6 +250,36 @@ export function exported(env: Record<string, string>): OpenCapability {
   return { env, close: NOTHING };
 }
 
+/**
+ * The search path that several capabilities' exported `PATH`s make
+ * together: each one's own directories, in the order it gives them and the
+ * capabilities resolve, then this process's path. A capability's own
+ * directories are what it puts before this process's path, so one that is
+ * on this process's path too still comes first. Each capability adds to the
+ * path rather than replacing it, so a suite needing two of them finds both
+ * one's tools and the other's.
+ */
+function mergedPath(
+  paths: readonly string[],
+  inherited = Deno.env.get("PATH") ?? "",
+): string {
+  const delimiter = Deno.build.os === "windows" ? ";" : ":";
+  const merged = new Set<string>();
+  for (const exportedPath of paths) {
+    const own =
+      inherited !== "" && exportedPath.endsWith(`${delimiter}${inherited}`)
+        ? exportedPath.slice(0, -(inherited.length + 1))
+        : exportedPath;
+    for (const one of own.split(delimiter)) {
+      if (one !== "") merged.add(one);
+    }
+  }
+  for (const one of inherited.split(delimiter)) {
+    if (one !== "") merged.add(one);
+  }
+  return [...merged].join(delimiter);
+}
+
 /** Runs a command on this machine, as an `Exec` does. */
 export const run: Exec = async (command, args, options = {}) => {
   if (options.inheritOutput) {
@@ -774,9 +804,13 @@ export async function openCapabilities(
       const env: Record<string, string> = {};
       // Resolved rather than taken as given, so that a suite naming a
       // capability gets what the capabilities under it export too.
-      for (const id of resolveCapabilities(requested, registry)) {
-        Object.assign(env, exported.get(id) ?? {});
-      }
+      const ids = resolveCapabilities(requested, registry);
+      for (const id of ids) Object.assign(env, exported.get(id) ?? {});
+      const paths = ids.flatMap((id) => {
+        const exportedPath = exported.get(id)?.PATH;
+        return exportedPath === undefined ? [] : [exportedPath];
+      });
+      if (paths.length > 0) env.PATH = mergedPath(paths);
       return env;
     },
     timings,
