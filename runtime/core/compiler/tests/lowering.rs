@@ -4384,8 +4384,35 @@ fn fixed_authorship_is_an_exact_requirement_and_never_an_attestation() {
 }
 
 #[test]
+fn a_literal_component_property_is_a_template_constant() {
+    use commonfabric_core_ir::plan::{Attribute, Constant, Literal, TemplateNode};
+    for (written, value) in [("-1", -1f64), ("2", 2f64)] {
+        let source = format!(
+            r#"import {{pattern, type PatternState, UI}} from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{{size:number}}>)=>({{ [UI]:<cf-heading level={{{written}}}>{{s.size}}</cf-heading> }}));"#
+        );
+        let (_, plan) = accepted(&request(&source));
+        let template = plan.templates.values().next().unwrap();
+        let TemplateNode::Component { properties, .. } = &template.root else {
+            panic!("{:?}", template.root)
+        };
+        let Attribute::Constant { value: id } = properties[&"level".into()] else {
+            panic!("{written} is computed")
+        };
+        let Constant::Value {
+            value: Literal::Number { value: number },
+            ..
+        } = &plan.constants[id.0 as usize]
+        else {
+            panic!("{written} is not a number")
+        };
+        assert_eq!(number.bits(), value.to_bits());
+    }
+}
+
+#[test]
 fn cfc_components_keep_public_properties_and_a_public_text_ceiling() {
-    use commonfabric_core_ir::plan::SinkClass;
+    use commonfabric_core_ir::plan::{Attribute, Constant, Literal, SinkClass, TemplateNode};
     let src = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
     export default pattern((s:PatternState<{body:string;sender:string}>)=>({ [UI]:<div>
         <cf-cfc-label $value={s.body} variant="badge" />
@@ -4396,10 +4423,36 @@ fn cfc_components_keep_public_properties_and_a_public_text_ceiling() {
     </div>}));"#;
     let (_, plan) = accepted(&request(src));
     let holes = &plan.templates.values().next().unwrap().holes;
+    // A literal property is part of the template. The renderer writes it
+    // through the same property sink as a hole.
+    let mut nodes = vec![&plan.templates.values().next().unwrap().root];
+    let mut literal = None;
+    while let Some(node) = nodes.pop() {
+        if let TemplateNode::Component {
+            properties,
+            children,
+            ..
+        } = node
+        {
+            nodes.extend(children);
+            literal = literal.or(properties.get(&"allowLiteralText".into()));
+        } else if let TemplateNode::Element { children, .. } = node {
+            nodes.extend(children);
+        }
+    }
+    let Some(Attribute::Constant { value }) = literal else {
+        panic!("allowLiteralText is not a constant")
+    };
+    assert!(matches!(
+        plan.constants[value.0 as usize],
+        Constant::Value {
+            value: Literal::Bool { value: false },
+            ..
+        }
+    ));
     for key in [
         "value",
         "author",
-        "allowLiteralText",
         "requiredTextIntegrity",
         "terms",
         "policy",
