@@ -378,6 +378,38 @@ describe("cargo-suite", () => {
       expect(hits(lineOf("a * 3"))).toBe("0");
     });
 
+    it("writes the coverage of a measured target none of whose tests ran as covering nothing", async () => {
+      const root = await fixture();
+      const batch = await runBatch(root, {
+        units: [LIB],
+        measured: true,
+        skip: {
+          [LIB]: [
+            "tests::adds",
+            "tests::doubles",
+            "tests::fails_when_asked",
+            "tests::reads_its_manifest_directory",
+            "tests::waits_where_asked",
+          ],
+        },
+      });
+      expect(batch.status.code).toBe(0);
+      const directory = measuringInto({
+        coverageDir: path.join(path.dirname(root), "coverage"),
+      }, "sums")!;
+      const reports = await Array.fromAsync(Deno.readDir(directory));
+      expect(reports.length).toBe(1);
+      const report = await Deno.readTextFile(
+        path.join(directory, reports[0]!.name),
+      );
+      const lib = await Deno.readTextFile(path.join(root, LIB));
+      const line = lib.split("\n").findIndex((text) => text.includes("a + b")) +
+        1;
+      expect(new RegExp(`^DA:${line},(\\d+)$`, "m").exec(report)?.[1])
+        .toBe("0");
+      expect(report).not.toMatch(/^DA:\d+,[1-9]/m);
+    });
+
     it("stops every test it is running when it is sent a termination signal", async () => {
       const root = await fixture();
       const pipe = path.join(path.dirname(root), "waiting");

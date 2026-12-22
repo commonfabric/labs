@@ -619,9 +619,17 @@ describe("run", () => {
         [binaryOf(LIB), path.join(profiles, "%p-%m.profraw")],
         [binaryOf(OTHER), unmeasured],
       ]));
-      // What no measured test starts writes its profile out of the checkout.
+      // A measured unit's listing counts its lines unrun, and what else no
+      // measured test starts writes its profile out of the checkout.
       for (const { command, args, env } of started) {
-        if (command === "cargo" || args[0] === "--list") {
+        if (
+          command === binaryOf(LIB) &&
+          args.join(" ") === "--list --format terse"
+        ) {
+          expect(env.LLVM_PROFILE_FILE).toBe(
+            path.join(profiles, "%p-%m.profraw"),
+          );
+        } else if (command === "cargo" || args[0] === "--list") {
           expect(env.LLVM_PROFILE_FILE).toBe(unmeasured);
         }
       }

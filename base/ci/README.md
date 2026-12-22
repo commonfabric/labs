@@ -190,12 +190,15 @@ workspace's own crates with `-C instrument-coverage` through a
 dependencies are the ones an uninstrumented build uses and both builds stay
 cached side by side. It then writes an LCOV report of the member's measured
 targets, and of the binaries the build wrote for them to start, with the
-toolchain's `llvm-profdata` and `llvm-cov`. Every other instrumented process
-writes its profile into the batch's own directory, outside the checkout. A suite
-needs the capability `cargoCapability(directories)` returns, which a repository
-registers under `cargo`. It provides the toolchain each listed directory pins
-and that toolchain's `llvm-tools` component. The tests in `test/cargo/` drive
-Cargo over a fixture workspace and need it too.
+toolchain's `llvm-profdata` and `llvm-cov`. Listing a measured target's tests
+leaves a profile too, which runs none of its code, so a measured target whose
+tests all go unrun, or that has none, reports every line unrun rather than
+nothing. Every other instrumented process writes its profile into the batch's
+own directory, outside the checkout. A suite needs the capability
+`cargoCapability(directories)` returns, which a repository registers under
+`cargo`. It provides the toolchain each listed directory pins and that
+toolchain's `llvm-tools` component. The tests in `test/cargo/` drive Cargo over
+a fixture workspace and need it too.
 
 A runner other than `deno test` writes what a run did in the results-file format
 of `@commonfabric/test-support/records` into the spool the context names, reads

@@ -676,17 +676,35 @@ class Batch {
     if (!built.target.harness) {
       return [{ built, name: built.target.name, args: [] }];
     }
-    const list = async (more: readonly string[]): Promise<string[]> =>
+    const list = async (
+      more: readonly string[],
+      env: Record<string, string> = {},
+    ): Promise<string[]> =>
       (await this.#exec(
         built.executable,
         ["--list", "--format", "terse", ...more],
-        { cwd: built.cwd, env: built.env },
+        { cwd: built.cwd, env: { ...built.env, ...env } },
       )).split("\n").flatMap((line) =>
         line.endsWith(": test") ? [line.slice(0, -": test".length)] : []
       );
     const ignored = new Set(await list(["--ignored"]));
     const { ignored: asked } = this.#plan;
-    const listed = await list([]);
+    // Listing runs none of the target's own code, so the profile it leaves
+    // counts every line of it unrun. A measured target whose tests all go
+    // unrun, or that has none, is then measured as covering nothing, rather
+    // than not measured at all.
+    const { unit } = built.target;
+    const measured = this.#plan.coverage.some(({ units }) =>
+      units.includes(unit)
+    );
+    const listed = await list(
+      [],
+      measured
+        ? {
+          LLVM_PROFILE_FILE: path.join(this.#profiles(unit), "%p-%m.profraw"),
+        }
+        : {},
+    );
     // A target with no tests, such as most binaries, is one test named for
     // it and skipped: it built, and there was nothing to run.
     if (listed.length === 0) return [{ built, name: built.target.name }];
@@ -771,7 +789,8 @@ class Batch {
       }
       const written: string[] = [];
       for (const unit of units) {
-        // A unit none of whose tests ran wrote no profile.
+        // A unit whose binary was never listed, such as one without Rust's
+        // test harness that did not run, wrote no profile.
         if (!await exists(this.#profiles(unit))) continue;
         for await (const entry of Deno.readDir(this.#profiles(unit))) {
           written.push(path.join(this.#profiles(unit), entry.name));
