@@ -532,7 +532,8 @@ holding the test's path in its crate, such as `["tests::adds"]`, and names the
 file as the root source file of the test's target, with names qualified by file.
 It registers every test a test binary lists. A binary that is not Rust's test
 harness cannot be asked for one test, so the driver runs it whole as one test
-named for its target.
+named for its target. A binary that lists no tests is recorded as one test
+named for its target and skipped.
 
 **Coverage.** A runner that measures coverage itself writes an LCOV report into
 the directory `measuringInto()` (`@commonfabric/ci/suite`) names for each

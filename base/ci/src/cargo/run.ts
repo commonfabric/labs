@@ -667,7 +667,8 @@ class Batch {
 
   /**
    * The tests of `built` this batch accounts for. A binary that is not
-   * Rust's test harness is one test, named for the target and run whole.
+   * Rust's test harness is one test, named for the target and run whole, and
+   * one that lists no tests is one named for the target and skipped.
    *
    * @throws where the binary cannot list its tests.
    */
@@ -685,7 +686,11 @@ class Batch {
       );
     const ignored = new Set(await list(["--ignored"]));
     const { ignored: asked } = this.#plan;
-    return (await list([]))
+    const listed = await list([]);
+    // A target with no tests, such as most binaries, is one test named for
+    // it and skipped: it built, and there was nothing to run.
+    if (listed.length === 0) return [{ built, name: built.target.name }];
+    return listed
       .filter((name) => asked !== "only" || ignored.has(name))
       .map((name) => {
         const alone = [name, "--exact", "--test-threads=1"];

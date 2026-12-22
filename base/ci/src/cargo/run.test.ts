@@ -455,6 +455,17 @@ describe("run", () => {
       expect(logged).not.toContain("a warning");
     });
 
+    it("records a target whose binary lists no tests as one skipped test", async () => {
+      const machine = await machineWith({ tests: { [LIB]: [] } });
+      const { deps, started } = scripted(machine);
+      expect(await main([await planFile(machine, {})], deps)).toBe(0);
+      expect((await recorded(machine)).outcomes).toEqual({
+        [`${LIB}::sums`]: "skip",
+      });
+      expect(started.filter(({ args }) => args.includes("--exact")))
+        .toEqual([]);
+    });
+
     it("runs a binary without Rust's test harness whole, as one test", async () => {
       const machine = await machineWith({
         tests: { [WHOLE]: [] },

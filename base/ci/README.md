@@ -159,10 +159,11 @@ a Rust workspace runs it over that workspace as a check of its own; the tests in
 holding a target's root, other than another target's root, reaches it, since a
 library's tests live beside its code and an integration test's shared modules
 sit beside it. A target's names are qualified by its file. A target whose
-manifest says `harness = false` runs whole, as one test named for the target.
-`cargoSuite()` throws for a target needing a feature the suite does not turn on.
-A library's doctests are not among its tests: a repository whose libraries hold
-doctests runs `cargo test --doc` as a check.
+manifest says `harness = false` runs whole, as one test named for the target,
+and one whose binary lists no tests, as most binaries do, is one test named for
+the target and skipped. `cargoSuite()` throws for a target needing a feature the
+suite does not turn on. A library's doctests are not among its tests: a
+repository whose libraries hold doctests runs `cargo test --doc` as a check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
 the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
