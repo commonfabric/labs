@@ -330,12 +330,18 @@ export const setUrl = handler<Input, Pick<Board, "url">>(
     state.url = detail.value;
   },
 );
-export const setQuery = handler<Input, Pick<Board, "query" | "needle">>(
-  ({ detail }, state) => {
-    state.query = detail.value;
-    state.needle = detail.value.trim().toLowerCase();
-  },
-);
+
+/** The search field switches between matches and activity in this session. */
+export const setQuery = handler<
+  Input,
+  Pick<Board, "query" | "needle" | "mode">
+>(({ detail }, state) => {
+  const needle = detail.value.trim().toLowerCase();
+  state.query = detail.value;
+  state.needle = needle;
+  state.mode = needle === "" ? "activity" : "words";
+});
+
 export const setTitle = handler<Input, Pick<Board, "title">>(
   ({ detail }, state) => {
     state.title = detail.value;

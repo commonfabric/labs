@@ -864,7 +864,9 @@ with anything to run and what the packing of the stand-ins asks for.
 
 A pull request's scale is one unless a label says otherwise. Every label
 whose name begins `ci:`, in any spelling or capitalization, says how much
-the pull request runs, and each must be one of two forms:
+the pull request runs, except the labels the repository lists as its own
+(`ownLabels`), each matched exactly as spelled there and none of them a
+run size. Each label that says how much must be one of two forms:
 
 - `ci: full`, the same label in every repository, which makes the run
   the full one;

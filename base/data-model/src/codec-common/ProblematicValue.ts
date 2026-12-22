@@ -87,6 +87,10 @@ export class ProblematicValue extends BaseFabricInstance {
     this.#wireTypeTag = toReportableTag(wireTypeTag);
     this.#state = toReportableState(state);
     this.#error = error;
+
+    if (new.target === ProblematicValue) {
+      Object.seal(this);
+    }
   }
 
   /** Description of what went wrong. */
@@ -161,11 +165,6 @@ export class ProblematicValue extends BaseFabricInstance {
     return new ProblematicValue(this.wireTypeTag, this.state, this.error);
   }
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class ProblematicValueCodec
       extends BaseNonterminalCodec<never, ProblematicValueState> {
@@ -229,6 +228,11 @@ export class ProblematicValue extends BaseFabricInstance {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {

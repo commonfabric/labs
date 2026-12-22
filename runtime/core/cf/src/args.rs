@@ -56,7 +56,8 @@ pub struct Install {
         required_unless_present_any = ["revision", "lock", "watch"]
     )]
     pub first: bool,
-    /// Require this lineage revision and the corresponding lock
+    /// Require this lineage revision and the corresponding lock. Defaults to
+    /// the revision recorded beside the lock
     #[arg(long, visible_alias = "expect-revision", requires = "lock")]
     pub revision: Option<u64>,
     /// Keep refusal summaries in the JSON result only
@@ -65,7 +66,8 @@ pub struct Install {
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Read the compiler lock and write it after a committed save
+    /// Read the compiler lock, and after a committed save write it and record
+    /// the revision in FILE.revisions
     #[arg(long)]
     pub lock: Option<PathBuf>,
     /// Allow the compiler to update the supplied lock
@@ -195,6 +197,17 @@ pub struct Follow {
     pub hold_ms: Option<u64>,
     #[arg(long)]
     pub keep_source: bool,
+}
+
+#[derive(Subcommand)]
+pub enum Identity {
+    /// Delete each space the home lists that nobody else can read, then the
+    /// home, with consent given in advance and nobody present
+    Retire {
+        /// The signing key's DID, to confirm which identity is retired
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -374,8 +387,12 @@ pub enum Command {
         #[arg(long)]
         from_recovery_phrase: bool,
     },
-    /// Print the signing key’s DID
-    Identity,
+    /// Print the signing key’s DID, or retire its identity
+    #[command(visible_alias = "id")]
+    Identity {
+        #[command(subcommand)]
+        action: Option<Identity>,
+    },
     /// Print the signing key’s DID and the 24 words that restore it
     RecoveryPhrase,
     /// Sign a genesis and create a space

@@ -44,6 +44,27 @@ pub(super) fn allowed(e: &Export, d: &Described, scope: &Scope) -> bool {
         })
 }
 
+/// The name of the input that continues a read. It is no parameter's name.
+pub(super) fn more(parameters: &[Field]) -> String {
+    let mut name = String::from("more");
+    while parameters.iter().any(|f| f.name == name) {
+        name.push('_');
+    }
+    name
+}
+
+/// The input that continues a read, and the position of its handle.
+fn continues(name: &str) -> (Value, ReferencePosition) {
+    (
+        json!({"type":"string","description":
+            "Shows the rows that follow a result. Pass the handle that result gave here, with its other arguments unchanged."}),
+        ReferencePosition {
+            pointer: child("", name),
+            kind: Some(views::PAGE.into()),
+        },
+    )
+}
+
 /// JSON Pointer for a field, including field names containing separators.
 pub(super) fn child(path: &str, key: &str) -> String {
     format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
@@ -153,9 +174,30 @@ fn tool(
             repeatable_for_ms: (effect != ToolEffect::Read).then_some(window),
             runs_in: RunsIn::Service,
             owes: vec![],
-            view_bytes: None,
+            view_bytes: Some(views::VIEW_BYTES),
         },
     })
+}
+
+/// The most characters of a tool's name that every model service accepts.
+const TOOL_NAME_LENGTH: usize = 64;
+
+/// The name of the tool for an export (TOOL-14). It depends on the export's
+/// name alone, so a new plan does not move a name that a profile allows to
+/// another export. A name of the loop's or of this provider's own tools, or
+/// one that no tool can have, is made readable and told apart by its digest.
+fn tool_name(export: &str) -> String {
+    let reserved = export.starts_with("fabric_") || LoopTool::named(export).is_some();
+    if ToolName::matches(export) && export.len() <= TOOL_NAME_LENGTH && !reserved {
+        return export.into();
+    }
+    let readable: String = export
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(38)
+        .collect();
+    let digest = Digest::of(export.as_bytes());
+    format!("fabric_x_{readable}_{}", &digest.as_str()[..16])
 }
 
 fn describe(e: &Export, name: &str, label: Label, window: u64) -> Result<DescribedTool> {
@@ -175,7 +217,12 @@ fn describe(e: &Export, name: &str, label: Label, window: u64) -> Result<Describ
             args
         }
     } else {
-        record(&e.parameters, "", &mut refs, false)
+        let mut input = record(&e.parameters, "", &mut refs, false);
+        let more = more(&e.parameters);
+        let (property, position) = continues(&more);
+        input["properties"][more] = property;
+        refs.push(position);
+        input
     };
     let mut result = tool(
         name,
@@ -265,6 +312,11 @@ impl Catalog {
                     pointer: "/handles".into(),
                     kind: None,
                 });
+            }
+            if name == "fabric_read" {
+                let (property, position) = continues("more");
+                item.descriptor.input_schema["properties"]["more"] = property;
+                item.descriptor.references.push(position);
             }
             catalog.tools.insert(name.into(), item);
         }
@@ -360,16 +412,7 @@ impl Catalog {
             if !allowed(e, &d, scope) {
                 continue;
             }
-            let name = if ToolName::matches(&e.name)
-                && !e.name.starts_with("fabric_")
-                && !matches!(
-                    e.name.as_str(),
-                    "finish" | "submit_result" | "report_progress" | "delegate"
-                ) {
-                e.name.clone()
-            } else {
-                format!("fabric_x_{}", hex::encode(&e.name))
-            };
+            let name = tool_name(&e.name);
             if !initial
                 && !self
                     .exports
@@ -378,7 +421,8 @@ impl Catalog {
             {
                 continue;
             }
-            let item = describe(e, &name, label.clone(), client.retry_window_ms)?;
+            let mut item = describe(e, &name, label.clone(), client.retry_window_ms)?;
+            item.descriptor.title = e.name.clone();
             if exports.insert(name.clone(), e.clone()).is_some() {
                 return Err("Ambiguous Fabric export".into());
             }
@@ -409,5 +453,56 @@ mod tests {
         assert!(indexed(&rows));
         let input = schema(&rows, "", &mut vec![], true);
         assert_eq!(input["items"]["properties"]["order"]["type"], "integer");
+    }
+
+    #[test]
+    fn t_tool_4_the_input_that_continues_a_read_is_no_parameter() {
+        let parameter = |name: &str| Field {
+            id: 0,
+            name: name.into(),
+            ty: Type::Scalar("string".into()),
+            label: String::new(),
+            optional: false,
+        };
+        assert_eq!(more(&["bread"].map(parameter)), "more");
+        assert_eq!(more(&["more"].map(parameter)), "more_");
+        assert_eq!(more(&["more_", "more"].map(parameter)), "more__");
+    }
+
+    #[test]
+    fn t_tool_4_an_export_keeps_its_name_or_gets_a_readable_one_of_its_own() {
+        let longest = "a".repeat(TOOL_NAME_LENGTH);
+        for name in [
+            "order",
+            "addOrder",
+            "AddOrder",
+            "add_order",
+            "x_1",
+            &longest,
+        ] {
+            assert_eq!(tool_name(name), name);
+        }
+        let long = format!("{longest}a");
+        let made = [
+            "finish",
+            "fabric_read",
+            "_order",
+            "$order",
+            "2nd",
+            "brötchen",
+            "brätchen",
+            "",
+            &long,
+            &format!("{long}a"),
+        ]
+        .map(tool_name);
+        for name in &made {
+            assert!(ToolName::matches(name), "{name}");
+            assert!(name.len() <= TOOL_NAME_LENGTH, "{name}");
+            assert!(name.starts_with("fabric_x_"), "{name}");
+        }
+        assert!(made[0].starts_with("fabric_x_finish_"));
+        assert!(made[2].starts_with("fabric_x__order_"));
+        assert_eq!(BTreeSet::from(made.clone()).len(), made.len());
     }
 }

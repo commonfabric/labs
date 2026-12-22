@@ -63,6 +63,10 @@ export class FabricLink extends BaseFabricInstance implements ApiFabricLink {
     super();
     assertValidPayload(payload);
     this.#payload = cloneIfNecessary(payload, { deep: false });
+
+    if (new.target === FabricLink) {
+      Object.seal(this);
+    }
   }
 
   //
@@ -122,11 +126,6 @@ export class FabricLink extends BaseFabricInstance implements ApiFabricLink {
   // Static members
   //
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class LinkCodec
       extends BaseNonterminalCodec<never, FabricPlainObject> {
@@ -171,6 +170,11 @@ export class FabricLink extends BaseFabricInstance implements ApiFabricLink {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {
