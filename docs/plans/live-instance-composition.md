@@ -18,9 +18,10 @@ the other.
   sequence of keyed rows. Preserve the provider's order, repetitions and row
   identity through projection. A scalar still requires exactly one value.
 - An unbound optional input is absent. A bound, readable collection with no
-  matches is empty. An incompatible required input fails to bind. A read that
-  loses access becomes unavailable. Never cache an unavailable result as an
-  empty answer or return the last readable answer after revocation.
+  matches is empty. An incompatible required input fails to bind. A denied
+  direct read returns a refusal (XSPACE-1). After revocation, recompute a
+  derived view with its source unavailable (XSPACE-51). Neither result can
+  be served as an empty answer or as the last readable answer.
 - Evaluate reads under the caller's authority. Keep labels on membership,
   order, fields and references through projection, including across spaces.
   Use the same plan verification and execution in pattern tests and the
@@ -99,11 +100,16 @@ comments and verify CI on the final commit.
 
 ## Acceptance workloads
 
-Use isolated spaces, synthetic data and a disposable identity. Pin the
-sources from [the tracker](https://github.com/commonfabric/labs/pull/10769)
-and [the GitHub store](https://github.com/commonfabric/cfs/pull/13504).
-Record any edits to the consumer separately from the providers. A fixture
-that exposes a single array cannot stand in for a keyed provider.
+Use isolated spaces, synthetic data and a disposable identity. Start with
+these revisions and record any edits to the consumer separately from the
+providers. A fixture that exposes a single array cannot stand in for a keyed
+provider.
+
+- [Tracker at 7f03e9ab](https://github.com/commonfabric/labs/tree/7f03e9ab066da41ac180a11eb03b281e2a22bbcd/patterns/apps/m1-tracker)
+- [Topics at 44f1fd54](https://github.com/commonfabric/labs/tree/44f1fd54e7e10bc7909d8e5de5d98cf3e91344d2/patterns/apps/topics)
+- [GitHub store at 346aff08](https://github.com/commonfabric/cfs/tree/346aff08ba744ef634b6196d2c0059ced32c012d/src/patterns/cf-github-store)
+
+Run these scenarios with the same provider sources across both binding paths.
 
 - Bind the repository's Topics board to the tracker. File, comment on and
   reorder topics. Follow the activity window and switch the selected detail
