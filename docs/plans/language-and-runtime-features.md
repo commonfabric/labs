@@ -65,8 +65,8 @@ the same pull request.
    and EFFECT-19 names a rule as a consumer, which gives the third. One commit
    enqueues the requests of all rows that lack an answer. The answer keeps the
    label of the rows it was made from.
-   _Done when_ a pattern classifies a list of reviews and stores each answer with
-   no viewer present, and adding one review causes one call.
+   _Done when_ a pattern classifies a list of reviews and stores each answer
+   with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
    `rows.find((r) => r.id === id)` uses an index, and the same call with
    `e.id`, a destructured parameter, a field of a stored row, or a reference
@@ -79,10 +79,10 @@ the same pull request.
 ## Search
 
 7. [ ] **Search with a filter, a map, a union or withheld rows.** Each turns the
-   index off today, and a search without an index is refused past 4,096 rows. The
-   store supports the parts and unions that
-   [SEARCH-38, SEARCH-39 and SEARCH-42](../specs/compiled-row-runtime/15-search.md)
-   need. The compiler and the evaluator do not use them.
+   index off today, and a search without an index is refused past 4,096 rows.
+   The store supports the parts and unions that [SEARCH-38, SEARCH-39 and
+   SEARCH-42](../specs/compiled-row-runtime/15-search.md) need. The compiler and
+   the evaluator do not use them.
    _Done when_ each form answers at 100,000 rows, with the same results as
    evaluation without an index on a small collection.
 8. [ ] **Search across instances of different patterns.** VIEW-77, VIEW-78 and
@@ -122,11 +122,12 @@ keep the label they arrived with.
 13. [ ] **Response headers.** A `fetch` response keeps six headers and drops the
     rest, among them `Link` and `Retry-After`. Let the request name the headers
     it wants. Never return one that carries a credential, such as `Set-Cookie`.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert between
-    an instant and a local date in a named zone, and compute with local days.
-    Consider a subset of the standard `Temporal`. The time zone data is pinned,
-    so that every host computes the same result. Repeating events are out of
-    scope: a library in the pattern language can expand them with this step.
+14. [ ] **Dates and time zones.** Parse the common written forms, convert
+    between an instant and a local date in a named zone, and compute with local
+    days. Consider a subset of the standard `Temporal`. The time zone data is
+    pinned, so that every host computes the same result. Repeating events are
+    out of scope: a library in the pattern language can expand them with this
+    step.
 15. [ ] **HTML to Markdown.** One built-in function converts the visible content
     of an HTML document or fragment. It drops scripts, styles and comments. It
     does not guess which part of a page is the main content. Tools differ in
@@ -139,20 +140,20 @@ keep the label they arrived with.
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
 no option that exposes how it is implemented, so that a module can replace it
-without a change to a pattern. Both read input from strangers. Bound the time and
-memory each uses by the size of its input, bound nesting, and test with generated
-malformed input. Measure what each adds to the browser build, and leave it out
-there if it is large, as search is.
+without a change to a pattern. Both read input from strangers. Bound the time
+and memory each uses by the size of its input, bound nesting, and test with
+generated malformed input. Measure what each adds to the browser build, and
+leave it out there if it is large, as search is.
 
 _Done when_ each has test vectors that give the same result on every target
 ([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
 
 ## Order
 
-Steps 1, 2, 5, 9, 11, 12 and 13 can start at once. Step 6 follows step 5, because
-both change the same part of the compiler. Steps 7 and 8, and step 14, can start
-at any time. Open pull requests for
-[live composition](https://github.com/commonfabric/labs/pull/10794) change the
+Steps 1, 2, 5, 9, 11, 12 and 13 can start at once. Step 6 follows step 5,
+because both change the same part of the compiler. Steps 7 and 8, and step 14,
+can start at any time. Open pull requests for [live
+composition](https://github.com/commonfabric/labs/pull/10794) change the
 compiler's lowering, so steps 1, 5, 6 and 7 check them before editing the same
 files.
 
