@@ -443,7 +443,7 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
+        let mut project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 child.reads_membership()
@@ -458,6 +458,12 @@ impl Demand {
             || columns::private(plan)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
+        // When the parent withholds raw relations (`projected_only`), the
+        // browser cannot evaluate mounted child sub-plans locally and needs
+        // server-projected `policy.mounts`.
+        if projected_only && !children_plans.is_empty() {
+            project_children = true;
+        }
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.

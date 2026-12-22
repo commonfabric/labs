@@ -2617,3 +2617,29 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
         }
     }
 }
+
+#[tokio::test]
+async fn projected_only_root_renders_plain_child_sub_plan() {
+    let source = r#"
+import { pattern, TITLE, UI, type Default, type PatternState, type PerSpace, type PerUser } from "@commonfabric/pattern-language";
+
+const Child = pattern((s: PatternState<{ label: string }>) => ({
+  [UI]: <span>{s.label}</span>,
+}));
+
+interface State {
+  title: PerSpace<Default<string, "M1 Tracker">>;
+  note: PerUser<Default<string, "private">>;
+}
+
+export default pattern((s: PatternState<State>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: <div><Child label={s.title} /></div>,
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("span").text, "M1 Tracker");
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "M1 Tracker");
+}

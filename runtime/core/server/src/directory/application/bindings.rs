@@ -242,15 +242,16 @@ pub(in crate::directory) fn needs_mounted_window(child: &ExecutablePlan) -> bool
             })
 }
 
-/// Outside links require a checked projection even on a branch. Local
-/// composition could send the source row alongside a withheld destination.
+/// Outside links and mounted sub-plans require a checked projection even when
+/// `is_directory` is false (on a branch or a configured space root), because
+/// neither path can rely on raw singleton rows to compose child views locally.
 fn project_windows(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
-        || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
+        || !installed.plan.sub_plans.is_empty()
         || installed.plan.templates.values().any(|template| {
             template
                 .holes
@@ -3216,5 +3217,51 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn configured_root_with_plain_sub_plan_projects_mounted_windows() {
+        let (plan, _) = compile_links(
+            r#"
+import { pattern, UI, type PatternState, type Default } from '@commonfabric/pattern-language';
+const Child = pattern((s: PatternState<{ label: string }>) => ({
+  [UI]: <span>{s.label}</span>,
+}));
+export default pattern((s: PatternState<{ title: Default<string, "hi"> }>) => ({
+  [UI]: <div><Child label={s.title} /></div>,
+}));
+"#,
+        );
+        let hash = commonfabric_core_ir::plan::executable_hash(&plan).unwrap();
+        assert!(!plan.sub_plans.is_empty());
+        let installed = InstancePlan {
+            existence: Label::default(),
+            ui: Some(Ui {
+                inputs: Some(vec![]),
+                edits: Default::default(),
+            }),
+            hash,
+            plan: Arc::new(plan.clone()),
+            lock: None,
+            branch: None,
+        };
+        assert!(!is_directory(&installed));
+        assert_eq!(project_windows(&installed, None), Some(true));
+
+        let mut without_sub_plans = plan;
+        without_sub_plans.sub_plans.clear();
+        let leaf = InstancePlan {
+            existence: Label::default(),
+            ui: Some(Ui {
+                inputs: Some(vec![]),
+                edits: Default::default(),
+            }),
+            hash,
+            plan: Arc::new(without_sub_plans),
+            lock: None,
+            branch: None,
+        };
+        assert!(!is_directory(&leaf));
+        assert_eq!(project_windows(&leaf, None), Some(false));
     }
 }
