@@ -949,6 +949,16 @@ export class Renderer {
       });
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
+      const url = urlValue(atPath(fragment, path), name);
+      if (url && typeof value === "string") {
+        // Whether this template is the page's root is known once it is mounted.
+        queueMicrotask(() => {
+          if (!this.#disposed && this.#root.contains(mounted.first)) {
+            url.write(value);
+          }
+        });
+        continue;
+      }
       const { write, dispose, refused }: ReturnType<typeof makeWriter> =
         proposed(atPath(fragment, path), name) ??
           makeWriter(

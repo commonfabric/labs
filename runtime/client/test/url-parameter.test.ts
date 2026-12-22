@@ -12,13 +12,14 @@ import {
 } from "../src/mod.ts";
 import { binding, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
-const names = new Map([[0, "topic"], [1, "panel"]]);
+const names = new Map([[0, "topic"], [1, "panel"], [2, ""], [3, "7"]]);
 const text = { kind: "ComponentProperty", property: "value" } as const;
 
 /** Declares the element with the event a session-local handler gets. */
 function parameter(
   name = 0,
   prediction: EventBinding["prediction"] = { kind: "SessionLocal" },
+  literal?: number,
 ): TemplateNode {
   return {
     kind: "Component",
@@ -26,7 +27,12 @@ function parameter(
     children: [],
     properties: new Map([
       ["name", { kind: "Constant", value: name }],
-      ["value", { kind: "Hole", hole: 0 }],
+      [
+        "value",
+        literal === undefined
+          ? { kind: "Hole", hole: 0 }
+          : { kind: "Constant", value: literal },
+      ],
     ]),
     events: new Map([["cf-change", {
       ...binding(),
@@ -121,6 +127,51 @@ describe("url-parameter", () => {
       await Promise.resolve();
       expect(events).toEqual([]);
       expect(query.get("topic")).toBe("42");
+    });
+
+    it("treats a literal value like a displayed one", async () => {
+      for (
+        const { literal, link, sent, left } of [
+          { literal: 2, link: "42", sent: ["42"], left: "42" },
+          { literal: 3, link: "42", sent: ["42"], left: "42" },
+          { literal: 3, link: "7", sent: [], left: "7" },
+          { literal: 3, link: undefined, sent: [], left: "7" },
+          { literal: 2, link: "", sent: [], left: undefined },
+        ]
+      ) {
+        const { query, events, renderer } = page(
+          link === undefined ? [] : [["topic", link]],
+        );
+        renderer.registerTemplate(
+          key(4),
+          template(parameter(0, { kind: "SessionLocal" }, literal)),
+          names,
+        );
+        expect(renderer.apply([mount(1, 4)])).toEqual([]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(events.map(({ payload }) => payload.detail)).toEqual(sent);
+        expect(query.get("topic")).toBe(left);
+      }
+    });
+
+    it("ignores the URL for a literal value in a nested template", async () => {
+      const { query, events, renderer } = page([["topic", "42"]]);
+      renderer.registerTemplate(
+        key(4),
+        template(parameter(0, { kind: "SessionLocal" }, 3)),
+        names,
+      );
+      renderer.registerTemplate(
+        key(2),
+        template({ kind: "Application", sub_plan: 1, bindings: new Map() }),
+      );
+      renderer.apply([
+        mount(1, 2),
+        mount(2, 4, { kind: "slot", instance: 1, slot: 0 }),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(events).toEqual([]);
+      expect([...query]).toEqual([["topic", "42"]]);
     });
 
     it("sends nothing when a script raises the element's change event", () => {
