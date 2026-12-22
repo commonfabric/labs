@@ -16,9 +16,9 @@ deno run -A runtime/fuse/mod.ts "$MOUNTPOINT" --api-url "$URL" \
 A row file holds JSON with the names the pattern declares, inside nested records
 too. A string literal union shows its literal, and a tagged record shows an
 object with its case name, such as `{"closed":{"by":"Ada"}}`. Write an event to
-a verb's file in the same form. If a description is too large to carry its
-nested names, nested fields show their positions as keys, and an event uses
-those keys.
+a verb's file in the same form. Nested fields show their positions as keys when
+the installed plan does not record their names, or when a description is too
+large to carry them. An event then uses those keys.
 
 Use `--space` to select spaces, `--row-delegation` for a delegation file and
 `--row-journal` for the journal directory. Run
