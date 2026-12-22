@@ -447,26 +447,32 @@ fn empty_wish_requires_evidence_for_existence() {
     }
 }
 
+/// Compiles a pattern whose `sent` output makes one `once` call, and
+/// evaluates its rule in a space with each of `roots`.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
+fn rule_outcomes(
+    wishes: &str,
+    sent: &str,
+    roots: Vec<Option<Arc<Source>>>,
+) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
-    use commonfabric_core_exec::issues::{Failure, trigger};
 
-    let source_code = r#"
-        import { handler, once, pattern, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
-        interface State { saved: Default<{ note: string }[], []>; offer: Wish<string, "space", "profile"> }
-        const save = handler<{ note: string }, State>(({ note }, s) => { s.saved.push({ note }); });
-        export const Notes = pattern((s: PatternState<State>) => {
+    let source = format!(
+        r#"
+        import {{ handler, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
+        interface State {{ saved: Default<{{ note: string }}[], []>; {wishes} }}
+        const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
+        export const Notes = pattern((s: PatternState<State>) => {{
             const send = save(s);
-            return { send, sent: once(send, { note: s.offer }).pending };
-        });
-    "#;
+            return {{ send, sent: {sent} }};
+        }});
+    "#
+    );
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source_code.into())].into(),
+        modules: [("main.tsx".into(), source)].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -486,27 +492,80 @@ fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let local = [7; 32];
-    let private = Label {
-        confidentiality: vec![vec![Atom::User("Alice".into())]],
-        ..Default::default()
-    };
-    let mut run = |root: Option<Arc<Source>>| {
+    let evaluate = |root: Option<Arc<Source>>| {
         let mut data = world(&labels);
         data.wishes.reset(local);
         match root {
             Some(root) => data.wishes.designate(local, root),
             None => data.wishes.no_root(local),
         }
-        let events = trigger(&verified, &mut data, &viewer, &identity, rule, &mut labels);
-        events.map(|events| events.len())
+        commonfabric_core_exec::issues::trigger(
+            &verified,
+            &mut data,
+            &viewer,
+            &identity,
+            rule,
+            &mut labels,
+        )
+        .map(|events| events.len())
     };
-    assert_eq!(run(None), Err(Failure::Waiting));
-    assert_eq!(run(Some(source("other", None))), Err(Failure::Waiting));
-    assert_eq!(run(Some(source("profile", None))), Err(Failure::Offer));
-    let text = |label| Some(offered_profile(Payload::Text("Hello"), label));
-    assert_eq!(
-        run(text(private)),
-        Err(Failure::Input(UnavailableReason::Refused))
+    roots.into_iter().map(evaluate).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn offered_text(audience: Option<&str>) -> Option<Arc<Source>> {
+    let clause = audience.map(|name| vec![Atom::User(name.into())]);
+    let label = Label {
+        confidentiality: clause.into_iter().collect(),
+        ..Default::default()
+    };
+    Some(offered_profile(Payload::Text("Hello"), label))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
+    use commonfabric_core_exec::issues::Failure;
+
+    let outcomes = rule_outcomes(
+        r#"offer: Wish<string, "space", "profile">"#,
+        "once(send, { note: s.offer }).pending",
+        vec![
+            None,
+            Some(source("other", None)),
+            Some(source("profile", None)),
+            offered_text(Some("Alice")),
+            offered_text(None),
+        ],
     );
-    assert_eq!(run(text(Label::default())), Ok(1));
+    let refused = Failure::Input(UnavailableReason::Refused);
+    let expected = [
+        Err(Failure::Waiting),
+        Err(Failure::Waiting),
+        Err(Failure::Offer),
+        Err(refused),
+        Ok(1),
+    ];
+    assert_eq!(outcomes, expected);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
+    use commonfabric_core_exec::issues::Failure;
+
+    let offer = r#"offer: Wish<string, "space", "profile">"#;
+    let other = r#"other: Wish<string, "space", "missing">"#;
+    let refused = Failure::Input(UnavailableReason::Refused);
+    for (first, last) in [(offer, other), (other, offer)] {
+        for note in ["s.offer + s.other", "s.other + s.offer"] {
+            let outcomes = rule_outcomes(
+                &format!("{first}; {last}"),
+                &format!("once(send, {{ note: {note} }}).pending"),
+                vec![None, offered_text(Some("Alice")), offered_text(None)],
+            );
+            let expected = [Err(Failure::Waiting), Err(refused), Err(Failure::Waiting)];
+            assert_eq!(outcomes, expected, "{first}; {last}: {note}");
+        }
+    }
 }

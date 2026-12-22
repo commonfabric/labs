@@ -66,6 +66,8 @@ impl Failure {
             Self::Bound(limit, value)
         } else if counts.clearance_denied {
             Self::Clearance
+        } else if counts.waiting {
+            Self::Waiting
         } else if let Some(input) = &counts.unavailable {
             match input.reason {
                 Reason::Pending | Reason::Syncing => Self::Waiting,
@@ -103,15 +105,14 @@ pub fn trigger(
         &mut counts,
     );
     let result = result.map_err(|refusal| {
-        use crate::wish::Unavailable::{Export, Root, Shape, Space};
         let failure = Failure::new(refusal, &counts);
         // The evaluator gives every wish without a value the same reason.
         match (failure, counts.refused_wish) {
-            (Failure::Input(_), Some(wish)) => match evaluator.wish(wish, labels) {
-                Err(Space | Root | Export) => Failure::Waiting,
-                Err(Shape) => Failure::Offer,
-                _ => failure,
-            },
+            (Failure::Input(_), Some(wish))
+                if evaluator.wish(wish, labels) == Err(crate::wish::Unavailable::Shape) =>
+            {
+                Failure::Offer
+            }
             _ => failure,
         }
     });
