@@ -5527,6 +5527,30 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
     }
 }
 
+#[test]
+fn viewer_queries_require_a_guard_on_an_optional_board() {
+    let source = r#"
+        import {pattern, myRole, members, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        type State = {board?:InstanceRef<{revision:number}>};
+        export default pattern((s:PatternState<State>)=>{
+            const board=s.board;
+            return {
+                role:s.board !== undefined ? myRole(s.board) : "reader",
+                count:board !== undefined ? members(board).length : 0,
+            };
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    refused(
+        &request(&source.replace(
+            "s.board !== undefined ? myRole(s.board) : \"reader\"",
+            "myRole(s.board)",
+        )),
+        "Type error",
+    );
+}
+
 // T-LANG-26
 #[test]
 fn viewer_role_is_private_to_view_evaluation() {
