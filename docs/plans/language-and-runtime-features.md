@@ -52,12 +52,13 @@ the same pull request.
    no rule sets the due time, and the wake fires nothing. Add one time per row,
    written `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
-   LANG-136 passes as the third argument of `once` moves into the same options. A wake works in a space with nothing in
-   memory (STORE-60). A wake that was missed while the server was down fires
-   once. A firing by the clock is an event of the rule's principal (VIEW-63). A
-   run at a set time has the authority of the person who set the time, checked
-   again when it fires. A repeating run has the authority of the person who
-   created the instance. Write both into the specification first.
+   LANG-136 passes as the third argument of `once` moves into the same options.
+   A wake works in a space with nothing in memory (STORE-60). A wake that was
+   missed while the server was down fires once. A firing by the clock is an
+   event of the rule's principal (VIEW-63). A run at a set time has the
+   authority of the person who set the time, checked again when it fires. A
+   repeating run has the authority of the person who created the instance. Write
+   both into the specification first.
    _Done when_ a reminder fires in a parked space, a period repeats, a wake
    missed while the server was down fires once, a person who lost access after
    setting a time causes no run, and a restart neither loses nor repeats one.
@@ -234,9 +235,9 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Daily limits.** Count model calls per day for each pattern instance and for
   each space, separately for each label class (VIEW-69), so that reaching a
   limit does not show one person that another was active. Show the operator a
-  total. A single hard total for a space discloses activity, so
-  it is optional and off by default. Let an author set a daily limit on `once`
-  and `agent` in the same way, where a run over the limit is held and shown.
+  total. A single hard total for a space discloses activity, so it is optional
+  and off by default. Let an author set a daily limit on `once` and `agent` in
+  the same way, where a run over the limit is held and shown.
 
 ## Not in this plan
 
