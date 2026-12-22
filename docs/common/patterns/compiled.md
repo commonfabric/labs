@@ -107,6 +107,33 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Tell `null` from a missing value
+
+A field that is left out and a field that holds `null` are different values.
+`note?: string` can be left out, `note: string | null` can hold `null`, and
+`note?: string | null` allows both. Compare with `=== undefined` and
+`=== null` to tell them apart.
+
+`??` replaces only a missing value. It keeps a `null`, which differs from
+JavaScript:
+
+```ts
+// Shown as a compiled pattern.
+export const shown = (note: string | null): string =>
+  note === null ? "none" : note;
+```
+
+With `note ?? "none"`, the result can be `null`, so the compiler refuses it
+where a `string` is needed. Your editor shows the type `string` there, because
+it uses the rules of TypeScript. `note || "none"` replaces `null` and the empty
+string.
+
+`row?.note` reads nothing from a missing row or from `null` and gives
+`undefined`. If you have to tell a missing row from a missing note, check the
+row first.
+
+A stored field cannot hold `null` yet. Use an optional field instead.
+
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |
