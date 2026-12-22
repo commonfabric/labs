@@ -119,6 +119,47 @@ impl Records {
     }
 }
 
+/// The files that events and handles name. A digest in a text names none.
+fn named<'a>(events: &'a [Event], handles: &'a HandleTable) -> BTreeSet<&'a Digest> {
+    let mut contents: Vec<&Content> = handles
+        .entries
+        .iter()
+        .filter_map(|entry| Some(&entry.held.as_ref()?.content))
+        .collect();
+    let mut attachments: Vec<&Attachment> = Vec::new();
+    for event in events {
+        match &event.body {
+            EventBody::TurnStarted(TurnStarted { parts, .. })
+            | EventBody::TurnMessage(TurnMessage { parts, .. }) => {
+                attachments.extend(parts.iter().filter_map(|part| part.content.as_image()));
+            }
+            EventBody::ModelMessage(message) => {
+                if let Some(raw) = &message.raw {
+                    contents.extend(raw.inputs.iter().chain(&raw.native_evidence));
+                }
+            }
+            EventBody::ToolCallOutcome(out) => {
+                if let Some(raw) = &out.raw {
+                    contents.push(&raw.input);
+                    if let Some(returned) = &raw.outcome {
+                        contents.extend(&returned.raw);
+                        attachments.extend(returned.view.iter().flat_map(|v| &v.attachments));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    contents
+        .into_iter()
+        .filter_map(|content| match content {
+            Content::File(file) => Some(&file.digest),
+            Content::Inline(_) => None,
+        })
+        .chain(attachments.into_iter().map(|attachment| &attachment.digest))
+        .collect()
+}
+
 /// Consume each file exactly once. Child names come from directory entries,
 /// so even a malformed identifier in a record never becomes a path.
 fn session(
@@ -133,10 +174,8 @@ fn session(
             .ok_or("AH-ART-1: incomplete export")
     };
     let snapshot: Snapshot = files::decode(&take("snapshot.json")?)?;
-    let table = take("handles.json")?;
-    let handles: HandleTable = files::decode(&table)?;
-    let log = take("events.jsonl")?;
-    let events = files::lines::<Event>(&log)?;
+    let handles: HandleTable = files::decode(&take("handles.json")?)?;
+    let events = files::lines::<Event>(&take("events.jsonl")?)?;
     let decisions = files::lines::<Event>(&take("decisions.jsonl")?)?;
     let transcript = files::lines::<TranscriptEntry>(&take("transcript.jsonl")?)?;
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
@@ -176,14 +215,10 @@ fn session(
         require(digest.as_str() == name, "AGENT-48: output digest")?;
         outputs.insert(digest, content);
     }
-    let named = [&log, &table]
-        .into_iter()
-        .flat_map(|record| record.split(|byte| !byte.is_ascii_hexdigit()))
-        .filter(|digits| digits.len() == 64)
-        .collect::<BTreeSet<_>>();
+    let named = named(&events, &handles);
     verified.unreferenced_outputs += outputs
         .keys()
-        .filter(|digest| !named.contains(digest.as_str().as_bytes()))
+        .filter(|digest| !named.contains(digest))
         .count();
     let grant = match (&snapshot.parent, parent) {
         (Some(link), Some(parent)) => Some(parent.bindings(&link.call)?),

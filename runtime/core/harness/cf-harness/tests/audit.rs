@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use harness_kit::{
     binary::{SUBJECT, SURFACE},
     driver::Captures,
@@ -1105,10 +1106,17 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         json!({"text":[{"text":"Found "},{"referent":0},{"text":" on the shelf."}]}),
     )
     .unwrap();
-    let mut delegate = calls(
-        "delegate",
-        json!({"goal":"Slice {{capture.loaf}}.","profile":"helper","handles":["{{capture.loaf}}"]}),
-    );
+    // The response that delegates first reads the loaf again, under a label
+    // the first read did not have.
+    script.calls.push(script.calls[0].clone());
+    script.calls[0].outcome.referents[0].label =
+        serde_json::from_value(json!({"confidentiality":[],"integrity":[]})).unwrap();
+    let mut delegate = json!({"respond":{"message":{"calls":[
+        {"tool":"list_flavors","input":{}},
+        {"tool":"delegate","input":{
+            "goal":"Slice {{capture.loaf}}.","profile":"helper","handles":["{{capture.loaf}}"]
+        }}
+    ]}}});
     delegate["capture"] =
         json!([{"name":"loaf","output_of":0,"after":"Found ","until":" on the shelf"}]);
     let mut world = World::with_endpoint(
@@ -1123,8 +1131,7 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
     );
     world.profile.ceiling = serde_json::from_value(baker.clone()).unwrap();
     world.configure(&json!({"gateways":{"kit":{"service":baker}}}));
-    let mut helper = world.profile.clone();
-    helper.providers.clear();
+    let helper = world.profile.clone();
     world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
     world.profile.child_profiles = vec!["helper".into()];
     world.write_named(&[("main", &world.profile), ("helper", &helper)]);
@@ -1167,32 +1174,152 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         .filter(|e| e["kind"] == "model-message")
         .nth(1)
         .unwrap();
-    change(message, "/body/raw/inputs/0/inline/handles", json!([]));
+    change(message, "/body/raw/inputs/1/inline/handles", json!([]));
     refuses(
         &path.join("events.jsonl"),
         &original["events.jsonl"],
         json_lines(&events).as_bytes(),
         "AUD-5: handle the parent did not name",
     );
+
+    // The child can place an order, so the call that starts it is a change.
+    for effect in [json!("read"), Value::Null] {
+        let mut events = event_lines(&original["events.jsonl"]);
+        let delegated = events
+            .iter_mut()
+            .find(|e| e["body"]["record"]["tool"] == "delegate")
+            .unwrap();
+        assert_eq!(delegated["body"]["record"]["effect"], "change");
+        change(delegated, "/body/record/effect", effect);
+        refuses(
+            &path.join("events.jsonl"),
+            &original["events.jsonl"],
+            json_lines(&events).as_bytes(),
+            "AUD-3: incorrect effect",
+        );
+    }
+}
+
+#[test]
+fn audit_measures_a_cut_view_and_compares_the_notes_the_loop_adds() {
+    let photo = b"a photo of the shelf";
+    let digest = Digest::of(photo);
+    let mut script = bakery();
+    script.tools[1].descriptor.view_bytes = Some(4);
+    let view = |fields: Value| {
+        json!({
+            "text":[{"text":"Rye and spelt."}],
+            "fields":fields,
+            "attachments":[{"digest":digest,"media_type":"image/png","bytes":photo.len()}]
+        })
+    };
+    for (call, fields) in script.calls.iter_mut().zip([json!(1), json!({"loaves":2})]) {
+        call.outcome.view = serde_json::from_value(view(fields)).unwrap();
+        call.outcome.attachment_data =
+            serde_json::from_value(json!([STANDARD.encode(photo)])).unwrap();
+    }
+    let world = World::with_endpoint(
+        vec![
+            calls("list_flavors", json!({})),
+            calls("place_order", json!({})),
+            says("Ordered."),
+        ],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Order rye.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("cut");
+    let original = client.export(&session, &path);
+    assert_eq!(
+        harness_audit::audit(&path, None)
+            .unwrap()
+            .unreferenced_outputs,
+        0
+    );
+
+    let at = "/body/record/outcome/view";
+    let events = event_lines(&original["events.jsonl"]);
+    let shown = |tool: &str| {
+        events
+            .iter()
+            .position(|e| e["body"]["record"]["tool"] == tool)
+            .unwrap()
+    };
+    let (whole, cut) = (shown("list_flavors"), shown("place_order"));
+    let text = |place: usize| events[place].pointer(at).unwrap()["text"].as_str().unwrap();
+    assert!(text(whole).ends_with(harness_records::ATTACHMENT_DROPPED));
+    let length = events[cut].pointer(at).unwrap()["cut"]["whole_bytes"]
+        .as_u64()
+        .unwrap();
+    for (place, member, value) in [
+        (whole, "text", json!(format!("{} Order more.", text(whole)))),
+        (whole, "text", json!("Rye and spelt.")),
+        (cut, "text", json!(format!("{} Order more.", text(cut)))),
+        (cut, "cut/whole_bytes", json!(length + 1)),
+    ] {
+        let mut events = events.clone();
+        change(&mut events[place], &format!("{at}/{member}"), value);
+        refuses(
+            &path.join("events.jsonl"),
+            &original["events.jsonl"],
+            json_lines(&events).as_bytes(),
+            "AUD-20: undisclosed omission",
+        );
+    }
+}
+
+#[test]
+fn audit_does_not_take_a_digest_in_a_text_for_the_name_of_a_file() {
+    let digest = Digest::of(b"loaves");
+    let world = World::with_bakery(vec![says(&format!("The digest is {}.", digest.as_str()))]);
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "What is the digest?").unwrap();
+    client.after_runs(&session, 1);
+    let kept = world.store().parent().unwrap().join(session.to_string());
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join(digest.as_str()), b"loaves").unwrap();
+    let path = world.export_directory("text");
+    client.export(&session, &path);
+    assert_eq!(
+        harness_audit::audit(&path, None)
+            .unwrap()
+            .unreferenced_outputs,
+        1
+    );
+}
+
+/// A bakery whose `list_flavors` is a concurrent read until its first
+/// outcome describes it as one with an external effect.
+fn redescribed() -> harness_kit::endpoint::EndpointScript {
+    let mut script = bakery();
+    script.tools[0].descriptor.concurrent = true;
+    script.tools[0].descriptor.input_schema = json!({"type":"object","maxProperties":0});
+    script.calls.push(script.calls[0].clone());
+    let mut again = script.tools[0].clone();
+    again.descriptor.effect = ToolEffect::External;
+    script.calls[0].outcome.described.push(again);
+    script
 }
 
 #[test]
 fn audit_accepts_a_concurrent_read_prepared_before_its_tool_was_described_again() {
-    let mut script = bakery();
-    script.tools[0].descriptor.concurrent = true;
-    script.calls.insert(1, script.calls[0].clone());
-    let mut again = script.tools[0].clone();
-    again.descriptor.effect = ToolEffect::External;
-    script.calls[0].outcome.described.push(again);
+    // The second call is refused for its input and does not end the batch.
     let world = World::with_endpoint(
         vec![
             json!({"respond":{"message":{"calls":[
                 {"tool":"list_flavors","input":{}},
+                {"tool":"list_flavors","input":{"grain":"rye"}},
                 {"tool":"list_flavors","input":{}}
             ]}}}),
             says("Rye."),
         ],
-        script,
+        redescribed(),
         0,
     );
     let mut serving = world.serve();
@@ -1201,6 +1328,50 @@ fn audit_accepts_a_concurrent_read_prepared_before_its_tool_was_described_again(
     client.say(&session, "List the flavors twice.").unwrap();
     client.after_runs(&session, 1);
     let path = world.export_directory("concurrent");
-    client.export(&session, &path);
+    let original = client.export(&session, &path);
+    let effects: Vec<Value> = event_lines(&original["events.jsonl"])
+        .iter()
+        .filter(|e| e["kind"] == "tool-call-outcome")
+        .map(|e| e["body"]["record"]["effect"].clone())
+        .collect();
+    assert_eq!(effects, [json!("read"), Value::Null, json!("read")]);
     harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn audit_refuses_a_replaced_description_after_a_call_that_ended_the_batch() {
+    let world = World::with_endpoint(
+        vec![
+            json!({"respond":{"message":{"calls":[
+                {"tool":"list_flavors","input":{}},
+                {"tool":"place_order","input":{}},
+                {"tool":"list_flavors","input":{}}
+            ]}}}),
+            says("Rye."),
+        ],
+        redescribed(),
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Order rye.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("batches");
+    let original = client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+
+    let mut events = event_lines(&original["events.jsonl"]);
+    let last = events
+        .iter_mut()
+        .rfind(|e| e["kind"] == "tool-call-outcome")
+        .unwrap();
+    assert_eq!(last["body"]["record"]["effect"], "external");
+    change(last, "/body/record/effect", json!("read"));
+    refuses(
+        &path.join("events.jsonl"),
+        &original["events.jsonl"],
+        json_lines(&events).as_bytes(),
+        "AUD-3: incorrect effect",
+    );
 }

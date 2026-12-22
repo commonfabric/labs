@@ -57,7 +57,118 @@ fn bounded(minimum: &Label, label: &Label) -> bool {
             .all(|atom| minimum.0.integrity.contains(atom))
 }
 
+fn concurrent_read(descriptor: &ToolDescriptor) -> bool {
+    descriptor.concurrent && descriptor.effect == ToolEffect::Read
+}
+
 impl Records {
+    /// The later descriptions of a call's tool, newest first, each with the
+    /// position of its event. A description returned with this very outcome
+    /// applies to subsequent calls and is left out.
+    fn described<'a>(
+        &'a self,
+        record: &'a ToolCallRecord,
+        event: &Event,
+    ) -> impl Iterator<Item = (u64, &'a ToolDescribed)> {
+        self.events[..event.position as usize]
+            .iter()
+            .rev()
+            .skip_while(|e| {
+                !matches!(
+                    e.body,
+                    EventBody::ToolCallOutcome(_) | EventBody::ModelMessage(_)
+                )
+            })
+            .filter_map(move |e| match &e.body {
+                EventBody::ToolDescribed(tool)
+                    if record.provider.as_ref().is_none_or(|p| p == &tool.provider)
+                        && tool.descriptor.name.as_str() == record.tool =>
+                {
+                    Some((e.position, &**tool))
+                }
+                _ => None,
+            })
+    }
+
+    /// Checks a provider's call against the description its tool had, and
+    /// returns whether the call can share a batch with the calls after it.
+    /// `batch` is the event after which the calls that can share this call's
+    /// batch begin.
+    ///
+    /// Reads in one batch are prepared together. One can describe another's
+    /// tool before the other's outcome is recorded, so a read may have run
+    /// under a description replaced since its batch began. The loop records
+    /// every earlier outcome before it prepares any other call, which runs
+    /// under the newest description. A call refused for its input has no
+    /// effect class and no provider, and its tool can still be such a read.
+    pub(super) fn described_call(
+        &self,
+        out: &ToolCallOutcome,
+        event: &Event,
+        input: &Content,
+        batch: u64,
+    ) -> Result<bool> {
+        let record = &out.record;
+        let described: Vec<_> = self.described(record, event).collect();
+        let replaced = described
+            .iter()
+            .take_while(|(position, _)| *position > batch)
+            .count();
+        let initial = self
+            .snapshot
+            .providers
+            .iter()
+            .filter(|p| record.provider.as_ref().is_none_or(|name| name == &p.name))
+            .flat_map(|p| &p.tools)
+            .find(|t| t.name.as_str() == record.tool);
+        // The newest, and those this call's batch can have begun with.
+        let descriptors: Vec<_> = described
+            .iter()
+            .map(|(_, tool)| &tool.descriptor)
+            .chain(initial)
+            .take(replaced + 1)
+            .collect();
+        let beside = record.effect.is_none_or(|e| e == EffectClass::Read)
+            && descriptors.iter().any(|d| concurrent_read(d));
+        if record.provider.is_none() {
+            return Ok(beside);
+        }
+        let usable = described
+            .iter()
+            .rposition(|(_, tool)| tool.sink_changed)
+            .map_or(0, |withdrawn| withdrawn + 1);
+        require(usable <= replaced, "AUD-3: invoked a withdrawn command")?;
+        let raw = out.raw.as_ref().ok_or("AUD-9: missing raw outcome")?;
+        let written = self.value(input)?;
+        let sent = self.value(&raw.input)?;
+        let mut checked = Err(if usable > 0 {
+            "AUD-3: invoked a withdrawn command"
+        } else {
+            "AGENT-29: unknown tool"
+        });
+        for (age, descriptor) in descriptors.into_iter().enumerate().skip(usable) {
+            if age > 0 && !concurrent_read(descriptor) {
+                continue;
+            }
+            let found = require(
+                record.effect.is_some_and(|effect| {
+                    descriptor.effect == ToolEffect::ByInput || descriptor.effect.widest() == effect
+                }),
+                "AUD-3: incorrect effect",
+            )
+            .and_then(|()| {
+                crate::references::positions(descriptor, &self.handles.entries, &written, &sent)
+            });
+            if found.is_ok() {
+                return Ok(beside);
+            }
+            if age == usable {
+                checked = found;
+            }
+        }
+        checked.map(|()| beside)
+    }
+
     pub(super) fn outcome(
         &self,
         out: &ToolCallOutcome,
@@ -75,87 +186,6 @@ impl Records {
         let raw = out.raw.as_ref().ok_or("AUD-9: missing raw outcome")?;
         let written = self.value(input)?;
         let sent = self.value(&raw.input)?;
-        if let Some(provider) = &record.provider {
-            let initial = self
-                .snapshot
-                .providers
-                .iter()
-                .find(|p| &p.name == provider)
-                .and_then(|p| p.tools.iter().find(|t| t.name.as_str() == record.tool));
-            // A provider can return a new description with this very
-            // outcome. Its withdrawal applies to subsequent calls.
-            let before = self.events[..event.position as usize]
-                .iter()
-                .rev()
-                .skip_while(|e| {
-                    !matches!(
-                        e.body,
-                        EventBody::ToolCallOutcome(_) | EventBody::ModelMessage(_)
-                    )
-                });
-            // Newest first, each with whether this response's calls had begun.
-            let mut described = Vec::new();
-            let mut answering = true;
-            for previous in before {
-                match &previous.body {
-                    EventBody::ModelMessage(_) => answering = false,
-                    EventBody::ToolDescribed(tool)
-                        if &tool.provider == provider
-                            && tool.descriptor.name.as_str() == record.tool =>
-                    {
-                        described.push((tool, answering));
-                    }
-                    _ => {}
-                }
-            }
-            // Concurrent reads are prepared together. One can describe
-            // another's tool before the other's outcome is recorded, so a
-            // read may have run under a description replaced since the
-            // response. Any other call ran under the newest one.
-            let replaced = described
-                .iter()
-                .take_while(|(_, answering)| *answering)
-                .count();
-            let usable = described
-                .iter()
-                .rposition(|(tool, _)| tool.sink_changed)
-                .map_or(0, |withdrawn| withdrawn + 1);
-            require(usable <= replaced, "AUD-3: invoked a withdrawn command")?;
-            let mut checked = Err(if usable > 0 {
-                "AUD-3: invoked a withdrawn command"
-            } else {
-                "AGENT-29: unknown tool"
-            });
-            for age in usable..=replaced {
-                let Some(descriptor) = described
-                    .get(age)
-                    .map(|(tool, _)| &tool.descriptor)
-                    .or(initial)
-                else {
-                    continue;
-                };
-                if age > 0 && !(descriptor.concurrent && descriptor.effect == ToolEffect::Read) {
-                    continue;
-                }
-                let found = require(
-                    record.effect.is_some_and(|effect| {
-                        descriptor.effect == ToolEffect::ByInput
-                            || descriptor.effect.widest() == effect
-                    }),
-                    "AUD-3: incorrect effect",
-                )
-                .and_then(|()| {
-                    crate::references::positions(descriptor, &self.handles.entries, &written, &sent)
-                });
-                if found.is_ok() || age == usable {
-                    checked = found;
-                }
-                if checked.is_ok() {
-                    break;
-                }
-            }
-            checked?;
-        }
         let mut passed = Vec::new();
         crate::references::resolved(&self.handles.entries, &written, &sent, &mut passed)?;
         for entry in &passed {
@@ -517,8 +547,22 @@ impl Records {
         Ok(())
     }
 
+    /// The narrowest class a `delegate` call of this child can have: the
+    /// widest among the tools of its providers it was opened with.
+    pub(super) fn granted(&self) -> EffectClass {
+        self.snapshot
+            .providers
+            .iter()
+            .flat_map(|provider| &provider.tools)
+            .filter(|tool| self.snapshot.tools.contains(&tool.name))
+            .map(|tool| tool.effect.widest())
+            .max()
+            .unwrap_or(EffectClass::Read)
+    }
+
     /// A child holds the handles its `delegate` call named and no other,
-    /// each with at least the label the parent had for it at that call.
+    /// each with at least the label the parent had for it when the child
+    /// started. Earlier calls of the same response have their outcomes then.
     fn delegated(&self, parent: &Records, call: &CallId, entry: &HandleEntry) -> Result<()> {
         let (position, input) = parent
             .events
@@ -542,8 +586,11 @@ impl Records {
                 .any(|held| tokens.iter().any(|t| t == held.handle.as_str()))
         });
         require(named, "AUD-5: handle the parent did not name")?;
+        let started = parent.events.iter().position(
+            |event| matches!(&event.body, EventBody::ChildStarted(s) if s.child.call == *call),
+        );
         require(
-            keeps_labels(entry, &parent.events[..position]),
+            keeps_labels(entry, &parent.events[..started.unwrap_or(position)]),
             "AUD-24: inherited handle label",
         )
     }

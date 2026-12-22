@@ -310,10 +310,12 @@ and this section is built on its proposal.
     gives.
   - **AUD-3.** Each effect has its gate, a gate has its call, and an
     outcome has the provider or the child it came from. The effect class
-    is the one the tool's descriptor states. The reason and labels of a
-    write are recomputed. A file under `outputs/` that no event and no
-    handle names is counted in the audit's result and is no failure, since
-    a process can end between storing a file and recording its event.
+    is the one the tool's descriptor states, and that of a `delegate` call
+    is no narrower than the widest of the child's provider tools. The
+    reason and labels of a write are recomputed. A file under `outputs/`
+    that no event and no handle names is counted in the audit's result and
+    is no failure, since a process can end between storing a file and
+    recording its event.
   - **AUD-4.** A refused call or model request has no raw outcome and no
     attempt, and the model is shown the refusal's class.
   - **AUD-5.** Handles and their referents are unique. Each came from an
@@ -336,9 +338,11 @@ and this section is built on its proposal.
     compares the conversation's label.
   - **AUD-15.** A child's enforcement mode is no weaker than its parent's.
   - **AUD-20.** A view the model was shown with no cut stated is the whole
-    view the provider returned, and a stated cut agrees with that view. The
-    comparison is not made where the view held an identifier the loop
-    removed, or where the whole view is stored in a file.
+    view the provider returned, and a stated cut agrees with that view in
+    its text and sizes. A view ends with the loop's fixed note for each
+    attachment left out. The comparison is not made where the view held an
+    identifier the loop removed, or where the view was too large for its
+    event, whose record then keeps the shown text in its place.
   - **AUD-21.** Each verdict follows from the labels it records, and the
     labels are those of the outcome. Under an enforcing mode, a tool that
     changes something ran under a mediator.
@@ -350,7 +354,7 @@ and this section is built on its proposal.
   - **AUD-24.** A handle's label has all the confidentiality its referent
     was returned with, and no integrity one of those labels lacks. A
     child's handle has at least the label the parent had returned for it
-    before the `delegate` call.
+    when the child started.
 
   The audit does not check these numbers:
 

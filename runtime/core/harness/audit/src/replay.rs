@@ -157,6 +157,8 @@ impl Records {
         let mut captures = BTreeMap::new();
         let mut disclosed = BTreeSet::new();
         let mut pending = VecDeque::new();
+        // The event after which the calls that can share a batch begin.
+        let mut batch = 0;
         let mut decisions = Vec::new();
         let mut active = None;
         let mut attempts = BTreeMap::new();
@@ -346,6 +348,7 @@ impl Records {
                             && pending.is_empty(),
                         "AUD-6: unmatched model message",
                     )?;
+                    batch = event.position;
                     let raw = m.raw.as_ref().ok_or("AUD-9: missing message inputs")?;
                     if let Some(v) = &raw.native_evidence {
                         self.value(v)?;
@@ -404,6 +407,23 @@ impl Records {
                             || record.tool == "delegate" && children.contains_key(&record.call),
                         "AUD-3: outcome without a provider",
                     )?;
+                    if let Some(child) = children.get(&record.call) {
+                        // A run that ends after its restore was refused does
+                        // not prepare its open calls, so it states no class.
+                        let ended = self.events[i..].iter().find_map(terminal);
+                        require(
+                            record.effect.map_or(
+                                ended.is_some_and(|report| {
+                                    !matches!(report.outcome, RunOutcome::Completed { .. })
+                                }),
+                                |effect| effect >= child.granted(),
+                            ),
+                            "AUD-3: incorrect effect",
+                        )?;
+                    }
+                    if !self.described_call(out, event, input, batch)? {
+                        batch = event.position;
+                    }
                     self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));

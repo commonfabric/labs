@@ -51,8 +51,6 @@ const OVERTAKEN: &str =
 const RESULT_ACCEPTED: &str = "The result was accepted.";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
-const ATTACHMENT_DROPPED: &str =
-    "\n[An attachment is not shown: its type or its size is outside the bounds of this session.]";
 
 /// An outcome whose text the loop wrote. It holds nothing of a provider's,
 /// so it has no label and passes no check.
@@ -227,13 +225,12 @@ fn cut(text: &mut String, fields: &mut Option<Value>, bound: u64) -> Option<Cut>
         end -= 1;
     }
     text.truncate(end);
-    text.push_str(&format!(
-        "\n[The output was cut: {end} of its {whole} bytes are shown.]"
-    ));
-    Some(Cut {
+    let cut = Cut {
         shown_bytes: end as u64,
         whole_bytes: whole as u64,
-    })
+    };
+    text.push_str(&cut.note());
+    Some(cut)
 }
 
 /// A decision of the check of a label against the ceiling (AGENT-27).
@@ -1700,7 +1697,7 @@ impl Run {
             if allowed && held {
                 shown.push(attachment.clone());
             } else {
-                text.push_str(ATTACHMENT_DROPPED);
+                text.push_str(harness_records::ATTACHMENT_DROPPED);
             }
         }
         Ok(shown)

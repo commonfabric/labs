@@ -130,7 +130,8 @@ pub(super) fn redacted(
 /// A view shown with no cut is the whole view the provider returned, and one
 /// that states a cut starts as that view does. Two views cannot be compared
 /// here: one whose text or fields hold an identifier the loop removed, and
-/// one stored in a file, whose record keeps only the text that was shown.
+/// one too large for its event, whose record keeps the text that was shown
+/// in its place beside the provider's raw output.
 pub(super) fn complete(
     view: &ShownView,
     returned: &ToolOutcome,
@@ -141,6 +142,13 @@ pub(super) fn complete(
     let Some(whole) = &returned.view else {
         return Ok(());
     };
+    let mut offered = whole.attachments.iter();
+    require(
+        view.attachments
+            .iter()
+            .all(|shown| offered.any(|attachment| attachment == shown)),
+        clause,
+    )?;
     let stored = returned.raw.is_some()
         && whole.fields.is_none()
         && matches!(whole.text.as_slice(), [Span::Text(text)] if text == &view.text);
@@ -173,29 +181,17 @@ pub(super) fn complete(
     {
         return Ok(());
     }
-    // The loop adds a note to the text for each attachment it leaves out.
-    let noted = view.attachments.len() < whole.attachments.len();
+    let omitted = whole.attachments.len() - view.attachments.len();
+    text.push_str(&ATTACHMENT_DROPPED.repeat(omitted));
     require(
         match &view.cut {
-            None => {
-                view.fields == fields
-                    && view
-                        .text
-                        .strip_prefix(&text)
-                        .is_some_and(|rest| rest.is_empty() || noted)
-            }
+            None => view.fields == fields && view.text == text,
             Some(cut) => {
-                let length = text.len() as u64;
-                let start = cut.shown_bytes.min(length) as usize;
-                let shown = text.get(..start);
-                shown.is_some()
-                    && view.text.get(..start) == shown
-                    && (noted || cut.shown_bytes <= length)
-                    && if noted || fields.is_some() {
-                        cut.whole_bytes >= length
-                    } else {
-                        cut.whole_bytes == length
-                    }
+                let measured = text.len() + fields.map_or(0, |fields| fields.to_string().len());
+                cut.whole_bytes == measured as u64
+                    && text
+                        .get(..cut.shown_bytes as usize)
+                        .is_some_and(|shown| view.text == format!("{shown}{}", cut.note()))
             }
         },
         clause,
