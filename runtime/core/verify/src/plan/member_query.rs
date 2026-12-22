@@ -135,6 +135,7 @@ impl VerifiedPlan<'_> {
         if output.fields.len() == 1
             && let Some(field) = output.fields.values().next()
             && field.name.accepts(name)
+            && (!field.ty.optional || matches!(self.types[ty.0 as usize], TypeDef::Optional { .. }))
             && let Some(value) = translate(self, ty, provider, field.ty.ty, 0, &mut budget)
         {
             return Some(MemberResult {

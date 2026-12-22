@@ -1108,7 +1108,7 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if contract.has_member_queries() {
+                let dictionary = if site.methods(&consumer).next().is_some() {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {

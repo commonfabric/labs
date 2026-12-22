@@ -536,10 +536,23 @@ impl Read<'_, '_> {
         }
         let (relation, key) = commonfabric_core_verify::member_lookup(e.plan(), id)?;
         let membership = cfc::membership(world, relation, self.labels).ok()?;
+        let field = world.field_labels.get(&(relation, key.field))?;
         if !self
             .labels
-            .can_access_id(e.session.clearance(), &membership)
+            .can_access_id(e.session.clearance(), field)
             .ok()?
+            || e.plan().relations[&relation].fields[&key.field]
+                .ty
+                .requires_integrity
+                .is_some()
+            || e.plan().interface.field_scopes.contains_key(&FieldUse {
+                relation,
+                field: key.field,
+            })
+            || !self
+                .labels
+                .can_access_id(e.session.clearance(), &membership)
+                .ok()?
         {
             return None;
         }
@@ -555,11 +568,11 @@ impl Read<'_, '_> {
         }
         let (rows, width) = lookup.indexes.try_borrow_mut().ok()?.candidates(
             e,
-            relation,
-            key.field,
+            (relation, key.field),
             value,
             self.counts,
             self.fuel.remaining(),
+            self.labels,
         )?;
         Some((rows.into_iter().map(|row| row.id).collect(), width))
     }

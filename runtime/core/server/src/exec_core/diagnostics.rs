@@ -72,7 +72,7 @@ pub(crate) fn query_cost(provider: &commonfabric_core_exec::VerifiedPlan<'_>, vi
         return;
     }
     let cost = if commonfabric_core_verify::member_lookup(provider, id).is_some() {
-        "reader index built on first use, scan if labels differ"
+        "eligible snapshots build a reader index on first use, otherwise expect a scan"
     } else {
         "no matching provider index, expect a scan"
     };

@@ -198,7 +198,9 @@ impl<'a> Lower<'a, '_> {
                 };
                 check_contract_field(field, false)?;
                 queries.insert(
-                    ExportQueryId(i as u32),
+                    // The presentation query owns the interface ID. Reserve its
+                    // slot even if the lock assigned it a small ordinal.
+                    ExportQueryId(i as u32 + u32::from(i as u32 >= id.0)),
                     ContractQuery {
                         name: export(name),
                         parameters: vec![Parameter {

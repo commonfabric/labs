@@ -1906,6 +1906,8 @@ const collectionDefaults = map(
 );
 const refSites = map(u32, binding);
 const refOutputs = map(u32, u32);
+const recordNames = map(u32, list(text));
+const sequences = set(u32);
 const indexReads = map(u32, record({ relation: u32, index: u32 }));
 
 /** Interface definition, including work at authored expression sites. */
@@ -1927,6 +1929,8 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
   readonly refSites?: Value<typeof refSites>;
   readonly refOutputs?: Value<typeof refOutputs>;
   readonly refInputs?: Value<typeof refOutputs>;
+  readonly recordNames?: Value<typeof recordNames>;
+  readonly sequences?: Value<typeof sequences>;
 }
 
 const interfaceDef: Codec<InterfaceDef> = {
@@ -1966,6 +1970,11 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.collectionDefaults?.size) {
       writer.tag(0xf5);
       collectionDefaults.write(writer, value.collectionDefaults);
+    }
+    if (value.recordNames?.size || value.sequences?.size) {
+      writer.tag(0xf2);
+      recordNames.write(writer, value.recordNames ?? new Map());
+      sequences.write(writer, value.sequences ?? new Set());
     }
   },
   read(reader) {
@@ -2040,6 +2049,15 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty collection default map");
       }
       exports = { ...exports, collectionDefaults: defaults };
+    }
+    if (reader.peekTag() === 0xf2) {
+      reader.tag();
+      const names = recordNames.read(reader);
+      const views = sequences.read(reader);
+      if (!names.size && !views.size) {
+        reader.fail("InvalidInteger", "empty query shape extension");
+      }
+      exports = { ...exports, recordNames: names, sequences: views };
     }
     return exports;
   },

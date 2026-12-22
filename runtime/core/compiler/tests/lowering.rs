@@ -2,7 +2,7 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FunctionKind, Operation, Scope, decode_hashed_executable,
+    ExecutablePlan, ExportQueryId, FunctionKind, Operation, Scope, decode_hashed_executable,
 };
 use commonfabric_core_verify::verify_plan;
 use std::time::Duration;
@@ -5549,6 +5549,25 @@ fn an_instance_query_has_a_caller_argument_and_a_named_result() {
             value:s.board.detail({number:4786, start:0}).revision,
         }));
     "#;
+    let mut reserving = request(&source.replace(
+        "interface Board {",
+        "interface Board { another:(q:{n:number})=>number;",
+    ));
+    let mut lock = accepted(&reserving).0.updated_lock;
+    *lock
+        .exports
+        .active
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("interface:"))
+        .unwrap()
+        .1 = 1;
+    reserving.lock = Some(lock);
+    reserving.lock_mode = LockMode::Check;
+    let (_, reserved) = accepted(&reserving);
+    let queries = &reserved.interface.requires.values().next().unwrap().queries;
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[&ExportQueryId(1)].name.current.index_key(), b"[UI]");
+
     let (_, plan) = accepted(&request(source));
     let contract = plan.interface.requires.values().next().unwrap();
     let query = contract

@@ -124,16 +124,20 @@ impl Schema<'_> {
             self.sub_bindings(sub, &sub.bindings, row, &mut bound)?;
         }
         if !self.predecessor && !self.plan.interface.reviewed_writers.is_empty() {
-            let mut seen = std::collections::BTreeSet::new();
+            let mut hashes = Vec::new();
             for template in self
                 .plan
                 .templates
                 .values()
                 .filter(|t| t.has_reviewed_event())
             {
-                let hash = template_hash(template).map_err(|_| InvalidTemplate)?;
-                require(seen.insert(hash), DuplicateReviewedTemplate)?;
+                hashes.push(template_hash(template).map_err(|_| InvalidTemplate)?);
             }
+            let count = hashes.len();
+            require(
+                hashes.into_iter().collect::<PlanKeys<_>>().len() == count,
+                DuplicateReviewedTemplate,
+            )?;
         }
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
@@ -560,16 +564,13 @@ impl Schema<'_> {
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
         for (&ty, names) in &interface.record_names {
+            self.charge(names.len())?;
             let TypeDef::Record { fields } = self.ty(ty)? else {
                 return Err(InvalidBinding);
             };
             require(
                 fields.keys().copied().eq(0..names.len() as u32)
-                    && names
-                        .iter()
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == names.len(),
+                    && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
                 InvalidBinding,
             )?;
         }
@@ -604,7 +605,7 @@ impl Schema<'_> {
         } else {
             require(interface.delegate_mount.is_none(), InvalidBinding)?;
         }
-        let mut targets = std::collections::BTreeSet::new();
+        let mut targets = PlanKeys::new();
         for (&id, target) in &interface.presentations {
             let view = self.view(id)?;
             require(

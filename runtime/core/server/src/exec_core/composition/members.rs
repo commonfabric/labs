@@ -33,6 +33,27 @@ pub struct ReferenceSite {
     pub label: TimedLabel,
 }
 
+impl ReferenceSite {
+    pub(crate) fn methods<'a>(
+        &'a self,
+        reader: &'a VerifiedPlan<'_>,
+    ) -> impl Iterator<Item = (ExportQueryId, &'a ContractQuery)> {
+        reader.interface.requires[&self.interface]
+            .queries
+            .iter()
+            .filter_map(|(&id, contract)| {
+                (!matches!(
+                    reader.types[contract.row_type.0 as usize],
+                    TypeDef::Row { .. }
+                ) && self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|members| members.queries.contains(&id)))
+                .then_some((id, contract))
+            })
+    }
+}
+
 impl Declaration<'_> {
     /// Supply the query parameters of a direct instance input from its checked projections.
     pub fn input_arguments(
@@ -99,23 +120,15 @@ impl Frame {
             world.member_queries.remove(&key);
         }
         let mut queries = Vec::new();
-        for (&id, contract) in &reader.interface.requires[&site.interface].queries {
-            if matches!(
-                reader.types[contract.row_type.0 as usize],
-                TypeDef::Row { .. }
-            ) || site
-                .selected
-                .as_ref()
-                .is_some_and(|members| !members.queries.contains(&id))
-            {
-                continue;
-            }
+        for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
                 return Err("Mismatched provider query".into());
             }
             queries.push(id);
         }
-        let audience = site.audience.clone();
+        let audience = source_labels
+            .as_ref()
+            .map_or_else(|| site.audience.clone(), |(_, audience)| audience.clone());
         let mut source_labels = source_labels;
         let mut counters = EvalCounters::default();
         Self::project_exports(

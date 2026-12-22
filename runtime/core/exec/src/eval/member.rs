@@ -107,8 +107,16 @@ pub fn result(
     }
     let mut values = Vec::with_capacity(output.rows.len());
     for row in &output.rows {
+        let missing;
         let source = match shape.column {
-            Some(field) => row.field(field)?,
+            Some(field) => match row.field(field) {
+                Ok(value) => value,
+                Err(Refusal::Missing) if matches!(shape.value, Translation::Optional(_)) => {
+                    missing = Datum::new(Value::Undefined, row.record.label.clone());
+                    &missing
+                }
+                Err(error) => return Err(error),
+            },
             None => &row.record,
         };
         let mut value = translate(source, &shape.value, labels, remaining)?;
@@ -320,7 +328,32 @@ export const Store=pattern((s:PatternState<State>)=>({
                     .partitions
                     .insert(id, vec![if i == 0 { 2 } else { 1 }]);
             }
-            let indexes = RefCell::default();
+            let indexes = RefCell::new(crate::runtime::ProviderIndexes::default());
+            // The first caller can run out of fuel building the range. The
+            // same snapshot must still offer a seek to a later caller.
+            let mut counts = EvalCounters::default();
+            assert!(
+                indexes
+                    .borrow_mut()
+                    .candidates(
+                        &Evaluator::new(
+                            &verified,
+                            &world,
+                            &session,
+                            &identity,
+                            &Default::default(),
+                            &Default::default()
+                        ),
+                        (relation, key.field),
+                        &text("match"),
+                        &mut counts,
+                        n * 64,
+                        &mut labels
+                    )
+                    .is_none()
+            );
+            assert_eq!(counts.index_rows, 1);
+
             let mut read = |needle: &str, indexed: bool| {
                 let args = [Datum::new(
                     Value::Record([(0, text(needle))].into()),
@@ -368,6 +401,38 @@ export const Store=pattern((s:PatternState<State>)=>({
             let (empty, miss) = read("missing", true);
             assert_eq!(empty, read("missing", false).0);
             assert_eq!((miss.index_rows, miss.rows_scanned), (0, 1));
+
+            let private = labels
+                .intern(commonfabric_core_kernel::Label {
+                    confidentiality: vec![vec![Atom::User("other".into())]],
+                    integrity: vec![],
+                })
+                .unwrap();
+            for row in world.rows.values_mut() {
+                row.fields.get_mut(&key.field).unwrap().label = private.clone();
+            }
+            let mut fresh = crate::runtime::ProviderIndexes::default();
+            let mut counts = EvalCounters::default();
+            assert!(
+                fresh
+                    .candidates(
+                        &Evaluator::new(
+                            &verified,
+                            &world,
+                            &session,
+                            &identity,
+                            &Default::default(),
+                            &Default::default()
+                        ),
+                        (relation, key.field),
+                        &text("match"),
+                        &mut counts,
+                        100_000_000,
+                        &mut labels
+                    )
+                    .is_none()
+            );
+            assert_eq!(counts.index_rows, 1);
         }
     }
 }

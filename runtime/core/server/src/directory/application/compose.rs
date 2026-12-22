@@ -496,7 +496,7 @@ impl Live {
         reader: &commonfabric_core_exec::VerifiedPlan,
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
-        labels: &mut LabelDictionary,
+        (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
     ) -> Option<ProviderExpiry> {
         if let Some(address) = external {
             let (handle, interface, label) = edge;
@@ -605,7 +605,7 @@ impl Live {
                 reader,
                 (handle, interface, label),
                 Some((live, address)),
-                labels,
+                (labels, dependencies),
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
@@ -617,7 +617,7 @@ impl Live {
             observed?;
             result
         } else {
-            self.project_provider(peer, host, reader, edge, None, labels)
+            self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
         }
     }
 
@@ -629,7 +629,11 @@ impl Live {
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         instance: Space,
-        wrapper: (&Frame, &mut LabelDictionary),
+        wrapper: (
+            &Frame,
+            &mut LabelDictionary,
+            &mut std::collections::BTreeSet<Space>,
+        ),
         site: crate::exec_core::composition::ReferenceSite,
         world: &mut commonfabric_core_exec::World,
         session: &commonfabric_core_exec::cfc::Session,
@@ -680,6 +684,7 @@ impl Live {
         }
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, fields)) in owners {
+            wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
             let extra;
@@ -688,6 +693,7 @@ impl Live {
             } else {
                 nested = self.projection(peer, owner, &installed, true)?;
                 expiry.include(nested.provider_expiry);
+                wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
                 (&extra, &mut nested.labels)
             };
@@ -788,7 +794,7 @@ impl Live {
                 peer,
                 reader,
                 *address.instance.as_bytes(),
-                (&frame, &mut nested.labels),
+                (&frame, &mut nested.labels, &mut nested.dependencies),
                 site,
                 world,
                 session,
@@ -831,7 +837,7 @@ impl Live {
         reader: &commonfabric_core_exec::VerifiedPlan,
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
-        labels: &mut LabelDictionary,
+        (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
     ) -> Option<ProviderExpiry> {
         let (handle, interface, label) = edge;
         let (live, id, external) = match remote {
@@ -959,7 +965,7 @@ impl Live {
                 peer,
                 reader,
                 *id.as_bytes(),
-                (&frame, &mut nested.labels),
+                (&frame, &mut nested.labels, &mut nested.dependencies),
                 site(),
                 &mut host.world,
                 &host.session,
@@ -974,7 +980,7 @@ impl Live {
                     peer,
                     reader,
                     *id.as_bytes(),
-                    (&frame, &mut nested.labels),
+                    (&frame, &mut nested.labels, &mut nested.dependencies),
                     site(),
                     &mut host.world,
                     &host.session,
@@ -1086,6 +1092,9 @@ impl Live {
                 handle,
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
+        }
+        if external.is_none() {
+            dependencies.append(&mut nested.dependencies);
         }
         Some(nested.provider_expiry)
     }
@@ -1267,7 +1276,7 @@ impl Live {
                     &d.plan,
                     (id, interface, &mut mark),
                     external,
-                    &mut current.labels,
+                    (&mut current.labels, &mut current.dependencies),
                 ) {
                     current.provider_expiry.include(expiry);
                 } else {
@@ -1294,7 +1303,7 @@ impl Live {
                         &d.plan,
                         (id, interface, &mut mark),
                         external,
-                        &mut current.labels,
+                        (&mut current.labels, &mut current.dependencies),
                     ) {
                         current.home_inputs.extend(
                             program
