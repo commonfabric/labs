@@ -5520,7 +5520,10 @@ fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
         (r#"name="topic" "#, ""),
         ("oncf-change={choose(s)}", ""),
         ("oncf-change={choose(s)}", "oncf-change={save(s)}"),
-        ("oncf-change={choose(s)}/>", "oncf-change={choose(s)}>x</cf-url-param>"),
+        (
+            "oncf-change={choose(s)}/>",
+            "oncf-change={choose(s)}>x</cf-url-param>",
+        ),
     ] {
         let bad = src.replace(from, to);
         assert_ne!(bad, src);
@@ -5531,7 +5534,10 @@ fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
     }
 
     // A plan from another compiler is held to the same rules.
-    let reject = |change: &dyn Fn(&mut PlanMap<Text, EventBinding>, &mut Vec<TemplateNode>)| {
+    let reject = |change: &dyn Fn(
+        &mut std::collections::BTreeMap<Text, EventBinding>,
+        &mut Vec<TemplateNode>,
+    )| {
         let mut plan = plan.clone();
         let node = plan
             .templates

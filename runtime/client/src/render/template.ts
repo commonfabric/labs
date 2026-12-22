@@ -9,8 +9,8 @@ import type {
   TemplateNode,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
-import { isUrlParameter } from "./url-parameter.ts";
 import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
+import { isUrlParameter } from "./url-parameter.ts";
 
 type Path = readonly number[];
 

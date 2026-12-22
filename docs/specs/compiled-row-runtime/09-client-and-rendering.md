@@ -815,8 +815,8 @@ the server and in the browser.
   - A person can be led to open a link without choosing what it says, so
     the event counts as no gesture. A plan is refused unless the event is
     bound to a handler that runs on the client (CLIENT-52), and such a
-    handler reads and writes only session-scope rows. The text is untrusted:
-    the handler checks it.
+    handler writes only session-scope rows. The text is untrusted: the
+    handler checks it.
   - The URL is sent to the deployment when the page loads, and stays in the
     browser's history. The hole of `value` has a sink that only a public
     value reaches (CLIENT-62). A pattern shares a private field by

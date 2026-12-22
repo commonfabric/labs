@@ -1609,7 +1609,7 @@ impl<'a> Lower<'a, '_> {
                     .any(|event: &EventBinding| event.prediction != Prediction::SessionLocal))
         {
             return Err(f.fail(
-                "opening a link sends this event, so bind a handler that reads and writes only \
+                "opening a link sends this event, so bind a handler that writes only \
                  `PerSession` state",
             ));
         }
