@@ -99,8 +99,8 @@ keeps 45 days. GitHub keeps each report for 90 days. The scheduled job writes th
 page and server timings into that report. Charts need no change to the
 dashboard. No new tile is planned.
 
-The old report had 1,098 product timings, and most never led to an action. The
-new report holds only timings that an item in this plan names.
+The old report had 1,098 product timings, which is too many to follow one by one.
+The new report adds only timings that an item in this plan names.
 
 Longer history is kept in git: each move of the accepted version records its
 timings.
