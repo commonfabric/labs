@@ -104,6 +104,10 @@ fn null_and_absence_stay_apart_in_every_operator() {
             ["'a'", "''", "absent", "absent"],
         ),
         (
+            "const n = x === null ? undefined : x === undefined ? bare('b') : note(x); return word(n?.edited) + (n === undefined ? ' no row' : ' row')",
+            ["'a' row", "'' row", "absent no row", "absent row"],
+        ),
+        (
             "const n = note(x); return n ? n.text : n === null ? 'null' : 'absent'",
             ["a", "", "null", "absent"],
         ),
@@ -222,10 +226,43 @@ fn null_and_absence_stay_apart_in_every_operator() {
         ),
     ] {
         let expected = expected.map(|text| Value::Text(text.into()));
-        match std::panic::catch_unwind(|| results(body)) {
-            Ok(actual) if actual == expected => println!("PASS {body}"),
-            Ok(actual) => println!("DIFF {body}\n  {actual:?}"),
-            Err(e) => println!("FAIL {body} {:?}", e.downcast_ref::<String>()),
+        assert_eq!(results(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_choice_between_null_and_a_value_carries_the_label_of_its_reason() {
+    let mut app = App::new(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { raw: Default<string, "">; out: Default<string, ""> };
+        const known = (raw: string): string | null => raw === "" ? null : raw;
+        const load = handler<void, State>((_, s) => {
+            s.out = known(s.raw) === null ? "none" : "some";
+        });
+        const clear = handler<void, State>((_, s) => {
+            s.out = known("") === null ? "none" : "some";
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s), clear: clear(s)}));
+    "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let public = app.labels.public();
+    let raw = app.field("raw");
+    for (stored, shown) in [("", "none"), ("x", "some")] {
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        let secret = Datum::new(Value::Text(stored.into()), private.clone());
+        row.fields.insert(raw, secret);
+        for (handler, shown, label) in [("load", shown, &private), ("clear", "none", &public)] {
+            let (run, _) = app.send(handler, Value::Record(BTreeMap::new()), "alice");
+            let expected = Datum::new(Value::Text(shown.into()), label.clone());
+            assert_eq!(app.stored(&run, "out"), expected, "{stored:?} {handler}");
         }
     }
 }
