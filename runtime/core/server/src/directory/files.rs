@@ -349,6 +349,10 @@ impl Shared {
             let Ok(mut turn) = self.available(id) else {
                 continue;
             };
+            // A fenced space keeps its job and must not hold up the others.
+            if turn.slot.fenced() {
+                continue;
+            }
             let time = now();
             if turn.slot.live.is_none()
                 && self

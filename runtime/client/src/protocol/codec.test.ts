@@ -27,7 +27,7 @@ import {
   outcomeTarget,
 } from "./codec.ts";
 import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
-import { readCoseRecord } from "./cose.ts";
+import { readCoseRecord } from "@commonfabric/identity/cose";
 import {
   decodeMaterialMessage,
   decodeMaterialResponse,

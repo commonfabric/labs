@@ -56,7 +56,8 @@ pub struct Install {
         required_unless_present_any = ["revision", "lock", "watch"]
     )]
     pub first: bool,
-    /// Require this lineage revision and the corresponding lock
+    /// Require this lineage revision and the corresponding lock. Defaults to
+    /// the revision recorded beside the lock
     #[arg(long, visible_alias = "expect-revision", requires = "lock")]
     pub revision: Option<u64>,
     /// Keep refusal summaries in the JSON result only
@@ -65,7 +66,8 @@ pub struct Install {
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
-    /// Read the compiler lock and write it after a committed save
+    /// Read the compiler lock, and after a committed save write it and record
+    /// the revision in FILE.revisions
     #[arg(long)]
     pub lock: Option<PathBuf>,
     /// Allow the compiler to update the supplied lock

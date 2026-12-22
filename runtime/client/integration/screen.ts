@@ -4,12 +4,11 @@ import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 import type { Page } from "playwright-core";
 
-import {
-  decodeExecutablePlanForTestingOnly as decodeExecutablePlan,
-  encodeExecutablePlanForTestingOnly as encodeExecutablePlan,
-} from "@commonfabric/pattern-language/for-testing-only";
+import { sha256 } from "@commonfabric/content-hash";
 
+import { planFacts } from "../bench/bench-install.ts";
 import { build } from "../scripts/build-browser.ts";
+import { buildFixture } from "../scripts/native-fixture.ts";
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
 import { buildShell, prepareShell } from "../src/boot/assets.ts";
 import { checkBudget, firstScreen, networkSample } from "../src/boot/mod.ts";
@@ -53,15 +52,20 @@ export async function checkBundle(survey: "home" | "fabrichat") {
         new Set(main.links.map((link: { hash: string }) => link.hash)),
       );
     const inputs = [];
-    const paths = [];
-    for (const artifact of manifest.plans) {
-      const path = dir + "/" + artifact.file;
-      paths.push(path);
-      const plan = decodeExecutablePlan(await Deno.readFile(path));
-      expect(encodeExecutablePlan(plan).planHash.toHex()).toBe(artifact.hash);
+    const paths = manifest.plans.map((artifact: { file: string }) =>
+      dir + "/" + artifact.file
+    );
+    const { fixture } = await buildFixture(
+      dir,
+      fromFileUrl(new URL("runtime/client/demo/fixtures.rs", root)),
+    );
+    const facts = await planFacts(fixture, paths);
+    for (const [i, artifact] of manifest.plans.entries()) {
+      const bytes = await Deno.readFile(paths[i]);
+      expect(sha256(bytes).toHex()).toBe(artifact.hash);
       for (const [input, relation, field] of artifact.inputs) {
-        expect(plan.inputs.has(input)).toBe(true);
-        expect(plan.relations.get(relation)?.fields.has(field)).toBe(true);
+        expect(facts[i].inputs).toContain(input);
+        expect(facts[i].fields[relation]).toContain(field);
         inputs.push([input, relation, field]);
       }
     }

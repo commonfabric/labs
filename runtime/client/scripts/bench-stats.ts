@@ -134,6 +134,9 @@ export interface TopicsFixture {
   digest: string;
   count: number;
   pattern: string;
+
+  /** Names the shape of the generated boards, on records that state one. */
+  generated?: string;
 }
 
 /** Checks run mode and fixture identity for both timings and resource deltas. */
@@ -164,7 +167,12 @@ export function matchesFixture(
       !board || typeof board !== "object" ||
       Reflect.get(board, "pattern") !== snapshot.pattern
     ) return false;
-    // Generated boards depend on their size and the app, not the export.
+    // Generated boards depend on their size, their shape and the app, not the
+    // export.
+    if (
+      fixture !== "topics" &&
+      Reflect.get(board, "generated") !== snapshot.generated
+    ) return false;
     if (
       fixture === "topics" && (
         Reflect.get(board, "digest") !== snapshot.digest ||

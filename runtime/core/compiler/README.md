@@ -76,12 +76,27 @@ manifest of that module and its transitive source imports, without a lock. The
 policy digest holds the 32 bytes of the fid1 hash over the domain and manifest
 in CFC §4.3.6.
 
-The supported declaration forms are a space reader granted the matching user
-alternative, and a verified local export with optional nested `inputWitness`
-requirements, including the custody seal. The latter rule can drop its clause or
-add the seal as a reader. Unsupported forms give a compile error. An executable
-with a module policy fails PLAN-50 because the kernel cannot install the
-manifest or evaluate the required evidence. Source analysis grants no access.
+The executable carries the selected policies and their digests. The
+[executor](../exec/src/cfc/exchange.rs) binds each policy to the space where the
+plan is installed. The [kernel](../kernel/src/decisions/exchange.rs) applies a
+rule only to the matching policy alternative. Two forms compile.
+
+- A reader rule adds the authenticated space reader as an alternative for that
+  access, as in the
+  [reader example](../../../patterns/examples/cfc-exchange-rules/direct-release.tsx).
+  Every other clause still applies. A write to a public field still needs a
+  label that fits that field.
+- A transformation rule matches a verified local export, optionally with nested
+  `inputWitness` requirements including the custody seal. It can add the seal as
+  a reader or remove the matching alternative. Removing the last alternative
+  removes that clause. The [verifier](../verify/src/plan.rs) recognizes the
+  operation only with an independent host measurement for that exact executable
+  and operation. The directory server and `cf test` do not supply those
+  measurements. Endorsing a UI control does not endorse a transformation.
+
+Other rule forms give a compile error. A signed action cannot serve as a module
+exchange guard. A separate `UserRole` clause still applies after exchange. See
+[Review a saved copy](../../../docs/common/patterns/compiled.md#review-a-saved-copy).
 
 ## Captured lists
 

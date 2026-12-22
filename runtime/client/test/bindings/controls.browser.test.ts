@@ -6,7 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { chrome, unitOnly } from "../../integration/browser.ts";
 import { rowPath } from "../../src/address/mod.ts";
 import { buildShell } from "../../src/boot/assets.ts";
-import { didFromDigest } from "../../src/identity/principal.ts";
+import { didFromDigest } from "@commonfabric/identity/peer";
 
 const origin = "https://shop.example";
 const did = didFromDigest(new Uint8Array(32));

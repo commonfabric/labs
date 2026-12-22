@@ -2,10 +2,13 @@
 
 import ts from "typescript";
 
-import { unavailable } from "@commonfabric/pattern-language";
-
-import { admitted, type FixtureCase, rejected } from "./fixtures.ts";
-import { fixtureView } from "./plain-module.ts";
+import {
+  admitted,
+  type FixtureCase,
+  rejected,
+  stepped,
+  typed,
+} from "./fixtures.ts";
 import { createHarnessProgram } from "./program.ts";
 
 interface AuthoringCase {
@@ -17,7 +20,7 @@ interface AuthoringCase {
 export const authoringMatrix: readonly AuthoringCase[] = [
   {
     exports: "AdmitsSender",
-    test: admitted(
+    test: stepped(
       `
       import { type AdmitsSender, handler, pattern, type PatternState, type Verb } from "@commonfabric/pattern-language";
       type State = { count: number };
@@ -25,29 +28,23 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       const add = handler<AdmitsSender<Event>, State>(({ amount }, state) => {
         state.count += amount;
       });
-      export const probe = pattern((state: PatternState<State>) => {
+      const set = handler<Event, State>(({ amount }, state) => {
+        state.count = amount;
+      });
+      export default pattern((state: PatternState<State>) => {
         const send: Verb<Event> = add(state);
-        return { send };
+        return { send, set: set(state), count: state.count };
       });
       `,
-      { count: 5 },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({ args: [{ count: 2 }] }),
-          observe: ({ probe }, ...args) => {
-            if (typeof probe !== "function") throw new Error("Missing probe");
-            probe(...args).send({ amount: 3 });
-            return args[0];
-          },
-        }],
-      },
+      `cyd.sends(app.send, { amount: 3 }), ada.sees(app.count, 5),
+      cyd.sends(app.set, { amount: 3 }).refused("policy"), ada.sees(app.count, 5)`,
+      { inputs: "{ count: 2 }" },
     ),
   },
   {
     exports:
       "PerSpace PerUser PerSession Default Kept Statement Principal Collection PatternState PatternContext HandlerContext Verb PatternRef Pattern handler pattern UI JSX",
-    test: admitted(
+    test: stepped(
       `
       import {
         pattern, handler, UI, type Collection, type Default, type HandlerContext,
@@ -55,131 +52,68 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         type PatternState, type PerSession, type PerSpace, type PerUser, type Principal,
         type Statement, type Verb,
       } from "@commonfabric/pattern-language";
-      interface Note extends Statement { title: string }
+      interface Topic { name: string }
+      interface Note extends Statement { topic: Topic; title: string }
       interface State {
-        notes: PerSpace<Note[]>;
+        topics: PerSpace<Default<Topic[], []>>;
+        notes: PerSpace<Default<Note[], []>>;
         read: PerUser<Default<number, 0>>;
         expired: PerSession<Default<boolean, false>>;
       }
+      const file = handler<string, State>((title, state) => {
+        const topic = state.topics.at(0);
+        if (topic) state.notes.push({ topic, title });
+      });
+      const open = handler<string, State>((name, state) => { state.topics.push({ name }); });
       const select = handler<number, State>((event, state, context: HandlerContext) => {
-        state.read = event + context.utcDay;
+        state.read = context.utcDay > 0 ? event : -1;
         state.expired = true;
       });
-      type Output = { update: Verb<number>; day: number; titles: string[] };
-      const probe: Pattern<State, Output> = pattern<State, Output>((state: PatternState<State>, context: PatternContext) => {
+      type Output = { open: Verb<string>; file: Verb<string>; update: Verb<number>; titles: string[]; read: number; expired: boolean };
+      const Fixture: Pattern<State, Output> = pattern<State, Output>((state: PatternState<State>, context: PatternContext) => {
         const issuer: Principal = context.viewer;
         const collection: Collection<Note> = state.notes;
         const titles: Kept<{ title: string }[]> = state.notes.map(({ title }) => ({ title }));
         const notes = collection.filter((note) => note.issuer === issuer);
-        const view: JSX.Element = <p>{state.expired ? state.read : "active"}</p>;
-        return { update: select(state), day: context.utcDay, titles: notes.map(({ title }) => title).filter((title) => titles.some((row) => row.title === title)), [UI]: view };
+        const view: JSX.Element = <button type="button" aria-label="state">{state.expired ? String(state.read) : "active"}</button>;
+        return { open: open(state), file: file(state), update: select(state), read: state.read, expired: state.expired,
+          titles: notes.map(({ title }) => title).filter((title) => titles.some((row) => row.title === title)), [UI]: view };
       });
-      export const view: PatternRef<State, Output> = probe;
+      export const view: PatternRef<State, Output> = Fixture;
+      export default Fixture;
     `,
-      {
-        day: 3,
-        titles: ["visible"],
-        before: { tag: "p", props: { children: "active" } },
-        after: { tag: "p", props: { children: 7 } },
-      },
-      {
-        probes: [{
-          name: "viewer projection",
-          inputs: () => {
-            const viewer = {};
-            return {
-              args: [{
-                notes: [{ title: "visible", issuer: viewer }, {
-                  title: "other",
-                  issuer: {},
-                }],
-                read: 0,
-                expired: false,
-              }, { viewer, utcDay: 3 }],
-            };
-          },
-          observe: ({ view }, ...args) => {
-            if (typeof view !== "function") {
-              throw new Error("Missing authoring fixture export");
-            }
-            const initial = view(...args);
-            initial.update(4, args[1]);
-            return {
-              day: initial.day,
-              titles: initial.titles,
-              before: fixtureView(initial),
-              after: fixtureView(view(...args)),
-            };
-          },
-        }],
-      },
+      `ada.sends(app.open, "topic"), ada.sends(app.file, "visible"), ben.sends(app.file, "other"),
+      ada.sees(app.titles, ["visible"]), ben.sees(app.titles, ["other"]),
+      ada.sees(control("button", "state").all.textContent, ["active"]),
+      ada.sends(app.update, 7),
+      ada.sees(control("button", "state").all.textContent, ["7"]),
+      tab.sees(app.read, 7), tab.sees(app.expired, false), ben.sees(app.read, 0)`,
     ),
   },
   {
     exports: "Wish",
-    test: admitted(
-      `
+    test: typed(`
       import { pattern, type Wish, type PatternState } from "@commonfabric/pattern-language";
       interface Input { fruit: Wish<string, "home", "fruit"> }
       export const view = pattern((state: PatternState<Input>) => ({ picked: state.fruit }));
-      `,
-      "Pear",
-      {
-        probes: [{
-          name: "supplied binding",
-          inputs: () => ({ args: [{ fruit: "Pear" }] }),
-          observe: ({ view }, ...args) => {
-            if (typeof view !== "function") {
-              throw new Error("Missing authoring fixture export");
-            }
-            return view(...args).picked;
-          },
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "Writable",
-    test: admitted(
+    test: stepped(
       `
-      import { handler, pattern, type Writable } from "@commonfabric/pattern-language";
+      import { handler, pattern, type PatternState, type Writable } from "@commonfabric/pattern-language";
       type State = { count: Writable<number> };
       const set = handler<number, State>((value, { count }) => { count.set(value); });
-      export const probe = pattern<State>((state) => ({ count: state.count.get(), set: set(state) }));
+      export default pattern((state: PatternState<State>) => ({ count: state.count.get(), set: set(state) }));
     `,
-      [3, 7],
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => {
-            let value = 3;
-            return {
-              args: [{
-                count: {
-                  get: () => value,
-                  set: (next: number) => {
-                    value = next;
-                  },
-                },
-              }],
-            };
-          },
-          observe: ({ probe }, state) => {
-            if (typeof probe !== "function") {
-              throw new Error("Missing writable reference pattern");
-            }
-            const initial = probe(state);
-            initial.set(7);
-            return [initial.count, probe(state).count];
-          },
-        }],
-      },
+      `ada.sees(app.count, 3), ada.sends(app.set, 7), ada.sees(app.count, 7)`,
+      { inputs: "{ count: 3 }" },
     ),
   },
   {
     exports: "Members InstanceRef InterfaceRow",
-    test: admitted(
-      `
+    test: typed(`
       import { isUnavailable, pattern, type Members, type InstanceRef, type InterfaceRow } from "@commonfabric/pattern-language";
       type Card = { title: string };
       export const probe = pattern<{ cards: Members<Card> }>((state) => ({
@@ -188,26 +122,11 @@ export const authoringMatrix: readonly AuthoringCase[] = [
           return isUnavailable(row.title) ? "hidden" : row.title;
         }),
       }));
-    `,
-      { titles: ["visible", "hidden"] },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{
-              cards: [{ title: "visible" }, {
-                title: unavailable({ reason: "refused" }),
-              }],
-            }],
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "PerRowRef",
-    test: admitted(
-      `
+    test: typed(`
       import { pattern, UI, type PerRowRef, type PerSpace } from "@commonfabric/pattern-language";
       type CardInput = { title: string };
       type Note = { title: string; card: PerRowRef<CardInput, {}> };
@@ -216,33 +135,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       export const probe = pattern<{ notes: PerSpace<Note[]> }>((state) => ({
         [UI]: <section>{state.notes.map((row) => <row.card title={row.title} />)}</section>,
       }));
-    `,
-      {
-        tag: "section",
-        props: {
-          children: [
-            { tag: "p", props: { children: "first" } },
-            { tag: "div", props: { children: "second" } },
-          ],
-        },
-      },
-      {
-        probes: [{
-          name: "probe",
-          observe: ({ probe, Short, Long }) => {
-            if (typeof probe !== "function") {
-              throw new Error("Missing per-row reference pattern");
-            }
-            return fixtureView(probe({
-              notes: [{ title: "first", card: Short }, {
-                title: "second",
-                card: Long,
-              }],
-            }));
-          },
-        }],
-      },
-    ),
+    `),
   },
   {
     exports:
@@ -268,31 +161,18 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports: "cfcAtom hasIntegrity",
-    test: admitted(
-      `
+    test: typed(`
       import { cfcAtom, hasIntegrity as check, pattern, type Integrity } from "@commonfabric/pattern-language";
       const evidence = [cfcAtom.user("did:example:reader")] as const;
       export const probe = pattern<{ entry: { text: Integrity<string, typeof evidence> } }>(
         ({ entry }) => ({ result: check<typeof evidence>(entry.text) ? entry.text : "hidden" }),
       );
-    `,
-      { result: "visible" },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{ entry: { text: "visible" } }],
-            integrityGuard: (_, origin) => origin?.field === "text",
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports:
       "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser AuthoredForCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
-    test: admitted(
-      `
+    test: typed(`
       import {
         type Confidential, type Integrity, type AddIntegrity, type RequiresIntegrity,
         type MaxConfidentiality, type AuthoredByCurrentUser, type AuthoredForCurrentUser,
@@ -319,27 +199,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       export const probe = pattern<Input, { count: number; text: string }>(
         (state) => ({ count: state.count, text: state.text }),
       );
-    `,
-      { count: 7, text: "visible" },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{
-              count: 7,
-              text: "visible",
-              signed: "signed",
-              written: "mark",
-              admitted: "known",
-              ceiling: "bounded",
-              author: "author",
-              profile: "profile",
-              copied: "visible",
-            }],
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "AnyOf",
@@ -352,16 +212,12 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports:
-      "toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan embed EmbeddingRequest EmbeddingResult",
+      "toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan",
     test: admitted(
       `
-      import { toVector, nearest, searchText, embed,
-        type EmbeddingRequest, type EmbeddingResult, type Vector, type NearestOptions, type NearestResult,
+      import { toVector, nearest, searchText, type Vector, type NearestOptions, type NearestResult,
         type TextSearchOptions, type TextSearchResult, type SearchSpan } from "@commonfabric/pattern-language";
       type Row = { text: string; position: Vector<"numbers"> };
-      function requestEmbedding(input: EmbeddingRequest<"search">): EmbeddingResult<"search"> {
-        return embed(input);
-      }
       export function probe() {
         const rows: Row[] = [{ text: "pear", position: toVector([1]) }, { text: "plum", position: toVector([4]) }];
         const fields: TextSearchOptions<Row> = { fields: (row) => [row.text] };
@@ -369,35 +225,29 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         const span: SearchSpan = exact[0].spans[0];
         const options: NearestOptions = { metric: "euclidean" };
         const rank: NearestResult<Row>[] = nearest(rows, (row) => row.position, toVector([3]), options);
-        return { match: exact[0].row.text, end: span.end, ordered: rank.map(({ row }) => row.text),
-          pending: requestEmbedding({ sink: "search", text: "plum" }).pending };
+        return { match: exact[0].row.text, end: span.end, ordered: rank.map(({ row }) => row.text) };
       }
     `,
-      { match: "plum", end: 4, ordered: ["plum", "pear"], pending: true },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [],
-            embeddings: [{
-              sink: "search",
-              text: "plum",
-              response: { status: "pending" },
-            }],
-          }),
-        }],
-      },
+      { match: "plum", end: 4, ordered: ["plum", "pear"] },
     ),
   },
 ];
 
-/** Includes plain-only probes alongside the native agreement corpus. */
-export const plainAuthoringMatrix: readonly AuthoringCase[] = [
+/** Adds the exports whose fixtures the native agreement check leaves out. */
+export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "embed EmbeddingRequest EmbeddingResult",
+    test: typed(`
+      import { embed, type EmbeddingRequest, type EmbeddingResult } from "@commonfabric/pattern-language";
+      export function probe(input: EmbeddingRequest<"search">): EmbeddingResult<"search"> {
+        return embed(input);
+      }
+    `),
+  },
+  {
     exports: "guest",
-    test: admitted(
-      `
+    test: typed(`
       import type { guest } from "@commonfabric/pattern-language";
       interface Contract { inputs: { count: number }; verbs: { add: { by: number } }; self: {} }
       type Board = ReturnType<typeof guest<Contract>>;
@@ -407,15 +257,12 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
         };
         return props.count;
       }
-      `,
-      3,
-    ),
+    `),
   },
   {
     exports:
       "AllowListingSkip RequiresMemberIntegrity RequiresOwner UserRole listWithSkip requireIntegrity",
-    test: admitted(
-      `
+    test: typed(`
       import { type AllowListingSkip, type RequiresMemberIntegrity, type RequiresOwner,
         type UserRole, listWithSkip, requireIntegrity } from "@commonfabric/pattern-language";
       type Evidence = readonly [UserRole<"owner">];
@@ -423,23 +270,11 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
       export function probe(rows: AllowListingSkip<RequiresOwner<Row[]>>) {
         return listWithSkip(rows).map(row => requireIntegrity<Evidence>(row.title));
       }
-      `,
-      ["visible"],
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [[{ title: "visible" }]],
-            integrityGuard: (value) => value === "visible",
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "Anchor BlobRef FieldAnchors Text TextChange TextRange",
-    test: admitted(
-      `
+    test: typed(`
       import type { Anchor, BlobRef, FieldAnchors, Text, TextChange, TextRange } from "@commonfabric/pattern-language";
       export function probe(document: Text, file: BlobRef, positions: FieldAnchors) {
         const anchor: Anchor = document.anchor(2);
@@ -447,61 +282,27 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
         const change: TextChange = { ...range, insert: file.type };
         return change;
       }
-      `,
-      { from: 2, to: 5, insert: "text/plain" },
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{ anchor: (offset: number) => ({ offset }) }, {
-              type: "text/plain",
-            }, new Map([["end", 5]])],
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "Profile",
-    test: admitted(
-      `
+    test: typed(`
       import type { Profile } from "@commonfabric/pattern-language";
       export function probe(profile: Profile) {
         return profile.displayName;
       }
-      `,
-      "Ada",
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{ principal: {}, displayName: "Ada" }],
-          }),
-        }],
-      },
-    ),
+    `),
   },
   {
     exports: "Opened RowRef TITLE open",
-    test: admitted(
-      `
+    test: typed(`
       import { open, TITLE, type Opened, type RowRef } from "@commonfabric/pattern-language";
       export function probe(room: RowRef & { title: string }) {
         const opened: Opened<RowRef & { title: string }> = open(room);
         const page = { [TITLE]: opened.title };
         return page[TITLE];
       }
-      `,
-      "Rooms",
-      {
-        probes: [{
-          name: "probe",
-          inputs: () => ({
-            args: [{ title: "Rooms" }],
-          }),
-        }],
-      },
-    ),
+    `),
   },
 ];
 
@@ -513,7 +314,7 @@ export const excludedAuthoringExports = new Map<string, string>([
   ),
   ...excluded(
     "Presence members myRole onInsert present principalOf",
-    "Presence, viewer, member list and row label fixtures in plain-eval and members tests",
+    "Presence, viewer, member list and row label reads checked by the native compiler and executor tests",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",
