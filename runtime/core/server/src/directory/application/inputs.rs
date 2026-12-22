@@ -225,7 +225,9 @@ impl Inputs {
                 space,
                 instance: Id::from_bytes(row),
             };
-            self.external.push(address);
+            if !self.external.contains(&address) {
+                self.external.push(address);
+            }
             (*address.handle().as_bytes(), provider)
         };
         self.bindings.insert(

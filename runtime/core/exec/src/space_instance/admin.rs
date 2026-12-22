@@ -1942,9 +1942,8 @@ fn compatible_value(
     }
 }
 
-/// Bindings supplied by the executor have passed the source's type, label
-/// and capability checks. This entry point verifies the destination slot.
-/// A missing optional input and a required input accept the same handle.
+/// Resolve the interface of a required or optional instance slot.
+/// Optionality changes whether the handle may be absent.
 pub fn instance_interface(plan: &ExecutablePlan, slot: &InputDef) -> Option<InterfaceId> {
     let ty = match plan.types[slot.ty.0 as usize] {
         TypeDef::Optional { value } => value,
@@ -1970,6 +1969,8 @@ fn instance_binding(
             && edge.consumer == hash.0 && edge.input == id.0)
 }
 
+/// Bindings supplied by the executor have passed the source's type, label
+/// and capability checks. This entry point verifies the destination slot.
 pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {

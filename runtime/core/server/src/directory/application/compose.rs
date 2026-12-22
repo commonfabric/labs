@@ -334,7 +334,8 @@ impl Program {
         let plan = self.declaration().plan;
         let mut arguments = BTreeMap::new();
         for (&input, slot) in &plan.inputs {
-            if !matches!(plan.types[slot.ty.0 as usize],TypeDef::Reference{kind:RefKind::Instance{interface:i}} if i==interface)
+            if commonfabric_core_exec::space_instance::instance_interface(&plan, slot)
+                != Some(interface)
             {
                 continue;
             }

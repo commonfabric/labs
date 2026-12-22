@@ -920,7 +920,15 @@ impl BrowserBindings {
                         mark,
                     );
                 }
-                arguments.extend(reader.external_arguments(id, interface, &mut parent.world)?);
+                // Clear the previous query parameters on withdrawal, even
+                // when the parent projection came from the same viewer's cache.
+                let projected =
+                    reader
+                        .declaration()
+                        .input_arguments(name, id, interface, &mut parent.world)?;
+                if resolved.is_some() {
+                    arguments.extend(projected);
+                }
                 continue;
             }
             let replaced;
