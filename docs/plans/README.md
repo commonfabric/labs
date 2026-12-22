@@ -48,6 +48,10 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Unify Weaver Ask and CF harness](weaver-ask-console.md) sequences typed
   callbacks, a cohesive handles module, one session UI for both command aliases,
   and hands-on demo validation across labs, Weaver, and Loom.
+- [Declared one-time release](declared-one-time-release.md) lets a person post
+  a private value from a compiled pattern with one reviewed press. The author
+  declares the action and the field that receives the value, and the handler
+  uses an ordinary `push()` or assignment. It needs a specs ruling first.
 - [Release gates without an integrity union](cfc-release-gate-integrity.md)
   keeps one consumed value's evidence from releasing another value's clause:
   the write, sink and display gates run value-intrinsic rules at each location
