@@ -5,7 +5,19 @@ import { expect } from "@std/expect";
 import { dirname } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { encodeControl, type EndSession } from "@commonfabric/client/protocol";
+import {
+  decodeClientMessage,
+  decodeServerMessage,
+  encodeControl,
+  type EndSession,
+  spaceVerbs,
+} from "@commonfabric/client/protocol";
+import {
+  didFromDigest,
+  RowDriver,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
+import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -16,8 +28,14 @@ import {
 } from "../../client/integration/browser.ts";
 import { playwrightInstalled } from "../../client/integration/playwright.ts";
 import { assetPath } from "../../client/src/boot/manifest.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/location.ts";
+import { openDirectory } from "../src/row/membership.ts";
 import {
   installBuild,
   invite,
@@ -134,6 +152,54 @@ async function inject(page: Page, url: string, keep: boolean) {
   return { ...result, requests };
 }
 
+/** Drops the first successful redemption receipt before Home can record the join. */
+async function loseRedemptionReceipt(page: Page, space: string) {
+  const committed = Promise.withResolvers<void>();
+  const calls = { previews: 0, redemptions: 0 };
+  await page.routeWebSocket("**/*", (socket) => {
+    const upstream = socket.connectToServer();
+    let redeem: string | undefined;
+    socket.onMessage((payload) => {
+      if (typeof payload !== "string" && payload[5] === 0) {
+        const read = decodeClientMessage(new Uint8Array(payload));
+        if (
+          read.kind === "subscribe" && read.space === space &&
+          read.view === 5
+        ) calls.previews++;
+      }
+      if (typeof payload !== "string" && payload[5] === 41) {
+        const event = decodeSigned(new Uint8Array(payload));
+        if (
+          event.kind === "event" &&
+          spaceDigest(didFromPublicKey(event.spaceId)) === space &&
+          event.target.handler === spaceVerbs.redeem
+        ) {
+          calls.redemptions++;
+          if (calls.redemptions === 1) redeem = event.clientEventId.toHex();
+        }
+      }
+      upstream.send(payload);
+    });
+    upstream.onMessage((payload) => {
+      if (redeem && typeof payload !== "string" && payload[5] === 5) {
+        const frame = decodeServerMessage(new Uint8Array(payload));
+        if (
+          frame.kind === "frame" &&
+          frame.outcomes.some((outcome) =>
+            outcome.clientEventId === redeem &&
+            outcome.kind === "committed"
+          )
+        ) {
+          committed.resolve();
+          return;
+        }
+      }
+      socket.send(payload);
+    });
+  });
+  return { calls, committed: committed.promise };
+}
+
 describe("Shipped row shell", () => {
   for (
     const [name, launch] of Object.entries({ Chrome: chrome, WebKit: webkit })
@@ -165,6 +231,111 @@ describe("Shipped row shell", () => {
         });
       }, install);
     });
+  }
+
+  it("resumes a join without an instance after a single-use redemption commits", async () => {
+    const owner = new SigningKey();
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const guest = new SigningKey(seed);
+    await withDirectory(owner, guest.did, async (server, _, dir) => {
+      const link = await invite(server, owner);
+      link.searchParams.delete("instance");
+      const address = link.searchParams.get("address")!.replace(
+        /~space$/,
+        "~root",
+      );
+      const path = dirname(dir) + "/guest.key";
+      await Deno.writeFile(path, seed, { mode: 0o600 });
+      await chrome(async (page) => {
+        const { calls, committed } = await loseRedemptionReceipt(
+          page,
+          server.space,
+        );
+        const join = page.getByRole("button", { name: "Join", exact: true });
+        await page.goto(link.href);
+        await join.click();
+        await page.getByLabel("Identity key file").setInputFiles(path);
+        await withStuckNet(committed, "First redemption committed");
+        await page.goto("about:blank");
+        const driver = await RowDriver.connectDirectory(
+          server.url,
+          guest,
+          server.identity,
+          spaceDigest(guest.did),
+        );
+        try {
+          const root = await driver.resolve(
+            "cf://" + link.host + "/" + guest.did + "/~root",
+          );
+          if (root.kind !== "found") throw new Error("Missing Home");
+          const home = await openDirectory(driver, guest.did, root.entity);
+          expect(await home.pending()).toMatchObject([{
+            kind: "join",
+            instance: server.instance,
+          }]);
+          expect(await home.spaces()).toEqual([]);
+          await page.goto(link.href);
+          await join.click();
+          const destination = rowLocation(link, { address, embed: false }).href;
+          await page.waitForURL(destination);
+          expect(calls).toEqual({ previews: 1, redemptions: 1 });
+          expect(await home.pending()).toEqual([]);
+          expect(await home.spaces()).toMatchObject([{
+            did: didFromDigest(Uint8Array.fromHex(server.space)),
+            role: "writer",
+          }]);
+        } finally {
+          await driver.close();
+        }
+      });
+    }, installBuild("../shell/src/row/start.ts"));
+  });
+
+  for (const preview of [true, false]) {
+    it(
+      preview
+        ? "previews and joins without an instance in the invitation link"
+        : "joins directly without an instance in the invitation link",
+      async () => {
+        const owner = new SigningKey();
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const guest = new SigningKey(seed);
+        await withDirectory(owner, guest.did, async (server, _, dir) => {
+          const link = await invite(server, owner);
+          link.searchParams.delete("instance");
+          const address = link.searchParams.get("address")!.replace(
+            /~space$/,
+            "~root",
+          );
+          const path = dirname(dir) + "/guest.key";
+          await Deno.writeFile(path, seed, { mode: 0o600 });
+          await chrome(async (page) => {
+            await page.goto(link.href);
+            const join = page.getByRole("button", {
+              name: "Join",
+              exact: true,
+            });
+            const start = preview
+              ? page.getByRole("button", { name: "Preview invitation" })
+              : join;
+            await start.click();
+            expect(page.url()).toBe(server.url + "/join");
+            await page.getByLabel("Identity key file").setInputFiles(path);
+            if (preview) {
+              await page.getByText(/Join as writer|Invitation unavailable/)
+                .waitFor();
+              expect(await page.locator("pre").innerText()).toContain(
+                "Role writer",
+              );
+              await join.click();
+            }
+            await page.waitForURL(
+              rowLocation(link, { address, embed: false }).href,
+            );
+          });
+        }, install);
+      },
+    );
   }
 
   it("opens the owner's member, source and history panels on a signed space", async () => {

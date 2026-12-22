@@ -799,7 +799,8 @@ export async function startRowShell(
   installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
-  async function invitation(address: string, route?: string) {
+  let previewedInstance: string | undefined;
+  async function invitation(address: string) {
     const did = localSpace(address);
 
     joining ??= deployment().then((server) => browserRuntime(server, login))
@@ -811,12 +812,7 @@ export async function startRowShell(
       );
     const app = await joining;
     const remote = await app.connect(did);
-    return {
-      ...app,
-      did,
-      instance: route ?? await remote.driver.spaceInstance(),
-      remote,
-    };
+    return { ...app, did, remote };
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
@@ -851,25 +847,40 @@ export async function startRowShell(
       async preview(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { remote, instance } = await invitation(address, route);
-        return previewInvitation(remote, instance, invitationId, secret);
+        const { remote } = await invitation(address);
+        const terms = await previewInvitation(
+          remote,
+          route,
+          invitationId,
+          secret,
+        );
+        previewedInstance = terms.instance;
+        return terms;
       },
       async join(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
-        const { connect, principal, did, instance, remote } = await invitation(
-          address,
-          route,
-        );
+        const { connect, principal, did, remote } = await invitation(address);
         const personal = await directoryFor(connect, principal);
-        const target = membershipTarget(
-          remote.driver,
-          principal,
-          location.host,
-          did,
-          instance,
+        // A spent invitation cannot be previewed again after a lost receipt.
+        const open = async (instance?: string) => {
+          const id = instance ??
+            (await previewInvitation(remote, route, invitationId, secret))
+              .instance;
+          return membershipTarget(
+            remote.driver,
+            principal,
+            location.host,
+            did,
+            id,
+          );
+        };
+        await joinRowSpace(
+          { did, instance: route ?? previewedInstance, open },
+          personal,
+          invitationId,
+          secret,
         );
-        await joinRowSpace(target, personal, invitationId, secret);
         location.replace(rowLocation(new URL(location.href), {
           address: address.replace(/~space$/, "~root"),
           embed: false,

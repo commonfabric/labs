@@ -78,7 +78,15 @@ async fn instance(
             .collect(),
     );
     request.client_event_id = vec![n; 32];
-    let reply = invoke(owner, request).await;
+    // Another turn can hold a provider's space for a moment. The server says
+    // when to send the event again.
+    let reply = loop {
+        let reply = invoke(owner, request.clone()).await;
+        let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
+            break reply;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    };
     let Value::Bytes(id) = result(&reply) else {
         panic!("{reply:?}")
     };
@@ -1707,5 +1715,336 @@ export const Page = pattern(({page}:PatternState<State>):{title:Confidential<str
         open(&server, 2, app, &installed).await,
         ServerMessage::Refusal(_)
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_addresses_bind_locally_and_across_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let address = |instance: Space| {
+        text(&format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&instance.0),
+            hex::encode(instance.1)
+        ))
+    };
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let local = instance(&mut owner, target, &card, 2, &[("title", text("local"))]).await;
+    let remote_card = pattern(&mut owner, other, CARD, 3).await;
+    let remote = instance(
+        &mut owner,
+        other,
+        &remote_card,
+        4,
+        &[("title", text("remote"))],
+    )
+    .await;
+    let source = DIRECT.replace("=>({[UI]", "=>({title:s.card.title,[UI]");
+    let page = pattern(&mut owner, target, &source, 5).await;
+    let input = page.exports.active["input:entry#Page.card"];
+    let app = instance(&mut owner, target, &page, 6, &[("card", address(local))]).await;
+    let outer = instance(&mut owner, target, &page, 10, &[("card", address(app))]).await;
+    shows(open(&server, 1, outer, &page).await, "local");
+    let second = instance(&mut owner, target, &page, 8, &[("card", address(remote))]).await;
+    shows(open(&server, 1, second, &page).await, "remote");
+    bind_input(&mut owner, target, second.1, input, 9, address(local)).await;
+    shows(open(&server, 1, second, &page).await, "local");
+
+    let mut reader = watch(&server, 1, app, &page, "local").await;
+    bind_input(&mut owner, target, app.1, input, 7, address(remote)).await;
+    assert_value(&direct_delta(&mut reader).await, text("remote"));
+    let wrong = text(&format!(
+        "cf://elsewhere.invalid/{}/cfrow1:{}",
+        did(&other.0),
+        hex::encode(remote.1)
+    ));
+    let args = arguments(
+        &[
+            (1, Value::Bytes(app.1.to_vec())),
+            (2, Value::Int(input.into())),
+            (3, wrong),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(&mut owner, event(target, 11, SpaceVerbId::Bind, args, None)).await;
+    assert!(matches!(
+        frame.replies[0].kind,
+        Outcome::Rejected { .. } | Outcome::Refused { .. }
+    ));
+    bind_title(
+        &mut owner,
+        other,
+        remote.1,
+        &remote_card,
+        12,
+        text("changed"),
+    )
+    .await;
+    assert_value(&direct_delta(&mut reader).await, text("changed"));
+    shows(open(&server, 1, app, &page).await, "changed");
+    shows(open(&server, 1, outer, &page).await, "changed");
+
+    drop(reader);
+    let updated = source.replace("<p>", "<span>").replace("</p>", "</span>");
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        &updated,
+        Some(page.to_json().unwrap().into_bytes()),
+        options(13, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    shows(open(&server, 1, app, &page).await, "changed");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_optional_instance_can_be_bound_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let a = instance(&mut owner, target, &card, 2, &[("title", text("present"))]).await;
+    let source = DIRECT
+        .replace("card:InstanceRef", "card?:InstanceRef")
+        .replace(
+            "s.card.title",
+            r#"s.card === undefined ? "absent" : s.card.title"#,
+        );
+    let page = pattern(&mut owner, target, &source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    shows(open(&server, 1, app, &page).await, "absent");
+    let input = page.exports.active["input:entry#Page.card"];
+    bind_input(&mut owner, target, app.1, input, 5, Value::Ref(a.1)).await;
+    shows(open(&server, 1, app, &page).await, "present");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_spread_reads_local_and_inherited_fields_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, local:page.title+" here"
+}));
+"#;
+    let card = pattern(&mut owner, other, CARD, 1).await;
+    let leaf = instance(&mut owner, other, &card, 2, &[("title", text("old"))]).await;
+    let middle = pattern(&mut owner, other, wrapper, 3).await;
+    let page = instance(
+        &mut owner,
+        other,
+        &middle,
+        4,
+        &[("page", Value::Ref(leaf.1))],
+    )
+    .await;
+    let source = DIRECT
+        .replace("title:string", "title:string;local:string;note?:string")
+        .replace(
+            "s.card.title",
+            r#"s.card.local+" "+s.card.title+(s.card.note??"")"#,
+        );
+    let viewer = pattern(&mut owner, space, &source, 5).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&other.0),
+        hex::encode(page.1)
+    ));
+    let app = instance(&mut owner, space, &viewer, 6, &[("card", address)]).await;
+    let mut reader = watch(&server, 1, app, &viewer, "old here old").await;
+    bind_title(&mut owner, other, leaf.1, &card, 7, text("new")).await;
+    assert_value(&direct_delta(&mut reader).await, text("new here new"));
+    shows(open(&server, 1, app, &viewer).await, "new here new");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_spread_tracks_another_space_without_a_middle_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 3},
+        "sender_role": true,
+        "invitation_lifetime_ms": 60_000,
+        "invitation_by_secret": true
+    });
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let middle = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let other = (id(12), create(&mut owner, &genesis(12, 1, 8)).await);
+    let address = |instance: Space| {
+        text(&format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&instance.0),
+            hex::encode(instance.1)
+        ))
+    };
+    let card = pattern(&mut owner, other, CARD, 1).await;
+    let leaf = instance(&mut owner, other, &card, 2, &[("title", text("old"))]).await;
+    let owner_source = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:s.card.title+" here"
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, extra:"wrapper"
+}));
+"#;
+    let first = pattern(&mut owner, middle, owner_source, 3).await;
+    let source = instance(&mut owner, middle, &first, 4, &[("card", address(leaf))]).await;
+    let second = pattern(&mut owner, middle, wrapper, 5).await;
+    let page = instance(
+        &mut owner,
+        middle,
+        &second,
+        6,
+        &[("page", Value::Ref(source.1))],
+    )
+    .await;
+    let viewer = pattern(&mut owner, target, DIRECT, 7).await;
+    let app = instance(&mut owner, target, &viewer, 8, &[("card", address(page))]).await;
+    let mut reader = watch(&server, 1, app, &viewer, "old here").await;
+    bind_title(&mut owner, other, leaf.1, &card, 9, text("new")).await;
+    assert_value(&direct_delta(&mut reader).await, text("new here"));
+    shows(open(&server, 1, app, &viewer).await, "new here");
+    server.stop().await;
+}
+
+/// A server with an owner and three spaces, all readable by viewer 2.
+async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 3},
+        "sender_role": true,
+        "invitation_lifetime_ms": 60_000,
+        "invitation_by_secret": true
+    });
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, near) = setup(&server).await;
+    let middle = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let far = (id(12), create(&mut owner, &genesis(12, 1, 8)).await);
+    let spaces = [near, middle, far];
+    for (n, space) in (240..).zip(spaces) {
+        commit(
+            &mut owner,
+            space,
+            n,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+    }
+    (dir, server, owner, spaces)
+}
+
+fn address(server: &Server, instance: Space) -> Value {
+    text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&instance.0),
+        hex::encode(instance.1)
+    ))
+}
+
+const LINKED: &str = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string,card?:InstanceRef<{title:string,far:string}>}>)=>({
+    title:s.title,
+    far:s.card===undefined ? "none" : s.card.title,
+    [UI]: <div>
+        <p>{s.card===undefined ? "none" : s.card.title}</p>
+        <p>{s.card===undefined ? "none" : isUnavailable(s.card.far) ? "cycle" : "far available"}</p>
+    </div>
+}));
+"#;
+
+// XSPACE-59 marks the edge that closes a cycle unavailable. The other
+// exports on the path keep their values and their subscriptions.
+#[tokio::test]
+async fn a_binding_cycle_leaves_both_pages_live() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let here = pattern(&mut owner, near, LINKED, 1).await;
+    let there = pattern(&mut owner, middle, LINKED, 2).await;
+    let b = instance(&mut owner, middle, &there, 3, &[("title", text("bee"))]).await;
+    let a = instance(
+        &mut owner,
+        near,
+        &here,
+        4,
+        &[("title", text("ay")), ("card", address(&server, b))],
+    )
+    .await;
+    let mut reader = watch(&server, 1, a, &here, "bee").await;
+    let card = there.exports.active["input:entry#Page.card"];
+    bind_input(&mut owner, middle, b.1, card, 5, address(&server, a)).await;
+
+    let far = shows(open(&server, 1, a, &here).await, "bee");
+    assert_value(&far.rows, text("cycle"));
+    let back = shows(open(&server, 1, b, &there).await, "ay");
+    assert_value(&back.rows, text("cycle"));
+
+    bind_title(&mut owner, middle, b.1, &there, 6, text("wasp")).await;
+    loop {
+        let bytes = receive(&mut reader).await;
+        let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert!(ended.is_empty(), "{ended:?}");
+        if frame
+            .deltas
+            .iter()
+            .any(|d| contains_value(&d.delta, text("wasp")))
+        {
+            break;
+        }
+    }
+    server.stop().await;
+}
+
+// The consumer's space is already held while its page is read, so a path
+// that returns to it stops there. The page must still open and stay live.
+#[tokio::test]
+async fn a_path_back_into_the_consumers_space_is_unavailable_at_once() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let here = pattern(&mut owner, near, LINKED, 1).await;
+    let there = pattern(&mut owner, middle, LINKED, 2).await;
+    let source = instance(&mut owner, near, &here, 3, &[("title", text("source"))]).await;
+    let b = instance(
+        &mut owner,
+        middle,
+        &there,
+        4,
+        &[("title", text("bee")), ("card", address(&server, source))],
+    )
+    .await;
+    let a = instance(
+        &mut owner,
+        near,
+        &here,
+        5,
+        &[("title", text("ay")), ("card", address(&server, b))],
+    )
+    .await;
+    // A warm read of the middle page must not change the answer.
+    for _ in 0..2 {
+        let first = shows(open(&server, 1, a, &here).await, "bee");
+        assert_value(&first.rows, text("cycle"));
+        let middle = shows(open(&server, 1, b, &there).await, "source");
+        assert_value(&middle.rows, text("far available"));
+    }
     server.stop().await;
 }

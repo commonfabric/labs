@@ -454,6 +454,7 @@ describe("bench-demos", () => {
         { ...full, quick: true },
         { ...full, layers: "server" },
         { ...full, rttMs: [0, 50] },
+        { ...full, mbps: 15 },
         { ...full, resources: undefined },
         prior,
       ]);
@@ -566,6 +567,10 @@ describe("bench-demos", () => {
         samples: 2,
         medianMs: 55,
         p95Ms: 80,
+        minMs: 30,
+        avgMs: 55,
+        p75Ms: 80,
+        maxMs: 80,
         sentBytes: 2,
         payloadBytes: 65,
       });
@@ -573,6 +578,10 @@ describe("bench-demos", () => {
         samples: 6,
         medianMs: 10.5,
         p95Ms: 59,
+        minMs: 1,
+        avgMs: 110 / 6,
+        p75Ms: 28,
+        maxMs: 59,
         sentBytes: 2,
         payloadBytes: 20.5,
       });
@@ -624,6 +633,10 @@ describe("bench-demos", () => {
         samples: 3,
         medianMs: 12,
         p95Ms: 15,
+        minMs: 8,
+        avgMs: 35 / 3,
+        p75Ms: 15,
+        maxMs: 15,
         sentBytes: 5,
         payloadBytes: 70,
         jsBytes: 600,
@@ -868,6 +881,16 @@ describe("bench-demos", () => {
         expect(previous([row], key.replace("10000", "100"), false, other))
           .toBeUndefined();
       }
+    });
+
+    it("keeps timings at a limited download rate apart from the others", () => {
+      const key = "browser.50ms-15mbps.topics.search";
+      const row = { ...full, browser: { "50ms-15mbps.topics.search": timing } };
+      expect(previous([row], key, false, snapshot)).toEqual(timing);
+      expect(previous([row], "browser.50ms.topics.search", false, snapshot))
+        .toBeUndefined();
+      expect(previous([row], key, false, { ...snapshot, digest: "other" }))
+        .toBeUndefined();
     });
 
     it("returns `undefined` for a generated Topics board of another shape", () => {
