@@ -14,7 +14,7 @@ pub struct Coverage {
 /// Returns the name of an enum value's variant.
 pub fn variant(value: &impl std::fmt::Debug) -> String {
     format!("{value:?}")
-        .split([' ', '{'])
+        .split([' ', '{', '('])
         .next()
         .expect("a variant name")
         .to_owned()
@@ -72,6 +72,27 @@ pub fn each_block<'a>(block: &'a Block, visit: &mut impl FnMut(&'a Block)) {
             Operation::Switch { arms, default, .. } => {
                 for arm in arms.values().chain(default.as_deref()) {
                     each_block(&arm.body, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Visits a block and every block nested in it, in the order of `each_block`.
+pub fn each_block_mut(block: &mut Block, visit: &mut impl FnMut(&mut Block)) {
+    visit(block);
+    for instruction in &mut block.instructions {
+        match &mut instruction.operation {
+            Operation::Block { arm } => each_block_mut(&mut arm.body, visit),
+            Operation::If { yes, no, .. } => {
+                each_block_mut(&mut yes.body, visit);
+                each_block_mut(&mut no.body, visit);
+            }
+            Operation::Loop { body, .. } => each_block_mut(body, visit),
+            Operation::Switch { arms, default, .. } => {
+                for arm in arms.values_mut().chain(default.as_deref_mut()) {
+                    each_block_mut(&mut arm.body, visit);
                 }
             }
             _ => {}

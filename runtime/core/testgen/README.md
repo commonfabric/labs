@@ -9,6 +9,10 @@ It is a library for tests and is not part of a shipped build.
   declares each kind of relation, binding and export that an operation can
   address. The generator tracks types, scopes, reference origins and effects, so
   every plan passes `runtime/core/verify`.
+- `mutations::base` adds to such a plan the declarations a handler does not
+  need, such as a view, its templates, a rule and labels. Each entry of
+  `mutations::mutations` makes one change that the verifier must reject, and
+  returns the rejection it expects.
 - `state::pair` generates labels, policies, an actor and a viewer, then two
   states. They hold the same labels and values wherever the viewer can read.
   What is under an unreadable label can differ, down to its shape and labels.
@@ -20,6 +24,11 @@ It is a library for tests and is not part of a shipped build.
 
 - `tests/plans.rs` checks that the verifier accepts generated plans, and that
   they contain every operation and exit except those in `builder::LEFT_OUT`.
+- `tests/mutations.rs` applies every mutation to generated plans and compares
+  each rejection with the expected one. It fails if a reason that
+  `runtime/core/verify` declares has no mutation, or if a mutation finds no
+  place in any of the plans. A failure names the seed and the mutation, which
+  together determine the changed plan.
 - `tests/paired.rs` runs each case on the reference interpreter and the
   executor. The viewer must observe the same result, fault, changes and fuel in
   both states. The two interpreters must produce the same record. A second test
@@ -58,5 +67,4 @@ therefore not distinguishable to the viewer.
   relations, and principals named by a `did:` address.
 - Queries other than a scan, a filter, a text search and a nearest search. The
   host answers bound reads with generated rows.
-- Mutated plans that the verifier must reject (VERIFY-21), and static verdicts
-  at sink sites (VERIFY-22).
+- Static verdicts at sink sites (VERIFY-22).
