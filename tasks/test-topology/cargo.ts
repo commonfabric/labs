@@ -60,15 +60,22 @@ const RELEASE = core("harness/cf-harness/tests/release.rs");
 
 /**
  * The harness's targets that test something more where the feature
- * `faults` builds it with defects: two that require it, and two that run
+ * `faults` builds it with defects: one that requires it, and two that run
  * without it too.
  */
 const FAULTS = [
   core("harness/cf-harness/src/lib.rs"),
-  core("harness/cf-harness/tests/clock.rs"),
   core("harness/cf-harness/tests/faults.rs"),
   core("harness/cf-harness/tests/providers.rs"),
 ];
+
+/**
+ * The test of the harness's own time, which needs the `faults` feature too.
+ * It holds the harness to leaving out the time it waits on its services, and
+ * where other tests share the processors, waking from each wait takes time
+ * the harness then counts, so it runs with nothing beside it.
+ */
+const CLOCK = core("harness/cf-harness/tests/clock.rs");
 
 /** The exec test that reads the Topics scale fixtures. */
 const TOPICS_SCALE = core("exec/tests/topics_scale.rs");
@@ -477,6 +484,14 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
       ...RUNTIME,
       targets: named(FAULTS),
       features: ["harness-binary/faults"],
+    }),
+    cargoSuite({
+      id: "cargo-clock",
+      variant: "faults",
+      ...RUNTIME,
+      targets: named([CLOCK]),
+      features: ["harness-binary/faults"],
+      jobs: 1,
     }),
   ];
 }

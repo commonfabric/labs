@@ -26,6 +26,7 @@ describe("cargo", () => {
         ["runtime-python", ["deno", "binaryen", "wasm-tools"]],
         ["browser-budget", ["deno", "cargo", "binaryen"]],
         ["cargo-faults", ["deno", "cargo"]],
+        ["cargo-clock", ["deno", "cargo"]],
       ]);
       const byId = new Map(suites.map((suite) => [suite.id, suite]));
       const harness = "runtime/core/harness/cf-harness/tests";
@@ -38,10 +39,10 @@ describe("cargo", () => {
       ]);
       expect(byId.get("cargo-faults")?.units).toEqual([
         "runtime/core/harness/cf-harness/src/lib.rs",
-        `${harness}/clock.rs`,
         `${harness}/faults.rs`,
         `${harness}/providers.rs`,
       ]);
+      expect(byId.get("cargo-clock")?.units).toEqual([`${harness}/clock.rs`]);
       expect(byId.get("cargo")?.units).toContain(`${harness}/providers.rs`);
       expect(byId.get("cargo")?.units).not.toContain(`${harness}/clock.rs`);
       const crates = new Set(
