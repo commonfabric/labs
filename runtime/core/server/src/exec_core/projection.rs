@@ -822,8 +822,10 @@ impl Read<'_> {
                     .values()
                     .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
             {
-                // A withheld member refuses the read. Any other failure can
-                // have a cause of its own, which the reader does not see.
+                // Withdraw the view even if the failure has another cause. A
+                // failed update keeps the rows it sent before, and they can
+                // hold the member's old value. A withheld member refuses the
+                // read, so only another kind of failure is worth a report.
                 if let Err(error @ (Refusal::InvalidInput | Refusal::Missing)) = walk {
                     let failure = Failure::new(step, error).at("projection", view_id);
                     diagnostics::report(
