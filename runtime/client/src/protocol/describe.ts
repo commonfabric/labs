@@ -7,7 +7,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
-import { PUBLIC_KEY_LENGTH } from "./cose.ts";
+import { PUBLIC_KEY_LENGTH } from "@commonfabric/identity/cose";
 import {
   type ObservationLabel,
   readObservation,

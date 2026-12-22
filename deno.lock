@@ -59,8 +59,6 @@
     "npm:@babylonjs/core@9.23.0": "9.23.0",
     "npm:@codemirror/state@6.7.1": "6.7.1",
     "npm:@lit/context@^1.1.6": "1.1.6",
-    "npm:@noble/curves@^2.5.0": "2.5.0",
-    "npm:@noble/ed25519@^3.1.0": "3.1.0",
     "npm:@noble/hashes@^2.2.0": "2.5.0",
     "npm:@noble/post-quantum@0.8": "0.8.0",
     "npm:@resvg/resvg-js@2.6.2": "2.6.2",
@@ -461,9 +459,6 @@
       "dependencies": [
         "@noble/hashes@2.5.0"
       ]
-    },
-    "@noble/ed25519@3.1.0": {
-      "integrity": "sha512-pfcObRY3CtvwfaG9Mt5XqZdKmAQppl37tHUeuBhDUbiwJBCVY4/A4lbMvb1xKhMDx96AqAqZpMWuBX1HulhX4g=="
     },
     "@noble/hashes@2.2.0": {
       "integrity": "sha512-IYqDGiTXab6FniAgnSdZwgWbomxpy9FtYvLKs7wCUs2a8RkITG+DFGO1DM9cr+E3/RgADRpFjrKVaJ1z6sjtEg=="
@@ -1159,11 +1154,8 @@
       },
       "base/identity": {
         "dependencies": [
-          "npm:@noble/curves@^2.5.0",
-          "npm:@noble/ed25519@^3.1.0",
           "npm:@noble/hashes@^2.2.0",
-          "npm:@noble/post-quantum@0.8",
-          "npm:@scure/bip39@^2.2.0"
+          "npm:@noble/post-quantum@0.8"
         ]
       },
       "base/iframe-sandbox": {
@@ -1193,7 +1185,6 @@
       },
       "runtime/client": {
         "dependencies": [
-          "npm:@noble/post-quantum@0.8",
           "npm:playwright-core@1.56.1"
         ]
       },
