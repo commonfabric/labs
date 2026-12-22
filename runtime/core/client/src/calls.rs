@@ -511,7 +511,7 @@ impl Client {
         let payload = signed
             .payload(binding.session_anchor, None, sha256)
             .map_err(|_| "Invalid review")?;
-        signed.signature = self.credentials.signer.try_sign(&payload)?[1952..].to_vec();
+        signed.signature = self.credentials.signer.try_sign_cose(&payload)?.to_vec();
         m.evidence = Some(signed.encode().map_err(|_| "Invalid proof")?);
         let bytes = ClientMessage::Event(m).encode_scoped(None)?;
         // The host must present the current control again after a busy reply.

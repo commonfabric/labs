@@ -1384,7 +1384,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
     apply_rows(image, changes)
 }
 
-pub(super) fn apply_rows<R: Editable>(
+pub(super) fn apply_rows<R: Editable + Clone>(
     image: &mut PlanTable<Slot, Output<R>>,
     changes: &Changes,
 ) -> Result<(), Refusal> {

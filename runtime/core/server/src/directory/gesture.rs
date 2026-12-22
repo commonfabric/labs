@@ -677,6 +677,7 @@ pub(super) fn mounted(
     let (r, render) = resolve_render(true, peer, m)?;
     let proof = SignedGesture {
         payload: std::str::from_utf8(r.path.get(8..)?).ok()?.to_owned(),
+        key: peer.verified.public_key.as_deref()?.to_vec(),
         signature: peer.verified.reviewed_signature(m)?,
     };
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;

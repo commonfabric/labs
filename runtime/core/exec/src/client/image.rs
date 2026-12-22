@@ -1255,14 +1255,28 @@ fn removing_a_target_revalidates_unchanged_references() {
         .decode(&policy, &plan, &mut labels, &classes)
         .unwrap();
     let mut confirmed = Confirmed::new(&plan, initial).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    let shared = super::shared::Shared::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    confirmed.intern(&shared);
     let edits = vec![RowEdit::Put(Box::new(referenced(1)))];
     let next = first
         .refresh(&confirmed, &edits)
         .unwrap()
         .decode(&policy, &plan, &mut labels, &classes)
         .unwrap();
-    confirmed.stage(edits).unwrap();
-    confirmed.finish(true);
+    confirmed
+        .stage(
+            #[cfg(not(target_arch = "wasm32"))]
+            &plan,
+            edits,
+        )
+        .unwrap();
+    confirmed.finish(
+        true,
+        #[cfg(not(target_arch = "wasm32"))]
+        &shared,
+    );
     let remove = RowEdit::Remove {
         relation: fixture::REL,
         id: [2; 32],
