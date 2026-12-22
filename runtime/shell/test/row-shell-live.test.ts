@@ -172,14 +172,17 @@ async function joinPage(
   const fragment = location.hash.slice(1);
   expect(location.search).not.toContain(fragment);
   const requests: string[] = [];
+  const tab = storage();
+  const visited: string[] = [];
   const restore = installGlobals({
     localStorage: disk,
-    sessionStorage: disk,
+    sessionStorage: tab,
     top: page,
     self: page,
     location,
     history: {
       replaceState(_state: unknown, _title: string, next: string) {
+        visited.push(next);
         location.href = next;
       },
     },
@@ -241,6 +244,19 @@ async function joinPage(
   }
   expect(calls).toBe(1);
   expect(children.some((c) => c.textContent === "Joined")).toBe(true);
+  // Until the join the secret is only in the tab's copy (SHARE-27), and after
+  // it nothing holds the secret.
+  expect(disk.writes.join("")).not.toContain(fragment);
+  expect([...disk.data.values()].map(String).join("")).not.toContain(fragment);
+  expect(tab.writes).toContain("cf-row-join");
+  for (let i = 0; i < tab.writes.length; i += 2) {
+    if (tab.writes[i + 1].includes(fragment)) {
+      expect(tab.writes[i]).toBe("cf-row-join");
+    }
+  }
+  expect([...tab.data.values()].join("")).not.toContain(fragment);
+  expect(visited.join("")).not.toContain(fragment);
+  expect(location.href).toBe(url.origin + "/join");
 }
 
 async function baseline(

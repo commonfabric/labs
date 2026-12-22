@@ -1,4 +1,7 @@
-/** A single-use invitation whose fragment never enters the event journal. */
+/**
+ * A single-use invitation whose fragment never enters the event journal or
+ * the address bar. Until the person acts, the tab's session storage holds it.
+ */
 
 import { parseAddressStrict } from "@commonfabric/client/address";
 import type { Bytes } from "@commonfabric/client/protocol";
@@ -60,12 +63,22 @@ export interface InvitationClient {
   join(request: Invitation): Promise<void>;
 }
 
+/** Names the tab's copy of a join link that the person has not yet acted on. */
+const pendingKey = "cf-row-join";
+
+/** The longest a copy lives before a preview shows the invitation's expiry. */
+const pendingWindowMs = 60 * 60 * 1000;
+
+type Pending = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
 /** Keeps only decoded bytes alive between explicit user actions. */
 function invitation(
   address: string,
   invitationId: string,
   secret: Bytes,
   client: InvitationClient,
+  keep: (until: number) => void,
+  forget: () => void,
   instance?: string,
 ) {
   let active = true;
@@ -79,17 +92,25 @@ function invitation(
       arguments: { invitationId, secret },
     };
   }
-  function cancel() {
+  // The tab's copy outlives a reload, which fires `pagehide` as leaving does.
+  function release() {
     active = false;
     secret.fill(0);
+  }
+  function cancel() {
+    forget();
+    release();
   }
   return {
     address,
     cancel,
+    release,
     async preview() {
       const request = begin();
       try {
-        return await client.preview({ view: "invitation", ...request });
+        const terms = await client.preview({ view: "invitation", ...request });
+        if (active) keep(Number(terms.expires));
+        return terms;
       } catch {
         throw new Error("Invitation unavailable");
       } finally {
@@ -109,27 +130,30 @@ function invitation(
   };
 }
 
-/**
- * Consumes a row join URL synchronously before boot. The query contains only
- * the address of `~space`, its optional public route and the invitation ID. The fragment is the
- * unpadded base64url secret. A failed history replacement stops startup.
- */
-export function consumeRowJoin(
-  client: InvitationClient,
-  page: Pick<Window, "location" | "history" | "top" | "self"> = globalThis,
-  initialUrl = page.location.href,
-) {
-  const url = new URL(initialUrl);
-  if (url.pathname !== "/join" && !url.pathname.startsWith("/join/")) {
-    return;
+/** Reads the tab's copy of a link while its window lasts (SHARE-27). */
+function restore(storage: Pending, now: number) {
+  const saved = storage.getItem(pendingKey);
+  if (saved === null) return;
+  try {
+    const copy: { link?: unknown; until?: unknown } = JSON.parse(saved);
+    const { link, until } = copy ?? {};
+    if (typeof link === "string" && typeof until === "number" && now < until) {
+      return { link, until };
+    }
+  } catch {
+    // A copy that does not parse is removed with an expired one.
   }
+  storage.removeItem(pendingKey);
+}
+
+/** Checks every part of a join link as SHARE-26 says. */
+function readJoinLink(url: URL, topLevel: boolean) {
   const fragment = url.hash.slice(1);
-  page.history.replaceState(null, "", new URL("/join", url).href);
   const address = url.searchParams.get("address");
   const id = url.searchParams.get("invite");
   const instance = url.searchParams.get("instance");
   if (
-    url.pathname !== "/join" || page.top !== page.self || !address || !id ||
+    url.pathname !== "/join" || !topLevel || !address || !id ||
     !/^[0-9a-f]{32}$/.test(id) ||
     (instance !== null && !/^[0-9a-f]{64}$/.test(instance)) ||
     url.searchParams.size !== (instance ? 3 : 2) ||
@@ -147,7 +171,66 @@ export function consumeRowJoin(
     secret.fill(0);
     throw new Error("Invalid invitation");
   }
-  return invitation(address, id, secret, client, instance ?? undefined);
+  return { address, id, instance, secret };
+}
+
+/**
+ * Consumes a row join URL synchronously before boot. The query contains only
+ * the address of `~space`, its optional public route and the invitation ID. The fragment is the
+ * unpadded base64url secret. A failed history replacement stops startup.
+ *
+ * The validated link stays in the tab's session storage until the person
+ * joins, dismisses it, or its window ends, so a reload of the bare `/join`
+ * page, or one during the screens that make an identity, opens it again. Any
+ * other start in the tab removes it.
+ */
+export function consumeRowJoin(
+  client: InvitationClient,
+  page: Pick<
+    Window,
+    "location" | "history" | "top" | "self" | "sessionStorage"
+  > = globalThis,
+  initialUrl = page.location.href,
+  now = Date.now(),
+) {
+  const opened = new URL(initialUrl);
+  if (opened.pathname !== "/join" && !opened.pathname.startsWith("/join/")) {
+    page.sessionStorage.removeItem(pendingKey);
+    return;
+  }
+  page.history.replaceState(null, "", new URL("/join", opened).href);
+  // Read only after the scrub: a browser that blocks storage throws here.
+  const storage = page.sessionStorage;
+  const saved = opened.pathname === "/join" && !opened.search && !opened.hash
+    ? restore(storage, now)
+    : undefined;
+  if (!saved) storage.removeItem(pendingKey);
+  const url = saved ? new URL(saved.link, opened) : opened;
+  let parts;
+  try {
+    parts = readJoinLink(url, page.top === page.self);
+  } catch (error) {
+    // A copy that fails again would refuse every reload until its window ends.
+    storage.removeItem(pendingKey);
+    throw error;
+  }
+  const { address, id, instance, secret } = parts;
+  const link = url.pathname + url.search + url.hash;
+  let until = saved?.until ?? now + pendingWindowMs;
+  function keep(expires: number) {
+    until = Math.min(until, expires);
+    storage.setItem(pendingKey, JSON.stringify({ link, until }));
+  }
+  keep(until);
+  return invitation(
+    address,
+    id,
+    secret,
+    client,
+    keep,
+    () => storage.removeItem(pendingKey),
+    instance ?? undefined,
+  );
 }
 
 /** Opens a join page before any ordinary shell startup or session activity. */
@@ -165,7 +248,7 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
   const cancel = document.createElement("button");
   cancel.textContent = "Cancel";
   document.body.replaceChildren(heading, details, preview, join, cancel);
-  globalThis.addEventListener("pagehide", link.cancel, { once: true });
+  globalThis.addEventListener("pagehide", link.release, { once: true });
   function finish(status: string) {
     link!.cancel();
     details.textContent = status;
