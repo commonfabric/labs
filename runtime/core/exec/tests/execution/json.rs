@@ -212,7 +212,7 @@ fn json_that_does_not_match_its_declared_type_names_the_place() {
         (
             "\"text\"",
             "\"link\"",
-            r#" at note: expected an object with "type" set to "text" or an object with "type" set to "image", found another object"#,
+            r#" at note: expected an object with "type" set to "text" or "image", found another object"#,
         ),
         (
             "\"b\"",
@@ -239,6 +239,77 @@ fn json_that_does_not_match_its_declared_type_names_the_place() {
         );
         assert!(run.changes.is_empty(), "{message}");
     }
+}
+
+/// Writes text with a handler whose body is `body`, for one event text.
+#[track_caller]
+fn stringified(body: &str, source: &str) -> Value {
+    let pattern = r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
+        type State = { out: Default<string, ""> };
+        const load = handler<{text: string}, State>(({text}, s) => { BODY });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#;
+    let mut app = App::new(&pattern.replace("BODY", body));
+    let run = app.load(source);
+    assert!(run.result.is_ok(), "{body}: {:?}", run.result);
+    app.written(&run, "out")
+}
+
+#[test]
+fn json_text_leaves_out_an_absent_field_and_keeps_the_place_of_an_element() {
+    for (body, written) in [
+        (
+            "const x: string | undefined = text || undefined; s.out = JSON.stringify({a: x, b: undefined, c: 1});",
+            r#"{"c":1}"#,
+        ),
+        (
+            "const pair: [string | undefined, number] = [text || undefined, 1]; s.out = JSON.stringify(pair);",
+            "[null,1]",
+        ),
+        (
+            "const list: (string | undefined)[] = [text || undefined, 'x']; s.out = JSON.stringify(list);",
+            r#"[null,"x"]"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, ""), text(written), "{body}");
+    }
+}
+
+#[test]
+fn json_writes_a_union_after_a_guard_leaves_one_case() {
+    let body = r#"
+        const shape: Shape = JSON.parse(text);
+        if (shape.kind === "round") s.out = JSON.stringify(shape);
+        else s.out = JSON.stringify({ was: shape });
+    "#;
+    for (source, written) in [
+        (
+            r#"{"size":2,"kind":"round"}"#,
+            r#"{"kind":"round","size":2}"#,
+        ),
+        (
+            r#"{"kind":"named","name":"a"}"#,
+            r#"{"was":{"kind":"named","name":"a"}}"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+}
+
+#[test]
+fn a_handler_reads_a_page_of_a_thousand_records() {
+    let order = |id| format!(r#"{{"id":"order-{id}","loaves":2,"note":"by noon"}}"#);
+    let page = (0..1000).map(order).collect::<Vec<_>>().join(",");
+    let body = r#"
+        const orders: { id: string; loaves: number }[] = JSON.parse(text);
+        s.out = String(orders.length) + (orders.at(999)?.id ?? "");
+    "#;
+    assert_eq!(
+        stringified(body, &format!("[{page}]")),
+        text("1000order-999")
+    );
 }
 
 #[test]

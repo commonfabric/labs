@@ -258,6 +258,7 @@ const jsonShape = tagged({
   Record: [4, { fields: list(record({ name: text, shape: u32 })) }],
   Tuple: [5, { elements: list(u32) }],
   Union: [6, { cases: list(u32) }],
+  Tagged: [7, { tag: text, cases: list(u32) }],
 });
 
 /** JSON form of a plan type. */

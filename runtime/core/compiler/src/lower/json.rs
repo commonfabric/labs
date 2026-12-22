@@ -90,7 +90,16 @@ impl<'a> Lower<'a, '_> {
                         "JSON cannot hold a row inside a tagged union. Declare the row's fields as a type",
                     ));
                 }
-                (ty, JsonShape::Union { cases })
+                let tag = items[0].fields().and_then(|fields| {
+                    fields.iter().find_map(|(name, field)| {
+                        let Ty::Literal(value) = &field.ty else {
+                            return None;
+                        };
+                        Ty::tagged_case(items, name, value).map(|_| name.as_str().into())
+                    })
+                });
+                let tag = tag.ok_or_else(|| f.fail("expected a tagged union"))?;
+                (ty, JsonShape::Tagged { tag, cases })
             }
             Ty::Union(items) if !items.iter().all(|t| matches!(t, Ty::Literal(_))) => {
                 // Literals of one primitive share a case of the plan type.

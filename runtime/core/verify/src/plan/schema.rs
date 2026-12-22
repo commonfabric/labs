@@ -508,7 +508,6 @@ impl<'a> Schema<'a> {
     fn json_shape(&self, index: usize, ty: TypeId, shape: &JsonShape) -> Check {
         // Every shape follows the shapes that it names, so none contains itself.
         let child = |id: ConstantId, ty: TypeId| {
-            self.charge(1)?;
             require(
                 (id.0 as usize) < index && self.json_constant(id)? == ty,
                 InvalidConstant,
@@ -523,13 +522,18 @@ impl<'a> Schema<'a> {
                 InvalidConstant,
             )
         };
+        let numbered = |cases: &PlanTable<u32, TypeId>, count: usize| {
+            require(
+                cases.len() == count && cases.keys().zip(0..).all(|(&tag, index)| tag == index),
+                InvalidConstant,
+            )
+        };
         match (self.ty(ty)?, shape) {
             (
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
             (TypeDef::Bool | TypeDef::Number | TypeDef::String, JsonShape::Literals { values }) => {
-                self.charge(values.len())?;
                 require(!values.is_empty(), InvalidConstant)?;
                 values.iter().try_for_each(|value| self.literal(ty, value))
             }
@@ -557,18 +561,56 @@ impl<'a> Schema<'a> {
                     })
             }
             (TypeDef::Union { cases: types }, JsonShape::Union { cases }) => {
-                require(
-                    types.len() == cases.len()
-                        && types.keys().zip(0..).all(|(&tag, index)| tag == index),
-                    InvalidConstant,
-                )?;
-                cases
-                    .iter()
-                    .zip(types.values())
-                    .try_for_each(|(id, ty)| child(*id, *ty))
+                numbered(types, cases.len())?;
+                cases.iter().zip(types.values()).try_for_each(|(id, ty)| {
+                    child(*id, *ty)?;
+                    let Constant::Json { shape, .. } = self.constant(*id)? else {
+                        return Err(InvalidConstant);
+                    };
+                    require(
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        InvalidConstant,
+                    )
+                })
+            }
+            (TypeDef::Union { cases: types }, JsonShape::Tagged { tag, cases }) => {
+                numbered(types, cases.len())?;
+                cases.iter().zip(types.values()).try_for_each(|(id, ty)| {
+                    child(*id, *ty)?;
+                    self.json_tag(*id, tag)
+                })
             }
             _ => Err(InvalidConstant),
         }
+    }
+
+    /// Requires that every value of a case has the field that tells it from
+    /// the other cases, and that the field holds only listed texts.
+    fn json_tag(&self, case: ConstantId, tag: &Text) -> Check {
+        let Constant::Json {
+            ty,
+            shape: JsonShape::Record { fields },
+        } = self.constant(case)?
+        else {
+            return Err(InvalidConstant);
+        };
+        let slot = fields
+            .binary_search_by(|field| field.name.cmp(tag))
+            .map_err(|_| InvalidConstant)?;
+        let TypeDef::Record { fields: types } = self.ty(*ty)? else {
+            return Err(InvalidConstant);
+        };
+        let Constant::Json { ty, shape } = self.constant(fields[slot].shape)? else {
+            return Err(InvalidConstant);
+        };
+        require(
+            types
+                .get(&(slot as u32))
+                .is_some_and(|field| !field.optional)
+                && *self.ty(*ty)? == TypeDef::String
+                && matches!(shape, JsonShape::Literals { .. }),
+            InvalidConstant,
+        )
     }
 
     pub fn field_type(&self, field: &FieldType) -> Check {
