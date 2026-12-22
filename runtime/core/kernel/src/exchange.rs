@@ -264,7 +264,7 @@ mod tests {
 mod alternatives {
     use super::*;
     use crate::{
-        Atom, Clearance, Label, LabelDictionary, MemoPosition,
+        Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel,
         decisions::exchange::evaluate_exchange_rules, make_principal,
     };
 
@@ -308,6 +308,10 @@ mod alternatives {
         Atom::User(name.into())
     }
 
+    fn clauses(labels: &LabelDictionary, label: &TimedLabel) -> Vec<Vec<Atom>> {
+        labels.resolve(label).unwrap().confidentiality().to_vec()
+    }
+
     /// A counted value, so every release rule above has its witness.
     fn counted(confidentiality: Vec<Vec<Atom>>) -> Label {
         crate::decisions::exchange::derive_transformed_label(
@@ -328,7 +332,8 @@ mod alternatives {
                 principal: "bob".into(),
             },
         ];
-        let viewer = Clearance::new(&make_principal(0, &reader), &[], MemoPosition::default());
+        let [viewer, stranger] = [&reader[..], &[user("cy")]]
+            .map(|facts| Clearance::new(&make_principal(0, facts), &[], MemoPosition::default()));
         for rules in [
             vec![ExchangeRule::Reader, release()],
             vec![release(), ExchangeRule::Reader],
@@ -336,19 +341,34 @@ mod alternatives {
             let (atom, record) = policy("rules", rules);
             let mut labels = LabelDictionary::new();
             labels.install_exchange(vec![record]);
-            let value = labels
-                .intern(Label {
-                    confidentiality: vec![vec![user("ana"), atom]],
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(labels.can_access_id(&viewer, &value), Ok(true));
-            let inputs = std::slice::from_ref(&value);
-            // A handler stores the evidence. A pure call also applies its releases.
-            let stored = labels.stamp(&value, inputs, &count()).unwrap();
-            assert_eq!(labels.can_access_id(&viewer, &stored), Ok(true));
-            let computed = labels.transformed(&value, inputs, &count()).unwrap();
-            assert_eq!(labels.can_access_id(&viewer, &computed), Ok(true));
+            // Ana or a reader of the space may read. The other clause is the policy alone.
+            let mut shared = vec![user("ana"), atom.clone()];
+            shared.sort();
+            let [mixed, both] =
+                [vec![shared.clone()], vec![shared.clone(), vec![atom]]].map(|confidentiality| {
+                    labels
+                        .intern(Label {
+                            confidentiality,
+                            ..Default::default()
+                        })
+                        .unwrap()
+                });
+            for value in [mixed, both] {
+                assert_eq!(labels.can_access_id(&viewer, &value), Ok(true));
+                let inputs = std::slice::from_ref(&value);
+                // A handler stores the evidence. A pure call also applies its releases.
+                let stored = labels.stamp(&value, inputs, &count()).unwrap();
+                assert_eq!(labels.can_access_id(&viewer, &stored), Ok(true));
+                assert_eq!(
+                    clauses(&labels, &stored),
+                    clauses(&labels, &value),
+                    "evidence alone releases nothing"
+                );
+                let computed = labels.transformed(&value, inputs, &count()).unwrap();
+                assert_eq!(labels.can_access_id(&viewer, &computed), Ok(true));
+                assert_eq!(clauses(&labels, &computed), [shared.clone()]);
+                assert_eq!(labels.can_access_id(&stranger, &computed), Ok(false));
+            }
         }
     }
 
