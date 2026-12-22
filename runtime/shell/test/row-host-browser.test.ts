@@ -96,7 +96,7 @@ globalThis.host = {
     return request.did;
   },
   async accept(hex, principal) {
-    device = await request.accept(Uint8Array.fromHex(hex), principal);
+    device = await request.accept(Uint8Array.fromHex(hex), principal, { server: identity });
     return describe(device);
   },
   async renew(hex) {
@@ -104,7 +104,7 @@ globalThis.host = {
     return String(device.expires);
   },
   async restore() {
-    device = await row.DeviceIdentity.restore(localStorage);
+    device = await row.DeviceIdentity.restore(localStorage, undefined, identity);
     return device && describe(device);
   },
   async mount(id, address) {
@@ -201,11 +201,17 @@ function hostServer() {
 }
 
 /** Signs a `represents` delegation from the person to the page's key. */
-function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
+function delegation(
+  person: SigningKey,
+  delegate: string,
+  server: string,
+  lifetimeMs: bigint,
+) {
   const notBefore = BigInt(Date.now()) - 1000n;
   return encodeDelegation(issueDelegation(person, {
     kind: "represents",
     delegate,
+    server,
     scope: fullScope,
     notBefore,
     expires: notBefore + lifetimeMs,
@@ -409,7 +415,7 @@ async function drive(page: Page) {
         // The page gives out only its key's identifier, and the host signs
         // for it where the person's key is.
         const did = await page.evaluate(() => host.request());
-        const first = delegation(owner, did, 600_000n);
+        const first = delegation(owner, did, deployment.identity, 600_000n);
         expect(
           await page.evaluate(
             ([s, p]) => host.accept(s, p),
@@ -460,7 +466,7 @@ async function drive(page: Page) {
         let previous = first;
         for (const lifetime of [1_200_000n, 1_800_000n]) {
           const closedBefore = sessions.filter((s) => !s.open).length;
-          const newer = delegation(owner, did, lifetime);
+          const newer = delegation(owner, did, deployment.identity, lifetime);
           await page.evaluate((s) => host.renew(s), newer);
           await closedAt(closedBefore + 2);
           await page.evaluate(() => host.settled());
@@ -525,7 +531,7 @@ async function drive(page: Page) {
         const brief = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, brief, 15_000n), owner.did],
+          [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
         await counter("third", 5).waitFor();
@@ -540,7 +546,10 @@ async function drive(page: Page) {
         const stranger = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, stranger, 600_000n), owner.did],
+          [
+            delegation(owner, stranger, deployment.identity, 600_000n),
+            owner.did,
+          ],
         );
         for (
           const path of ["/.well-known/cf-server", "/build-manifest.json"]
@@ -718,7 +727,7 @@ addEventListener("message",function listen(event) {
         });
         const did = await page.evaluate(() => host.request());
         await page.evaluate(([s, p]) => host.accept(s, p), [
-          delegation(owner, did, 600000n),
+          delegation(owner, did, deployment.identity, 600000n),
           owner.did,
         ]);
         const mount = () =>
@@ -771,7 +780,7 @@ addEventListener("message",function listen(event) {
         await pin.and(page.locator(".selected")).waitFor({ state: "detached" });
         await page.evaluate(
           (statement) => host.renew(statement),
-          delegation(owner, did, 1_200_000n),
+          delegation(owner, did, deployment.identity, 1_200_000n),
         );
         await frame.contentFrame().locator(
           `button[data-viewer]:not([data-viewer="${id}"])`,

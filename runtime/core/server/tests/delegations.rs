@@ -178,10 +178,10 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     }
 }
 
-/// T-IDENT-16. Every delegation that `open` presents names the server it is
+/// T-IDENT-17. Every delegation that `open` presents names the server it is
 /// presented to. A control statement names none.
 #[test]
-fn t_ident_16_a_session_takes_only_delegations_for_its_server() {
+fn t_ident_17_a_session_takes_only_delegations_for_its_server() {
     let policy = policy();
     let on = |server: Option<u8>, a: u8, b: u8, end| {
         Delegation::issue(

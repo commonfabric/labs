@@ -153,7 +153,7 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
     server.stop().await;
 }
 
-/// T-IDENT-16.
+/// T-IDENT-17.
 #[tokio::test]
 async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

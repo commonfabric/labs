@@ -198,7 +198,8 @@ reads them only after it has sent `welcome`.
   whose key has another length or whose signature field holds any other
   bytes. It verifies the signature with the public key, derives the
   signing key's identifier from that key, tests the chain against the
-  identifier, and derives `session_anchor` (CONN-26) from the public key.
+  identifier and against its own identity
+  ([IDENT-27](22-identity-and-delegation.md#a-delegation)), and derives `session_anchor` (CONN-26) from the public key.
   The signed bytes do not name the signer: the signer is the key the
   signature verifies with.
   A connection presents each public key once. The first `open` that a key
@@ -221,7 +222,7 @@ reads them only after it has sent `welcome`.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
-  unrestricted, expiring `represents` link, with no additional session
+  unrestricted, expiring `represents` link that names this server, with no additional session
   scope or `reads-for` grant. The server verifies the device signature and
   delegation before using the genesis. It creates a home space only for
   a missing local registration, under the ordinary creation policy and

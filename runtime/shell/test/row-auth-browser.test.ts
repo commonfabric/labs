@@ -166,15 +166,18 @@ describe("row-auth-browser", () => {
     await withOwner(async (page, route, seed, did) => {
       const disk = { getItem: () => null, removeItem: () => {} };
       const start = BigInt(Date.now()) - 60_000n;
+      await page.goto(route.href);
+      await page.getByLabel("Identity key file").waitFor();
+      const identity = await page.locator("meta[name=server]")
+        .getAttribute("content");
       await DeviceIdentity.link(
         disk,
         () => Promise.resolve(new SigningKey(seed)),
+        identity!,
         start + 1_800_000n,
         () => Promise.resolve(),
         () => start,
       );
-      await page.goto(route.href);
-      await page.getByLabel("Identity key file").waitFor();
       const saved = await savedDevice(disk);
       const storage = {
         "cf.row.device.v1": JSON.stringify({

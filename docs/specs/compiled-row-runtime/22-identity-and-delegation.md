@@ -154,14 +154,16 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Identifier | 16 random bytes |
   | Issuer | The principal whose access is delegated |
   | Delegate | The identifier of the key that receives it |
+  | Server | The identity of the one deployment that takes it in a session (IDENT-27). A control statement has no such part |
   | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
   | Signature | By the issuer's key (IDENT-1), alone |
   | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
 
-  The statement is the purpose `cf-row/delegation-v2` and every part
-  ahead of the signature. A delegation is a `COSE_Sign1` that carries the
+  The statement is a purpose and every part ahead of the signature. The
+  purpose is `cf-row/delegation-v3` where the delegation names a server and
+  `cf-row/delegation-v2` where it names none. A delegation is a `COSE_Sign1` that carries the
   statement (IDENT-1), and the signature covers its `Sig_structure`. A
   verifier derives an identifier from the
   issuer's key and refuses the delegation where that identifier differs
@@ -202,6 +204,33 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   event or the read it is used for
   ([SERVER-16](11-server-host.md#sessions)), not against
   the time the session opened.
+- **IDENT-27.** Every delegation except a control statement names one
+  server, by the identity its deployment signs with
+  ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
+  only on that server: every link of a chain, and a `reads-for` delegation,
+  names the server the client opened the session on, or is a control
+  statement. Where a router carries the session, that server is the one the
+  client's proof names. Any other `open` is refused as an unauthenticated
+  one is, before a home space is created for it (CONN-8). A client refuses
+  to present a delegation to a server it does not name.
+
+  A person can have a home space on several servers, and none of them knows
+  of the others. A revocation (IDENT-18) is recorded at one. Because a
+  delegation opens a session on one server, a revocation held for that
+  server ends it everywhere, whether or not another home can be reached. A
+  delegate cannot use a delegation on a new server either, with or without
+  a copy of the person's signed genesis. A device that is to act on two
+  servers holds two delegations.
+
+  The server is part of opening a session and of nothing else. A signature
+  that a delegate made while its delegation held stays valid after the
+  delegation is revoked, for every reader and on every server: a release
+  statement is tested at the time its source recorded
+  ([FOLLOW-8](25-releases-and-following.md#publishing)), and a reader asks
+  neither which server its links name nor whether they were revoked since.
+  A revocation stops new signatures from being taken. A delegation that
+  expires and names no server is read in such a statement and opens no
+  session. The owner ruled this.
 
 ```rust
 // Shown for illustration only.
@@ -209,6 +238,7 @@ struct Delegation {
     id: [u8; 16],
     issuer: PrincipalId,
     delegate: PrincipalId,
+    server: Option<DeploymentId>, // None only in a control statement
     kind: Kind, // Represents or ActsFor
     scope: Scope,
     not_before: u64,
@@ -242,12 +272,14 @@ enum Covered<T> { All, Only(Vec<T>) }
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
   time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). The root key signs
+  presents it with the device's first `open` (CONN-8). A saved delegation
+  that names no server is discarded, and one for another server is not used:
+  the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a
   session, and the browser saves its key after verifying `welcome`.
 - **IDENT-11.** A profile is a principal with a _control statement_: a
-  `represents` delegation, issued by the profile's key to a person, with
-  every space and verb in scope, the `owner` role, further delegation
+  `represents` delegation, issued by the profile's key to a person, with no
+  server, every space and verb in scope, the `owner` role, further delegation
   permitted, and no expiry. The profile's key signs it and the genesis of
   the profile's home space
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)), which names the
@@ -367,7 +399,8 @@ enum Covered<T> { All, Only(Vec<T>) }
   delegate's key to end every delegation to it. It is recorded by the verb
   `revoke-delegation` of the space instance of the issuer's home space,
   from a session whose principal is the issuer and whose chain has no
-  `acts-for` link. Revocations are part of the monotone plane of that
+  `acts-for` link. Where the issuer has a home space on the server that the
+  delegation names, it is recorded there. Revocations are part of the monotone plane of that
   space ([LABEL-51](08-labels-and-policy.md#grants-and-revocation)). A
   revoked delegation never holds again.
 - **IDENT-19.** A delegation is valid without being recorded anywhere.
@@ -455,6 +488,7 @@ social space, and a profile exists so that it does not.
 | A page or a host attached to a client's worker has the person's whole access | IDENT-22 | T-IDENT-9 | E-066 |
 | A harness cannot bound what a model is shown, because the bound is checked only in the client | IDENT-17 | T-IDENT-8 | E-064 |
 | A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
+| A person has homes on two servers, and a device revoked at one is still accepted at the other, or opens a home on a third with a saved genesis | IDENT-27 | T-IDENT-17 | E-062 |
 | Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
 | The engine accepts a signature by a key of the earlier kind, so whoever can forge one acts as any principal that ever had such a key | IDENT-23 | T-IDENT-13 | E-065 |
 | A profile whose key was discarded cannot be carried into this engine, or is carried by trusting an unverified mapping | IDENT-11, LIFE-76 | T-IDENT-11, T-LIFE-23 | E-062 |
@@ -569,6 +603,15 @@ social space, and a profile exists so that it does not.
   private read bound, a write of the argument to a public field fails
   and a write to a field that admits the bound succeeds with that label.
   Omit the bound and repeat the public write successfully.
+- **T-IDENT-17. One server for each delegation.** A person has a home space
+  on two servers and a delegation to one device key for each. Each server
+  refuses the delegation for the other, before and after a revocation, with
+  the other server stopped, and in a chain, a `reads-for` grant and a link
+  that a delegate issued. A device with a revoked delegation and a copy of
+  the person's signed genesis opens no session on a server that holds no
+  home for the person, and no home is created there. A control statement
+  opens a session on either server. A release statement that a device signed
+  verifies for a reader of either server after the device is revoked.
 
 ## Interfaces to other modules
 
@@ -614,6 +657,16 @@ them: the owner has ruled on it (D37), and it is a row of
 
 ## Open questions
 
+- **Revoking a control statement on several servers.** A control statement
+  names no server, because the key that would sign another is discarded.
+  A person who revokes one at a profile's home on one server has not
+  revoked it at the profile's home on another. It has to be revoked at each,
+  and a statement that is to hold on every server needs a revocation that
+  every server learns of.
+- **A server restored from an old copy of its disk.** Recovery keeps
+  revocations ([SERVER-48](11-server-host.md)). A whole disk put back to an
+  earlier state loses those recorded since, and the server that a
+  delegation names then takes it until it expires.
 - **Replacing a root key.** A person whose root key is lost or exposed
   needs a new key under the same identifier, or a new identifier that
   every member relation accepts in place of the old. The identity library

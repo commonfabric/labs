@@ -177,6 +177,7 @@ describe("RowDriver", () => {
           issueDelegation(profile, {
             kind: "represents",
             delegate: device.did,
+            server: identity,
             scope: fullScope,
             notBefore: 0n,
             expires: 120000n,
@@ -185,6 +186,7 @@ describe("RowDriver", () => {
         const readsFor = issueDelegation(person, {
           kind: "reads-for",
           delegate: profile.did,
+          server: identity,
           scope: { ...fullScope, role: "reader" },
           notBefore: 0n,
           expires: 120000n,

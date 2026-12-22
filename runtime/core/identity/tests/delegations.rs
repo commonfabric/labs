@@ -402,7 +402,7 @@ fn rejects_noncanonical_sets_and_flags() {
     assert!(Scope::decode(&bytes).is_err());
 }
 
-/// T-IDENT-1, T-IDENT-16. Which server takes a chain, and a release statement
+/// T-IDENT-1, T-IDENT-17. Which server takes a chain, and a release statement
 /// that a delegate signed, which verifies on every server.
 #[test]
 fn shared_server_vectors() {
