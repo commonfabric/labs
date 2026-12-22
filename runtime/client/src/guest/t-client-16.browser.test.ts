@@ -7,7 +7,14 @@ import type { GuestGrant } from "@commonfabric/pattern-language/guest";
 import { describe, it } from "@commonfabric/test-support/test";
 import type { Page } from "playwright-core";
 
-import { chrome, run, serve, unitOnly } from "../../integration/browser.ts";
+import {
+  chrome,
+  playwrightInstalled,
+  run,
+  serve,
+  unitOnly,
+  webkit,
+} from "../../integration/browser.ts";
 import type { BrowserGuest } from "./browser-guest.ts";
 import type * as Guest from "./mod.ts";
 
@@ -26,6 +33,7 @@ const picture =
 /** Loads browser modules and records all HTTP requests outside the shell. */
 async function exercise(
   test: (page: Page, requests: string[]) => Promise<void>,
+  browser: (visit: (page: Page) => Promise<void>) => Promise<void> = chrome,
 ) {
   const bundle = (entry: string) =>
     run(Deno.execPath(), [
@@ -70,7 +78,7 @@ async function exercise(
     ) return new Response(file);
     return new Response(null, { status: 404 });
   }, (origin) =>
-    chrome(async (page) => {
+    browser(async (page) => {
       await page.goto(origin);
       await page.evaluate(setup, {
         space,
@@ -406,6 +414,7 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
         "connect-src",
         "connect-src",
         "connect-src",
+        "default-src",
         "frame-src",
         "script-src-elem",
         "script-src-elem",
@@ -440,6 +449,25 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
         ["art/pic.svg", "guest.js", "index.html"].map((name) => prefix + name),
       );
     }));
+  describe("WebRTC", () => {
+    // No supported browser enforces the policy's `webrtc` directive yet, so
+    // the constructors have to be missing wherever the guest's script runs.
+
+    const withoutRtc = async (page: Page) => {
+      const guest = await open(page);
+      expect(await guest.evaluate(() => self.fixture.rtc())).toEqual([]);
+      expect(await guest.evaluate(() => self.fixture.nestedRtc())).toEqual([]);
+      expect(await page.evaluate(() => "RTCPeerConnection" in self)).toBe(true);
+    };
+
+    it("gives a guest and its nested frame no constructor in Chrome", () =>
+      exercise(withoutRtc));
+
+    it("gives a guest and its nested frame no constructor in WebKit", {
+      ignore: !playwrightInstalled("webkit"),
+    }, () => exercise(withoutRtc, webkit));
+  });
+
   it("blocks guest navigation to the shell and to another origin", () =>
     exercise(async (page, requests) => {
       const shell = new URL(page.url()).origin;

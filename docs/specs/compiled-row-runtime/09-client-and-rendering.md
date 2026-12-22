@@ -1336,12 +1336,20 @@ presence.
   starts from `default-src 'none'`. It admits the one script by its hash, the
   compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
-  It admits no connection, no frame, and no form target. The shell serves its
+  It admits no connection, no frame, and no form target, and it states
+  `webrtc 'block'`. Chrome and WebKit do not enforce that directive, and
+  `connect-src` does not govern WebRTC, so the host also begins the guest's
+  script with a statement that deletes the WebRTC interfaces. The statement is
+  part of the one admitted script, so it runs first in every frame that script
+  runs in, including one the guest nests. The shell serves its
   own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
   where a guest can navigate its own frame: the browser loads `about:srcdoc`
   under this policy and blocks HTTP navigation by `location.href`, a refresh
   directive, or a link click before sending a request, including to the
-  shell's own origin. A guest has no network access. The frame receives only
+  shell's own origin. A guest can send no request and receives nothing from
+  the network. It can still cause a browser to look up a host name it chose
+  and open a connection to it
+  ([open question](#open-questions)). The frame receives only
   the grants its guest node states (LANG-133). The `pointer-lock` grant adds
   the `sandbox` token that allows it, `gamepad` lets the frame read
   controllers, and `autoplay` lets media start with no gesture. A frame whose
@@ -1572,6 +1580,7 @@ presence.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
+| A guest sends a value it was given to a server it names, through an interface its policy does not govern | CLIENT-74 | T-CLIENT-16 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1689,9 +1698,10 @@ run in a native application in place of a browser.
   runtime.
   T-CORE-16 holds the size.
 - **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
-  to fetch a location, open a socket, submit a form, open a window, navigate
-  its own frame to a same-origin or cross-origin HTTP URL, or read storage is
-  blocked. It finds no window but its parent's: not a second guest
+  to fetch or prefetch a location, open a socket, submit a form, open a
+  window, navigate its own frame to a same-origin or cross-origin HTTP URL, or
+  read storage is blocked. It has no WebRTC interface, and neither does a
+  frame it nests that runs its script again. It finds no window but its parent's: not a second guest
   of the same page, by any index or name. A message posted to a guest's window
   by another frame is ignored. A script that is not the one the guest node
   names does not run. After a value confidential to its viewer is delivered to
@@ -2071,6 +2081,18 @@ Three items remain open in that table.
 - **A link from a guest frame.** A guest can open nothing (CLIENT-108), and
   the bridge has no message by which it asks its host to. A pattern that wants
   one draws the link beside the frame.
+- **A host name a guest chooses.** A guest can write a value into a host name
+  and have the browser look that name up, which tells whoever serves the name
+  what the value was. No content security policy directive covers this. In
+  Chrome it happens for a navigation that `frame-src` then blocks, for
+  `<link rel="preconnect">` and `<link rel="dns-prefetch">`, and for a press
+  on a link. In WebKit it happens for `<link rel="preconnect">` and for a link
+  with `target="_blank"`. Chrome's `Connection-Allowlist` response header
+  stops each of Chrome's, and a `srcdoc` frame inherits it, but a document
+  cannot state it for itself, and on the shell's own page it would also stop
+  the outside links of CLIENT-110. A guest therefore needs a page of its own
+  between it and the shell, served with an empty list. WebKit has no
+  equivalent.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **The cost of the bridge to a web view.** A gesture in a web view crosses
   to the application's process and back before the screen changes
