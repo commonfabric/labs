@@ -22,22 +22,17 @@ describe("compiled programs", { ignore: !native }, () => {
   });
 
   it("give what JavaScript gives for generated functions and queries", async () => {
-    const { failures, refusals } = await compareGenerated({
+    const { failures, refusals, ran } = await compareGenerated({
       seed: 2,
       functions: 200,
       queries: 150,
     });
     expect(failures).toEqual([]);
+    // Spreading a conditional or a call result.
     expect(new Set(refusals)).toEqual(
-      new Set([
-        // Spreading a conditional or a call result.
-        "function\tPLAN-14\tmissing checked expression type",
-        // `toSorted()` with no comparator, on names taken from a query.
-        "query\tPLAN-61\texpected comparator",
-        // Pattern state read in the callback of a query within a query.
-        "query\tPLAN-35\tcannot capture `state` here because it is not a scalar literal. You can compute it inside the callback, read it from state, or bind a constant scalar.",
-      ]),
+      new Set(["function\tPLAN-14\tmissing checked expression type"]),
     );
+    expect(ran).toBeGreaterThan(330);
   });
 
   it("keep the newest 200 of the visits logged in Lunch Poll", async () => {

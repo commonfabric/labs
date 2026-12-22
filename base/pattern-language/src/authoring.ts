@@ -82,7 +82,7 @@ export type Opened<T extends RowRef | InstanceRef<object>> = T & {
   readonly [opened]: true;
 };
 
-/** Returns the reference unchanged in plain evaluation. */
+/** Returns the reference unchanged when the source runs as JavaScript. */
 export function open<T extends RowRef | InstanceRef<object>>(
   target: T,
 ): Opened<T> {
@@ -488,7 +488,7 @@ export type Unavailable<
 /** An input or interface field that can report unavailability. */
 export type Available<T> = T | Unavailable;
 
-/** Represents a viewer-visible reason in a plain evaluation fixture. */
+/** Represents a viewer-visible reason when a fixture runs as JavaScript. */
 export function unavailable<const Detail extends UnavailableReason>(
   detail: Detail,
 ): Unavailable<Detail["reason"]>;

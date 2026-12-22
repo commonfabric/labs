@@ -112,7 +112,8 @@ class FunctionWriter {
     // The checker refuses to compare two literals that differ.
     const compared = (kind: Kind) => {
       const value = this.expression(kind, next, scope);
-      return /^(?:"|\(-?\d)/.test(value) && !/[a-z]\w*\d/.test(value)
+      const names = value.replaceAll(/"(?:[^"\\]|\\.)*"/g, "");
+      return /^(?:"|\(-?\d)/.test(value) && !/\b[a-z]\w*\d/.test(names)
         ? random.pick(scope[kind])
         : value;
     };

@@ -68,9 +68,13 @@ export const ranking =
     ];
   });
 
-/** The view hides these controls, and the handlers refuse a direct call. */
+/**
+ * The view hides these controls, and the handlers refuse a direct call. The
+ * handlers that take a row are absent here, because a visitor can read none of
+ * Home's rows and so has no reference to send.
+ */
 export const visitors =
-  test("refuses each directory change from a visitor", (t) => {
+  test("refuses directory changes from a visitor", (t) => {
     const owner = t.owner("Owner");
     const visitor = t.writer("Visitor");
     const home = Directory({

@@ -527,6 +527,51 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
       `ada.sees(control("button", "spread").all.textContent, ["Go"])`,
     ),
   ),
+  // Some fixtures above are refused for one of the kinds they combine. These
+  // hold the kinds that compile alone.
+  syntax(
+    "IfStatement",
+    admitted(
+      "function pick(n: number) { if (n < 2) return 8; return 3; } export function probe() { return [pick(1), pick(2)]; }",
+      [8, 3],
+    ),
+  ),
+  syntax(
+    "ForOfStatement",
+    admitted(
+      "export function probe() { let n = 0; for (const value of [1, 2, 4]) { n += value; } return n; }",
+      7,
+    ),
+  ),
+  syntax(
+    "ObjectBindingPattern BindingElement",
+    expression("n + m", 5, "const { n, k: m } = { n: 2, k: 3 };"),
+  ),
+  syntax(
+    "ArrayBindingPattern BindingElement",
+    expression(
+      "first * 10 + second",
+      13,
+      "const pair: readonly [number, number] = [1, 3]; const [first, second] = pair;",
+    ),
+  ),
+  syntax(
+    "ArrowFunction CallExpression",
+    expression("[1, 2].map((n) => n * 2).map((n) => n + 1)", [3, 5]),
+  ),
+  syntax(
+    "BinaryExpression ExpressionStatement",
+    expression("[n, -n, n - 1]", [6, -6, 5], "let n = 1; n += 1; n *= 3;"),
+  ),
+  syntax(
+    "BarBarToken BinaryExpression",
+    admitted(
+      `function either(a: boolean, b: boolean) { return a || b; }
+      function take(value: number) { return value || 7; }
+      export function probe() { return [either(false, true), either(false, false), take(0) === 7, take(2) === 2]; }`,
+      [true, false, true, true],
+    ),
+  ),
 ];
 
 const nonAuthored = new Map<string, string>([

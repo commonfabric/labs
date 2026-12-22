@@ -128,7 +128,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        and LANG-96. Store `null` as a present value. Preserve absent fields
        on upgrade. Check optional and nullable declarations independently
        through compilation, the wire, SQLite, identity keys and replay.
-       Include the lazy fallback in the plain evaluator and compiled tests.
+       Include the lazy fallback in the compiled tests.
    - [x] Preserve missing optional fields when promoting packed values
          to indexed columns. The scan and window checks in item 8
          distinguish missing fields from present values after restart.
