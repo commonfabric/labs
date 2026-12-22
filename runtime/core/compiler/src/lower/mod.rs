@@ -22,6 +22,7 @@ mod function;
 mod interface;
 mod issue;
 mod iteration;
+mod json;
 mod query;
 mod removal;
 mod schema;
@@ -656,7 +657,10 @@ impl Lower<'_, '_> {
     }
 
     fn constant(&mut self, ty: TypeId, value: Literal) -> ConstantId {
-        let c = Constant::Value { ty, value };
+        self.intern_constant(Constant::Value { ty, value })
+    }
+
+    fn intern_constant(&mut self, c: Constant) -> ConstantId {
         if let Some(i) = self.plan.constants.iter().position(|x| *x == c) {
             return ConstantId(i as u32);
         }

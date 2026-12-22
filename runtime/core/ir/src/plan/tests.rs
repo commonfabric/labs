@@ -1,3 +1,5 @@
+use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
+
 use super::*;
 
 const ROW: TypeId = TypeId(7);
@@ -222,6 +224,38 @@ fn generated_plan(seed: u32) -> Plan {
             multiline: false,
             dot_all: false,
             unicode: true,
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: JsonShape::Literals {
+                values: vec![Literal::Number {
+                    value: Number::new(f64::from(seed)),
+                }],
+            },
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: match seed % 6 {
+                0 => JsonShape::Scalar,
+                1 => JsonShape::Array {
+                    element: ConstantId(3),
+                },
+                2 => JsonShape::Optional {
+                    value: ConstantId(3),
+                },
+                3 => JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: Text::from_utf16(&[seed as u16, 0xd800]),
+                        shape: ConstantId(3),
+                    }],
+                },
+                4 => JsonShape::Tuple {
+                    elements: vec![ConstantId(3); 2],
+                },
+                _ => JsonShape::Union {
+                    cases: vec![ConstantId(3)],
+                },
+            },
         },
     ];
     let relation = RelationDef {
@@ -1670,4 +1704,190 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
         SuccessionStatement::decode(&frame),
         Err(CodecError::InvalidMagic)
     );
+}
+
+/// A plan whose last constant is the shape of
+/// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
+fn json_plan() -> (ExecutablePlan, ConstantId) {
+    let mut plan = empty_plan().executable;
+    let optional = |ty| FieldType {
+        optional: true,
+        ..typed(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    plan.types = vec![
+        TypeDef::Bool,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Enum {
+            cases: [(0, "x".into()), (1, "y".into())].into_iter().collect(),
+        },
+        TypeDef::Array { element: TypeId(1) },
+        record(vec![typed(2), optional(4), optional(0)]),
+        record(vec![typed(2), typed(3)]),
+        record(vec![typed(2), typed(6)]),
+        TypeDef::Union {
+            cases: [(0, TypeId(5)), (1, TypeId(7))].into_iter().collect(),
+        },
+    ];
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    plan.constants = [
+        (1, JsonShape::Scalar),
+        (2, JsonShape::Scalar),
+        (3, JsonShape::Scalar),
+        (2, tag("a")),
+        (2, tag("b")),
+        (
+            0,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        (4, JsonShape::Array { element: shape(0) }),
+        (
+            5,
+            JsonShape::Record {
+                fields: vec![named("kind", 3), named("list", 6), named("mark", 5)],
+            },
+        ),
+        (
+            6,
+            JsonShape::Tuple {
+                elements: vec![shape(1), shape(2)],
+            },
+        ),
+        (
+            7,
+            JsonShape::Record {
+                fields: vec![named("kind", 4), named("é.", 8)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Union {
+                cases: vec![shape(7), shape(9)],
+            },
+        ),
+    ]
+    .map(|(ty, shape)| Constant::Json {
+        ty: TypeId(ty),
+        shape,
+    })
+    .into();
+    (plan, shape(10))
+}
+
+#[test]
+fn json_text_round_trips_through_its_shape() {
+    let (plan, shape) = json_plan();
+    for (source, written) in [
+        (r#"{"kind":"a"}"#, r#"{"kind":"a"}"#),
+        (
+            r#" { "mark" : true, "list" : [ 1.50, -0, 1e21 ], "kind" : "a" } "#,
+            r#"{"kind":"a","list":[1.5,0,1e+21],"mark":true}"#,
+        ),
+        // The last of two equal names decides, and undeclared names are dropped.
+        (
+            r#"{"kind":"b","kind":"a","list":[],"other":{"deep":[null]}}"#,
+            r#"{"kind":"a","list":[]}"#,
+        ),
+        (
+            r#"{"\u00e9.":["\ud800\n","y"],"kind":"b"}"#,
+            r#"{"kind":"b","é.":["\ud800\n","y"]}"#,
+        ),
+    ] {
+        let mut fuel = Fuel::new(1_000_000);
+        let value = plan.parse_json(shape, &source.into(), &mut fuel).unwrap();
+        assert_eq!(
+            plan.stringify_json(shape, value, &mut fuel).unwrap(),
+            written.into(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
+    let (plan, shape) = json_plan();
+    let refused =
+        |source: &str| match plan.parse_json(shape, &source.into(), &mut Fuel::new(100_000_000)) {
+            Err(JsonError::Refused(message)) => String::from_utf16(&message.to_utf16()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+    for (source, message) in [
+        (
+            r#"{"kind":"secret"}"#,
+            r#": expected an object with "kind" set to "a" or an object with "kind" set to "b", found another object"#,
+        ),
+        // An optional literal field does not take part in choosing the case.
+        (
+            r#"{"kind":"a","mark":false}"#,
+            " at mark: expected true, found another boolean",
+        ),
+        (
+            r#"{"kind":"a","list":[1,"secret"]}"#,
+            " at list[1]: expected a number, found a string",
+        ),
+        (
+            r#"{"kind":"b"}"#,
+            r#" at ["é."]: expected an array of length 2, found nothing"#,
+        ),
+        (
+            r#"{"kind":"b","é.":["","z"]}"#,
+            r#" at ["é."][1]: expected "x" or "y", found another string"#,
+        ),
+        ("", ": the text is not valid JSON near character 1"),
+        ("[secret]", ": the text is not valid JSON near character 2"),
+        ("[] []", ": the text is not valid JSON near character 4"),
+    ] {
+        assert_eq!(refused(source), format!("JSON.parse{message}"), "{source}");
+    }
+    let limit = "exceeds a limit of 4096 entries in one array or object, 32 levels of nesting, or 32 MiB near character";
+    for source in [
+        format!(r#"{{"kind":"a","list":[{}0]}}"#, "0,".repeat(4096)),
+        "[".repeat(40),
+    ] {
+        assert!(refused(&source).contains(limit), "{}", refused(&source));
+    }
+}
+
+#[test]
+fn json_work_follows_the_length_of_the_text() {
+    let (plan, shape) = json_plan();
+    let used = |items: usize| {
+        let source = format!(r#"{{"kind":"a","list":[{}1]}}"#, "1,".repeat(items - 1));
+        let mut fuel = Fuel::new(1_000_000_000);
+        let value = plan
+            .parse_json(shape, &source.as_str().into(), &mut fuel)
+            .unwrap();
+        let read = 1_000_000_000 - fuel.remaining();
+        plan.stringify_json(shape, value, &mut fuel).unwrap();
+        (read, 1_000_000_000 - read - fuel.remaining())
+    };
+    let (small, large) = (used(100), used(4_000));
+    assert!(
+        large.0 < small.0 * 40 && large.1 < small.1 * 40,
+        "{small:?} {large:?}"
+    );
+    // Each run ends when its fuel does.
+    let text = r#"{"kind":"a","list":[1,2,3]}"#.into();
+    let mut fuel = Fuel::new(1_000_000);
+    plan.parse_json(shape, &text, &mut fuel).unwrap();
+    for available in 0..1_000_000 - fuel.remaining() {
+        assert_eq!(
+            plan.parse_json(shape, &text, &mut Fuel::new(available)),
+            Err(JsonError::Operation(Error::Fault(Fault::Fuel)))
+        );
+    }
 }

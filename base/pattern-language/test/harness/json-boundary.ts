@@ -1,8 +1,22 @@
-/** TypeScript boundary checks for values decoded by the fixture oracle. */
+/** Typed JSON boundaries of the fixture oracle. */
 
 import ts from "typescript";
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { utf8Compare } from "@commonfabric/text/utf8";
+
+/** Reports whether a call's target is a method of the pinned `JSON` object. */
+export function isJsonMethod(
+  name: "parse" | "stringify",
+  program: ts.Program,
+  target: ts.Symbol | undefined,
+): boolean {
+  return target?.name === name &&
+    (target.declarations?.some(({ parent }) =>
+      ts.isInterfaceDeclaration(parent) && parent.name.text === "JSON" &&
+      program.isSourceFileDefaultLibrary(parent.getSourceFile())
+    ) ?? false);
+}
 
 /** Finds a pinned JSON parser call and resolves its declared result type. */
 export function jsonBoundaryType(
@@ -10,13 +24,7 @@ export function jsonBoundaryType(
   program: ts.Program,
   target: ts.Symbol | undefined,
 ): ts.Type | undefined {
-  if (
-    target?.name !== "parse" ||
-    !target.declarations?.some(({ parent }) =>
-      ts.isInterfaceDeclaration(parent) && parent.name.text === "JSON" &&
-      program.isSourceFileDefaultLibrary(parent.getSourceFile())
-    )
-  ) return;
+  if (!isJsonMethod("parse", program, target)) return;
   const checker = program.getTypeChecker();
 
   let expression: ts.Expression = call;
@@ -122,6 +130,60 @@ function matches(
   );
 }
 
+/** Copies a value that matches a type, without the fields it does not declare. */
+function declared(
+  value: unknown,
+  type: ts.Type,
+  checker: ts.TypeChecker,
+  at: ts.Node,
+): unknown {
+  if (type.isUnion()) {
+    const part = type.types.find((part) => matches(value, part, checker, at));
+    return part ? declared(value, part, checker, at) : value;
+  }
+  if (Array.isArray(value)) {
+    const args = checker.getTypeArguments(type as ts.TypeReference);
+    return value.map((item, index) => {
+      const slot = checker.isTupleType(type) ? args[index] : args[0];
+      return slot ? declared(item, slot, checker, at) : item;
+    });
+  }
+  if (
+    !isObjectNotArray(value) || !(type.flags & ts.TypeFlags.Object) ||
+    checker.getIndexInfosOfType(type).length > 0
+  ) return value;
+  const fields = value as Record<string, unknown>;
+  return Object.fromEntries(
+    type.getProperties()
+      .filter(({ name }) => Object.hasOwn(fields, name))
+      .map((property) => [
+        property.name,
+        declared(
+          fields[property.name],
+          checker.getTypeOfSymbolAtLocation(property, at),
+          checker,
+          at,
+        ),
+      ]),
+  );
+}
+
+/** Copies a value with the fields of each record in the order of their names. */
+function ordered(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(ordered);
+  if (!isObjectNotArray(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .sort(([a], [b]) => utf8Compare(a, b))
+      .map(([name, field]) => [name, ordered(field)]),
+  );
+}
+
+/** Writes JSON text as the engine does, which keeps no order of insertion. */
+export function encodeBoundary(value: unknown): string {
+  return JSON.stringify(ordered(value));
+}
+
 /** Parses once and faults before a malformed value can reach authored code. */
 export function decodeBoundary(
   value: string,
@@ -142,5 +204,5 @@ export function decodeBoundary(
       }`,
     );
   }
-  return decoded;
+  return declared(decoded, type, checker, call);
 }

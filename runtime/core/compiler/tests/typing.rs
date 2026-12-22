@@ -440,6 +440,67 @@ fn json_stringify_checks_nested_values_and_references() {
 }
 
 #[test]
+fn json_stringify_refuses_an_absent_value() {
+    for (ty, value, accepted) in [
+        ("string", "value", false),
+        ("string", "value ?? \"\"", true),
+        ("{ name?: string }", "value ?? {}", true),
+    ] {
+        let source = format!("function show(value?: {ty}) {{ return JSON.stringify({value}) }}");
+        match check(&source) {
+            CompileResponse::Analyzed { .. } if accepted => {}
+            CompileResponse::Rejected(ds) if !accepted => {
+                assert!(ds[0].message.contains("Narrow the value"), "{ds:?}")
+            }
+            response => panic!("{source}: {response:?}"),
+        }
+    }
+}
+
+#[test]
+fn json_parse_reads_only_types_that_json_can_write() {
+    let prefix = "import type {Principal, RequiresIntegrity} from '@commonfabric/pattern-language'; \
+        interface Item { name: string; done?: boolean } ";
+    for (ty, accepted) in [
+        ("boolean", true),
+        ("(1 | 2)[]", true),
+        ("readonly string[]", true),
+        ("[string, { size: number }]", true),
+        ("Item[]", true),
+        ("{ kind: 'a'; n: number } | { kind: 'b' }", true),
+        ("'all' | number", true),
+        ("{ closed: string | null }", true),
+        ("Principal", false),
+        ("{ by?: Principal }[]", false),
+        ("[string, Principal]", false),
+        ("{ total: bigint }", false),
+        ("Map<string, number>", false),
+        (
+            "{ title: RequiresIntegrity<string, readonly [{type: 'x'}]> }",
+            false,
+        ),
+    ] {
+        for source in [
+            format!(
+                "{prefix}function read(text: string) {{ const value: {ty} = JSON.parse(text); return value }}"
+            ),
+            format!("{prefix}function read(text: string) {{ return JSON.parse(text) as {ty} }}"),
+        ] {
+            match check(&source) {
+                CompileResponse::Analyzed { .. } if accepted => {}
+                CompileResponse::Rejected(ds) if !accepted => {
+                    assert!(
+                        ds[0].message.starts_with("JSON.parse reads"),
+                        "{source}: {ds:?}"
+                    )
+                }
+                response => panic!("{source}: {response:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_optional_chain() {
     let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = { a?: { b: { c: string } } };

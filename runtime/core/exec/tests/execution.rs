@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_exec::runtime::{Destination, WritePolicy};
+use commonfabric_core_exec::runtime::{Destination, RunFault, WritePolicy};
 use commonfabric_core_exec::{
     Datum, Refusal, Row, RowKey, Value, World,
     cfc::Session,
@@ -7773,6 +7773,125 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             assert_eq!((a.len(), b.len()), (1, 1));
             assert_eq!(a[0].label, private);
             assert_eq!(a[0].label, b[0].label);
+        }
+    }
+}
+
+#[test]
+fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
+    let mut plan = fixture();
+    let string = plan_type(&mut plan, TypeDef::String);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let numbers = plan_type(&mut plan, TypeDef::Array { element: number });
+    let either = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, string), (1, numbers)].into(),
+        },
+    );
+    let record = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [
+                (0, field(either)),
+                (
+                    1,
+                    FieldType {
+                        optional: true,
+                        ..field(number)
+                    },
+                ),
+            ]
+            .into(),
+        },
+    );
+    let mut shape = |ty, shape| {
+        plan.constants.push(Constant::Json { ty, shape });
+        ConstantId(plan.constants.len() as u32 - 1)
+    };
+    let text = shape(string, JsonShape::Scalar);
+    let count = shape(number, JsonShape::Scalar);
+    let list = shape(numbers, JsonShape::Array { element: count });
+    let part = shape(
+        either,
+        JsonShape::Union {
+            cases: vec![text, list],
+        },
+    );
+    let whole = shape(
+        record,
+        JsonShape::Record {
+            fields: vec![
+                JsonField {
+                    name: "a".into(),
+                    shape: part,
+                },
+                JsonField {
+                    name: "b".into(),
+                    shape: count,
+                },
+            ],
+        },
+    );
+    let mut body = PureBody::new(vec![string]);
+    let convert = |op, value| Operation::Library {
+        op,
+        arguments: vec![value],
+        regex: Some(whole),
+    };
+    let parsed = body.add(record, convert(LibraryOpId::JSON_PARSE, ValueId(0)));
+    let written = body.add(string, convert(LibraryOpId::JSON_STRINGIFY, parsed));
+    let function = body.finish(&mut plan, string, written);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (source, expected) in [
+        (
+            r#"{"b":2,"a":[1,-0.5],"c":null}"#,
+            Ok(r#"{"a":[1,-0.5],"b":2}"#),
+        ),
+        (r#"{"a":"x"}"#, Ok(r#"{"a":"x"}"#)),
+        (
+            r#"{"a":["x"]}"#,
+            Err("JSON.parse at a[0]: expected a number, found a string"),
+        ),
+        (
+            "{",
+            Err("JSON.parse: the text is not valid JSON near character 2"),
+        ),
+    ] {
+        for label in [labels.public(), private.clone()] {
+            let args = vec![Datum::new(Value::Text(source.into()), label.clone())];
+            let reference = oracle_run(&evaluator, function, &args, &mut labels);
+            let run = evaluator
+                .function(function, args, &mut labels, 1_000_000)
+                .unwrap();
+            assert_eq!(run.fuel_used, reference.fuel_used, "{source}");
+            match (run.result, reference.result, expected) {
+                (Ok(value), Ok(reference), Ok(expected)) => {
+                    assert_eq!(oracle_value(&value), reference);
+                    assert_eq!(value, Datum::new(Value::Text(expected.into()), label));
+                }
+                (Err(error), Err(reference), Err(expected)) => {
+                    assert_eq!(error.fault, RunFault::FailedAssertion(expected.into()));
+                    assert_eq!(
+                        reference.fault,
+                        oracle::RunFault::FailedAssertion(expected.into())
+                    );
+                    assert_eq!((&error.label, &reference.label), (&label, &label));
+                }
+                other => panic!("{source}: {other:?}"),
+            }
         }
     }
 }

@@ -4920,6 +4920,36 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
 }
 
 #[test]
+fn a_handler_that_converts_json_runs_in_the_browser() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,pattern,UI,type PatternState,type PerSession,type Default} from '@commonfabric/pattern-language';
+    type S={count:Default<number,0>; draft:PerSession<Default<string,"1">>};
+    const size=(text:string):number=>{ const n:number=JSON.parse(text); return n; };
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, session_local) in [
+        ("s.count=size('1');", false),
+        ("s.count=size(s.draft); s.draft='';", false),
+        ("s.draft=JSON.stringify(size(s.draft)+1);", true),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        assert_ne!(*prediction, Prediction::ConfirmedOnly, "{body}");
+        assert_eq!(
+            *prediction == Prediction::SessionLocal,
+            session_local,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn t_lang_3_numeric_and_unicode_set_operands() {
     let source = |expression: &str| {
         request(&format!(

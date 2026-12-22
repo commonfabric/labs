@@ -182,6 +182,33 @@ describe("harness", () => {
       expect(() => run("{}")).toThrow("does not match Counts");
     });
 
+    it("keeps declared fields and writes them in the order of their names", () => {
+      const { program, entry } = loadFixture({
+        source: `
+          type Page = {
+            items: { id: string; 10?: boolean; 9?: boolean }[];
+            next: { kind: "end" } | { kind: "more"; at: [number, string] };
+          };
+          export function probe(raw: string) {
+            const page: Page = JSON.parse(raw);
+            return JSON.stringify({ next: page.next, items: page.items });
+          }
+        `,
+      });
+      expect(runPlainProbe(program, entry, {
+        name: "probe",
+        inputs: () => ({
+          args: [
+            '{"next":{"kind":"more","x":0,"at":[1,"é"]},"y":[null],' +
+            '"items":[{"id":"a","9":true,"10":false,"z":{}},{"id":"b"}]}',
+          ],
+        }),
+      })).toBe(
+        '{"items":[{"9":true,"10":false,"id":"a"},{"id":"b"}],' +
+          '"next":{"at":[1,"é"],"kind":"more"}}',
+      );
+    });
+
     it("checks nested values and literals at an asserted JSON boundary", () => {
       const { program, entry } = loadFixture({
         source: `

@@ -607,6 +607,21 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
+                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(Failure::invalid_plan());
+                    };
+                    let label = self.operation_label()?;
+                    let value = crate::eval::library::json(
+                        self.plan,
+                        *op,
+                        value,
+                        *shape,
+                        &label,
+                        &mut self.fuel,
+                    )?;
+                    return self.immutable_result(value);
+                }
                 let regex = regex
                     .map(|id| {
                         self.plan

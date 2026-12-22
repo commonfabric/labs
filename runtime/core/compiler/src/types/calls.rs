@@ -1177,6 +1177,15 @@ impl<'a> Checker<'a, '_> {
                                 "JSON.stringify requires plain data without references. Use cf-principal to display a principal",
                             ));
                         }
+                        if obj.owner() == "JSON"
+                            && n == "stringify"
+                            && matches!(t, T::Optional(_) | T::Undefined)
+                        {
+                            return Err(self.error(
+                                s,
+                                "JSON.stringify has no text for an absent value. Narrow the value or use ?? before the call",
+                            ));
+                        }
                         if n == "from" {
                             item = Some(
                                 t.item()
@@ -1357,9 +1366,18 @@ impl<'a> Checker<'a, '_> {
                 t.array()
             }
             "acc" => mapped.ok_or_else(|| self.bad(s, "write the accumulator type"))?,
-            "decoded" => expected
-                .cloned()
-                .ok_or_else(|| self.bad(s, "write the decoded type"))?,
+            "decoded" => {
+                let decoded = expected
+                    .cloned()
+                    .ok_or_else(|| self.bad(s, "write the decoded type"))?;
+                if !json_input(&decoded) {
+                    return Err(self.error(
+                        s,
+                        "JSON.parse reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result",
+                    ));
+                }
+                decoded
+            }
             "matches" if n == "matchAll" => T::String.array().array(),
             "matches" => T::Nullable(T::String.array().into()),
             _ => return Err(self.bad(s, "unsupported operation result")),
@@ -1521,6 +1539,22 @@ fn json_value(t: &Ty) -> bool {
             json_value(t)
         }
         _ => t.printable() && !matches!(t, T::Int | T::IntLiteral(_) | T::Text),
+    }
+}
+
+/// Accepts each type whose values JSON can write, so a parsed value cannot
+/// stand for a principal, a reference or a value with its own policy.
+fn json_input(t: &Ty) -> bool {
+    match t {
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
+        T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
+        T::Null => true,
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_input(t)
+        }
+        _ => decodable(t) && !matches!(t, T::Array(..)),
     }
 }
 

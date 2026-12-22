@@ -49,7 +49,7 @@ pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp:
 }
 
 pub use callback::run_array_with_callback;
-pub use json::parse_json;
+pub use json::{parse_json, read_json, stringify_json};
 #[cfg(feature = "text")]
 pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
 

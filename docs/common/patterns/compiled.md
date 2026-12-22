@@ -68,6 +68,42 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Read JSON text
+
+Declare the type of the result. `JSON.parse` checks the text against it.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Order = { id: string; loaves: number; note?: string };
+type State = { loaves: Default<number, 0>; copy: Default<string, ""> };
+
+const receive = handler<{ text: string }, State>(({ text }, state) => {
+  const orders: Order[] = JSON.parse(text);
+  for (const order of orders) state.loaves += order.loaves;
+  state.copy = JSON.stringify(orders);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  loaves: state.loaves,
+  copy: state.copy,
+  receive: receive(state),
+}));
+```
+
+Declare only the fields that you use. An object can hold others, which are not
+kept. If a declared field is missing or has another type, the event is refused
+and changes nothing. The message names the place, for example
+`JSON.parse at [2].loaves: expected a number, found a string`. In a derived
+value the result is unavailable instead. An array or object with more than
+4,096 entries is refused.
+
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |

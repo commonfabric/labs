@@ -46,6 +46,8 @@ one of the four rules below requires it.
   the rows that remain, so the harness is given the withheld contributors
   as well. A comparison of two strings with `<` follows LANG-75 and not the
   order of UTF-16 code units, so the harness supplies that comparison.
+  `JSON.parse` keeps only the fields its declared type names, and
+  `JSON.stringify` writes fields in the order of their names (LANG-141).
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -1646,6 +1648,23 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of any other type is a compile error, because the test would have one
   result for every value. None of them narrows its argument's type
   (LANG-106).
+- **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
+  receives the result, as in `const page: Page = JSON.parse(text)`. The type
+  is built from booleans, numbers, strings, literals of these, arrays,
+  tuples, records and tagged unions of records.
+  - A value that does not match ends the event as `throw` does. The message
+    gives the place in the value, the declared kind and the kind found, for
+    example `JSON.parse at items[3].count: expected a number, found a
+    string`. It repeats none of the text, and it carries the label of the
+    text.
+  - An object may hold fields that the type does not declare. They are not
+    kept, so a pattern declares the fields it uses.
+  - `JSON.stringify(value)` writes the fields of a record in ascending order
+    of their names, because a record has no order of its own. Names that are
+    array indexes come first, as in JavaScript. Absent fields are left out.
+  - Text over 1,048,576 UTF-16 code units, more than 4,096 entries in one
+    array or object, or more than 32 levels of nesting is refused, and the
+    message names the limits. The work follows the length of the text.
 
 ### The standard library
 
@@ -1665,7 +1684,7 @@ not in this table is a compile error that names the method.
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
-| `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 

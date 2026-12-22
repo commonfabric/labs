@@ -250,6 +250,19 @@ export type SearchSpec = Value<typeof searchSpec>;
 /** Metric. */
 export type Metric = Value<typeof metric>;
 
+const jsonShape = tagged({
+  Scalar: [0],
+  Literals: [1, { values: list(lazy<Literal>(() => literal)) }],
+  Array: [2, { element: u32 }],
+  Optional: [3, { value: u32 }],
+  Record: [4, { fields: list(record({ name: text, shape: u32 })) }],
+  Tuple: [5, { elements: list(u32) }],
+  Union: [6, { cases: list(u32) }],
+});
+
+/** JSON form of a plan type. */
+export type JsonShape = Value<typeof jsonShape>;
+
 const constant = tagged({
   Value: [0, { ty: u32, value: lazy<Literal>(() => literal) }],
   Regex: [1, {
@@ -267,6 +280,7 @@ const constant = tagged({
     multiline: bool,
     dotAll: bool,
   }],
+  Json: [3, { ty: u32, shape: jsonShape }],
 });
 
 /** Constant. */

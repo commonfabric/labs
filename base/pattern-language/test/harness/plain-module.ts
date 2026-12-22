@@ -8,7 +8,12 @@ import type { PlainEvalIntegrityGuard } from "@commonfabric/pattern-language/pla
 
 import { evaluatePlain } from "../plain-eval/evaluate.ts";
 import { evaluatePlainSource } from "../plain-eval/source.ts";
-import { decodeBoundary, jsonBoundaryType } from "./json-boundary.ts";
+import {
+  decodeBoundary,
+  encodeBoundary,
+  isJsonMethod,
+  jsonBoundaryType,
+} from "./json-boundary.ts";
 import { callTarget, integrityGuardSymbol } from "./symbols.ts";
 
 type Exports = Readonly<Record<string, unknown>>;
@@ -89,7 +94,7 @@ function prepareModule(
   readonly source: string;
   readonly bindings: Exports;
 } {
-  const decoders: ((value: string) => unknown)[] = [];
+  const boundaries: ((value: unknown) => unknown)[] = [];
   const checker = program.getTypeChecker();
   const transform: ts.TransformerFactory<ts.SourceFile> = (context) => {
     const { factory } = context;
@@ -103,10 +108,12 @@ function prepareModule(
       }
       const target = callTarget(checker, node);
       const boundary = jsonBoundaryType(node, program, target);
-      if (boundary) {
-        const index = decoders.length;
-        decoders.push((value) =>
-          decodeBoundary(value, boundary, checker, node)
+      if (boundary || isJsonMethod("stringify", program, target)) {
+        const index = boundaries.length;
+        boundaries.push(
+          boundary
+            ? (value) => decodeBoundary(String(value), boundary, checker, node)
+            : encodeBoundary,
         );
         return factory.createCallExpression(
           factory.createElementAccessExpression(helpers, index),
@@ -137,7 +144,7 @@ function prepareModule(
       );
       const dependencySet = new Set(dependencies);
       const bindings: [ts.Identifier, string][] = [];
-      if (decoders.length) bindings.push([helpers, "decode"]);
+      if (boundaries.length) bindings.push([helpers, "json"]);
       if (needsGuard) bindings.push([guard, "hasIntegrity"]);
       const declarations = bindings.map(([name, key]) =>
         factory.createVariableStatement(
@@ -172,7 +179,7 @@ function prepareModule(
   try {
     return {
       source: ts.createPrinter().printFile(transformed.transformed[0]),
-      bindings: { decode: decoders, hasIntegrity: language.hasIntegrity },
+      bindings: { json: boundaries, hasIntegrity: language.hasIntegrity },
     };
   } finally {
     transformed.dispose();

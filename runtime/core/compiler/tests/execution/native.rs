@@ -4665,3 +4665,199 @@ export const Work=pattern((s:PatternState<State>)=>({
         );
     }
 }
+
+const JSON_PAGE: &str = r#"
+    import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+    type Note = { type: "text"; body: string } | { type: "image"; width: number };
+    type Page = {
+        items: { id: string; "unit price": number; paid?: boolean }[];
+        kind: "page" | "end";
+        size: 10 | 20;
+        edge: [number, boolean];
+        note: Note;
+        limit: "all" | number;
+    };
+    type State = { written: Default<string, "">; body: Default<string, ""> };
+    const load = handler<{text: string}, State>(({text}, s) => {
+        const page: Page = JSON.parse(text);
+        s.written = JSON.stringify(page);
+        s.body = page.note.type === "text" ? page.note.body : String(page.note.width);
+    });
+    export default pattern((s: PatternState<State>) => ({written: s.written, body: s.body, load: load(s)}));
+"#;
+
+#[test]
+fn json_text_converts_to_and_from_a_declared_type() {
+    let mut app = Survey::source(JSON_PAGE);
+    app.send(
+        "load",
+        vec![text(
+            r#"{"size":20,"note":{"width":1e2,"type":"image"},"limit":-0.5,"kind":"end",
+               "extra":[null],"edge":[1,true],
+               "items":[{"unit price":2,"id":"\ud800\"","paid":false},{"id":"b","unit price":0}]}"#,
+        )],
+    );
+    assert_eq!(app.output("body"), text("100"));
+    assert_eq!(
+        app.output("written"),
+        text(
+            r#"{"edge":[1,true],"items":[{"id":"\ud800\"","paid":false,"unit price":2},{"id":"b","unit price":0}],"kind":"end","limit":-0.5,"note":{"type":"image","width":100},"size":20}"#
+        )
+    );
+}
+
+#[test]
+fn json_that_does_not_match_its_declared_type_names_the_place() {
+    let mut app = Survey::source(JSON_PAGE);
+    let valid = r#"{"items":[{"id":"a","unit price":1}],"kind":"page","size":10,"edge":[1,true],"note":{"type":"text","body":"b"},"limit":"all"}"#;
+    app.send("load", vec![text(valid)]);
+    for (from, to, message) in [
+        ("1}]", "\"1\"}]", r#" at items[0]["unit price"]: expected a number, found a string"#),
+        ("\"id\":\"a\",", "", " at items[0].id: expected a string, found nothing"),
+        ("\"a\"", "null", " at items[0].id: expected a string, found null"),
+        ("\"unit price\":1", "\"unit price\":1,\"paid\":null", " at items[0].paid: expected a boolean, found null"),
+        ("\"page\"", "\"other\"", r#" at kind: expected "end" or "page", found another string"#),
+        ("10", "30", " at size: expected 10 or 20, found another number"),
+        (",true]", "]", " at edge: expected an array of length 2, found another array"),
+        ("\"text\"", "\"link\"", r#" at note: expected an object with "type" set to "text" or an object with "type" set to "image", found another object"#),
+        ("\"b\"", "2", " at note.body: expected a string, found a number"),
+        ("\"all\"", "\"some\"", r#" at limit: expected "all" or a number, found a string"#),
+        (valid, "[]", ": expected an object, found an array"),
+        ("\"all\"}", "\"all\",}", ": the text is not valid JSON near character 126"),
+    ] {
+        assert!(valid.contains(from), "{from}");
+        let event = app.record(vec![text(&valid.replacen(from, to, 1))]);
+        let public = app.labels.public();
+        let fault = app.invoke("load", event, public).unwrap_err();
+        assert_eq!(
+            fault,
+            RunFault::FailedAssertion(format!("JSON.parse{message}").as_str().into())
+        );
+    }
+    // A refused event changes nothing.
+    assert_eq!(
+        app.output("written"),
+        text(
+            r#"{"edge":[1,true],"items":[{"id":"a","unit price":1}],"kind":"page","limit":"all","note":{"body":"b","type":"text"},"size":10}"#
+        )
+    );
+}
+
+#[test]
+fn parsed_rows_enter_a_list_and_carry_the_label_of_their_text() {
+    let mut app = Survey::source(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        interface Order { id: string; total: number; note?: string }
+        type State = { orders: Default<Order[], []>; raw: Default<string, "[]"> };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const orders: Order[] = JSON.parse(text);
+            for (const order of orders) s.orders.push(order);
+        });
+        const parsed = (raw: string): { id: string }[] => JSON.parse(raw);
+        export default pattern((s: PatternState<State>) => ({
+            totals: s.orders.map((order) => `${order.id}:${order.total}`),
+            first: parsed(s.raw).map((order) => order.id).join(),
+            load: load(s),
+        }));
+    "#,
+    );
+    app.send(
+        "load",
+        vec![text(
+            r#"[{"id":"a","total":1},{"id":"b","total":2,"note":"x"}]"#,
+        )],
+    );
+    assert_eq!(app.outputs("totals"), vec![text("a:1"), text("b:2")]);
+    app.set_input("raw", text(r#"[{"id":"p"},{"id":"q"}]"#));
+    assert_eq!(app.output("first"), text("p,q"));
+}
+
+#[test]
+fn a_json_refusal_is_disclosed_only_to_a_reader_of_the_text() {
+    use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason, ReasonClass};
+    let mut app = Survey::source(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { raw: Default<string, "[]">; count: Default<number, 0> };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const page: { count: number } = JSON.parse(text);
+            s.count = page.count;
+        });
+        const reload = handler<void, State>((_, s) => {
+            const page: { count: number } = JSON.parse(s.raw);
+            s.count = page.count;
+        });
+        export default pattern((s: PatternState<State>) => ({count: s.count, load: load(s), reload: reload(s)}));
+    "#,
+    );
+    let message = "JSON.parse: expected an object, found an array";
+    let (row, raw) = app.input("raw");
+    // Alice sends each event. The text is readable by its owner only, and the
+    // viewer is the one who receives the outcome.
+    for (owner, viewer) in [
+        ("alice", "alice"),
+        ("alice", "bob"),
+        ("bob", "alice"),
+        ("bob", "bob"),
+    ] {
+        let private = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(owner.into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let secret = Datum::new(text("[]"), private.clone());
+        let stored = app.world.rows.get_mut(&row).unwrap();
+        stored.fields.insert(raw, secret.clone());
+        let public = app.labels.public();
+        for (name, event) in [
+            ("load", Value::Record([(0, secret)].into())),
+            ("reload", app.record(vec![])),
+        ] {
+            let handler = HandlerId(app.lock.handlers.active[&format!("entry#{name}")]);
+            let verified = verify_plan_with_imports(&app.plan, &[]).unwrap();
+            let session = app.session();
+            let identity = SpaceIdentity::new(&[8; 32]);
+            let bindings = Default::default();
+            let authority = Default::default();
+            let eval = Evaluator::new(
+                &verified,
+                &app.world,
+                &session,
+                &identity,
+                &bindings,
+                &authority,
+            );
+            let mut args = vec![Datum::new(event, public.clone())];
+            for input in verified.executable().handlers[&handler].state.values() {
+                args.push(eval.input(*input, &mut app.labels).unwrap());
+            }
+            let run = eval
+                .trace_handler(handler, args.clone(), 1, &mut app.labels, 1_000_000)
+                .unwrap();
+            assert_eq!(run.branch_label, private, "{name}");
+            assert_eq!(run.result.unwrap_err().label, private, "{name}");
+            let atoms = [Atom::User(viewer.into())];
+            let clearance =
+                Clearance::new(&make_principal(0, &atoms), &[], MemoPosition::default());
+            let disposition = eval
+                .invoke(handler, args, 1, &mut app.labels, 1_000_000, &clearance)
+                .unwrap_err();
+            let expected = if owner != viewer {
+                Disposition::Undisclosed
+            } else if (owner, name) == ("bob", "reload") {
+                // Alice cannot read the field that her event names.
+                Disposition::Refused {
+                    reason: Reason::new(ReasonClass::NotFound),
+                }
+            } else {
+                Disposition::Refused {
+                    reason: Reason::detailed(Detail::Handler(message.encode_utf16().collect())),
+                }
+            };
+            assert_eq!(disposition, expected, "{owner} {viewer} {name}");
+        }
+    }
+}

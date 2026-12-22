@@ -6396,3 +6396,196 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         certified_remote
     ));
 }
+
+#[test]
+fn a_json_shape_describes_exactly_the_type_it_names() {
+    let mut plan = fixture();
+    let mut ty = |def| {
+        plan.types.push(def);
+        TypeId(plan.types.len() as u32 - 1)
+    };
+    let list = ty(TypeDef::Array { element: STRING });
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let record = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(list)), (1, optional(NUMBER))]),
+    });
+    let pair = ty(TypeDef::Record {
+        fields: PlanTable::from([(0, field(STRING)), (1, field(NUMBER))]),
+    });
+    let either = ty(TypeDef::Union {
+        cases: PlanTable::from([(0, STRING), (1, NUMBER)]),
+    });
+    let base = plan.constants.len() as u32;
+    let shape = |offset| ConstantId(base + offset);
+    let named = |name: &str, offset| JsonField {
+        name: name.into(),
+        shape: shape(offset),
+    };
+    plan.constants.extend(
+        [
+            (STRING, JsonShape::Scalar),
+            (
+                NUMBER,
+                JsonShape::Literals {
+                    values: vec![Literal::Number {
+                        value: Number::new(1.0),
+                    }],
+                },
+            ),
+            (list, JsonShape::Array { element: shape(0) }),
+            (
+                record,
+                JsonShape::Record {
+                    fields: vec![named("a", 2), named("b", 1)],
+                },
+            ),
+            (
+                pair,
+                JsonShape::Tuple {
+                    elements: vec![shape(0), shape(1)],
+                },
+            ),
+            (
+                either,
+                JsonShape::Union {
+                    cases: vec![shape(0), shape(1)],
+                },
+            ),
+        ]
+        .map(|(ty, shape)| Constant::Json { ty, shape }),
+    );
+    let text = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "{}".into() },
+    });
+    let call = |op, argument, regex| Operation::Library {
+        op,
+        arguments: vec![ValueId(argument)],
+        regex,
+    };
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: text }),
+        instruction(
+            Some(record),
+            call(LibraryOpId::JSON_PARSE, 0, Some(shape(3))),
+        ),
+        instruction(
+            Some(STRING),
+            call(LibraryOpId::JSON_STRINGIFY, 1, Some(shape(3))),
+        ),
+    ];
+    let set = |plan: &mut ExecutablePlan, offset, value| {
+        let Constant::Json { shape: target, .. } = &mut plan.constants[shape(offset).0 as usize]
+        else {
+            unreachable!()
+        };
+        *target = value;
+    };
+    for (offset, wrong) in [
+        // The type has another form.
+        (0, JsonShape::Array { element: shape(0) }),
+        (1, JsonShape::Literals { values: vec![] }),
+        (
+            1,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        // A shape can name only an earlier shape of the child's own type.
+        (2, JsonShape::Array { element: shape(1) }),
+        (2, JsonShape::Array { element: shape(2) }),
+        (2, JsonShape::Array { element: text }),
+        (
+            2,
+            JsonShape::Array {
+                element: ConstantId(u32::MAX),
+            },
+        ),
+        // Names are distinct and in order, one for each slot.
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("b", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2), named("a", 1)],
+            },
+        ),
+        (
+            3,
+            JsonShape::Record {
+                fields: vec![named("a", 2)],
+            },
+        ),
+        // An array has no place for an absent element.
+        (
+            3,
+            JsonShape::Tuple {
+                elements: vec![shape(2), shape(1)],
+            },
+        ),
+        (
+            4,
+            JsonShape::Tuple {
+                elements: vec![shape(0)],
+            },
+        ),
+        (
+            5,
+            JsonShape::Union {
+                cases: vec![shape(1), shape(0)],
+            },
+        ),
+    ] {
+        mutation(&plan, InvalidConstant, |plan| set(plan, offset, wrong));
+    }
+    // A principal, a reference or a policy has no JSON form.
+    for def in [TypeDef::Principal, TypeDef::Opaque, TypeDef::Bytes] {
+        mutation(&plan, InvalidConstant, |plan| {
+            plan.types.push(def);
+            plan.constants.push(Constant::Json {
+                ty: TypeId(plan.types.len() as u32 - 1),
+                shape: JsonShape::Scalar,
+            });
+        });
+    }
+    mutation(&plan, InvalidConstant, |plan| {
+        let TypeDef::Record { fields } = &mut plan.types[pair.0 as usize] else {
+            unreachable!()
+        };
+        fields.get_mut(&0).unwrap().requires_integrity = Some(POLICY);
+    });
+    let operation = |plan: &mut ExecutablePlan, index: usize, operation| {
+        plan.functions[2].body.instructions[index].operation = operation;
+    };
+    mutation(&plan, LibraryArity(LibraryOpId::JSON_PARSE), |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, None));
+    });
+    mutation(&plan, InvalidConstant, |plan| {
+        operation(
+            plan,
+            1,
+            call(LibraryOpId::JSON_PARSE, 0, Some(ConstantId(1))),
+        );
+    });
+    mutation(&plan, ResultType, |plan| {
+        operation(plan, 1, call(LibraryOpId::JSON_PARSE, 0, Some(shape(2))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(plan, 2, call(LibraryOpId::JSON_PARSE, 1, Some(shape(0))));
+    });
+    mutation(&plan, OperandType, |plan| {
+        operation(
+            plan,
+            2,
+            call(LibraryOpId::JSON_STRINGIFY, 0, Some(shape(3))),
+        );
+    });
+}

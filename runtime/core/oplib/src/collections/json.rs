@@ -20,11 +20,9 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
                 .all(|value| matches!(value, Data::Scalar(ScalarValue::Number(_)))))
         }),
         "stringify" if value == UNDEFINED => Ok(UNDEFINED),
-        "stringify" => {
-            let mut output = Vec::new();
-            write(value, &mut output, fuel)?;
-            Ok(Data::Scalar(ScalarValue::String(output)))
-        }
+        "stringify" => Ok(Data::Scalar(ScalarValue::String(stringify_json(
+            value, fuel,
+        )?))),
         _ => Err(Error::UnknownOperation),
     }
 }
@@ -36,20 +34,32 @@ pub fn parse_json(
     fuel: &mut Fuel,
     validate: impl FnOnce(&Data, &mut Fuel) -> Result<bool>,
 ) -> Result<Data> {
-    if units.len() > crate::text::MAX_STRING_UNITS {
-        return Err(Fault::Range.into());
+    let value = read_json(units, fuel).map_err(|(error, _)| error)?;
+    if !validate(&value, fuel)? {
+        return Err(Fault::Syntax.into());
     }
-    fuel.charge((units.len() as u64 * 2).max(1))?;
+    Ok(value)
+}
+
+/// Parses ECMAScript JSON. A failure carries the number of code units read
+/// before parsing stopped.
+pub fn read_json(units: &[u16], fuel: &mut Fuel) -> std::result::Result<Data, (Error, usize)> {
     let mut parser = Parser {
         rest: units,
         fuel,
         output_bytes: 0,
     };
-    let value = parser.value(0)?;
-    if !parser.next().is_empty() || !validate(&value, parser.fuel)? {
-        return Err(Fault::Syntax.into());
-    }
-    Ok(value)
+    parser
+        .document()
+        .map_err(|error| (error, units.len() - parser.rest.len()))
+}
+
+/// Writes JSON as `JSON.stringify` does. An absent element is written as
+/// `null`, and an absent field is left out.
+pub fn stringify_json(value: Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
+    let mut output = Vec::new();
+    write(value, &mut output, fuel)?;
+    Ok(output)
 }
 
 struct Parser<'a> {
@@ -59,6 +69,18 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn document(&mut self) -> Result<Data> {
+        if self.rest.len() > crate::text::MAX_STRING_UNITS {
+            return Err(Fault::Range.into());
+        }
+        self.fuel.charge((self.rest.len() as u64 * 2).max(1))?;
+        let value = self.value(0)?;
+        if !self.next().is_empty() {
+            return Err(Fault::Syntax.into());
+        }
+        Ok(value)
+    }
+
     fn next(&mut self) -> &[u16] {
         let whitespace = self
             .rest
