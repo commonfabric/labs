@@ -1540,7 +1540,7 @@ describe("shell-failure-reports", () => {
   describe("login()", () => {
     it("throws naming the identity and the page it failed against", async () => {
       await load("/refusing-shell");
-      const identity = await Identity.generate({ implementation: "noble" });
+      const identity = Identity.generate();
 
       const message = await rejectionMessage(login(page, identity));
       expect(message).toContain(

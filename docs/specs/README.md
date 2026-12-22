@@ -30,8 +30,7 @@ records the work packages for each module.
   a pattern supplies to a guest under module 09.
 
 - [Post-quantum identities](hybrid-identity.md) (active): ML-DSA-65 keys, their
-  `did:peer:3` identifiers, principal signatures, and the binding that moves an
-  Ed25519 principal onto an ML-DSA-65 key
+  `did:peer:3` identifiers, principal signatures, and key files
 
 The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
 lists the cell runtime, Memory v2, server execution, transformer, schema

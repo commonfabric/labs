@@ -97,7 +97,7 @@ pub enum IdentityError {
     #[error("invalid principal signature")]
     InvalidSignature,
 
-    /// The hybrid identity namespace is reserved for binding statements.
+    /// The `commonfabric/identity/` namespace is reserved.
     #[error("unsupported identity statement")]
     UnsupportedStatement,
 
@@ -318,7 +318,7 @@ fn random_bytes() -> Result<Zeroizing<[u8; 32]>, IdentityError> {
     Ok(bytes)
 }
 
-/// Reserves the hybrid identity domain for unsupported statements.
+/// Reserves the `commonfabric/identity/` namespace, which no signer signs in.
 fn check_payload(payload: &[u8]) -> Result<(), IdentityError> {
     if payload.starts_with(b"commonfabric/identity/") {
         return Err(IdentityError::UnsupportedStatement);
