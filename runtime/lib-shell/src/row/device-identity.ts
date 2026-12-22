@@ -183,8 +183,9 @@ export interface AcceptOptions {
 
 /**
  * A key this page made for a host to delegate to. The host reads `did`, has
- * a `represents` statement signed for it wherever the person's key is, and
- * passes the statement to `accept`. `DeviceIdentity.request` makes one.
+ * a `represents` statement signed for it wherever the person's key is, which
+ * names the deployment the page connects to, and passes the statement to
+ * `accept`. `DeviceIdentity.request` makes one.
  */
 export interface DeviceRequest {
   /** The key's identifier, which the host names as the delegate. */
@@ -198,7 +199,8 @@ export interface DeviceRequest {
    *
    * @throws Error when the statement is not a current `represents`
    * delegation from `principal` to this key with the expected scope, when it
-   * names no server or another than the page connects to, or when this request has already accepted one.
+   * names no server or another than the page connects to, or when this
+   * request has already accepted one.
    */
   accept(
     statement: Bytes,
@@ -335,10 +337,10 @@ export class DeviceIdentity {
   /**
    * Replaces the statement with a newer one before the current one expires.
    * The newer one must hold now, come from the same principal for this key
-   * and server with the same scope, and expire later. A session open under the old
-   * statement keeps it, and the server ends that session when the old
-   * statement expires, so every listener `onRenewed` registered is told to
-   * open its sessions again under the new one.
+   * and server with the same scope, and expire later. A session open under
+   * the old statement keeps it, and the server ends that session when the
+   * old statement expires, so every listener `onRenewed` registered is told
+   * to open its sessions again under the new one.
    *
    * @throws Error when the current statement has expired or the new one
    * does not hold.

@@ -740,7 +740,8 @@ impl StreamOpenHeader {
 
     /// The server that the client signed its `open` to, where the binding
     /// proof is an `OPN1` proof. It is the identity the router's `challenge`
-    /// named. The caller has checked the proof.
+    /// named. The caller has checked the proof, and the router checked that
+    /// the client signed the router's own challenge.
     pub(crate) fn opened_on(&self) -> Option<MlDsa65Did> {
         let proof = self.extensions.get(&EXTENSION_BINDING_PROOF)?;
         parse_open_proof(proof)?.router_did.parse().ok()

@@ -163,9 +163,9 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
   The statement is a purpose and every part ahead of the signature. The
   purpose is `cf-row/delegation-v3` where the delegation names a server and
-  `cf-row/delegation-v2` where it names none. A delegation is a `COSE_Sign1` that carries the
-  statement (IDENT-1), and the signature covers its `Sig_structure`. A
-  verifier derives an identifier from the
+  `cf-row/delegation-v2` where it names none. A delegation is a
+  `COSE_Sign1` that carries the statement (IDENT-1), and the signature
+  covers its `Sig_structure`. A verifier derives an identifier from the
   issuer's key and refuses the delegation where that identifier differs
   from the issuer, then verifies the signature with that key.
 

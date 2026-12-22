@@ -245,7 +245,7 @@ describe("delegation", () => {
       for (const [name, hex] of Object.entries(bound.links)) {
         const link = named(name);
         const key = new SigningKey(
-          new Uint8Array(32).fill(bound.keys.indexOf(link.issuer) + 2),
+          new Uint8Array(32).fill(bound.keys.indexOf(link.issuer) + 1),
         );
 
         expect(encodeDelegation(link).toHex()).toBe(hex);
@@ -278,8 +278,8 @@ describe("delegation", () => {
         expect(verifyStatement(signed, undefined, bound.keys[0], 200n))
           .toBe(true);
         // The delegation had expired at the time the source recorded.
-        expect(verifyStatement(signed, undefined, bound.keys[0], 500n))
-          .toBe(false);
+        expect(() => verifyStatement(signed, undefined, bound.keys[0], 500n))
+          .toThrow(TypeError);
       }
     });
   });
