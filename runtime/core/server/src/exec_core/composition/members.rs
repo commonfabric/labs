@@ -36,6 +36,7 @@ impl Declaration<'_> {
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
+        let mut missing = BTreeSet::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
             let Some(&argument) = self
@@ -48,14 +49,18 @@ impl Declaration<'_> {
             };
             if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
                 arguments.insert(InputId(argument), value.clone());
+            } else {
+                missing.insert(InputId(argument));
             }
         }
         for (&q, query) in &self.plan.queries {
             for param in &query.parameters {
-                if let ParameterSource::Input { input } = param.source
-                    && let Some(value) = arguments.get(&input)
-                {
-                    world.query_parameters.insert((q, param.id), value.clone());
+                if let ParameterSource::Input { input } = param.source {
+                    if let Some(value) = arguments.get(&input) {
+                        world.query_parameters.insert((q, param.id), value.clone());
+                    } else if missing.contains(&input) {
+                        world.query_parameters.remove(&(q, param.id));
+                    }
                 }
             }
         }

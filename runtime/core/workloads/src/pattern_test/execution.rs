@@ -467,6 +467,8 @@ impl Runner<'_> {
                 let Some(slot) = reader.plan.inputs.get(&input) else {
                     continue;
                 };
+                // Only required references have generated member parameters.
+                // Guarded optional reads use the handle in the row directly.
                 let TypeDef::Reference {
                     kind: RefKind::Instance { interface },
                 } = reader.plan.types[slot.ty.0 as usize]
