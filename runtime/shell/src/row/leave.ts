@@ -38,9 +38,15 @@ export interface MembershipTarget {
   send(handler: number, args: Bytes, eventId: string): Promise<EventOutcome>;
 }
 
+/** Home operations used to start a join and finish a pending membership change. */
+type MembershipDirectory = Pick<
+  PersonalDirectory,
+  "principal" | "pending" | "spaces" | "join" | "record" | "remove"
+>;
+
 /** Resumes from fresh reads even when neither server retains any receipts. */
 export function resumeRun(
-  directory: PersonalDirectory,
+  directory: MembershipDirectory,
   target: MembershipTarget,
   runId: string,
   secret?: Bytes,
@@ -50,7 +56,7 @@ export function resumeRun(
 
 /** The gesture must redeem even when the principal already has a role. */
 async function driveRun(
-  directory: PersonalDirectory,
+  directory: MembershipDirectory,
   target: MembershipTarget,
   runId: string,
   fresh: boolean,
@@ -109,7 +115,7 @@ async function driveRun(
 }
 
 /** Rejects a mixed-principal session before recording any intent. */
-function checkTarget(directory: PersonalDirectory, target: MembershipTarget) {
+function checkTarget(directory: MembershipDirectory, target: MembershipTarget) {
   if (
     !target.principal || directory.principal !== target.principal ||
     target.did === directory.principal
@@ -154,7 +160,7 @@ interface InvitationTarget {
 /** Starts redemption, or records a membership already granted by creation. */
 export async function joinRowSpace(
   destination: MembershipTarget | InvitationTarget,
-  directory: PersonalDirectory,
+  directory: MembershipDirectory,
   invitationId = "",
   secret?: Bytes,
   eventId?: string,
