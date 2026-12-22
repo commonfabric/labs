@@ -558,6 +558,97 @@ fn atom(t: &Ty, inputs: &Map<String, InputId>) -> Option<PolicyAtom> {
     })
 }
 
+/// Keeps each authored disjunction intact. A missing binding makes the
+/// declaration unresolved even if other alternatives have fixed labels.
+fn policy_clauses(
+    value: &Ty,
+    mut resolve: impl FnMut(&Ty) -> Result<Option<PolicyAtom>>,
+) -> Result<Option<PlanKeys<PolicyClause>>> {
+    let Ty::Tuple(items) = value else {
+        return Ok(None);
+    };
+    let mut clauses = PlanKeys::new();
+    for item in items.iter() {
+        let terms = match item {
+            Ty::AnyOf(items) => items.as_slice(),
+            term => std::slice::from_ref(term),
+        };
+        let mut alternatives = PlanKeys::new();
+        for term in terms {
+            let Some(resolved) = resolve(term)? else {
+                return Ok(None);
+            };
+            alternatives.insert(resolved);
+        }
+        clauses.insert(PolicyClause { alternatives });
+    }
+    Ok(Some(clauses))
+}
+
+/// Charge the portable and kernel copies before building either. Defer
+/// inputs, policies defined in modules and the current principal.
+fn fixed_atom(
+    term: &Ty,
+    budget: &mut crate::limits::Budget,
+    entry: &str,
+) -> Result<Option<PolicyAtom>> {
+    let (Ty::Record(fields) | Ty::Row(_, fields)) = term else {
+        return Ok(None);
+    };
+    if fields.len() != 2 {
+        return Ok(None);
+    }
+    budget.charge(entry, 128)?;
+    for field in fields.values() {
+        let Ty::Literal(text) = &field.ty else {
+            return Ok(None);
+        };
+        budget.charge(entry, text.index_key().len() * 2)?;
+    }
+    Ok(atom(term, &Map::new()))
+}
+
+impl Field {
+    /// Projects a scalar field's read floor or write ceiling (PLAN-87).
+    /// Reading a field with a variable label retains the known floor.
+    pub(crate) fn declared_label(
+        &self,
+        write: bool,
+        budget: &mut crate::limits::Budget,
+        entry: &str,
+    ) -> Result<flow::DeclaredLabel> {
+        use flow::DeclaredLabel;
+
+        budget.charge(entry, 1 + self.attributes.len() * 16)?;
+        let mut policy = empty_policy();
+        let mut runtime = false;
+        let mut seen = Set::new();
+        for (name, value) in &self.attributes {
+            if !seen.insert(name) {
+                return Ok(DeclaredLabel::RUNTIME);
+            }
+            match name.as_str() {
+                "Default" | "PerSpace" | "PerSession" | "PerUser" => continue,
+                "MaxConfidentiality" if !write => {
+                    runtime = true;
+                    continue;
+                }
+                "Confidential" | "MaxConfidentiality" => {}
+                _ => return Ok(DeclaredLabel::RUNTIME),
+            }
+            let Some(value) = value else {
+                return Ok(DeclaredLabel::RUNTIME);
+            };
+            let Some(clauses) = policy_clauses(value, |term| fixed_atom(term, budget, entry))?
+            else {
+                return Ok(DeclaredLabel::RUNTIME);
+            };
+            policy.confidentiality.clauses.extend(clauses);
+        }
+        Ok(DeclaredLabel::from_policy(&policy, runtime))
+    }
+}
+
 /// String IDs and the structured PolicyCertified form denote the same witness.
 fn certification(item: &Ty) -> Option<AtomParameter> {
     let policy = match item {
@@ -686,31 +777,19 @@ impl Lower<'_, '_> {
             return Ok(None);
         };
         let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
-        let fail = || {
+        let mut clauses = policy_clauses(value, |item| {
+            Ok(match item {
+                Ty::Policy(key) => self.module_policy(key),
+                _ => atom(item, &self.policy_inputs),
+            })
+        })?
+        .ok_or_else(|| {
             Error::error(
                 &self.graph.request.entry,
                 "PLAN-50",
                 format!("unresolved {role} policy on {path}"),
             )
-        };
-        let Ty::Tuple(items) = value else {
-            return Err(fail());
-        };
-        let mut clauses = PlanKeys::new();
-        for t in items.iter() {
-            clauses.insert(PolicyClause {
-                alternatives: match t {
-                    Ty::AnyOf(items) => items.as_slice(),
-                    t => std::slice::from_ref(t),
-                }
-                .iter()
-                .map(|item| match item {
-                    Ty::Policy(key) => self.module_policy(key).ok_or_else(fail),
-                    _ => atom(item, &self.policy_inputs).ok_or_else(fail),
-                })
-                .collect::<Result<_>>()?,
-            });
-        }
+        })?;
         if role == "MaxConfidentiality"
             && let Some(floor) =
                 self.lock
@@ -1743,6 +1822,152 @@ impl Lower<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::Budget;
+    use commonfabric_core_kernel::Atom;
+
+    fn user(subject: Ty) -> Ty {
+        Ty::record([
+            (
+                "type",
+                Ty::Literal("https://commonfabric.org/cfc/atom/User".into()),
+            ),
+            ("subject", subject),
+        ])
+    }
+
+    fn clause(term: Ty) -> Ty {
+        Ty::Tuple(vec![term].into())
+    }
+
+    #[test]
+    fn read_floor_and_write_ceiling_keep_disjunctions() {
+        let mut field = Field::new(Ty::Number);
+        let team = Ty::AnyOf(
+            vec![
+                user(Ty::Literal("alice".into())),
+                user(Ty::Literal("bob".into())),
+                user(Ty::Literal("alice".into())),
+            ]
+            .into(),
+        );
+        field
+            .attributes
+            .push(("Confidential".into(), Some(clause(team))));
+        let mut budget = Budget(8192);
+        let floor = field
+            .declared_label(false, &mut budget, "main.tsx")
+            .unwrap();
+        let readers = vec![Atom::User("alice".into()), Atom::User("bob".into())];
+        assert!(!floor.runtime);
+        assert_eq!(
+            floor.fixed.as_ref().unwrap().confidentiality,
+            std::slice::from_ref(&readers)
+        );
+        assert_eq!(floor.work, 1 + 2 + "alice".len() + "bob".len());
+
+        field.attributes.push((
+            "MaxConfidentiality".into(),
+            Some(clause(user(Ty::Literal("carol".into())))),
+        ));
+        let read = field
+            .declared_label(false, &mut budget, "main.tsx")
+            .unwrap();
+        assert!(read.runtime);
+        assert_eq!(read.fixed, floor.fixed);
+        let write = field.declared_label(true, &mut budget, "main.tsx").unwrap();
+        assert!(!write.runtime);
+        assert_eq!(
+            write.fixed.unwrap().confidentiality,
+            [readers, vec![Atom::User("carol".into())]]
+        );
+    }
+
+    #[test]
+    fn an_unresolved_alternative_defers_the_whole_clause() {
+        for subject in [
+            Ty::CurrentPrincipal,
+            Ty::record([("input", Ty::Literal("members".into()))]),
+        ] {
+            let mut field = Field::new(Ty::String);
+            let team = Ty::AnyOf(vec![user(Ty::Literal("alice".into())), user(subject)].into());
+            field
+                .attributes
+                .push(("Confidential".into(), Some(clause(team))));
+            for write in [false, true] {
+                let label = field
+                    .declared_label(write, &mut Budget(8192), "main.tsx")
+                    .unwrap();
+                assert!(label.runtime);
+                assert_eq!(label.fixed, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_ceiling_alone_does_not_set_the_read_floor() {
+        let mut field = Field::new(Ty::Number);
+        let mut budget = Budget(8192);
+        let ceiling = Ty::record([
+            (
+                "type",
+                Ty::Literal("https://commonfabric.org/cfc/atom/Service".into()),
+            ),
+            ("subject", Ty::Literal("mail".into())),
+        ]);
+        field
+            .attributes
+            .push(("MaxConfidentiality".into(), Some(clause(ceiling))));
+        let read = field
+            .declared_label(false, &mut budget, "main.tsx")
+            .unwrap();
+        assert!(read.runtime);
+        assert_eq!(read.fixed, Some(Default::default()));
+        let write = field.declared_label(true, &mut budget, "main.tsx").unwrap();
+        assert!(!write.runtime);
+        assert_eq!(
+            write.fixed.unwrap().confidentiality,
+            [vec![Atom::Service("mail".into())]]
+        );
+
+        field.attributes.push(("MaxConfidentiality".into(), None));
+        let duplicate = field.declared_label(true, &mut budget, "main.tsx").unwrap();
+        assert!(duplicate.runtime);
+        assert_eq!(duplicate.fixed, None);
+    }
+
+    #[test]
+    fn storage_scope_alone_is_public_and_writer_checks_stay_live() {
+        let mut field = Field::new(Ty::Bool);
+        field.attributes.push(("PerSession".into(), None));
+        let mut budget = Budget(8192);
+        let public = field
+            .declared_label(false, &mut budget, "main.tsx")
+            .unwrap();
+        assert!(!public.runtime);
+        assert_eq!(public.fixed, Some(Default::default()));
+        field.attributes.push((
+            "RequiresIntegrity".into(),
+            Some(clause(Ty::CurrentPrincipal)),
+        ));
+        let write = field.declared_label(true, &mut budget, "main.tsx").unwrap();
+        assert!(write.runtime);
+        assert_eq!(write.fixed, None);
+    }
+
+    #[test]
+    fn a_policy_charges_the_principal_bytes_before_copying_them() {
+        let mut field = Field::new(Ty::Number);
+        let name = "a".repeat(4096);
+        field.attributes.push((
+            "Confidential".into(),
+            Some(clause(user(Ty::Literal(name.as_str().into())))),
+        ));
+        let error = field
+            .declared_label(false, &mut Budget(1024), "main.tsx")
+            .unwrap_err();
+        assert_eq!(error.rule, "D16");
+        assert_eq!(error.file, "main.tsx");
+    }
 
     #[test]
     fn singleton_connectives_disappear_inside_compound_requirements() {

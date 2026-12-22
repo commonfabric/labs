@@ -140,6 +140,18 @@ describe("codec", () => {
         { section: "exports", name: "output:π" },
       ],
     });
+    expect(frames[6]).toMatchObject({
+      check: true,
+      result: { kind: "refused" },
+      checkNotices: [{
+        file: "a.ts",
+        line: 12,
+        column: 4,
+        rule: "D18",
+        severity: "notice",
+        message: "Mixed π",
+      }],
+    });
     for (const hex of v.invalid) {
       expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
     }

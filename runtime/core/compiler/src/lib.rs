@@ -9,11 +9,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 mod bundle;
+mod checked;
 pub mod emit;
+pub mod explanation;
 pub mod flow;
 mod frontend;
 mod lower;
+pub mod observations;
 pub mod pattern_test;
+mod places;
 pub use pattern_test::{TestPlan, compile_test_bundle, compile_test_file};
 mod resolve;
 #[cfg(not(feature = "oxc-0-158"))]
@@ -181,6 +185,9 @@ pub enum CompileResponse {
         bundle_hash: [u8; 32],
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
+        /// Source notices for the whole bundle, including type-only checks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diagnostics: Vec<Diagnostic>,
     },
     Rejected(Vec<Diagnostic>),
 }
@@ -190,36 +197,59 @@ pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
     compile(request, Stage::Emit)
 }
 
-/// Runs the language checker independently of executable support.
+/// Checks types and declared handler flows without lowering.
 pub fn check_types(request: &CompileRequest) -> CompileResponse {
     compile(request, Stage::Types)
+}
+
+/// Returns the witnesses behind the checker's handler diagnostics.
+/// A handler outside the supported subset has a local residual. Type errors
+/// and hard limits reject the request. No report authorizes a write.
+pub fn explain_flows(
+    request: &CompileRequest,
+) -> Result<Vec<explanation::Handler>, Vec<Diagnostic>> {
+    analyze(request, Stage::Explain).map(|(_, output)| output.handlers)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Bind,
     Types,
+    Explain,
     Emit,
 }
 
 struct Output {
     analysis: Analysis,
     executable: Option<Box<CompiledPlan>>,
+    handlers: Vec<explanation::Handler>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
     match analyze(request, stage) {
+        Ok((_, output))
+            if output
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error) =>
+        {
+            CompileResponse::Rejected(output.diagnostics)
+        }
         Ok((
             bundle_hash,
             Output {
                 analysis,
                 executable,
+                diagnostics,
+                ..
             },
         )) => CompileResponse::Analyzed {
             lineage: request.lineage(&analysis),
             executable,
             bundle_hash,
             analysis,
+            diagnostics,
         },
         Err(errors) => CompileResponse::Rejected(errors),
     }

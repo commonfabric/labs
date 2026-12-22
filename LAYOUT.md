@@ -27,7 +27,8 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   independent binary plan codec. This layer also holds identity, byte and text
   encodings, hashing, logging, UI handles, test support and CI infrastructure.
 - `runtime/core/` holds the Rust engine, server, compiler, native client, CLI
-  and agent harness. The browser shell in `runtime/shell/` uses
+  and agent harness. `runtime/agent-browsing/` supplies session policy and tools
+  for Weaver browsing jobs. The browser shell in `runtime/shell/` uses
   `runtime/lib-shell/` and `runtime/ui/`. Its
   [location builder](runtime/shell/src/row/location.ts) uses `rowPath()` from
   `@commonfabric/client/address`. The shell and `runtime/fuse/` share the row

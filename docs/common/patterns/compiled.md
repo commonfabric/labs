@@ -209,14 +209,24 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-For a write requiring a person's gesture, pair the write policy with its
-control. A field declared as
+## Review a saved copy
+
+Decide who can read the draft, the saved copy and the result. For example,
+two bakers might review a catering order while one keeps editing. Save the
+date and item list together. Show the saved fields beside the review button
+and read those same fields in its handler. Editing the draft then leaves
+the decision unchanged.
+
+Pair the write policy with its control. A field declared as
 `TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
 `commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
 and `data-ui-event-integrity="Bakery"` on the control or a parent in the
 same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
-on the button. Use `discloses={[state.order]}` when the order shown is
-part of the decision. Show each disclosed value in the same template.
+on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
+the date and item list are the two strings under review. Show each disclosed
+value in the same template.
+`TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
+independently of any restriction on which handler writes the field.
 
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
@@ -229,6 +239,26 @@ activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+Check the audience separately. The
+[Staged Publish example](../../../patterns/examples/cfc-staged-publish/main.tsx)
+uses public fields at every stage. Its `RequiresIntegrity` fields check for
+evidence of the preceding step. `discloses` binds the gesture to the values
+shown to the reviewer. Neither authorizes new readers.
+
+If only the bakers may read the saved copy, keep that restriction on the
+reviewed copy too. With `UserRole<"bakers">` as the sole reader clause,
+the compiled language has no rule that releases the copy to everyone on
+a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
+can satisfy its own clause. It cannot remove the bakers' clause.
+Making the draft public and hiding it in the view leaves it unprotected.
+
+The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
+by default. If the compiler can establish that a write fails on every path
+to it, it reports a `D18` error. A refusal on some paths can produce a
+notice. If a decision depends on a roster, the pattern can compile
+without a notice and the write can still be refused. Test the signed action,
+an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
 

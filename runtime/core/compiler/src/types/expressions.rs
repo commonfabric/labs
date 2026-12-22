@@ -6,20 +6,8 @@ impl<'a> Checker<'a, '_> {
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, mut e: &Expression) -> Option<Path> {
-        let mut names = vec![];
-        while let Some(m) = e.as_member_expression() {
-            let n = m.static_property_name()?;
-            #[cfg(feature = "oxc-0-158")]
-            let n = n.as_str()?;
-            names.push(n.to_string());
-            e = m.object();
-        }
-        let Expression::Identifier(id) = e else {
-            return None;
-        };
-        names.reverse();
-        Some((self.symbol(id)?, names))
+    fn path(&self, e: &Expression) -> Option<Path> {
+        crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
         self.flow.first_write.get_or_insert(span);

@@ -114,7 +114,7 @@ impl Server {
         fs::create_dir(root.join("spaces")).unwrap();
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
-            "creators": { did(1): 4 },
+            "creators": { did(1): 5 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
@@ -445,6 +445,59 @@ fn invalid_source(s: &Server, space: &str) {
         assert_eq!(denied["class"], "not-found");
         assert_eq!(denied["diagnostics"], json!([]));
     }
+}
+
+#[test]
+fn a_mixed_flow_reaches_the_owner_as_a_notice_on_check_and_save() {
+    let s = Server::with_mode(9, json!({}), "isolated");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type State={gate:boolean; secret:Confidential<number,Team>; visible:number};
+const run=handler<void,State>((_,s)=>{
+    if(s.gate){if(s.secret>0)return;}
+    s.visible=1;
+});
+export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
+    fs::write(s.dir.path().join("mixed.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let denied = s.run(2, &[command, space, "mixed.tsx", "--first"], 21);
+        assert_eq!(denied["class"], "not-found");
+        assert_eq!(denied["diagnostics"], json!([]));
+    }
+    let saved = s.ok(&["save", space, "mixed.tsx", "--first"]);
+    assert_eq!(saved["status"], "committed");
+    assert_eq!(saved["revision"], 1);
+    assert!(saved["receipt"]["position"].is_number());
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    let checked = s.ok(&[
+        "check",
+        space,
+        "mixed.tsx",
+        "--lock",
+        "lock",
+        "--revision",
+        "1",
+    ]);
+    assert_eq!(checked["status"], "checked");
+    assert!(checked["receipt"].is_null());
+    assert_eq!(checked["plan_hash"], saved["plan_hash"]);
+    assert_eq!(checked["diagnostics"], saved["diagnostics"]);
+    let notices = checked["diagnostics"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{checked}");
+    let notice = &notices[0];
+    assert_eq!(notice["rule"], "D18");
+    assert_eq!(notice["severity"], "Notice");
+    assert_eq!(notice["file"], "mixed.tsx");
+    assert_eq!(notice["line"], 6);
+    assert!(notice["message"].as_str().unwrap().contains("secret"));
+
+    let replay = s.ok(&["replay", saved["client_event_id"].as_str().unwrap()]);
+    assert_eq!(replay["revision"], 1);
+    assert_eq!(replay["plan_hash"], saved["plan_hash"]);
+    assert_eq!(replay["receipt"]["position"], saved["receipt"]["position"]);
+    assert_eq!(replay["diagnostics"], json!([]));
 }
 
 #[test]
@@ -4415,4 +4468,98 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
         "guard"
     );
     assert_eq!(read()["edits"], before["edits"]);
+}
+
+/// Lists a space in the home, as the shell does after `create`.
+fn list_in_home(s: &Server, home: &str, space: &str) {
+    let instance = s.ok(&["resolve", &format!("{space}/~space")])["address"].clone();
+    let joined = s.ok(&[
+        "call",
+        &format!("{home}/~root/join"),
+        &json!({
+            "did": space.rsplit('/').next().unwrap(),
+            "instance": instance,
+            "invitationId": "",
+            "needsSecret": false,
+        })
+        .to_string(),
+    ]);
+    let entry = field(&s.ok(&["read", &format!("{space}/~space/me")]), "3");
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/recordSpace"),
+        &json!({"membershipId": entry, "role": "owner", "run": joined["minted"][0]}).to_string(),
+    ]);
+}
+
+#[test]
+fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
+    let s = Server::start();
+    let home = s.ok(&["home", "setup"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = || s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let (private, demoted, unlisted) = (create(), create(), create());
+    let (published, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &published, lineage, "--audience", "everyone"]);
+    s.ok(&["grant", &demoted, &did(2), "owner", "--confirm-stdin"]);
+    s.run(
+        2,
+        &["grant", &demoted, &did(1), "reader", "--confirm-stdin"],
+        0,
+    );
+    for space in [&private, &demoted, &published] {
+        list_in_home(&s, &home, space);
+    }
+    // A sender in a home only delivers to its person, so it keeps nothing.
+    s.ok(&["grant", &home, &did(3), "sender", "--confirm-stdin"]);
+    // A profile on another server is named and kept.
+    let instance = s.ok(&["instantiate", &published, lineage])["instance"].clone();
+    let elsewhere = format!(
+        "cf://elsewhere.example/{}",
+        private.rsplit('/').next().unwrap()
+    );
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/addProfile"),
+        &json!({"root": format!("{elsewhere}/~root"), "target": instance}).to_string(),
+    ]);
+
+    s.run(1, &["id", "retire", "--confirm", &did(2)], 2);
+    // A session with a scope would read the spaces outside it as missing.
+    let bounded = json!({"spaces": [home.rsplit('/').next().unwrap()]}).to_string();
+    s.run(
+        1,
+        &["id", "retire", "--confirm", &did(1), "--scope", &bounded],
+        2,
+    );
+    s.ok(&["members", &private]);
+    s.ok(&["members", &home]);
+
+    // Standard input is a pipe, so no person confirms anything.
+    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    assert_eq!(
+        retired,
+        json!({
+            "status": "retired",
+            "deleted": [private, home],
+            "kept": [
+                {"space": demoted, "reason": "not-owner"},
+                {"space": published, "reason": "read-by-others"},
+                {"space": elsewhere, "reason": "elsewhere"},
+            ],
+            "missing": [],
+        })
+    );
+    s.run(1, &["members", &private], 11);
+    s.run(1, &["members", &home], 11);
+    s.run(2, &["members", &demoted], 0);
+    s.ok(&["publications", &published]);
+    s.ok(&["members", &unlisted]);
+    assert_eq!(
+        s.ok(&["id", "retire", "--confirm", &did(1)]),
+        json!({"status": "retired", "deleted": [], "kept": [], "missing": [home]})
+    );
 }

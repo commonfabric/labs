@@ -142,8 +142,8 @@ the step functions, and how to reproduce failures.
 
 Use a key that the deployment authorizes to create spaces. Generate a new
 one with `cf keygen FILE` and register its printed DID with the operator
-if needed. `cf identity` prints the selected key's DID. Neither command
-connects to a server.
+if needed. `cf identity`, or `cf id`, prints the selected key's DID.
+Neither it nor `keygen` connects to a server.
 
 This example uses `jq`, a local server and a pattern with a `count` view and
 an `add` verb. Run it from the directory containing the entry module.
@@ -214,10 +214,15 @@ cf read "$app/count"
   bundled module changes. For example, run
   `cf save "$space" main.tsx --lock pattern.lock --watch`.
 - `check` compiles once without installing or writing the lock. Omit
-  `--watch`. Inspect `diagnostics` for each compile error and `changes`
+  `--watch`. Inspect `diagnostics` for errors and notices and `changes`
   for the proposed changes. For example,
   `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
   Repeat the same revision on `save` to guard against intervening edits.
+- A successful `check` or `save` can include a `D18` notice in
+  `diagnostics`. It identifies a path on which a handler write can be
+  refused. Another path can reach the same write without that refusal.
+  The runtime checks the actual execution. A replay can return the
+  recorded installation without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An upgrade
   that fails compatibility checks or requires a migration returns class
@@ -587,6 +592,11 @@ The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
 allows any pattern to declare these controls in its own verified templates,
 even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
 
+For example, a reviewer can approve a private order for the same team.
+Copying it to a public field also requires authority to widen its audience.
+See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
+for the authoring limits and the checks to run.
+
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
@@ -691,11 +701,52 @@ signs a revocation for a link or delegate.
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.
 
+## Retiring an identity
+
+`identity retire --confirm DID`, also written `id retire`, deletes the
+spaces the home space lists that the principal owns and nobody else can
+read, then the home space, with nobody present. `DID` must be the
+principal's DID, which guards against retiring the wrong identity by
+mistake. The command refuses `--scope` and `--delegation`: it runs only on
+a session of the principal's own key. Use it only where the person agreed
+to this deletion in advance, such as on a host made for them that is being
+removed.
+
+The command reads the home space's `spaces` and `profiles` lists, and the
+principal's role in each space they name. It sends `delete` with no
+evidence of a gesture for each space the principal owns. The server
+admits that only for a space in which no other subject has an entry of
+any role, which has no publication, and to which no invitation is active
+(SPACE-26). In the home space a `sender` entry does not count, since a
+sender there only delivers to the person. The command keeps every other listed space: one shared with
+another person, a public profile, a space with a publication, one the
+principal does not own, and one on another server. It does not touch a
+space the home space does not list. It needs no terminal.
+
+The reply lists the deleted addresses, the home space last, names each
+kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,
+and lists the spaces that read as missing, such as one an earlier run
+deleted:
+
+```json
+{
+  "status": "retired",
+  "deleted": ["cf://HOST/SPACE", "cf://HOST/HOME"],
+  "kept": [{ "space": "cf://HOST/SHARED", "reason": "read-by-others" }],
+  "missing": []
+}
+```
+
+A run that fails part-way exits with the status of the failure and leaves
+the home space, and running it again carries on. A run when the home space
+reads as missing deletes nothing, names the home space in `missing`, and
+succeeds.
+
 ## Exit status
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Committed, checked or successful read or local command |
+| 0 | Committed, checked, retired, or successful read or local command |
 | 1 | Failed pattern test, transport, protocol, closing or local error |
 | 2 | Usage error or test compilation failure |
 | 3 | Refused without a recognized class |

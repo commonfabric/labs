@@ -107,28 +107,35 @@ export const DEEP_CLONE_CORE: unique symbol = Symbol(
  * (the `instanceof`-able contract that external code is written against), while
  * `BaseFabricInstance` is where shared template-method implementations and the
  * freeze-protocol plumbing (`[DEEP_FREEZE]()`, `[IS_DEEP_FROZEN]()`) live.
+ *
+ * The constructor gives every instance one own property, `FREEZE_SHIELD`, so
+ * that an instance which is sealed but not frozen does not report as frozen.
+ * Each concrete class, and each subclass of one, then seals the instance as the
+ * last step of its constructor, when `new.target` is that class:
+ *
+ * ```ts
+ * if (new.target === FabricLink) {
+ *   Object.seal(this);
+ * }
+ * ```
+ *
+ * The seal is what turns a stray property addition into a throw, rather than
+ * data that no structural view, encoder, or hash goes on to see. It comes last,
+ * and only from the class being constructed, because an object that is not
+ * extensible refuses new private fields, and a subclass adds its own after
+ * `super()` returns.
  */
 export abstract class BaseFabricInstance extends FabricInstance {
   /** Constructs an instance. */
   constructor() {
     super();
 
-    // The shield goes on before the seal, not after: sealing an instance that
-    // has no own properties leaves it reporting as frozen, which is what
-    // `FREEZE_SHIELD` covers. The seal is then what turns a stray property
-    // addition into a throw, rather than data that no structural view,
-    // encoder, or hash goes on to see. A subclass's state lives in private
-    // fields, which are not properties and so are untouched by any of this; a
-    // subclass that declares a public field, or assigns one after `super()`,
-    // throws here by design.
     Object.defineProperty(this, FREEZE_SHIELD, {
       value: false,
       writable: true,
       enumerable: false,
       configurable: false,
     });
-
-    Object.seal(this);
   }
 
   //

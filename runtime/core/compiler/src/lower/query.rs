@@ -367,6 +367,7 @@ impl<'a> Lower<'a, '_> {
         });
         self.sinks.push(Sink {
             write: false,
+            direct: None,
             destination: Trace::new(),
             site: frame.site(),
             name: format!("output {name}"),

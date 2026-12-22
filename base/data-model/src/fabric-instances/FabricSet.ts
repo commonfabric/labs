@@ -26,6 +26,10 @@ export class FabricSet extends FabricNativeWrapper<Set<FabricValue>> {
   constructor(set: Set<FabricValue>) {
     super();
     this.#set = set;
+
+    if (new.target === FabricSet) {
+      Object.seal(this);
+    }
   }
 
   /** The wrapped set. */
@@ -74,11 +78,6 @@ export class FabricSet extends FabricNativeWrapper<Set<FabricValue>> {
     return new Set(this.#set);
   }
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class FabricSetCodec extends BaseNonterminalCodec {
       /** Constructs an instance. */
@@ -121,6 +120,11 @@ export class FabricSet extends FabricNativeWrapper<Set<FabricValue>> {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {

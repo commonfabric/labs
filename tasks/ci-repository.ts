@@ -318,6 +318,7 @@ export const LABS = {
   workflow: CI_WORKFLOW,
   defaultBranch: "main",
   dials: LABS_DIALS,
+  ownLabels: [],
   topology: loadTopology,
   capabilities: CAPABILITIES,
   coverage: {

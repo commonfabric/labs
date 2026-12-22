@@ -40,6 +40,7 @@ const DIRS = [
   "base/felt",
   "base/github-webhooks",
   "runtime/fuse",
+  "runtime/agent-browsing",
   "runtime/harness-console",
   "base/identity",
   "base/iframe-sandbox",

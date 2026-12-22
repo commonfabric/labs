@@ -929,6 +929,8 @@ pub(crate) fn analyze_with(
         mut analysis,
     } = link_sources(&request.entry, &request.modules, &arena, budget, false)?;
     let mut executable = None;
+    let mut handlers = Vec::new();
+    let mut diagnostics = Vec::new();
     if stage != crate::Stage::Bind {
         let mut facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
         let mut files = BTreeSet::new();
@@ -980,20 +982,55 @@ pub(crate) fn analyze_with(
                 facts.bindings.extend(checked.bindings);
                 sources.extend(helpers);
             }
-            let graph = crate::resolve::Graph {
-                request,
-                sources: &sources,
-                exports: &linked,
-                facts,
-                analysis: &analysis,
-                budget,
-            };
-            executable = crate::lower::compile(graph, types)?.map(Box::new);
+        }
+        let mut graph = crate::resolve::Graph {
+            request,
+            sources: &sources,
+            exports: &linked,
+            facts,
+            analysis: &analysis,
+            budget,
+        };
+        let owners = graph.pattern_handlers()?;
+        handlers =
+            crate::explanation::handlers(&mut graph, &owners, stage == crate::Stage::Explain)?;
+        for handler in &handlers {
+            diagnostics.extend(handler.diagnostics.iter().cloned());
+        }
+        diagnostics.sort_by_key(|d| d.severity == crate::Severity::Notice);
+        if stage == crate::Stage::Emit {
+            match crate::lower::compile(graph, types, owners, &handlers) {
+                Ok(plan) => executable = plan.map(Box::new),
+                Err(error) if error.rule == "D16" => return Err(vec![error]),
+                Err(error) => {
+                    // A source error already names the binding and call path.
+                    // A notice at the same site can still fail after linking.
+                    if let Some(i) = diagnostics.iter().position(|d| {
+                        (d.file.as_str(), d.line, d.column, &d.rule)
+                            == (error.file.as_str(), error.line, error.column, &error.rule)
+                    }) {
+                        if diagnostics[i].severity == crate::Severity::Error {
+                            return Err(diagnostics);
+                        }
+                        diagnostics.remove(i);
+                    }
+                    diagnostics.insert(0, error);
+                    return Err(diagnostics);
+                }
+            }
+            if diagnostics
+                .iter()
+                .any(|d| d.severity == crate::Severity::Error)
+            {
+                return Err(diagnostics);
+            }
         }
     }
     Ok(crate::Output {
         analysis,
         executable,
+        handlers,
+        diagnostics,
     })
 }
 
@@ -1038,7 +1075,7 @@ fn nested_join_keeps_only_the_static_flag_before_reference_verification() {
         mut analysis,
     } = link_sources(&request.entry, &request.modules, &arena, &mut budget, false).unwrap();
     let facts = crate::types::check(&sources, &linked, &mut analysis, &mut budget).unwrap();
-    let graph = crate::resolve::Graph {
+    let mut graph = crate::resolve::Graph {
         request: &request,
         sources: &sources,
         exports: &linked,
@@ -1049,7 +1086,8 @@ fn nested_join_keeps_only_the_static_flag_before_reference_verification() {
     let mut inspected = false;
     // A loop-carried scalar field reference has no verified write origin.
     // Its flow verdict is available before the verifier checks the plan.
-    let result = crate::lower::build(graph, None, |plan, flows| {
+    let owners = graph.pattern_handlers().unwrap();
+    let result = crate::lower::build(graph, None, owners, &[], |plan, flows| {
         use commonfabric_core_ir::plan::LabelExpr;
         let label = nested::check_write(flows, plan);
         assert!(

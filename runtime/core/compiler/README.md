@@ -22,8 +22,10 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. Append a plan's debug frame to its executable to decode it
-with `decode_plan`.
+installation order. When the checker reports a flow notice it also includes the
+bundle's `flowNotices` count. The command prints notices to standard error and
+the manifest path to standard output. Append a plan's debug frame to its
+executable to decode it with `decode_plan`.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -74,12 +76,27 @@ manifest of that module and its transitive source imports, without a lock. The
 policy digest holds the 32 bytes of the fid1 hash over the domain and manifest
 in CFC §4.3.6.
 
-The supported declaration forms are a space reader granted the matching user
-alternative, and a verified local export with optional nested `inputWitness`
-requirements, including the custody seal. The latter rule can drop its clause or
-add the seal as a reader. Unsupported forms give a compile error. An executable
-with a module policy fails PLAN-50 because the kernel cannot install the
-manifest or evaluate the required evidence. Source analysis grants no access.
+The executable carries the selected policies and their digests. The
+[executor](../exec/src/cfc/exchange.rs) binds each policy to the space where the
+plan is installed. The [kernel](../kernel/src/decisions/exchange.rs) applies a
+rule only to the matching policy alternative. Two forms compile.
+
+- A reader rule adds the authenticated space reader as an alternative for that
+  access, as in the
+  [reader example](../../../patterns/examples/cfc-exchange-rules/direct-release.tsx).
+  Every other clause still applies. A write to a public field still needs a
+  label that fits that field.
+- A transformation rule matches a verified local export, optionally with nested
+  `inputWitness` requirements including the custody seal. It can add the seal as
+  a reader or remove the matching alternative. Removing the last alternative
+  removes that clause. The [verifier](../verify/src/plan.rs) recognizes the
+  operation only with an independent host measurement for that exact executable
+  and operation. The directory server and `cf test` do not supply those
+  measurements. Endorsing a UI control does not endorse a transformation.
+
+Other rule forms give a compile error. A signed action cannot serve as a module
+exchange guard. A separate `UserRole` clause still applies after exchange. See
+[Review a saved copy](../../../docs/common/patterns/compiled.md#review-a-saved-copy).
 
 ## Captured lists
 
@@ -341,3 +358,153 @@ produce no executable, plan hash, updated lock, or flow report.
 | ----------- | ----------------- | ------ | --------------------------------------------------------------------- |
 | Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
 | Mixed Board | `main.tsx:260:23` | Typing | The handler expects detail from an event that sends none              |
+
+## Explaining handler writes
+
+`check_types` and compilation both check declared handler flows. The checker
+follows references from each pattern through captured handlers. Each binding
+uses the owning pattern's fields and write policies. For a handler with multiple
+owners, the diagnostic names the pattern and its location. An unbound
+declaration uses its own state for this check, even in a bundle with only one
+pattern.
+
+A single-pattern plan reserves IDs and emits bodies for all reachable handler
+declarations, including unbound actions. Lowering checks those bodies against
+the plan's actual fields and can still reject a policy conflict or a refused
+flow. A lowering error in one handler can appear alongside a flow diagnostic in
+another. For a supported write the kernel's answer on the paths reaching it
+determines the diagnostic (PLAN-80).
+
+- If every reaching path is refused, D18 stops the check or build.
+- If some paths are refused and others allowed or live, a D18 notice names one
+  refused path. A later observation that causes a refusal at commit also
+  produces a notice at the staged write. Successful checks return notices in
+  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries
+  notices for its bound handlers in its debug frame.
+- A live path alone supplies no refusal to report. Lowering still checks the
+  emitted policies, including any influences from linked inputs.
+
+For example, suppose a public condition guards a confidential test. If the test
+succeeds the handler returns. Otherwise it continues to a write of a constant to
+a public field. There are two ways to reach the write. One skips the test and
+one observes it. The checker reports a mixed flow. The early return is a third
+completion with no write. If the handler always returns after the confidential
+test, only the path that skips the test reaches the write.
+
+For a direct field assignment, a joined trace can include reads skipped on an
+allowed or live path. The compiler matches the handler, each helper call,
+assignment, field and read locations. It retains unresolved and ambiguous
+influences and asks the kernel to check the remaining declared policies against
+the actual ceiling. For linked inputs the compiler checks the child first, then
+includes the parent's contributions for each retained read and checks again. If
+those checks succeed, the joined site is decided at run time. The plan keeps the
+full trace. This refinement excludes guest writes, indirect destinations,
+unresolved ceilings and assignments with multiple visits at the same call path.
+
+The checker first looks for a fixed confidentiality clause in the effective read
+floors. When there is none, the source check has no declared restriction to
+report and skips building path histories. A check with no diagnostics can also
+have a residual. Lowering and live checks still run. Call
+`explain_flows(&request)` for the witnesses behind the diagnostics, including
+definite refusals. A handler outside the supported subset reports a source range
+and the reason analysis stopped. A type error or a hard limit rejects the
+request.
+
+- Each write path names the reads of the value, destination and control.
+  `observed` also includes earlier reads, even when their result is discarded.
+  Follow `choices` through the test table and `origin.calls` through the call
+  table. Each source range uses half-open UTF-8 byte offsets in its own file. A
+  helper summary can serve several invocations with different actual arguments.
+  Allocation IDs in `mutations` are local to one handler report.
+- Follow `completions` to see later observations and the other staged writes.
+  Each write's `outcome` describes its reaching paths at the assignment. A
+  normal completion's `admission` maps staged write indices to the kernel's
+  verdicts with the final observations, including on early return. A fault
+  abandons the batch and has no admission entries. The emitted verdict stays
+  live when the final label can change the result, including when overwrites
+  with different ceilings share a batch. Without a path history the compiler
+  conservatively considers the final branch and all staged operands together.
+- The kernel compares the fixed parts of declared confidentiality labels.
+  `Allowed` and `Refused` describe these pairs on the paths considered. A known
+  floor can suffice for a refusal. `Runtime` includes live inputs, selected
+  references, variable labels and unresolved policies. `Mixed` requires both
+  decisions and no unresolved path. An unreachable direct write has no path.
+  None of these results permits a check to be skipped.
+
+The analysis can retain up to 16 alternatives at a join, eight loop iterations
+and eight nested helper calls. It tracks mutable locals and aliases, constant
+fields, overlapping elements, short circuits, loop exits, explicit throws and
+possible integer faults. For straight-line `find` and `some` predicates it
+separates an empty collection from a visit to a symbolic element. Other
+callbacks, unresolved iteration bounds, recursion and unsupported syntax can
+leave a residual for the entire handler. A path is a possible explanation. The
+analysis does not solve arbitrary predicates. The `work` field counts additional
+work per handler binding. Checking and lowering share the request budget.
+Exhausting it rejects the whole request with D16.
+
+## Inspecting emitted observations
+
+Call `observations::analyze(&compiled, limits)` on a `CompiledPlan` to relate
+source reads to the original executable and debug frame. This opt-in Rust API
+checks each hash, verifies each executable with its imports and checks trace
+roles and byte ranges against the debug frame. The report lists the linked plans
+in dependency order, then the selected root. Keep the plan index when joining
+results. Two declarations can have identical bytes. An application's static
+targets are the matching declarations that precede it in installation order.
+
+- Look up a file and byte range in `origins`. Each occurrence names the plan,
+  verdict, trace kind, position within that trace and debug span. Use
+  `flow_sites` to reach the exact function, block path and instruction. The
+  debug frame retains the call chain.
+- Inspect `instructions` and `queries` for the direct observations at a site.
+  The same payload can reach two different slots. A point read can observe
+  absence. A scan observes membership and order. A filter can affect a count
+  even when its predicate contributes no returned field. A search returns only
+  its hits, so its target, ranking function and index observe membership as well
+  as order. A length read in a helper counts the source array passed to that
+  helper. This trace follows array identity through copies, branches, calls and
+  returns. It stops at mutable locals and operations that create another array.
+  Query `flow_indices` include possible consumers from verified function read
+  summaries. A read's candidate query roles say whether the match came from a
+  callback, an input ID or a lock name. Name matches can be ambiguous when a
+  trace omits the input ID.
+- Follow `contexts` to query callbacks, handlers, effect requests and responses.
+  Each view in `outputs` identifies its final query node. Each application keeps
+  its own formal bindings, including template columns and arguments supplied by
+  instance creation. A reference whose provider is chosen at run time has no
+  static target. Use `inputs` and `policies` to locate declarations for local
+  and inherited reads in the bundle.
+
+The tables cover direct operands. They omit the marker lookup for `Issue`, the
+sink for `Embedding`, live clearance for `PrincipalOf`, row existence behind
+field reads, the absence that selects a numeric aggregate's empty default and
+fault exits.
+
+The compiler checks local flows and checks them again after substituting bound
+influences. The report preserves those influences and records the verifier's
+answer separately in `bounds`. A declaration can be dynamic, fall back to
+dynamic or retain its proposed bound. Source annotations are diagnostic
+evidence. The verifier checks executable claims, while names and source
+correspondence remain unauthenticated. The report grants no authority. The
+kernel still checks live labels, grants and integrity. Analysis uses its own
+`work_budget` and `max_nesting_depth` limits. The default budget is 4,194,304
+work units and the maximum is 8,388,608. D16 discards the entire report on
+exhaustion.
+
+## Measuring verifier demand
+
+The `flow_demand` example reads trusted local compiler artifacts in installation
+order. Pass the linked `.plan` files in manifest order, followed by the root.
+For the single-plan example under “Compiling local files”, run this command from
+`runtime/core`.
+
+```sh
+cargo run --offline -p commonfabric-core-compiler --example flow_demand -- /tmp/tasting/root.plan
+```
+
+Each row gives the parameters the verifier sees used by a multi-argument pure
+function. For an all-parameter result join with an empty effect summary, the
+example tries joining only the used parameters, then tries the empty join. A
+dash means no trial applied. A successful verification can still fall back to a
+dynamic label. The example verifies each changed claim on a separate copy with
+the original imports. It installs only the original artifacts.

@@ -241,24 +241,25 @@ export async function compile(
 }
 
 /** Adds the other signed writers to a newly created benchmark space. */
-async function grant(
+export async function grantWriters(
   url: string,
   identity: string,
-  keys: SigningKey[],
+  key: SigningKey,
+  writers: (SigningKey | "everyone")[],
   space: string,
   instance: string,
 ) {
   const socket = await sessionSocket(url, identity);
   try {
-    const key = keys[0];
     await authenticateSocket(socket, { identity, key });
     const verbId = spaceVerbs.grant;
-    for (const [i, writer] of keys.entries()) {
-      if (i < 2) continue;
+    for (const [i, writer] of writers.entries()) {
       const args = spaceArguments(
         new Map<number, ResultValue>([[1, {
           kind: "bytes",
-          value: parseDid(writer.did)!,
+          value: writer === "everyone"
+            ? new Uint8Array()
+            : parseDid(writer.did)!,
         }], [2, { kind: "enum", value: 2 }]]),
       );
       const receipt = receive(socket);
@@ -465,7 +466,16 @@ export async function install(
       viewers[1],
     );
     space = created.space;
-    if (count > 2) await grant(url, identity, keys, space, created.instance);
+    if (count > 2) {
+      await grantWriters(
+        url,
+        identity,
+        keys[0],
+        keys.slice(2),
+        space,
+        created.instance,
+      );
+    }
     if (home) {
       for (const key of keys) {
         homes.push(

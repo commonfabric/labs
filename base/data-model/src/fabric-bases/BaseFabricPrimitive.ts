@@ -41,8 +41,13 @@ export const BLESSING_TOKEN: unique symbol = Symbol(
  * check and freeze, the static invariant guard, and the `[VALUE_TAG]` getter
  * that each subclass supplies.
  *
- * Each concrete class calls `super(BLESSING_TOKEN, <itself>)`, and freezes its
- * own prototype in a `static` block.
+ * Each concrete class calls `super(BLESSING_TOKEN, <itself>)`, freezes the
+ * instance as the last step of its constructor, and freezes itself and its
+ * own prototype in a `static` block. A primitive is immutable from birth, so a
+ * frozen report is true of it, and the freeze is what turns a stray property
+ * addition into a throw. The freeze comes last because an object that is not
+ * extensible refuses new private fields, and the concrete class adds its own
+ * after `super()` returns.
  */
 export abstract class BaseFabricPrimitive extends FabricPrimitive {
   /**
@@ -76,15 +81,6 @@ export abstract class BaseFabricPrimitive extends FabricPrimitive {
     }
 
     super();
-
-    // Freezing here rather than at the end of each concrete constructor is
-    // sound because a primitive's state is entirely private: private fields
-    // are not properties, so a subclass assigns its own after `super()`
-    // returns regardless of this. A primitive is immutable from birth and has
-    // no mutable phase, so a frozen report is simply true of it -- and the
-    // freeze makes it non-extensible too, which is what turns a stray property
-    // addition into a throw.
-    Object.freeze(this);
   }
 
   //

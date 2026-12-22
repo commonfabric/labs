@@ -5855,12 +5855,20 @@ fn keyed_lists_reject_replaying_a_filter_after_a_captured_set_changes() {
         const alias = seen;
         const matches = (title: string) => alias.has(title);
         const page = s.items.filter(r => PREDICATE).slice(0, 1);
-        seen.add("x");
+        WRITE
         return { [UI]: <ul>{page.map(r => <li>{r.title}</li>)}</ul> };
     });"#;
     for predicate in ["seen.has(r.title)", "matches(r.title)"] {
-        let error = refused(&request(&source.replace("PREDICATE", predicate)), "PLAN-61");
-        assert!(error.message.contains("collection mutation"), "{error:?}");
+        for write in [
+            r#"seen.add("x");"#,
+            r#"for (const n of [1, 2]) { seen.add("x"); }"#,
+        ] {
+            let src = source
+                .replace("PREDICATE", predicate)
+                .replace("WRITE", write);
+            let error = refused(&request(&src), "PLAN-61");
+            assert!(error.message.contains("collection mutation"), "{error:?}");
+        }
     }
 }
 

@@ -162,6 +162,8 @@ export class FabricKeyPair extends BaseFabricPrimitive {
         privateKey: priv,
       });
     }
+
+    Object.freeze(this);
   }
 
   //
@@ -273,11 +275,6 @@ export class FabricKeyPair extends BaseFabricPrimitive {
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   /**
    * The keys of a state holding material, in either format: the whole of what
@@ -469,6 +466,11 @@ export class FabricKeyPair extends BaseFabricPrimitive {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /**
    * The codec for instances of this class.

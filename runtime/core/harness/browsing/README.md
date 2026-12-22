@@ -1,5 +1,9 @@
 # Browsing
 
+For Weaver jobs with named web sessions, see the
+[session companion](../../../agent-browsing/README.md). This provider serves
+profiles bound to one site and one page.
+
 A profile assigns the role its operations on one page. The parent starts a
 browsing task with `delegate`. A task can delegate to roles in its own
 `child_profiles`. Give each a ceiling, a result schema in `owes` and

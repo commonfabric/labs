@@ -15,6 +15,15 @@ pub(super) struct Application {
 
 type Handler<'a> = ((String, u32), String, Body<'a>, Vec<Ty>);
 
+impl Field {
+    /// Write policies on an exported column apply to its stored state.
+    pub(crate) fn write_attributes(&self) -> impl Iterator<Item = &(String, Option<Ty>)> {
+        self.attributes
+            .iter()
+            .filter(|(role, _)| schema::write_attribute(role))
+    }
+}
+
 pub(super) struct Pattern<'a> {
     pub origin: (String, u32),
     pub body_file: String,
@@ -108,7 +117,7 @@ pub(super) fn order(patterns: &Map<String, Pattern>, selected: &str) -> Result<V
 
 pub(super) fn declarations<'a>(
     graph: &mut Graph<'a, '_>,
-    reachable: &Set<&str>,
+    mut owners: PatternHandlers,
     decl: &mut Declarations,
 ) -> Result<Map<String, Pattern<'a>>> {
     let req = graph.request;
@@ -117,25 +126,34 @@ pub(super) fn declarations<'a>(
     let mut patterns = Map::new();
     let mut presentation_keys = Set::new();
     let mut application_sites = Set::new();
-    let calls = graph
-        .facts
-        .calls
-        .iter()
-        .filter(|((module, _, _), (_, t, _))| {
-            reachable.contains(module.as_str()) && matches!(t,Ty::Author(n) if n=="pattern")
-        })
-        .collect::<Vec<_>>();
-    let multiple = calls.len() > 1;
-    // Each pattern inspects handler references and enclosing map calls.
+    let reachable = lock::reachable(graph.analysis, file);
+    // A single-pattern plan reserves IDs and emits bodies for all reachable
+    // declarations. This inventory includes actions without a lexical binding.
+    if owners.len() == 1
+        && let Some(handlers) = owners.values_mut().next()
+    {
+        for (site, (_, op, _)) in &graph.facts.calls {
+            if matches!(op,Ty::Author(n) if n=="handler")
+                && reachable.contains(site.0.as_str())
+                && !handlers.contains(site)
+            {
+                graph.budget.charge(file, 64 + site.0.len())?;
+                handlers.insert(site.clone());
+            }
+        }
+    }
+    // Each pattern inspects enclosing map calls.
     graph.budget.charge(
         file,
         graph
             .facts
             .calls
             .len()
-            .saturating_mul(calls.len() + graph.facts.applications.len()),
+            .saturating_mul(owners.len() + graph.facts.applications.len()),
     )?;
-    for ((module, _, _), (call, _, types)) in calls {
+    for (site, used) in owners {
+        let module = &site.0;
+        let (call, _, types) = &graph.facts.calls[&site];
         let root = path(graph, module, call);
         let (body_file, body) = graph.resolved_callback(module, call)?;
         if graph
@@ -353,19 +371,17 @@ pub(super) fn declarations<'a>(
                 // A direct export shares the stored column's write policy.
                 // Output lowering checks the lexical binding before publication.
                 let mut output = field.clone();
-                for attr in &field.attributes {
-                    if schema::write_attribute(&attr.0) {
-                        let column = state.get_mut(&name).ok_or_else(|| {
-                            graph.error(
-                                &body_file,
-                                p.span,
-                                "PLAN-50",
-                                "write policy requires a stored field",
-                            )
-                        })?;
-                        if !column.merge_attribute(attr) {
-                            column.attributes.push(attr.clone());
-                        }
+                for attr in field.write_attributes() {
+                    let column = state.get_mut(&name).ok_or_else(|| {
+                        graph.error(
+                            &body_file,
+                            p.span,
+                            "PLAN-50",
+                            "write policy requires a stored field",
+                        )
+                    })?;
+                    if !column.merge_attribute(attr) {
+                        column.attributes.push(attr.clone());
                     }
                 }
                 output
@@ -524,46 +540,6 @@ pub(super) fn declarations<'a>(
                 },
             );
         }
-        let mut used = graph.sources[body_file.as_str()]
-            .refs
-            .range(span.start..span.end)
-            .filter_map(|(_, symbol)| {
-                let key = match graph.sources[body_file.as_str()].origins.get(symbol) {
-                    Some(crate::frontend::Origin::Local(module, id)) => (module.clone(), *id),
-                    _ => (body_file.clone(), *symbol),
-                };
-                Some((key.0.clone(), graph.initializer(&key)?.span().start))
-            })
-            .collect::<Set<_>>();
-        // Follow lexical captures from the selected pattern through handlers.
-        let mut pending: Vec<_> = used.iter().cloned().collect();
-        while let Some((file, start)) = pending.pop() {
-            let Some((call, Ty::Author(kind), _)) = graph
-                .facts
-                .calls
-                .range((file.clone(), start, 0)..=(file.clone(), start, u32::MAX))
-                .next()
-                .map(|(_, v)| v)
-            else {
-                continue;
-            };
-            if kind != "handler" {
-                continue;
-            }
-            let source = &graph.sources[file.as_str()];
-            for (_, symbol) in source.refs.range(call.span.start..call.span.end) {
-                let key = match source.origins.get(symbol) {
-                    Some(Origin::Local(module, id)) => (module.clone(), *id),
-                    _ => (file.clone(), *symbol),
-                };
-                if let Some(init) = graph.initializer(&key) {
-                    let next = (key.0, init.span().start);
-                    if used.insert(next.clone()) {
-                        pending.push(next)
-                    }
-                }
-            }
-        }
         let mut handlers = vec![];
         let mut requests = 0;
         for ((module, start, _), (call, op, _)) in graph
@@ -633,13 +609,9 @@ pub(super) fn declarations<'a>(
                 sites.insert((module.clone(), *start), path);
             }
         }
-        for ((module, start, _), (call, t, ts)) in &graph.facts.calls {
-            if !reachable.contains(module.as_str()) || !matches!(t,Ty::Author(n) if n=="handler") {
-                continue;
-            }
-            if multiple && !used.contains(&(module.clone(), *start)) {
-                continue;
-            }
+        for key in &used {
+            let (module, start, _) = key;
+            let (call, _, ts) = &graph.facts.calls[key];
             if let Some(fields) = ts[1].fields() {
                 for (name, field) in fields {
                     if field

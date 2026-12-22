@@ -167,7 +167,7 @@ impl SourceMessage {
             Self::SavePatternResult { .. } => 10,
             Self::SourceReply { .. } => 11,
         };
-        if !self.accepts_edits(options) {
+        if !self.accepts_options(options) {
             return None;
         }
         let mut w = Writer::message(kind);
@@ -184,13 +184,26 @@ impl SourceMessage {
         let (kind, mut r) = Reader::message(bytes).ok()?;
         let message = Self::read(kind, &mut r).ok()?;
         let options = Options::read(kind, r)?;
-        if !message.accepts_edits(&options) {
+        if !message.accepts_options(&options) {
             return None;
         }
         Some((message, options))
     }
 
-    fn accepts_edits(&self, options: &Options) -> bool {
+    fn accepts_options(&self, options: &Options) -> bool {
+        if !options.check_notices.is_empty()
+            && (!options.checked()
+                || !matches!(
+                    self,
+                    Self::SavePatternResult {
+                        result: SaveResult::Refused,
+                        ..
+                    }
+                )
+                || has_error(&options.check_notices))
+        {
+            return false;
+        }
         options.edits.is_empty()
             || matches!(
                 self,
@@ -591,7 +604,7 @@ fn has_error(diagnostics: &[Diagnostic]) -> bool {
     diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
 
-fn write_diagnostics(w: &mut Writer, diagnostics: &[Diagnostic]) -> Result<()> {
+pub(crate) fn write_diagnostics(w: &mut Writer, diagnostics: &[Diagnostic]) -> Result<()> {
     count(w, diagnostics.len())?;
     for d in diagnostics {
         write_string(w, &d.file)?;
@@ -604,7 +617,7 @@ fn write_diagnostics(w: &mut Writer, diagnostics: &[Diagnostic]) -> Result<()> {
     Ok(())
 }
 
-fn diagnostic(r: &mut Reader) -> Result<Diagnostic> {
+pub(crate) fn diagnostic(r: &mut Reader) -> Result<Diagnostic> {
     Ok(Diagnostic {
         file: string(r)?,
         line: positive(r.u32()?)?,

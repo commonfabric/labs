@@ -87,6 +87,9 @@ async function compile(compiler: string, file: string, args: string[]) {
       }`,
     );
   }
+  if (result.stderr.length) {
+    console.error(new TextDecoder().decode(result.stderr).trimEnd());
+  }
   return new TextDecoder().decode(result.stdout).trim();
 }
 

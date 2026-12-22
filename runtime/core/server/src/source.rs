@@ -14,7 +14,7 @@ use std::{
 use commonfabric_core_abi::outcome::{Disposition, Outcome, Positions, Shown, Value};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
-    SourceBundle, lock::Namespace,
+    Severity, SourceBundle, lock::Namespace,
 };
 use commonfabric_core_exec::{
     roles::SpaceRoles, space_instance::SpaceInstance, upgrade::record_writer_changes,
@@ -57,6 +57,8 @@ pub struct Saved<T = Outcome> {
     pub sub_plan_hashes: Vec<PlanHash>,
     pub recompiled_from: Option<PlanHash>,
     pub lock: PlanLock,
+    /// Source notices for the owner who requested this installation.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// A failed save leaves the installed plan and its source intact.
@@ -363,6 +365,7 @@ impl PatternCommand {
                             sub_plan_hashes: saved.sub_plan_hashes,
                             recompiled_from: saved.recompiled_from,
                             lock: saved.lock,
+                            diagnostics: saved.diagnostics,
                         }));
                     }
                     Err(error) => {
@@ -429,17 +432,21 @@ impl Offer {
         emitter: &dyn PlanEmitter,
         previous: Option<(PlanHash, [u8; 32])>,
     ) -> Result<Self, SaveError> {
-        let (lineage, bundle_hash, analysis, executable) = match response {
+        let (lineage, bundle_hash, analysis, executable, diagnostics) = match response {
             CompileResponse::Rejected(errors) => return Err(SaveError::Diagnostics(errors)),
             CompileResponse::Analyzed {
                 lineage,
                 bundle_hash,
                 analysis,
                 executable,
-            } => (lineage, bundle_hash, analysis, executable),
+                diagnostics,
+            } => (lineage, bundle_hash, analysis, executable, diagnostics),
         };
         if request.bundle_hash().ok() != Some(bundle_hash) {
             return Err(SaveError::InvalidOutput);
+        }
+        if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err(SaveError::Diagnostics(diagnostics));
         }
         let compiled = emitter
             .emit(&request, &lineage, &analysis, executable)
@@ -451,7 +458,10 @@ impl Offer {
         let mut version = None;
         let mut plans = Vec::<Declaration>::new();
         let mut indices = BTreeMap::<PlanHash, usize>::new();
-        let mut size = 0;
+        let mut size = diagnostics.capacity() * size_of::<Diagnostic>();
+        for d in &diagnostics {
+            size += d.file.capacity() + d.rule.capacity() + d.message.capacity();
+        }
         let links = compiled
             .links
             .into_iter()
@@ -558,6 +568,7 @@ impl Offer {
                 .collect(),
             recompiled_from: previous.map(|(hash, _)| hash),
             lock,
+            diagnostics,
         };
         Ok(Self {
             size: size + source.bytes.len() + module_bytes + files.lock.len(),
@@ -681,6 +692,49 @@ impl Offer {
             })
             .collect()
     }
+}
+
+#[test]
+fn offers_charge_notices_to_the_queue_and_refuse_analyzed_errors() {
+    let request = CompileRequest {
+        entry: "main.ts".into(),
+        modules: [(
+            "main.ts".into(),
+            r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const App=pattern((s:PatternState<{title:string}>)=>({title:s.title}));"#
+                .into(),
+        )]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+        edits: Default::default(),
+    };
+    let response = commonfabric_core_compiler::compile_in_process(&request);
+    let verify = |severity| {
+        let mut response = response.clone();
+        let CompileResponse::Analyzed { diagnostics, .. } = &mut response else {
+            panic!("expected a compiled pattern");
+        };
+        if let Some(severity) = severity {
+            diagnostics.push(Diagnostic {
+                file: request.entry.clone(),
+                line: 2,
+                column: 1,
+                rule: "D18".into(),
+                severity,
+                message: "x".repeat(4096),
+            });
+        }
+        Offer::verify(request.clone(), response, &NativeEmitter, None)
+    };
+    let base = verify(None).unwrap();
+    let with_notice = verify(Some(Severity::Notice)).unwrap();
+    assert!(with_notice.size >= base.size + 4096 + size_of::<Diagnostic>());
+    assert!(matches!(
+        verify(Some(Severity::Error)),
+        Err(SaveError::Diagnostics(errors)) if errors[0].rule == "D18"
+    ));
 }
 
 /// LIFE-56 preserves active names and retired identifiers in their original scopes.

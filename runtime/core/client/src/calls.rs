@@ -15,6 +15,16 @@ use crate::{
     space, usage, values,
 };
 
+/// What a reviewed verb of the space instance carries.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Gesture {
+    /// Evidence for a reviewed verb, signed after the confirmation, on a
+    /// terminal unless a surface is named, and none for any other verb.
+    AsNeeded(Option<Surface>),
+    /// No evidence, for a `delete` that SPACE-26 admits.
+    Omitted,
+}
+
 /// Called with the exact terms the person is asked to authorize.
 pub type Confirmation<'a> = &'a mut dyn FnMut(&Json) -> Result<bool>;
 
@@ -144,7 +154,8 @@ impl Client {
         id: Id,
         confirm: Confirmation<'_>,
     ) -> Result<LabeledOutcome> {
-        self.call_inner(address, args, id, None, confirm).await
+        self.call_inner(address, args, id, Gesture::AsNeeded(None), confirm)
+            .await
     }
 
     /// Reviews the terms for grant, revoke, delete, invite or recover. The host
@@ -162,7 +173,18 @@ impl Client {
         surface: Surface,
         confirm: Confirmation<'_>,
     ) -> Result<LabeledOutcome> {
-        self.call_inner(address, args, id, Some(surface), confirm)
+        self.call_inner(address, args, id, Gesture::AsNeeded(Some(surface)), confirm)
+            .await
+    }
+
+    /// Deletes the space `base` with no evidence of a gesture. The server
+    /// admits this only on a session of the principal's own key, and only
+    /// while no other subject has an entry, the space has no publication and
+    /// no invitation is active (SPACE-26).
+    pub async fn delete_unshared(&mut self, base: &Address, id: Id) -> Result<LabeledOutcome> {
+        let address = at(base, Entity::SpaceInstance, vec!["delete".into()])?;
+        let args = json!({"space": hex::encode(space(base)?)});
+        self.call_inner(&address, args, id, Gesture::Omitted, &mut |_| Ok(false))
             .await
     }
 
@@ -193,7 +215,15 @@ impl Client {
         if target.export.needs_person {
             return Err(usage("This verb requires a person").into());
         }
-        Box::pin(lease.submit_target(&mut outage, target, args, id, None, &mut |_| Ok(false))).await
+        Box::pin(lease.submit_target(
+            &mut outage,
+            target,
+            args,
+            id,
+            Gesture::AsNeeded(None),
+            &mut |_| Ok(false),
+        ))
+        .await
     }
 
     pub(crate) async fn call_inner(
@@ -201,7 +231,7 @@ impl Client {
         address: &Address,
         args: Json,
         id: Id,
-        required_surface: Option<Surface>,
+        gesture: Gesture,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         // One budget for the whole call: resolving its target, then
@@ -213,7 +243,7 @@ impl Client {
         {
             return Err("Unexpected space interface".into());
         }
-        Box::pin(self.submit_target(&mut outage, t, args, id, required_surface, confirm)).await
+        Box::pin(self.submit_target(&mut outage, t, args, id, gesture, confirm)).await
     }
 
     /// Confirms (if reviewed), journals and sends the call once, then
@@ -224,13 +254,13 @@ impl Client {
         t: Target,
         args: Json,
         id: Id,
-        required_surface: Option<Surface>,
+        gesture: Gesture,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         let address = &t.address;
         let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
         let reviewed = reviewed_verb(t.export.id).filter(|_| reserved);
-        if required_surface.is_some() && reviewed.is_none() {
+        if gesture != Gesture::AsNeeded(None) && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
         let (event, instances) = if reserved {
@@ -251,8 +281,8 @@ impl Client {
                 }
                 instances.push(reference.to_string());
             }
-            let evidence = if let Some(verb) = reviewed {
-                let surface = required_surface.unwrap_or(Surface::Terminal);
+            let evidence = if let (Some(verb), Gesture::AsNeeded(surface)) = (reviewed, gesture) {
+                let surface = surface.unwrap_or(Surface::Terminal);
                 let evidence = self
                     .review(&t, verb, &arguments, surface, id, confirm)
                     .await?;

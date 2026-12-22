@@ -456,14 +456,14 @@ and nothing chosen by score. On an `every-push` platform:
   and gating.
 
 Every label beginning `ci:`, however it is spelled or capitalized, must be
-one of these, and a pull request may carry only one of them. A label such as
-`ci: 2`, `CI: 2x` or `ci: fast`, or two such labels even where they agree,
-fails `plan` with an error naming them, before any lane starts. Labels
-outside that namespace are ignored. The `ci:` namespace holds these run-size
-labels alone, in every repository the package serves: a repository adds no
-other `ci:` label. A need such as "run this lane when that file changes" or
-"always run this suite" is expressed in the topology, as a suite, a variant, or
-a `reachedBy` declaration, not as a label. The scale the count settled on is among
+one of these, except the labels a repository lists in `ownLabels`, each
+matched exactly as spelled there, and a pull request may carry only one of
+them. A label such as `ci: 2`, `CI: 2x` or `ci: fast`, or two such labels
+even where they agree, fails `plan` with an error naming them, before any lane
+starts. Labels outside that namespace are ignored, as are a repository's own.
+A need such as "run this lane when that file changes" or "always run this
+suite" is expressed in the topology, as a suite, a variant, or a `reachedBy`
+declaration, not as a label. The scale the count settled on is among
 the arguments it hands the lanes, which each lane's job log shows as
 `LANE_ARGS`.
 

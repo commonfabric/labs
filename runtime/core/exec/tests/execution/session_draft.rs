@@ -9,24 +9,7 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
 }
 
 fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
+    let compiled = compile_pattern(source);
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     prepare(&mut plan);
     let lock = &compiled.updated_lock;

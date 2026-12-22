@@ -86,6 +86,54 @@ async fn exported_click_commits_broadcasts_and_survives_reload() {
 }
 
 #[tokio::test]
+async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
+    let source = COUNTER
+        .replace(
+            "interface State {",
+            "interface State { items: PerSpace<Default<{rank: number}[], []>>;",
+        )
+        .replace(
+            "<span>",
+            "{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3).map(i => <p>{i.rank}</p>)}<span>",
+        );
+    check_counter(&source, true).await;
+}
+
+#[tokio::test]
+async fn an_array_input_renders_alongside_a_sorted_list() {
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
+interface State {
+  items: PerSpace<Default<{rank: number}[], []>>;
+  labels: PerSpace<Default<string[], []>>;
+}
+const add = handler<void, State>((_, s) => {
+  s.labels = ["Fig", "Pear"];
+  s.items.push({rank: 2});
+});
+export const Board = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.items.toSorted((a,b) => b.rank-a.rank).slice(0,1).map(i => <p>{i.rank}</p>)}
+    {s.labels.map(label => <span>{label}</span>)}
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).all("span").count(), 0);
+    let result = app.fire(0, click("Add")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    let check = |view: &View| {
+        assert_eq!(view.one("p").text, "2");
+        let labels: Vec<_> = view.all("span").map(|e| e.text.as_str()).collect();
+        assert_eq!(labels, ["Fig", "Pear"]);
+    };
+    check(app.view(0));
+    app.reload(0).await;
+    check(app.view(0));
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn ui_only_shared_click_reaches_server() {
     let (before, after) = COUNTER.split_once("return { bump,").unwrap();
     check_counter(&format!("{before}return {{{after}"), false).await;
