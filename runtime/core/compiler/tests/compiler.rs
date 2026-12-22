@@ -11,7 +11,11 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_ir::bundle as ir_bundle;
 use commonfabric_core_ir::plan::{LineageId, TypeDef, decode_executable, executable_hash};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn request(source: &str) -> CompileRequest {
     CompileRequest {
@@ -186,9 +190,32 @@ fn child_failure_is_separate_from_a_source_diagnostic() {
             Duration::from_secs(10),
             256 << 20
         ),
-        Err(Failure::Crashed)
+        Err(Failure::Crashed(status)) if status.code() == Some(1)
     ));
+    let missing = SubprocessCompiler::new("/missing/compiler")
+        .compile_isolated(&req, Duration::from_secs(10), 256 << 20)
+        .unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .starts_with("the child could not be run: "),
+        "{missing}"
+    );
     success(&req);
+}
+
+#[test]
+fn a_worker_refuses_an_argument_it_does_not_know() {
+    let output = Command::new(env!("CARGO_BIN_EXE_commonfabric-compiler"))
+        .args(["268435456", "--cpu-second=10"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "commonfabric-compiler: Unknown worker argument --cpu-second=10\n"
+    );
 }
 
 #[test]

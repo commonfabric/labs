@@ -357,6 +357,8 @@ pub enum Command {
         #[arg(default_value_t = 256 << 20)]
         memory_bytes: usize,
         #[arg(long)]
+        cpu_seconds: Option<u32>,
+        #[arg(long)]
         check_types: bool,
     },
     /// Manage the signed-in person's home
