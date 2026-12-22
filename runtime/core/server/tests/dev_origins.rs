@@ -189,6 +189,27 @@ impl Reply {
     }
 }
 
+/// The document that holds a guest is the same on every deployment, and its
+/// origin is opaque however a browser opens it.
+#[test]
+fn t_client_16_serves_the_document_that_holds_a_guest_with_an_opaque_origin() {
+    let server = Server::start();
+    let reply = server.request("GET", "/.guest", AUTHORITY, &[]);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.all("content-type"), ["text/html;charset=utf-8"]);
+    assert_eq!(
+        reply.all("content-security-policy"),
+        ["sandbox allow-scripts allow-pointer-lock"]
+    );
+    for directive in [
+        "default-src 'none'",
+        "connect-src 'none'",
+        "frame-src 'none'",
+    ] {
+        assert!(reply.body.contains(directive), "{directive}");
+    }
+}
+
 /// Answers the challenge with an unchained `open` signed over `authority`.
 fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
     let message = socket.read().unwrap();

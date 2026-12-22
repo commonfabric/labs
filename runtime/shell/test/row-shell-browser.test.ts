@@ -77,8 +77,8 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           });
           const shell = await page.goto(link.href);
           expect(shell?.status()).toBe(200);
-          expect(shell?.headers()["content-security-policy"]).toBe(
-            "frame-src 'none'",
+          expect(shell?.headers()["content-security-policy"]).toContain(
+            "script-src 'self' 'wasm-unsafe-eval';",
           );
           expect(
             await page.evaluate(

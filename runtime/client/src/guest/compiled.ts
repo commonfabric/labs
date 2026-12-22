@@ -32,6 +32,7 @@ export function guestSession(
   viewer: string,
   welcome: () => Welcome,
   report: (error: unknown) => void,
+  holder?: URL,
 ) {
   const plans = new Map<string, ReturnType<typeof createGuestMount>>();
   const frames = new Set<(active: boolean) => void>();
@@ -75,6 +76,7 @@ export function guestSession(
           () => welcome().token.toHex(),
           space,
           hash,
+          holder,
         );
         plans.set(hash, mount);
       }

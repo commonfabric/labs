@@ -31,12 +31,17 @@ function filePath(specifier: string) {
  * Returns the mount function for one plan held by one session. Drop the
  * function with the plan to release its verified files. Aborting a mount
  * leaves shared reads available to the plan's other frames.
+ *
+ * `holder` locates the document that holds a guest for a page whose own
+ * policy admits no inline script. A guest embedded by the page itself
+ * inherits that policy, which would refuse the guest's script.
  */
 export function createGuestMount(
   base: URL,
   token: string | (() => string),
   space: string,
   planHash: string,
+  holder?: URL,
 ) {
   const digest = /^[0-9a-f]{64}$/;
   if (!digest.test(space) || !digest.test(planHash)) {
@@ -105,10 +110,43 @@ export function createGuestMount(
       frame.title = element.getAttribute("title") ??
         element.getAttribute("aria-label") ?? "Guest";
       frame.referrerPolicy = "no-referrer";
-      frame.srcdoc = files.srcdoc;
+      if (holder) frame.src = holder.href;
+      else frame.srcdoc = files.srcdoc;
       frame.addEventListener("load", () => {
-        if (frame.contentWindow) channel.attach(frame.contentWindow);
+        const target = frame.contentWindow;
+        if (!target) return;
+        if (!holder) return channel.attach(target);
+        // The holder passes the port on once the guest has loaded.
+        const { srcdoc, sandbox, allow } = files;
+        const guest = {
+          srcdoc,
+          sandbox,
+          allow,
+          title: frame.title,
+          scheme: scheme(),
+        };
+        channel.attach({
+          postMessage: (_, origin, ports) =>
+            target.postMessage(
+              { kind: "guest-document", ...guest },
+              origin,
+              ports,
+            ),
+        });
       }, { ...options, once: true });
+
+      // A frame is transparent only where its document has the color scheme of
+      // the element that embeds it, so the holder follows this one.
+      const scheme = () => getComputedStyle(frame).colorScheme;
+      const refresh = () => {
+        if (holder) {
+          frame.contentWindow?.postMessage(
+            { kind: "guest-scheme", scheme: scheme() },
+            "*",
+          );
+        }
+        channel.refresh();
+      };
 
       let visible = false;
       const visibility = () => {
@@ -121,7 +159,7 @@ export function createGuestMount(
         visibility();
       });
       observer.observe(frame);
-      detach = element.mountGuest(frame, channel.refresh);
+      detach = element.mountGuest(frame, refresh);
       return {
         get label() {
           return channel.label;
