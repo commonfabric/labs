@@ -42,6 +42,8 @@ pub(crate) struct Named {
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
+    /// Whether the request evaluates a view. Any call in it reads its marker.
+    evaluates: bool,
 }
 
 impl Named {
@@ -79,6 +81,7 @@ impl Named {
             seeks: Default::default(),
             search: None,
             appends: Default::default(),
+            evaluates: self.evaluates,
         })
     }
 
@@ -458,6 +461,7 @@ pub(super) fn browser_view(
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
+        evaluates: true,
     };
     Some((named, browser))
 }
@@ -472,6 +476,45 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The marker relations of the calls that `functions` can reach. A plan does
+/// not declare a read of a marker among the effects of a function.
+pub(crate) fn markers(
+    plan: &ExecutablePlan,
+    functions: impl IntoIterator<Item = FunctionId>,
+) -> Option<BTreeSet<RelationId>> {
+    let mut found = BTreeSet::new();
+    if plan.rules.is_empty() {
+        return Some(found);
+    }
+    for id in reachable(plan, functions)? {
+        let body = &plan.functions.get(id.0 as usize)?.body;
+        let calls = plan.rules.keys().filter(|id| {
+            body.contains_op(|op| matches!(op, Operation::Issue { rule, .. } if rule == *id))
+        });
+        found.extend(calls.map(|id| RelationId(id.0)));
+    }
+    Some(found)
+}
+
+/// `functions` with every function that they call, also through a query.
+pub(crate) fn reachable(
+    plan: &ExecutablePlan,
+    functions: impl IntoIterator<Item = FunctionId>,
+) -> Option<BTreeSet<FunctionId>> {
+    let mut pending = Vec::from_iter(functions);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            let function = plan.functions.get(id.0 as usize)?;
+            pending.extend(&function.calls);
+            for query in &function.effects.reads.queries {
+                pending.extend(plan.queries.get(query)?.dependencies(plan).1);
+            }
+        }
+    }
+    Some(seen)
 }
 
 /// The relations an event of `handler` names: those of its effect summary,
@@ -518,9 +561,13 @@ pub(crate) fn handler(
     }
     let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
     include_type_targets(plan, parameters, &mut mandatory)?;
+    let mut functions = vec![handler.function];
     for query in &effects.reads.queries {
-        mandatory.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+        let query = plan.queries.get(query)?;
+        mandatory.extend(sources(plan, &query.inputs)?);
+        functions.extend(query.dependencies(plan).1);
     }
+    mandatory.extend(markers(plan, functions)?);
     // A relation used solely by the review can use the mounted view's
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
@@ -557,6 +604,7 @@ pub(crate) fn handler(
         relations,
         windows,
         search: None,
+        evaluates: reviewed,
     })
 }
 
@@ -591,7 +639,7 @@ impl Loaded {
 }
 
 /// The relations to scan for a request that names `named`: those, the input
-/// singletons, the inputs of every rule's query, the sources of a relation
+/// singletons, the inputs of every demand rule's query, the sources of a relation
 /// that is not stored, and the relations their rows can reference. A
 /// relation the request reads as a window of an index is scanned only where
 /// one of those needs it too. Returns `None` where the plan does not bound
@@ -609,6 +657,7 @@ pub(crate) fn loaded(
         mut windows,
         search,
         appends,
+        evaluates,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
@@ -634,7 +683,7 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    let scanned = scanned(plan, lock, relations, inputs.is_some())?;
+    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates)?;
     seeks.retain(|(r, _)| !scanned.contains(r));
     windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
@@ -896,12 +945,15 @@ pub(crate) fn prefix(
     Some(vec![Some(value.clone())])
 }
 
-/// The relations a projection scans for a request that names `named`.
+/// The relations a projection scans for a request that names `named`. A
+/// projection joins the responses of demand rules, so it needs what their
+/// queries read. A rule that runs as its writer has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,
     configured: bool,
+    evaluates: bool,
 ) -> Option<BTreeSet<RelationId>> {
     if !configured || lock.is_some() {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
@@ -929,7 +981,10 @@ fn scanned(
     }
     for (id, rule) in &plan.rules {
         if matches!(rule.principal, RulePrincipal::Writer { .. }) {
-            named.insert(RelationId(id.0));
+            if evaluates {
+                named.insert(RelationId(id.0));
+            }
+            continue;
         }
         named.extend(sources(plan, &plan.queries.get(&rule.query)?.inputs)?);
     }

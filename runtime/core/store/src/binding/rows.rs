@@ -28,6 +28,8 @@ const PRESENT: u8 = 0;
 const EXTERNAL: u8 = 1;
 const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
 const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
+/// Counts the transactions that wrote rows without a batch record.
+const UNLOGGED: &str = "unlogged_row_writes";
 
 /// Labels that apply to a row as a whole.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -176,6 +178,13 @@ impl super::Reader {
 }
 
 impl Snapshot<'_> {
+    /// The number of transactions that changed rows outside the batch log. A
+    /// reader that follows the log misses their changes, so it reads the rows
+    /// again when this number moves.
+    pub fn unlogged_row_writes(&self) -> Result<u64> {
+        crate::log::meta(self.db, UNLOGGED)
+    }
+
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -1013,6 +1022,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
+            self.count_unlogged()?;
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1038,6 +1048,15 @@ impl Writer<'_> {
         })
     }
 
+    /// Notes that rows change without a batch record, once per transaction.
+    fn count_unlogged(&self) -> Result<()> {
+        if self.committing_batch.get().is_none() && !self.unlogged.replace(true) {
+            let writes = crate::log::meta(self.db, UNLOGGED)?;
+            crate::sequencer::set_meta(self.db, UNLOGGED, writes + 1)?;
+        }
+        Ok(())
+    }
+
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         self.row_operation(|| {
@@ -1046,6 +1065,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
+            self.count_unlogged()?;
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();

@@ -4,6 +4,7 @@
 
 mod change_index;
 mod commit;
+pub(crate) use commit::set_meta;
 mod overlay;
 pub mod text;
 

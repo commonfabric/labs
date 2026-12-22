@@ -1787,6 +1787,29 @@ fn live_plane_changes_require_an_atomic_writer() {
 }
 
 #[test]
+fn rows_written_without_a_batch_are_counted_once_per_transaction() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unlogged");
+    let mut store = installed(&path);
+    let count = |store: &Store| store.reader()?.read(|s| s.unlogged_row_writes());
+    store.write(|w| {
+        w.upsert(RELATION, &row(1, 0, 1))?;
+        w.upsert(RELATION, &row(2, 0, 1))
+    })?;
+    assert_eq!(count(&store)?, 1);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(3, 0, 1)));
+    seq.submit(vec![event(1)], &mut handler, BatchOptions::default())?;
+    assert_eq!(count(&store)?, 1);
+    store.write(|w| w.delete(RELATION, &id(9)))?;
+    assert_eq!(count(&store)?, 1);
+    store.write(|w| w.delete(RELATION, &id(1)))?;
+    store.park()?;
+    assert_eq!(count(&Store::open(&path)?)?, 2);
+    Ok(())
+}
+
+#[test]
 fn writer_epoch_is_checked_again_inside_the_write_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epoch");

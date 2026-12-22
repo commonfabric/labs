@@ -13,6 +13,9 @@ use commonfabric_core_exec::{
 use commonfabric_core_store::schema::Value as Stored;
 use std::collections::BTreeSet;
 
+mod settled;
+pub(in crate::directory::application) use settled::{RuleKey, Settled};
+
 struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
@@ -421,6 +424,7 @@ impl Live {
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
+        let mut batches = settled::Batches::default();
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
             let mut fired = false;
@@ -436,6 +440,13 @@ impl Live {
                 }) {
                     continue;
                 }
+                // A retry owes the events that it was kept for.
+                let settled = !checking_withdrawal
+                    && self.rule_settled((instance, installed), id, actor, &mut batches)?;
+                if settled && !crate::exec_core::cursor::check_loads() {
+                    continue;
+                }
+                let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing
                 // it must complete on every pass to establish withdrawal.
                 let attempt = checking_withdrawal.then(|| {
@@ -549,7 +560,14 @@ impl Live {
                     let shape = projected.labels.resolve(&arg.label)?.clone();
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
+                assert!(
+                    !settled || unmarked.is_empty(),
+                    "CF_CHECK_LOADS: {id:?} was settled with an event to send"
+                );
                 if unmarked.is_empty() {
+                    if !checking_withdrawal {
+                        self.settle_rule((instance, installed), id, actor, cut, &projected)?;
+                    }
                     continue;
                 }
                 let writers = crate::directory::restore::issue_writers(

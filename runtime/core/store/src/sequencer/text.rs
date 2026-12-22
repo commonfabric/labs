@@ -88,6 +88,17 @@ pub(super) enum Operation {
     },
 }
 
+impl PlaneRecord {
+    /// Whether the record is an edit of a text field. The batch that holds it
+    /// lists the row of that field as changed.
+    pub fn edits_text(&self) -> bool {
+        let Self::Text { record } = self else {
+            return false;
+        };
+        matches!(rmp_serde::from_slice(record), Ok(Operation::Edit { .. }))
+    }
+}
+
 impl Operation {
     fn kept(&self) -> Result<KeptEdit> {
         let Self::Edit {

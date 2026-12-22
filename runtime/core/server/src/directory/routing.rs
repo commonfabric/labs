@@ -12734,6 +12734,134 @@ export const Tasks=pattern((s:PatternState<Offered>)=>{
         Ok(())
     }
 
+    thread_local! {
+        static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The rows that this thread's projections load while `run` runs.
+    fn rows_loaded(run: impl FnOnce() -> HostResult<()>) -> HostResult<usize> {
+        use super::super::measurement::{OBSERVER, Observation};
+        OBSERVER.get_or_init(|| {
+            |event| {
+                if let Observation::Rows(rows) = event {
+                    LOADED.set(LOADED.get() + rows);
+                }
+            }
+        });
+        LOADED.set(0);
+        run()?;
+        Ok(LOADED.get())
+    }
+
+    #[tokio::test]
+    async fn a_write_that_no_rule_reads_loads_nothing_for_the_rules() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Task {text:string}
+interface State {tasks:Default<Task[],[]>; stamp:PerSpace<Default<string,"">>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const fire=handler<void,State>((_,s)=>{s.tasks.push({text:"fire"});});
+const other=handler<void,State>((_,s)=>{s.stamp="other";});
+const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),fire:fire(s),other:other(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,task.text==="fire"?{text:task.text}:undefined).pending}))};
+});"#;
+        let mut loads = vec![];
+        for size in [20, 200] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, 1, &first, "add")?;
+            let tasks = space.relation("text");
+            space.copies(shared, &mut turn, tasks, 0..size, true)?;
+            let mut n = 1;
+            let mut load = |name: &str| {
+                n += 1;
+                rows_loaded(|| space.submit(shared, &mut turn, n, &first, name))
+            };
+            let rows = ["add", "other", "fire", "other"].map(&mut load);
+            loads.push(rows.into_iter().collect::<HostResult<Vec<_>>>()?);
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+            assert_eq!(core.store().read(|s| s.scan_relation(marker))?.len(), 1);
+        }
+        let [small, large] = &loads[..] else {
+            unreachable!()
+        };
+        // The check evaluates the rules that the loop skips.
+        if crate::exec_core::cursor::check_loads() {
+            return Ok(());
+        }
+        assert_eq!(small[1], large[1], "{loads:?}");
+        assert_eq!(small[3], large[3], "{loads:?}");
+        // A write that sends no event reads the list once. An event that was
+        // sent needs a second read, which finds no further event.
+        assert!(large[0] < 2 * 200 && large[2] < 3 * 200, "{loads:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_again_when_anything_its_query_reads_changes() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Task {text:string}
+interface State {tasks:Default<Task[],[]>; open:PerSpace<Default<boolean,false>>; first:PerSpace<Default<string,"">>; second:PerSpace<Default<string,"">>; unread:PerSpace<Default<string,"">>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const other=handler<void,State>((_,s)=>{s.unread="other";});
+const start=handler<void,State>((_,s)=>{s.open=true;});
+const one=handler<{text:string},State>(({text},s)=>{s.first=text;});
+const two=handler<{text:string},State>(({text},s)=>{s.second=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const before=one(s), after=two(s);
+ return {add:add(s),other:other(s),start:start(s),before,after,
+ tasks:s.tasks.map(task=>{
+  const sent=once(before,s.open?{text:task.text}:undefined);
+  const next=once(after,sent.result===true?{text:task.text}:undefined);
+  return {pending:next.pending};
+ })};
+});"#;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let results = |turn: &super::super::Turn| -> HostResult<Vec<usize>> {
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let markers = space.plan.rules.keys().map(|rule| space.key(rule.0));
+            markers
+                .map(|key| Ok(core.store().read(|s| s.scan_relation(key))?.len()))
+                .collect()
+        };
+        for (n, name) in (1..).zip(["add", "other", "other"]) {
+            space.submit(shared, &mut turn, n, &first, name)?;
+            assert_eq!(results(&turn)?, [0, 0], "{name}");
+        }
+        space.submit(shared, &mut turn, 4, &first, "start")?;
+        assert_eq!(results(&turn)?, [1, 1]);
+        space.submit(shared, &mut turn, 5, &first, "other")?;
+        space.submit(shared, &mut turn, 6, &first, "add")?;
+        assert_eq!(results(&turn)?, [2, 2]);
+        Ok(())
+    }
+
     async fn check_local_retry(case: LocalRetry) -> HostResult<()> {
         let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_store::{members::Subject, schema::Value};
