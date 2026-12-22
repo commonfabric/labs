@@ -15,7 +15,7 @@ import {
   PUBLIC_KEY_LENGTH,
   readCoseSign1,
   SIGNATURE_LENGTH,
-} from "./cose.ts";
+} from "@commonfabric/identity/cose";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 

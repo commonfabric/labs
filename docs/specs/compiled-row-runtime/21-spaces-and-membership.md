@@ -60,12 +60,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   to decide which product draws a space reads the root lineage from the
   `space` view (SPACE-16), and a lineage cannot be claimed by a space that
   does not run a plan of it.
-- **SPACE-4.** A space is created by the `create` message and by nothing else.
-  The transition tool sends it as any client does
-  ([LIFE-77](13-lifecycle-and-migration.md#the-transition)). Opening, resolving,
-  subscribing to, or sending an event to an identifier that no space has creates
-  nothing and returns the refusal of [DATA-61](05-data-model.md#references). A
-  server's configuration lists no space into existence: the setup tool
+- **SPACE-4.** A space is created by the `create` message and by nothing
+  else. Opening, resolving, subscribing to, or sending an event to an
+  identifier that no space has creates nothing and returns the refusal of
+  [DATA-61](05-data-model.md#references). A server's configuration lists no
+  space into existence: the setup tool
   ([LIFE-49](13-lifecycle-and-migration.md#tools)) sends `create` like any
   client.
 - **SPACE-5.** `create` is sent on a session that is open with the server
@@ -547,14 +546,15 @@ built as this module proposes behind a marker that names the requirement.
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
-| Deletion with no evidence | SPACE-26 admits a `delete` with no evidence from a session of the principal's own key when nobody else has an entry, the space has no publication, and no invitation is active (Q27) | The specification lets an owner delete a space, and this module otherwise asks for a gesture as well |
 
 The owner has ruled on who reads the member list and on the label of
 `myRole()`: a principal whose role is `reader` or higher reads `members`,
 and a pattern reads both `members()` and `myRole()` as its reader, labeled
 with the space (SPACE-16, SPACE-21, LANG-125, LANG-129), while `myRole(ref)`
 for a `sender` stays confidential to that principal alone. The record of
-changes stays with owners.
+changes stays with owners. The owner has also ruled that a session of the
+principal's own key deletes, with no evidence of a gesture, a space that
+nobody else can read (SPACE-26).
 
 ## Open questions
 
