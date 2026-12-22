@@ -179,7 +179,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        while line.starts_with("Damaged space ") {
+        // Recovery logs each space that it cannot open before the server listens.
+        while line.starts_with("Damaged space ")
+            || line.starts_with("Space ") && line.contains(" fenced: ")
+        {
             eprint!("{line}");
             line.clear();
             stderr.read_line(&mut line).unwrap();
@@ -4290,7 +4293,9 @@ fn regression_corrupt_space_is_isolated_at_restart() {
     let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
     let good = local(healthy["address"].as_str().unwrap());
     s.ok(&["members", &good]);
-    s.run(1, &["members", &local(space)], 11);
+    // The client repeats its request for as long as its retry policy allows.
+    let (result, _) = s.run_with_stderr(1, &["members", &local(space)], 7);
+    assert_eq!(result["status"], "busy");
     s.ok(&["members", &good]);
 }
 
