@@ -324,7 +324,9 @@ function syncSized(element: DomElement, sized: boolean) {
  * Whether `name` is a variable that `cf-theme` publishes. The renderer cannot
  * see the value a stylesheet or a later theme gives it, so the reference is
  * accepted by name and every writer checks its own values: `writeStyle()` those
- * in a pattern's styles, and `cf-theme` those in the themes it is given.
+ * in a pattern's styles, and `cf-theme` those in the themes it is given. Other
+ * components write the `theme` they are given without a check. A pattern cannot
+ * set it: `componentProperties` lists `theme` for `cf-theme` alone.
  */
 function themeVariable(name: string): boolean {
   return themePropertyNames().includes(name);

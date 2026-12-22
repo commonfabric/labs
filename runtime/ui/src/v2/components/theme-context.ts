@@ -406,20 +406,19 @@ export function selfContainedValue(value: string): boolean {
       .test(value);
 }
 
-/** Whether `value` is a number or a string that is self-contained. */
-function selfContainedScalar(value: unknown): boolean {
-  return typeof value === "number" ||
-    typeof value === "string" && selfContainedValue(value);
+/** Whether `value` is a string that is self-contained. */
+function selfContainedText(value: unknown): boolean {
+  return typeof value === "string" && selfContainedValue(value);
 }
 
 /**
- * Whether `value` is such a scalar, or a plain token with one for each color
+ * Whether `value` is such a string, or a plain token with one for each color
  * scheme. The two are read by name, as `resolveColor()` reads them.
  */
 function selfContainedColor(value: unknown): boolean {
   return isPlainObject(value)
-    ? selfContainedScalar(value.light) && selfContainedScalar(value.dark)
-    : selfContainedScalar(value);
+    ? selfContainedText(value.light) && selfContainedText(value.dark)
+    : selfContainedText(value);
 }
 
 /** Copies the entries of `theme` whose value passes `check`. */
@@ -455,7 +454,7 @@ export function mergeWithDefaultTheme(
     (value, name) =>
       name === "accentColor"
         ? selfContainedColor(value)
-        : selfContainedScalar(value),
+        : typeof value === "number" || selfContainedText(value),
   );
   if (colors) partialTheme.colors = checkedEntries(colors, selfContainedColor);
 

@@ -25,14 +25,14 @@ fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
 }
 
 impl<'a> Lower<'a, '_> {
-    /// Reports the first literal declaration in `text` that the renderer refuses.
+    /// Reports the first literal declaration in `text` that no style can hold.
     /// The names in `var()` are not checked here. The renderer knows which
     /// variables the theme and the surrounding elements define.
     pub(super) fn check_style(&self, f: &Frame, span: Span, text: &str) -> Result<()> {
         let Some(declaration) = refused_declaration(text) else {
             return Ok(());
         };
-        let mut message = format!("the renderer refuses the style declaration `{declaration}`");
+        let mut message = format!("a style cannot hold the declaration `{declaration}`");
         if declaration.contains("var(") {
             message.push_str(
                 "; write `var(--name)` without a fallback, in a property that accepts variables",
@@ -42,7 +42,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Checks each literal that `e` can evaluate to, as the text after `prefix`.
-    /// `prefix` names a property, or is empty where `e` is a whole style.
+    /// `prefix` names a property, or is empty where `e` is a whole style. A
+    /// whole style with substitutions has the declarations its text completes
+    /// checked. One that a substitution completes is checked where it renders.
     fn check_literals(&self, f: &Frame, prefix: &str, e: &Expression<'_>) -> Result<()> {
         let check = |span, value: &str| self.check_style(f, span, &format!("{prefix}{value}"));
         match e.get_inner_expression() {
@@ -51,12 +53,25 @@ impl<'a> Lower<'a, '_> {
                 &String::from_utf16_lossy(&crate::frontend::literal(s).to_utf16()),
             ),
             Expression::NumericLiteral(n) => check(n.span, &n.value.to_string()),
-            Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
-                match t.quasis[0].value.cooked {
-                    Some(text) => check(t.span, &text),
-                    None => Ok(()),
+            Expression::TemplateLiteral(t) if prefix.is_empty() || t.expressions.is_empty() => {
+                for (i, part) in t.quasis.iter().enumerate() {
+                    // Lowering the template reports an invalid escape.
+                    let Some(text) = &part.value.cooked else {
+                        return Ok(());
+                    };
+                    let start = if i == 0 { Some(0) } else { text.find(';') };
+                    let end = if part.tail {
+                        Some(text.len())
+                    } else {
+                        text.rfind(';')
+                    };
+                    if let (Some(start), Some(end)) = (start, end) {
+                        check(t.span, &text[start..end])?;
+                    }
                 }
+                Ok(())
             }
+            Expression::LogicalExpression(l) => self.check_literals(f, prefix, &l.right),
             Expression::ConditionalExpression(c) => {
                 self.check_literals(f, prefix, &c.consequent)?;
                 self.check_literals(f, prefix, &c.alternate)

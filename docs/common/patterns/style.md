@@ -123,6 +123,12 @@ the same inline `style` or in the inline `style` of an element around it, such a
 such as `--cf-colors-*` and `--cf-spacing-*`: a value that only a component's
 stylesheet gives them is not available to an inline style.
 
+A custom property set around the element has two more limits. Its value must be
+a literal or use only theme variables. It must also be set in the same view: a
+row of a list, a branch of a conditional view and a child view can each be
+checked before they join the view around them. Use the theme variable itself
+there, or set the property again inside.
+
 The checks that keep a style from loading a resource or leaving its view set
 these limits:
 
@@ -131,16 +137,20 @@ these limits:
 - `background`, `position`, `z-index`, `cursor` and `transition` accept literal
   values only. For a themed fill use `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
-  function such as `url(...)`, a `;` or an escape is ignored. The enclosing
-  theme supplies that entry, or the default theme where there is none.
+  function that loads a resource, such as `url(...)`, a `;` or an escape is
+  ignored. The enclosing theme supplies that entry, or the default theme where
+  there is none.
 
-The compiler reports a literal declaration that breaks one of the first two
-limits at its place in the source. It does not check the names of variables or
-values computed at run time. The browser checks those. It applies a `style` as a
-whole, so one refused declaration removes every declaration in the attribute.
-The console reports it under "Pattern rendering issues", with the refused
-`declaration`. For a computed style the report names the property and leaves out
-the value.
+A `style` applies as a whole, so one refused declaration removes every
+declaration in the attribute. Where the refusal is reported depends on its cause:
+
+- The compiler reports a declaration written out in the `style` itself that
+  breaks one of the first two limits, at its place in the source.
+- The browser console reports a variable that is not available, under "Pattern
+  rendering issues", with the refused `declaration`. For a computed style it
+  names the property and leaves out the value.
+- The server removes a computed style that breaks one of the first two limits.
+  Neither the compiler nor the browser reports it.
 
 ## Theme-First Workflow
 

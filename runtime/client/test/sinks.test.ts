@@ -432,43 +432,44 @@ describe("sinks", () => {
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
     for (
-      const bad of [
-        "background: url(https://example.test)",
-        "cursor: URL(/x),auto",
-        "width: expression(alert(1))",
-        "@import 'remote'",
-        "position: fixed",
-        "z-index: 999999",
-        "z-index: 2.2",
-        "transition: all 1s",
-        "transition: width 1s url(x)",
-        "font-family: 'open",
-        "font-family: javascript:alert(1)",
-        "font-family: Avenir, url(x)",
-        "font-family: 'A; color:red'",
-        "--bad: url(x); color: var(--bad)",
-        "--bad: eXpression(x)",
-        "--bad: @import",
-        "--x: fixed; position: var(--x)",
-        "width: calc(100% - url(x))",
-        "width: calc(1px + )",
-        "width: calc(1px * color)",
-        "width: var(--x, url(x))",
-        "color: red !important",
-        "color: u\\72l(x)",
-        "color: e/**/xpression(x)",
+      const [bad, declaration] of [
+        ["background: url(https://example.test)", "background"],
+        ["cursor: URL(/x),auto", "cursor"],
+        ["width: expression(alert(1))", "width"],
+        ["@import 'remote'", undefined],
+        ["position: fixed", "position"],
+        ["z-index: 999999", "z-index"],
+        ["z-index: 2.2", "z-index"],
+        ["transition: all 1s", "transition"],
+        ["transition: width 1s url(x)", "transition"],
+        ["font-family: 'open", "font-family"],
+        ["font-family: javascript:alert(1)", "font-family"],
+        ["font-family: Avenir, url(x)", "font-family"],
+        ["font-family: 'A; color:red'", "font-family"],
+        ["--bad: url(x); color: var(--bad)", undefined],
+        ["--bad: eXpression(x)", undefined],
+        ["--bad: @import", undefined],
+        ["--x: fixed; position: var(--x)", "position"],
+        ["width: calc(100% - url(x))", "width"],
+        ["width: calc(1px + )", "width"],
+        ["width: calc(1px * color)", "width"],
+        ["width: var(--x, url(x))", "width"],
+        ["color: red !important", "color"],
+        ["color: u\\72l(x)", "color"],
+        ["color: e/**/xpression(x)", "color"],
       ]
     ) {
       const errors = renderer.apply([
         setHole(1, 0, "width: 20%"),
         setHole(1, 0, "width: 25%; " + bad),
       ]);
-      expect(errors).toEqual([expect.objectContaining({
+      expect(errors).toEqual([{
         kind: "sink-violation",
         templateKey: key(1),
         changeIndex: 1,
         hole: 0,
-      })]);
+        declaration,
+      }]);
       expect(root.elements("div")[0].getAttribute("style")).toBeNull();
     }
   });

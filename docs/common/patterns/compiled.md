@@ -308,9 +308,10 @@ confirmed result separate.
 - Take colors, radii, fonts and spacing for a native element from the theme,
   such as `style="color: var(--cf-theme-color-text)"`. An inline `style` accepts
   the variables `cf-theme` publishes, without a fallback, and custom properties
-  set inline on the element or around it. One refused declaration removes the
-  whole attribute, and the browser console names it. See
-  [theme variables in inline styles](style.md#theme-variables-in-inline-styles).
+  set inline on the element or around it in the same view. One refused
+  declaration removes the whole attribute. See
+  [theme variables in inline styles](style.md#theme-variables-in-inline-styles)
+  for the limits and where a refusal is reported.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.

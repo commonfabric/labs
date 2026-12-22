@@ -7686,7 +7686,7 @@ fn diagnostic_locates_a_refused_style_declaration() {
     let app = |attribute: &str| {
         format!(
             r#"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
-export const App = pattern((s: PatternState<{{wide: Default<string, "1px">}}>) => ({{
+export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint?: string}}>) => ({{
   [UI]: <p
     {attribute}
   >text</p>
@@ -7715,6 +7715,27 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">}}>) =
             "`background",
             "background: var(--cf-theme-color-surface)",
         ),
+        (r#"style="float: left""#, r#""float"#, "float: left"),
+        (
+            "style={`color: red; float: left; width: ${s.wide}`}",
+            "`color",
+            "float: left",
+        ),
+        (
+            "style={`width: ${s.wide}; background: var(--cf-theme-color-surface)`}",
+            "`width",
+            "background: var(--cf-theme-color-surface)",
+        ),
+        (
+            "style={`width: ${s.wide}; float: left; height: ${s.wide}`}",
+            "`width",
+            "float: left",
+        ),
+        (
+            r##"style={{width: s.wide, color: s.tint ?? "var(--cf-theme-color-text, #333)"}}"##,
+            r#""var"#,
+            "color:var(--cf-theme-color-text, #333)",
+        ),
         (
             r##"style={{color: "var(--cf-theme-color-text, #333)"}}"##,
             r#""var"#,
@@ -7735,14 +7756,16 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">}}>) =
         let column = 5 + attribute.find(literal).unwrap();
         assert_eq!((d.line, d.column), (4, column), "{d:?}");
         assert!(d.message.contains(&format!("`{declaration}`")), "{d:?}");
-        assert!(d.message.contains("without a fallback"), "{d:?}");
+        // The advice about variables is only for a declaration that uses one.
+        assert_eq!(
+            d.message.contains("without a fallback"),
+            declaration.contains("var("),
+            "{d:?}"
+        );
     }
-    let d = refused(&request(&app(r#"style="float: left""#)), "PLAN-61");
-    assert_eq!((d.line, d.column), (4, 11), "{d:?}");
-    assert!(d.message.contains("`float: left`"), "{d:?}");
-    assert!(!d.message.contains("fallback"), "{d:?}");
     for attribute in [
         r#"style={"color: var(--cf-theme-color-text)"}"#,
+        "style={`color: red; width: ${s.wide}; height: calc(${s.wide} + 1px); top: 0`}",
         r#"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text)"}}"#,
     ] {
         accepted(&request(&app(attribute)));

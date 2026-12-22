@@ -239,6 +239,13 @@ describe("theme-context", () => {
       }
     });
 
+    it("returns the base for a color that is a number", () => {
+      expect(mergeWithDefaultTheme({
+        accentColor: 5,
+        colors: { text: 0, surface: { light: "white", dark: 5 } },
+      })).toEqual(defaultTheme);
+    });
+
     it("returns the base for a token where a string is expected", () => {
       const token = { light: "white", dark: "black" };
       expect(mergeWithDefaultTheme({ fontFamily: token, borderRadius: token }))
