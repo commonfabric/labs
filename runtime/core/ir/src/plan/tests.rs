@@ -238,7 +238,7 @@ fn generated_plan(seed: u32) -> Plan {
         },
         Constant::Json {
             ty: TypeId(2),
-            shape: match seed % 6 {
+            shape: match seed % 7 {
                 0 => JsonShape::Scalar,
                 1 => JsonShape::Array {
                     element: ConstantId(3),
@@ -255,7 +255,11 @@ fn generated_plan(seed: u32) -> Plan {
                 4 => JsonShape::Tuple {
                     elements: vec![ConstantId(3); 2],
                 },
-                _ => JsonShape::Union {
+                5 => JsonShape::Union {
+                    cases: vec![ConstantId(3)],
+                },
+                _ => JsonShape::Tagged {
+                    tag: "kind".into(),
                     cases: vec![ConstantId(3)],
                 },
             },
@@ -1857,7 +1861,7 @@ fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
     ] {
         assert_eq!(refused(source), format!("JSON.parse{message}"), "{source}");
     }
-    let limit = "exceeds a limit of 4096 entries in one array or object, 32 levels of nesting, or 32 MiB near character";
+    let limit = "exceeds a limit of 1048576 characters, 4096 entries in one array or object, 32 levels of nesting, or 32 MiB near character";
     for source in [
         format!(r#"{{"kind":"a","list":[{}0]}}"#, "0,".repeat(4096)),
         "[".repeat(40),
@@ -2097,6 +2101,14 @@ fn json_charges_for_each_case_and_each_character_that_it_compares() {
         let many = more(shape(names(1010, 9)), r#""x""#);
         assert!(many - few >= 1000, "{few} {many}");
     }
+    // Each case finds the tag among its own fields.
+    let short = more(json_tagged("k", names(100, 1)), r#"{"k":"x"}"#);
+    let long = "k".repeat(8000);
+    let long = more(
+        json_tagged(&long, names(100, 1)),
+        &format!(r#"{{"{long}":"x"}}"#),
+    );
+    assert!(long - short >= 100 * 8000 / 8, "{short} {long}");
     // The tag is looked up by name in every object.
     let objects = |name: usize| {
         let (mut plan, shape) = json_tagged(&"n".repeat(name), names(1, 1));
@@ -2158,7 +2170,7 @@ fn json_reads_a_thousand_records_with_a_fraction_of_a_handler_s_fuel() {
         json_fuel(&plan, shape, &page(1000)),
         json_fuel(&plan, shape, &page(4000)),
     );
-    assert!(small < 250_000 && large < small * 5, "{small} {large}");
+    assert!(small < 220_000 && large < 800_000, "{small} {large}");
     let long = json_fuel(
         &plan,
         ConstantId(0),

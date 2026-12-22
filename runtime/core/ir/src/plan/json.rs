@@ -4,6 +4,7 @@ use commonfabric_core_oplib::{
     Fault, Fuel,
     collections::{self, Data, Error, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
     numeric,
+    text::MAX_STRING_UNITS,
     value::ScalarValue,
 };
 
@@ -47,8 +48,8 @@ impl ExecutablePlan {
             let problem = match error {
                 Error::Fault(Fault::Syntax) => "the text is not valid JSON".into(),
                 Error::Fault(Fault::Range) => format!(
-                    "the value exceeds a limit of {MAX_ELEMENTS} entries in one array or object, \
-                     {MAX_DEPTH} levels of nesting, or {} MiB",
+                    "the value exceeds a limit of {MAX_STRING_UNITS} characters, {MAX_ELEMENTS} \
+                     entries in one array or object, {MAX_DEPTH} levels of nesting, or {} MiB",
                     MAX_VALUE_BYTES >> 20
                 ),
                 error => return JsonError::Operation(error),
@@ -90,10 +91,16 @@ impl ExecutablePlan {
 
     /// Returns the shape of the field that tells one case of a tagged union
     /// from the others.
-    fn tag(&self, case: ConstantId, name: &Text) -> Result<(&TypeDef, &JsonShape), Error> {
+    fn tag(
+        &self,
+        case: ConstantId,
+        name: &Text,
+        fuel: &mut Fuel,
+    ) -> Result<(&TypeDef, &JsonShape), Error> {
         let JsonShape::Record { fields } = self.json(case)?.1 else {
             return Err(Error::InvalidOperands);
         };
+        fuel.charge(steps(fields.len()) * (1 + name.index_key().len() as u64 / 8))?;
         let slot = fields
             .binary_search_by(|field| field.name.cmp(name))
             .map_err(|_| Error::InvalidOperands)?;
@@ -175,6 +182,11 @@ impl ExecutablePlan {
     }
 }
 
+/// The comparisons of a binary search among this many names.
+fn steps(names: usize) -> u64 {
+    1 + u64::from(usize::BITS - names.leading_zeros())
+}
+
 enum Step<'a> {
     Field(&'a Text),
     Element(usize),
@@ -238,7 +250,7 @@ impl<'a> Reader<'a, '_> {
                         value: Text::from_utf16(units),
                     };
                     for (index, case) in (0..).zip(cases) {
-                        let (ty, shape) = plan.tag(*case, tag)?;
+                        let (ty, shape) = plan.tag(*case, tag, self.fuel)?;
                         if self.admits(ty, shape, &found)?.is_some() {
                             matching = Some((index, *case));
                             break;
@@ -303,9 +315,8 @@ impl<'a> Reader<'a, '_> {
         self.fuel.charge(fields.len() as u64)?;
         let mut found: Vec<Option<Data>> = fields.iter().map(|_| None).collect();
         for (name, data) in entries {
-            // A binary search compares the name with one field per bit.
-            let comparisons = 1 + u64::from(usize::BITS - fields.len().leading_zeros());
-            self.fuel.charge((1 + name.len() as u64) * comparisons)?;
+            self.fuel
+                .charge(steps(fields.len()) * (1 + name.len() as u64))?;
             let name = Text::from_utf16(&name);
             if let Ok(slot) = fields.binary_search_by(|field| field.name.cmp(&name)) {
                 found[slot] = Some(data);
@@ -402,11 +413,11 @@ impl<'a> Reader<'a, '_> {
                 Step::Element(index) => message.push(&format!("[{index}]")),
                 Step::Field(name) if simple(name) => {
                     message.push(if index == 0 { "" } else { "." });
-                    message.name(name);
+                    message.name(name, self.fuel)?;
                 }
                 Step::Field(name) => {
                     message.push("[");
-                    message.quote(name);
+                    message.quote(name, self.fuel)?;
                     message.push("]");
                 }
             }
@@ -419,21 +430,21 @@ impl<'a> Reader<'a, '_> {
             match name {
                 Name::Kind(kind) => message.push(kind),
                 Name::Tuple(length) => message.push(&format!("an array of length {length}")),
-                Name::Text(text) => message.quote(text),
+                Name::Text(text) => message.quote(text, self.fuel)?,
                 Name::Tag(tag, text) => {
                     if index == 0 {
                         message.push("an object with ");
-                        message.quote(tag);
+                        message.quote(tag, self.fuel)?;
                         message.push(" set to ");
                     }
-                    message.quote(text);
+                    message.quote(text, self.fuel)?;
                 }
                 Name::Literal(Literal::Bool { value }) => message.push(&value.to_string()),
                 Name::Literal(Literal::Number { value }) => {
                     let value = f64::from_bits(value.bits());
-                    message.name(&numeric::to_decimal(value, self.fuel)?);
+                    message.name(&numeric::to_decimal(value, self.fuel)?, self.fuel)?;
                 }
-                Name::Literal(Literal::String { value }) => message.quote(value),
+                Name::Literal(Literal::String { value }) => message.quote(value, self.fuel)?,
                 Name::Literal(_) => return Err(Error::InvalidOperands.into()),
             }
         }
@@ -455,8 +466,9 @@ impl<'a> Reader<'a, '_> {
 
     /// Collects the values that fit a shape. A union holds no other union, so
     /// this visits each of its cases once.
-    fn expected(&self, id: ConstantId, expected: &mut Expected<'a>) -> Result<(), Error> {
-        let (ty, shape) = self.plan.json(id)?;
+    fn expected(&mut self, id: ConstantId, expected: &mut Expected<'a>) -> Result<(), Error> {
+        let plan = self.plan;
+        let (ty, shape) = plan.json(id)?;
         match shape {
             JsonShape::Optional { value } => return self.expected(*value, expected),
             JsonShape::Array { .. } => expected.add("array", 1, [Name::Kind("an array")]),
@@ -465,14 +477,16 @@ impl<'a> Reader<'a, '_> {
             }
             JsonShape::Record { .. } => expected.add("object", 1, [Name::Kind("an object")]),
             JsonShape::Union { cases } => {
+                self.fuel.charge(cases.len() as u64)?;
                 for case in cases {
-                    let (ty, shape) = self.plan.json(*case)?;
+                    let (ty, shape) = plan.json(*case)?;
                     expected.scalar(ty, shape);
                 }
             }
             JsonShape::Tagged { tag, cases } => {
                 for case in cases {
-                    let (_, JsonShape::Literals { values }) = self.plan.tag(*case, tag)? else {
+                    let (_, JsonShape::Literals { values }) = plan.tag(*case, tag, self.fuel)?
+                    else {
                         return Err(Error::InvalidOperands);
                     };
                     expected.add(
@@ -560,16 +574,19 @@ impl Message {
         }
     }
 
-    fn name(&mut self, text: &Text) {
+    fn name(&mut self, text: &Text, fuel: &mut Fuel) -> Result<(), Fault> {
         if self.room > 0 {
+            fuel.charge(text.index_key().len() as u64 / 8)?;
             self.push(&String::from_utf16_lossy(&text.to_utf16()));
         }
+        Ok(())
     }
 
-    fn quote(&mut self, text: &Text) {
+    fn quote(&mut self, text: &Text, fuel: &mut Fuel) -> Result<(), Fault> {
         self.push("\"");
-        self.name(text);
+        self.name(text, fuel)?;
         self.push("\"");
+        Ok(())
     }
 }
 

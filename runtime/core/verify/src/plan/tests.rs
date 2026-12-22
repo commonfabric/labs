@@ -6421,6 +6421,50 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
 }
 
 #[test]
+fn each_case_of_a_tagged_shape_is_charged_for_the_tag() {
+    let mut plan = fixture();
+    let first = plan.types.len() as u32;
+    let case = TypeId(first);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(STRING))].into(),
+    });
+    plan.types.push(TypeDef::Union {
+        cases: (0..100).map(|id| (id, case)).collect(),
+    });
+    let base = plan.constants.len() as u32;
+    // The limit on the work of one plan is 1,048,576 units.
+    for (length, result) in [(10_000, Ok(())), (100_000, Err(SizeLimit))] {
+        let tag = Text::from("t".repeat(length).as_str());
+        plan.constants.truncate(base as usize);
+        plan.constants.extend([
+            Constant::Json {
+                ty: STRING,
+                shape: JsonShape::Literals {
+                    values: vec![Literal::String { value: "a".into() }],
+                },
+            },
+            Constant::Json {
+                ty: case,
+                shape: JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: tag.clone(),
+                        shape: ConstantId(base),
+                    }],
+                },
+            },
+            Constant::Json {
+                ty: TypeId(first + 1),
+                shape: JsonShape::Tagged {
+                    tag,
+                    cases: vec![ConstantId(base + 1); 100],
+                },
+            },
+        ]);
+        assert_eq!(verify_plan(&plan).map(|_| ()), result);
+    }
+}
+
+#[test]
 fn a_json_shape_describes_exactly_the_type_it_names() {
     let mut plan = fixture();
     let mut ty = |def| {

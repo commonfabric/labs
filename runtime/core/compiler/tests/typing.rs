@@ -445,6 +445,7 @@ fn json_stringify_refuses_an_absent_value() {
         ("string", "value", false),
         ("string", "value ?? \"\"", true),
         ("{ name?: string }", "value ?? {}", true),
+        ("string", "{ value, other: undefined }", true),
     ] {
         let source = format!("function show(value?: {ty}) {{ return JSON.stringify({value}) }}");
         match check(&source) {
@@ -469,7 +470,6 @@ fn json_parse_reads_only_types_that_json_can_write() {
         ("Item[]", true),
         ("{ kind: 'a'; n: number } | { kind: 'b' }", true),
         ("'all' | number", true),
-        ("{ closed: string | null }", true),
         ("Principal", false),
         ("{ by?: Principal }[]", false),
         ("[string, Principal]", false),
@@ -496,6 +496,36 @@ fn json_parse_reads_only_types_that_json_can_write() {
                 }
                 response => panic!("{source}: {response:?}"),
             }
+        }
+    }
+}
+
+#[test]
+fn json_conversions_refuse_null_and_name_the_alternative() {
+    let parse = "JSON.parse cannot give a null. Leave the field out of the declared type";
+    let write = "JSON.stringify cannot write a null. Leave the field out of the record";
+    for ty in [
+        "string | null",
+        "{ closed: string | null }",
+        "{ closed?: string | null }[]",
+        "[number, null]",
+    ] {
+        for (source, message) in [
+            (
+                format!(
+                    "function read(text: string) {{ const value: {ty} = JSON.parse(text); return value }}"
+                ),
+                parse,
+            ),
+            (
+                format!("function show(value: {ty}) {{ return JSON.stringify(value) }}"),
+                write,
+            ),
+        ] {
+            let CompileResponse::Rejected(ds) = check(&source) else {
+                panic!("accepted {source}")
+            };
+            assert!(ds[0].message.starts_with(message), "{source}: {ds:?}");
         }
     }
 }

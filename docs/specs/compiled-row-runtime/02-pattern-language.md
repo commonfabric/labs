@@ -1647,22 +1647,30 @@ declarations. Compiling a pattern requires no TypeScript type check.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`. The type
   is built from booleans, numbers, strings, literals of these, arrays,
-  tuples, records and tagged unions of records.
-  - A value that does not match ends the event as `throw` does. The message
-    gives the place in the value, the declared kind and the kind found, for
-    example `JSON.parse at items[3].count: expected a number, found a
-    string`. It repeats none of the text, and it carries the label of the
+  tuples, records, unions of scalars, and unions of records that a field with
+  a string literal type tells apart.
+  - A value that does not match ends the event as `throw` does. In a derived
+    value it is a fault, so the view that reads the value is unavailable. The
+    message gives the place in the value, the declared kind and the kind
+    found, for example `JSON.parse at items[3].count: expected a number,
+    found a string`. It lists at most 8 declared values and has at most 500
+    characters. It repeats none of the text, and it carries the label of the
     text.
   - An object may hold fields that the type does not declare. They are not
     kept, so a pattern declares the fields it uses.
   - `JSON.stringify(value)` writes the fields of a record in ascending order
     of their names, because a record has no order of its own. Names that are
-    array indexes come first, as in JavaScript. Absent fields are left out.
+    array indexes come first, as in JavaScript. Absent fields are left out,
+    and an absent element of an array or tuple is written as `null`.
     A value of a row type is refused, because it can be a reference to a
     stored row. The author copies the fields into a record.
-  - Text over 1,048,576 UTF-16 code units, more than 4,096 entries in one
-    array or object, or more than 32 levels of nesting is refused, and the
-    message names the limits. The work follows the length of the text.
+  - A declared type that contains `null` is refused at compilation.
+  - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
+    array or object, 32 levels of nesting, and 32 MiB of values. The message
+    for a larger one names these limits. The work follows the length of the
+    text and the number of its values. One event can read an array of 4,096
+    records with three short fields each and has about a fifth of its work
+    left, or one string of about 900,000 code units.
 
 ### The standard library
 

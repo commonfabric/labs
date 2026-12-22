@@ -20,6 +20,7 @@ parts of the format that few plans use:
 - the `Present` and `FirstRows` query operators
 - blob types, blob sources and operations 102 through 108
 - a guest row as an event argument
+- every form of a JSON shape
 
 The test in [`golden.rs`](../../src/plan/tests/golden.rs) constructs both plans
 in Rust. It compares their encoding and hashes with this file, then decodes the

@@ -100,8 +100,16 @@ export default pattern((state: PatternState<State>) => ({
 Declare only the fields that you use. An object can hold others, which are not
 kept. If a declared field is missing or has another type, the event is refused
 and changes nothing. The message names the place, for example
-`JSON.parse at [2].loaves: expected a number, found a string`. An array or
-object with more than 4,096 entries is refused.
+`JSON.parse at [2].loaves: expected a number, found a string`.
+
+`JSON.parse` takes no `null`: the compiler refuses a declared type that contains
+it. If a service sends `null` in a field that you do not use, leave the field
+out of the type.
+
+An array or object with more than 4,096 entries is refused, and so is a text of
+more than 1,048,576 characters. The work of an event is limited too. Reading 1,000
+records with three short fields each takes about a fifth of it. Ask a service
+for small pages if it can send more.
 
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
