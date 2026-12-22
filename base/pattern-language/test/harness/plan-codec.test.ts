@@ -279,6 +279,23 @@ describe("plan-codec", () => {
       ).toThrow("InvalidInteger");
     });
 
+    it("encodes the source of each child input only when present", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const executable = {
+        ...plan,
+        interface: {
+          ...plan.interface,
+          memberInputs: new Map([[3, { instance: 4, export: 5 }]]),
+        },
+      };
+      const bytes = concat(RUST_EXECUTABLE, Uint8Array.of(0xf1, 1, 3, 4, 5));
+      expect(encodeExecutablePlan(executable).bytes).toEqual(bytes);
+      expect(decodeExecutablePlan(bytes)).toEqual(executable);
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf1, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
     it("keeps opened handlers separate from owner authority", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       for (const owner of [false, true]) {
