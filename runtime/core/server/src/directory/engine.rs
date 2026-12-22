@@ -774,6 +774,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let reserved = worker
             .sources
             .replace(std::mem::take(&mut self.reads.lock().unwrap().reserved));
+        let path = worker.held.replace(vec![self.space]);
+        let cuts = worker.cuts.take();
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -785,6 +787,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         );
         let mut reads = self.reads.lock().unwrap();
         reads.reserved.extend(worker.sources.replace(reserved));
+        worker.held.replace(path);
+        worker.cuts.replace(cuts);
         let observed = worker.observed.replace(previous);
         let nested_busy = worker.busy_sources.replace(busy);
         let dependencies = worker.remote_dependencies.replace(dependencies);

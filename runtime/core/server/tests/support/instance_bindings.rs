@@ -1917,3 +1917,126 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
     shows(open(&server, 1, app, &viewer).await, "new here");
     server.stop().await;
 }
+
+/// A server with an owner and three spaces, all readable by viewer 2.
+async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 3},
+        "sender_role": true,
+        "invitation_lifetime_ms": 60_000,
+        "invitation_by_secret": true
+    });
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, near) = setup(&server).await;
+    let middle = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let far = (id(12), create(&mut owner, &genesis(12, 1, 8)).await);
+    let spaces = [near, middle, far];
+    for (n, space) in (240..).zip(spaces) {
+        commit(
+            &mut owner,
+            space,
+            n,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+    }
+    (dir, server, owner, spaces)
+}
+
+fn address(server: &Server, instance: Space) -> Value {
+    text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&instance.0),
+        hex::encode(instance.1)
+    ))
+}
+
+const LINKED: &str = r#"
+import {pattern,isUnavailable,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string,card?:InstanceRef<{title:string,far:string}>}>)=>({
+    title:s.title,
+    far:s.card===undefined ? "none" : s.card.title,
+    [UI]: <div>
+        <p>{s.card===undefined ? "none" : s.card.title}</p>
+        <p>{s.card===undefined ? "none" : isUnavailable(s.card.far) ? "cycle" : "far available"}</p>
+    </div>
+}));
+"#;
+
+// XSPACE-59 marks the edge that closes a cycle unavailable. The other
+// exports on the path keep their values and their subscriptions.
+#[tokio::test]
+async fn a_binding_cycle_leaves_both_pages_live() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let here = pattern(&mut owner, near, LINKED, 1).await;
+    let there = pattern(&mut owner, middle, LINKED, 2).await;
+    let b = instance(&mut owner, middle, &there, 3, &[("title", text("bee"))]).await;
+    let a = instance(
+        &mut owner,
+        near,
+        &here,
+        4,
+        &[("title", text("ay")), ("card", address(&server, b))],
+    )
+    .await;
+    let mut reader = watch(&server, 1, a, &here, "bee").await;
+    let card = there.exports.active["input:entry#Page.card"];
+    bind_input(&mut owner, middle, b.1, card, 5, address(&server, a)).await;
+
+    let far = shows(open(&server, 1, a, &here).await, "bee");
+    assert_value(&far.rows, text("cycle"));
+    let back = shows(open(&server, 1, b, &there).await, "ay");
+    assert_value(&back.rows, text("cycle"));
+
+    bind_title(&mut owner, middle, b.1, &there, 6, text("wasp")).await;
+    loop {
+        let bytes = receive(&mut reader).await;
+        let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert!(ended.is_empty(), "{ended:?}");
+        if frame
+            .deltas
+            .iter()
+            .any(|d| contains_value(&d.delta, text("wasp")))
+        {
+            break;
+        }
+    }
+    server.stop().await;
+}
+
+// The consumer's space is already held while its page is read, so a path
+// that returns to it stops there. The page must still open and stay live.
+#[tokio::test]
+async fn a_path_back_into_the_consumers_space_is_unavailable_at_once() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let here = pattern(&mut owner, near, LINKED, 1).await;
+    let there = pattern(&mut owner, middle, LINKED, 2).await;
+    let source = instance(&mut owner, near, &here, 3, &[("title", text("source"))]).await;
+    let b = instance(
+        &mut owner,
+        middle,
+        &there,
+        4,
+        &[("title", text("bee")), ("card", address(&server, source))],
+    )
+    .await;
+    let a = instance(
+        &mut owner,
+        near,
+        &here,
+        5,
+        &[("title", text("ay")), ("card", address(&server, b))],
+    )
+    .await;
+    // A warm read of the middle page must not change the answer.
+    for _ in 0..2 {
+        let first = shows(open(&server, 1, a, &here).await, "bee");
+        assert_value(&first.rows, text("cycle"));
+        let middle = shows(open(&server, 1, b, &there).await, "source");
+        assert_value(&middle.rows, text("far available"));
+    }
+    server.stop().await;
+}
