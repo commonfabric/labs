@@ -1065,6 +1065,36 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
 }
 
 #[tokio::test]
+async fn t_agent_16_a_cut_result_shows_the_start_of_its_fields() {
+    let mut long = descriptor("long", ToolEffect::Read);
+    long.view_bytes = Some(16);
+    let world = World::new(
+        profile(),
+        vec![tool_with(long, |_| {
+            let mut returned = outcome("rye", Some(Label::default()));
+            returned.view.as_mut().unwrap().fields = Some(json!({"breads": ["spelt", "oat"]}));
+            Ok(returned)
+        })],
+    );
+    world
+        .script
+        .push([calls(&[("long", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let outcome = &world.outcomes(&session)[0];
+    let view = outcome.record.outcome.view.as_ref().unwrap();
+    assert_eq!(
+        view.text,
+        "rye\n\n{\"breads\":[\n[The output was cut: 16 of its 31 bytes are shown.]"
+    );
+    assert_eq!(view.fields, None);
+}
+
+#[tokio::test]
 async fn t_agent_16_a_result_larger_than_its_tools_bound_is_cut_and_says_so() {
     let mut long = descriptor("long", ToolEffect::Read);
     long.view_bytes = Some(10);
