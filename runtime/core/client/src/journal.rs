@@ -669,8 +669,10 @@ impl Client {
             if resend_at >= entry.timestamp.saturating_add(self.retry_window_ms) {
                 return result;
             }
-            // Only an explicit busy reply to the write proves nonadmission.
-            // A busy receipt lookup still needs a receipt on the next attempt.
+            // A busy server may or may not hold the write. It answers one that
+            // it holds with the stored outcome and runs one that it does not,
+            // so resend it without asking first. After a busy receipt lookup
+            // the next attempt still needs a receipt.
             if result.is_ok() {
                 self.busy.lock().unwrap().insert(id);
             }
