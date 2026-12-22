@@ -20,7 +20,7 @@ dist/
 .cf/
 .ct/
 # The revision a working copy was read at, beside a pattern lock
-*.lock.revisions
+*.revisions
 .cf-harness-artifacts/
 .cf-harness-console*/
 .cf-harness-hostile-demo*/

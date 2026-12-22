@@ -3,7 +3,7 @@
 //! revision belongs to one of them, so the lock itself cannot carry it.
 
 use std::{
-    fs,
+    fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -78,11 +78,52 @@ pub fn read(lock: &Path, target: &Target) -> Result<Option<u64>> {
 /// `revision`. A write that fails leaves an earlier revision, and the next
 /// save is refused. A save with `--revision` replaces a file that cannot be
 /// read, and other spaces' saves then need theirs.
+///
+/// Saves into several spaces can share `lock`, so each update holds the
+/// directory locked from reading the file to replacing it. The file itself
+/// cannot be the one locked, because every update puts a new one in its place.
 pub fn write(lock: &Path, target: Target, revision: u64) -> Result<()> {
+    let dir = match lock.parent() {
+        Some(dir) if dir != Path::new("") => dir,
+        _ => Path::new("."),
+    };
+    let dir = File::open(dir)?;
+    dir.lock()?;
     let mut entries = load(lock).unwrap_or_default();
     entries.retain(|entry| entry.target != target);
     entries.push(Entry { target, revision });
     let mut text = serde_json::to_string_pretty(&entries)?;
     text.push('\n');
     write_file(&file(lock), &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use super::*;
+
+    #[test]
+    fn saves_that_share_a_lock_keep_each_others_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("pattern.lock");
+        let target = |space: u64| Target {
+            space: format!("space-{space}"),
+            branch: None,
+            lineage: "lineage".into(),
+        };
+        let start = Barrier::new(16);
+        thread::scope(|scope| {
+            for space in 0..16 {
+                let (lock, start) = (&lock, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    write(lock, target(space), space + 1).unwrap();
+                });
+            }
+        });
+        for space in 0..16 {
+            assert_eq!(read(&lock, &target(space)).unwrap(), Some(space + 1));
+        }
+    }
 }
