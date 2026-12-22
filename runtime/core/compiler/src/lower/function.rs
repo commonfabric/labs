@@ -1783,8 +1783,9 @@ impl<'a> Lower<'a, '_> {
                     "PLAN-35",
                     format!(
                         "cannot capture `{}` here because it is not a scalar literal. \
-                         You can compute it inside the callback, read it from state, \
-                         or bind a constant scalar.",
+                         You can compute it inside the callback, read it from state in a \
+                         `map` or `filter`, or bind a constant scalar. A comparator reads \
+                         only its two arguments.",
                         id.name
                     ),
                 ))

@@ -872,14 +872,14 @@ impl<'a> Lower<'a, '_> {
             return Ok(false);
         };
         if !matches!(self.graph.operation(&f.file,map)?,Ty::Method(_,name) if name=="map") {
-            return Ok(self.collection_rows(f, e)?.is_some());
+            return Ok(self.collection_rows(f, e, false)?.is_some());
         }
         let Some(member) = map.callee.as_member_expression() else {
             return Ok(false);
         };
         let source = member.object();
         if !self
-            .collection_rows(f, source)?
+            .collection_rows(f, source, false)?
             .is_some_and(|rows| rows.search)
         {
             return Ok(false);
@@ -921,13 +921,15 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Recognizes stages that preserve the rows of a stored collection.
+    /// Recognizes stages that preserve the rows of a stored collection. The
+    /// collection itself counts only when `bare` is set.
     pub(super) fn collection_rows(
         &mut self,
         f: &Frame,
         mut e: &'a Expression<'a>,
+        bare: bool,
     ) -> Result<Option<CollectionRows>> {
-        let mut staged = false;
+        let mut staged = bare;
         let mut equality = false;
         let mut search = false;
         while let Expression::CallExpression(call) = e.get_inner_expression() {
@@ -1354,9 +1356,16 @@ impl<'a> Lower<'a, '_> {
         let mut collection_type = None;
         // A local collection retains its stored field IDs through the sort.
         // A supplied collection can require the provider's record layout.
-        let collection = self.collection_rows(f, window)?.filter(|source| {
-            (!count || source.search) && (map.is_none() || source.equality || source.search)
-        });
+        // A query reads the bindings its callbacks capture as parameters. A
+        // count has no row to export.
+        let captures = !count && f.block.instructions.is_empty() && self.output_captures(f, e)?;
+        let collection = self
+            .collection_rows(f, window, captures && map.is_some())?
+            .filter(|source| {
+                captures
+                    || (!count || source.search)
+                        && (map.is_none() || source.equality || source.search)
+            });
         let local = collection
             .as_ref()
             .is_some_and(|source| source.owned || source.equality);

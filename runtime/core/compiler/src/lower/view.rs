@@ -1988,7 +1988,14 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty()
+        let mut captures = false;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
+        }
+        if captures
+            || !self.lists.is_empty()
             || !self.sites.is_empty()
             || !collections.is_empty()
             || self

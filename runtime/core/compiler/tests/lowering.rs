@@ -7886,6 +7886,38 @@ fn pushes_a_local_record_with_a_default_and_an_optional_field() {
     assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
 }
 
+const TEAM_ROWS: &str = r#"import {pattern, UI, type Confidential, type PatternState} from '@commonfabric/pattern-language';
+type Team = readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+type State = { items: { n: number }[]; secret: Confidential<number, Team> };
+HELPER
+export default pattern((s: PatternState<State>) => ({ list: LIST }));"#;
+
+/// The first form reads `secret` into a value. The others choose rows by it.
+#[test]
+fn an_exported_list_carries_the_state_its_callback_reads() {
+    for list in [
+        "s.items.map(i => i.n + s.secret)",
+        "s.items.map(i => s.items.filter(o => o.n === i.n + s.secret).length)",
+        "s.items.filter(i => i.n > s.secret).map(i => i.n)",
+        "s.items.filter(i => i.n > s.secret).length",
+        "s.items.some(i => i.n > s.secret)",
+        "s.items.every(i => i.n > s.secret)",
+    ] {
+        for list in [
+            list.to_owned(),
+            format!("{list}, [UI]: <p>{{s.items.length}}</p>"),
+        ] {
+            let source = TEAM_ROWS.replace("HELPER\n", "").replace("LIST", &list);
+            let d = refused(&request(&source), "D18");
+            assert!(d.message.contains("output list"), "{list} {d:?}");
+            assert!(d.message.contains("reads secret"), "{list} {d:?}");
+            accepted(&request(
+                &source.replace("Confidential<number, Team>", "number"),
+            ));
+        }
+    }
+}
+
 #[test]
 fn identifies_the_computed_local_at_the_callback_capture() {
     let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
