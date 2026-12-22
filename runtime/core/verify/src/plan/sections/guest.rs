@@ -302,9 +302,10 @@ impl Schema<'_> {
         };
         let rooms = self
             .query(self.view(template.view)?.query)?
-            .presence_fields(self.plan);
+            .dependencies(self.plan);
+        self.charge(rooms.work)?;
         require(
-            rooms.iter().any(|room| {
+            rooms.presence.iter().any(|room| {
                 room.field == *field && self.relations_for(*row_type).contains(&room.relation)
             }),
             InvalidEventBinding,

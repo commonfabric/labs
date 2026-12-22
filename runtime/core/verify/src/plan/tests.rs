@@ -6042,6 +6042,377 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
 }
 
 #[test]
+fn each_use_of_a_constant_attribute_is_charged_for_its_text() {
+    for (tag, name) in [("path", "fill"), ("p", "title"), ("p", "data-ui-action")] {
+        let mut plan = query_fixture();
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+        let attribute = text_attribute(&mut plan, &"a".repeat(1_000_000));
+        let element = TemplateNode::Element {
+            tag: tag.into(),
+            attributes: [(name.into(), attribute)].into(),
+            events: PlanTable::new(),
+            children: vec![],
+        };
+        for (count, expected) in [(10, Ok(())), (40, Err(SizeLimit))] {
+            let children = vec![element.clone(); count];
+            plan.templates.get_mut(&TEMPLATE).unwrap().root = if tag == "path" {
+                TemplateNode::Element {
+                    tag: "svg".into(),
+                    attributes: PlanTable::new(),
+                    events: PlanTable::new(),
+                    children,
+                }
+            } else {
+                TemplateNode::Fragment { children }
+            };
+            assert_eq!(verify_plan(&plan).map(|_| ()), expected, "{name} {count}");
+        }
+    }
+}
+
+/// Adds a text constant, and returns its attribute.
+fn text_attribute(plan: &mut ExecutablePlan, text: &str) -> Attribute {
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: text.into() },
+    });
+    Attribute::Constant { value }
+}
+
+/// A contract that lets the handler write after a click on `action`.
+fn reviewed_writer(action: &str) -> PolicyAtom {
+    let text = |value: &str| AtomParameter::Text {
+        value: value.into(),
+    };
+    PolicyAtom {
+        kind: atom_kind::REVIEWED_HANDLER,
+        parameters: vec![
+            AtomParameter::Int {
+                value: RECEIVE.0.into(),
+            },
+            text(action),
+            text("Surface"),
+            AtomParameter::Tuple {
+                values: vec![AtomParameter::certified(text("Rendered"))],
+            },
+        ],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    }
+}
+
+fn writer_policy(alternatives: impl IntoIterator<Item = PolicyAtom>) -> PolicyDef {
+    PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: PlanKeys::new(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: alternatives.into_iter().collect(),
+            }]
+            .into(),
+        }),
+    }
+}
+
+/// Returns a plan with one policy, and a button for its reviewed action.
+fn reviewed_fixture() -> (ExecutablePlan, TemplateNode) {
+    let mut plan = query_fixture();
+    plan.policies
+        .insert(PolicyId(1), writer_policy([reviewed_writer("Save")]));
+    plan.interface.reviewed_writers.insert(RECEIVE);
+    let review = [
+        ("data-ui-action", "Save"),
+        ("data-ui-pattern", "Surface"),
+        ("data-ui-event-integrity", "Rendered"),
+    ]
+    .map(|(name, text)| (name.into(), text_attribute(&mut plan, text)));
+    let event = event_mut(&mut plan);
+    event.target = EventBindingTarget::Reviewed {
+        handler: RECEIVE,
+        node: 0,
+        discloses: Default::default(),
+    };
+    event.arguments = [(
+        FIELD,
+        EventArgument::Constant {
+            value: ConstantId(0),
+        },
+    )]
+    .into();
+    let root = &mut plan.templates.get_mut(&TEMPLATE).unwrap().root;
+    let TemplateNode::Element { attributes, .. } = root else {
+        unreachable!()
+    };
+    attributes.extend(review);
+    let button = root.clone();
+    (plan, button)
+}
+
+/// Numbers the reviewed action of a button, and gives the button that text.
+fn numbered(button: &TemplateNode, id: u32) -> TemplateNode {
+    let mut button = button.clone();
+    let TemplateNode::Element {
+        events, children, ..
+    } = &mut button
+    else {
+        unreachable!()
+    };
+    children.push(TemplateNode::Text {
+        value: id.to_string().as_str().into(),
+    });
+    let target = &mut events.values_mut().next().unwrap().target;
+    if let EventBindingTarget::Reviewed { node, .. } = target {
+        *node = id;
+    }
+    button
+}
+
+fn paragraph(attributes: PlanTable<Text, Attribute>) -> TemplateNode {
+    TemplateNode::Element {
+        tag: "p".into(),
+        attributes,
+        events: PlanTable::new(),
+        children: vec![],
+    }
+}
+
+/// Replaces the template with a number of buttons, and other nodes after them.
+fn set_buttons(
+    plan: &mut ExecutablePlan,
+    button: &TemplateNode,
+    count: u32,
+    others: Vec<TemplateNode>,
+) {
+    let mut children: Vec<_> = (0..count).map(|id| numbered(button, id)).collect();
+    children.extend(others);
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Fragment { children };
+}
+
+/// Verifies plans of two sizes. The work that the larger one asks for is more
+/// than its length explains.
+#[track_caller]
+fn assert_limit(accepted: u32, refused: u32, plan: impl Fn(u32) -> ExecutablePlan) {
+    assert_eq!(
+        verify_plan(&plan(accepted)).map(|_| ()),
+        Ok(()),
+        "{accepted}"
+    );
+    assert_eq!(
+        verify_plan(&plan(refused)).map(|_| ()),
+        Err(SizeLimit),
+        "{refused}"
+    );
+}
+
+#[test]
+fn each_search_for_a_reviewed_action_is_charged_for_the_template() {
+    let (base, button) = reviewed_fixture();
+    // The nodes that every search visits.
+    assert_limit(100, 4000, |count| {
+        let mut plan = base.clone();
+        let nodes = (0..count).map(|_| paragraph(PlanTable::new())).collect();
+        set_buttons(&mut plan, &button, 300, nodes);
+        plan
+    });
+    // The events of one element, which every search compares.
+    assert_limit(100, 4000, |count| {
+        let mut plan = base.clone();
+        let mut element = button.clone();
+        let TemplateNode::Element {
+            attributes, events, ..
+        } = &mut element
+        else {
+            unreachable!()
+        };
+        attributes.retain(|name, _| !name.index_key().starts_with(b"data-ui-"));
+        let mut event = events.values().next().unwrap().clone();
+        event.target = EventBindingTarget::Handler { handler: RECEIVE };
+        *events = (0..count)
+            .map(|id| (format!("click-{id}").as_str().into(), event.clone()))
+            .collect();
+        set_buttons(&mut plan, &button, 300, vec![element]);
+        plan
+    });
+    // A long review attribute of the element itself, once for each search.
+    assert_limit(1, 40, |count| {
+        let mut plan = base.clone();
+        let long = text_attribute(&mut plan, &"a".repeat(1_000_000));
+        let review = paragraph([("data-ui-action".into(), long)].into());
+        set_buttons(&mut plan, &button, count, vec![review]);
+        plan
+    });
+}
+
+#[test]
+fn each_search_for_a_disclosed_hole_is_charged_for_the_template() {
+    let (base, button) = reviewed_fixture();
+    let disclosing = |holes: u32, text: &str, attributes: u32| {
+        let mut plan = base.clone();
+        let value = text_attribute(&mut plan, text);
+        let review = (0..attributes)
+            .map(|id| (format!("data-ui-{id}").as_str().into(), value.clone()))
+            .collect();
+        let mut first = button.clone();
+        let TemplateNode::Element { events, .. } = &mut first else {
+            unreachable!()
+        };
+        let target = &mut events.values_mut().next().unwrap().target;
+        let EventBindingTarget::Reviewed { discloses, .. } = target else {
+            unreachable!()
+        };
+        discloses.extend((0..holes).map(HoleId));
+        let mut others = vec![paragraph(review)];
+        others.extend((0..holes).map(|id| TemplateNode::Hole { hole: HoleId(id) }));
+        for id in 0..holes {
+            let hole = Hole {
+                field: FIELD,
+                ty: INT,
+                sink: SinkClass::Text,
+            };
+            plan.templates
+                .get_mut(&TEMPLATE)
+                .unwrap()
+                .holes
+                .insert(HoleId(id), hole);
+        }
+        set_buttons(&mut plan, &first, 1, others);
+        verify_plan(&plan).map(|_| ())
+    };
+    // Attribute names are checked after the event, so each search reads them.
+    let refused_name = disclosing(100, "", 100);
+    assert!(
+        !matches!(refused_name, Ok(()) | Err(SizeLimit)),
+        "{refused_name:?}"
+    );
+    assert_eq!(disclosing(1000, "", 2000), Err(SizeLimit));
+    assert_eq!(disclosing(40, &"a".repeat(1_000_000), 1), Err(SizeLimit));
+}
+
+#[test]
+fn each_reviewed_action_is_charged_for_the_contracts() {
+    let (base, button) = reviewed_fixture();
+    // The longer contract belongs to another action of the handler.
+    assert_limit(1_000, 1_000_000, |length| {
+        let mut plan = base.clone();
+        let other = reviewed_writer(&"a".repeat(length as usize));
+        let policy = writer_policy([reviewed_writer("Save"), other]);
+        plan.policies.insert(PolicyId(1), policy);
+        set_buttons(&mut plan, &button, 40, vec![]);
+        plan
+    });
+}
+
+/// Adds a relation with many fields, and returns the use of each field.
+fn wide_relation(plan: &mut ExecutablePlan, fields: u32) -> PlanKeys<FieldUse> {
+    let relation = RelationId(7);
+    let row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: (0..fields).map(|id| (FieldId(id), field(INT))).collect(),
+    });
+    let mut def = plan.relations[&RELATION].clone();
+    let slot = def.fields[&FIELD].clone();
+    def.row_type = row_type;
+    def.fields = (0..fields).map(|id| (FieldId(id), slot.clone())).collect();
+    plan.relations.insert(relation, def);
+    (0..fields)
+        .map(|id| FieldUse {
+            relation,
+            field: FieldId(id),
+        })
+        .collect()
+}
+
+#[test]
+fn a_policy_of_many_written_fields_is_read_once() {
+    let (mut plan, _) = reviewed_fixture();
+    let writes = wide_relation(&mut plan, 100);
+    let mut action = reviewed_writer("Save");
+    action.kind = atom_kind::UI_ACTION;
+    action.parameters.remove(0);
+    plan.policies.insert(PolicyId(2), writer_policy([action]));
+    for slot in plan
+        .relations
+        .get_mut(&RelationId(7))
+        .unwrap()
+        .fields
+        .values_mut()
+    {
+        slot.write_ceiling = Some(PolicyId(2));
+    }
+    plan.handlers.get_mut(&RECEIVE).unwrap().effects.writes = writes;
+    assert_eq!(plan.field_actions(RECEIVE).count(), 1);
+}
+
+#[test]
+fn each_reviewed_action_is_charged_for_the_fields_that_it_writes() {
+    let (base, button) = reviewed_fixture();
+    assert_limit(10, 6000, |fields| {
+        let mut plan = base.clone();
+        let writes = wide_relation(&mut plan, fields);
+        plan.handlers.get_mut(&RECEIVE).unwrap().effects.writes = writes.clone();
+        plan.functions[1].effects.writes = writes;
+        set_buttons(&mut plan, &button, 200, vec![]);
+        plan
+    });
+}
+
+/// Gives the template buttons that each run the target.
+fn set_events(plan: &mut ExecutablePlan, count: u32, target: EventBindingTarget) {
+    let mut event = event_mut(plan).clone();
+    event.target = target;
+    let button = TemplateNode::Element {
+        tag: "button".into(),
+        attributes: PlanTable::new(),
+        events: [("click".into(), event)].into(),
+        children: vec![],
+    };
+    set_buttons(plan, &button, count, vec![]);
+}
+
+#[test]
+fn each_event_is_charged_for_the_tables_it_reads() {
+    // A reference finds its type in the type table.
+    assert_limit(100, 40_000, |types| {
+        let mut plan = query_fixture();
+        plan.types.extend((0..types).map(|_| TypeDef::Unit));
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb {
+                signature: EVENT_SIG,
+            },
+        });
+        let reference = Binding::Verb {
+            handler: RECEIVE,
+            state: Default::default(),
+        };
+        set_events(&mut plan, 1000, EventBindingTarget::VerbRef { reference });
+        plan
+    });
+    // The fields that the handler reads decide what the event sends.
+    assert_limit(10, 2000, |fields| {
+        let mut plan = query_fixture();
+        let reads = wide_relation(&mut plan, fields);
+        for effects in [
+            &mut plan.handlers.get_mut(&RECEIVE).unwrap().effects,
+            &mut plan.functions[1].effects,
+        ] {
+            effects.reads.relations.insert(RelationId(7));
+            effects.reads.fields = reads.clone();
+        }
+        set_events(
+            &mut plan,
+            1000,
+            EventBindingTarget::Handler { handler: RECEIVE },
+        );
+        plan
+    });
+}
+
+#[test]
 fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
     for url in [
         "http://example.org",
@@ -6418,4 +6789,48 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
         &certified_provider_verified,
         certified_remote
     ));
+}
+
+#[test]
+fn each_query_is_walked_once_for_room_data() {
+    let mut plan = query_fixture();
+    let nodes = 20_000;
+    let query = plan.queries[&QUERY].clone();
+    let walked = |query: &QueryDef| query.dependencies(&plan).work;
+    let small = walked(&query);
+    let edge = |index| QueryEdge {
+        node: NodeId(index),
+        row_type: ROW,
+    };
+    let mut large = query.clone();
+    large.nodes.extend((2..nodes).map(|index| QueryNode {
+        row_type: ROW,
+        operator: Operator::Filter {
+            from: edge(index - 1),
+            predicate: FunctionId(3),
+        },
+    }));
+    assert!(walked(&large) >= nodes as usize && small < 10);
+    // Forty queries cost more than the budget. One costs its size once.
+    plan.queries = (0..40).map(|id| (QueryId(id), large.clone())).collect();
+    let budget = Default::default();
+    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    for _ in 0..1000 {
+        assert_eq!(schema.reads_room(QueryId(0)), Ok(false));
+    }
+    let refused = (0..40).find_map(|id| schema.reads_room(QueryId(id)).err());
+    assert_eq!(refused, Some(SizeLimit));
+    // The kept answer is the first one.
+    let present = plan.queries.get_mut(&QUERY).unwrap();
+    present.nodes[1].operator = Operator::Present {
+        field: FieldUse {
+            relation: RELATION,
+            field: FIELD,
+        },
+    };
+    let budget = Default::default();
+    let schema = Schema::new(&plan, vec![], &budget).unwrap();
+    for _ in 0..2 {
+        assert_eq!(schema.reads_room(QUERY), Ok(true));
+    }
 }

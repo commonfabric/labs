@@ -1,6 +1,6 @@
 //! Type graph, row layout, and constant checks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::{reasons::*, *};
 
@@ -68,6 +68,8 @@ pub(super) struct Schema<'a> {
     nested_fields: PlanMap<(TypeId, FieldId), &'a FieldType>,
     grouped: PlanSet<QueryId>,
     states: Vec<Vec<&'a PlanTable<ParameterId, InputId>>>,
+    /// Whether each query that a check asked about reads a room snapshot.
+    room_queries: RefCell<PlanTable<QueryId, bool>>,
 }
 
 impl<'a> Schema<'a> {
@@ -125,6 +127,7 @@ impl<'a> Schema<'a> {
             nested_fields: PlanMap::from_entries(nested_fields),
             grouped: PlanSet::new(),
             states: vec![Vec::new(); plan.functions.len()],
+            room_queries: Default::default(),
         };
         let mut grouped = Vec::new();
         for (&id, relation) in &plan.relations {
@@ -372,9 +375,29 @@ impl<'a> Schema<'a> {
 
     /// Only client projections and session-local events can consume room snapshots.
     pub fn durable_query(&self, id: QueryId) -> Check<&'a QueryDef> {
+        require(!self.reads_room(id)?, InvalidBinding)?;
+        self.query(id)
+    }
+
+    /// Reports whether a query reads a room snapshot, directly or through
+    /// another query.
+    pub fn reads_room(&self, id: QueryId) -> Check<bool> {
+        self.charge(1)?;
         let query = self.query(id)?;
-        require(query.presence_fields(self.plan).is_empty(), InvalidBinding)?;
-        Ok(query)
+        if let Some(&known) = self.room_queries.borrow().get(&id) {
+            return Ok(known);
+        }
+        let dependencies = query.dependencies(self.plan);
+        self.charge(dependencies.work)?;
+        let reads = !dependencies.presence.is_empty();
+        self.room_queries.borrow_mut().insert(id, reads);
+        Ok(reads)
+    }
+
+    /// Charges for comparing each entry of a table, or for reading that many
+    /// bytes of text.
+    pub fn charge_scan(&self, entries: usize) -> Check {
+        self.charge(1 + entries / 32)
     }
 
     fn durable_reads(&self, effects: &EffectSummary) -> Check {

@@ -311,6 +311,8 @@ impl ExecutablePlan {
     /// of writable parameters. Admission resolves the installed inputs again.
     pub fn field_actions(&self, handler: HandlerId) -> impl Iterator<Item = &PolicyAtom> {
         self.handlers.get(&handler).into_iter().flat_map(move |h| {
+            // Many fields can name one policy.
+            let mut seen = PlanKeys::new();
             let direct = h.effects.writes.iter().filter_map(|field| {
                 self.relations
                     .get(&field.relation)?
@@ -343,6 +345,7 @@ impl ExecutablePlan {
                     });
             direct
                 .chain(through)
+                .filter(move |id| seen.insert(*id))
                 .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
                 .filter(move |atom| atom.paired_handler().is_none_or(|id| id == handler))
         })

@@ -64,16 +64,22 @@ record! {
     }
 }
 
+/// What a query reads through the functions and queries that it uses.
+pub struct Dependencies {
+    /// The fields of the room snapshots.
+    pub presence: PlanKeys<FieldUse>,
+    pub functions: PlanKeys<FunctionId>,
+    /// The number of nodes, functions and query references visited.
+    pub work: usize,
+}
+
 impl QueryDef {
     /// Collects room reads through operators, computed arguments and nested queries.
     pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
-        self.dependencies(plan).0
+        self.dependencies(plan).presence
     }
 
-    pub fn dependencies(
-        &self,
-        plan: &ExecutablePlan,
-    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+    pub fn dependencies(&self, plan: &ExecutablePlan) -> Dependencies {
         self.walk_dependencies(plan, |_, _| {})
     }
 
@@ -81,8 +87,9 @@ impl QueryDef {
         &self,
         plan: &ExecutablePlan,
         mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
-    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+    ) -> Dependencies {
         let mut fields = PlanKeys::new();
+        let mut work = 0;
         let mut pending = vec![self];
         let mut seen_queries = PlanKeys::new();
         let mut seen = PlanKeys::new();
@@ -97,6 +104,7 @@ impl QueryDef {
             };
             visit(query, &mut enqueue);
             for node in &query.nodes {
+                work += 1;
                 match &node.operator {
                     Operator::Present { field } => {
                         fields.insert(field.clone());
@@ -196,21 +204,27 @@ impl QueryDef {
                     }
                 }
                 for function in functions.drain(..) {
+                    work += 1;
                     if seen.insert(function)
                         && let Some(def) = plan.functions.get(function.0 as usize)
                     {
                         for id in &def.effects.reads.queries {
+                            work += 1;
                             enqueue(id);
                         }
                     }
                 }
             }
         }
-        (fields, seen)
+        Dependencies {
+            presence: fields,
+            functions: seen,
+            work,
+        }
     }
 
     pub fn issues(&self, plan: &ExecutablePlan, rule: RuleId) -> bool {
-        self.dependencies(plan).1.iter().any(|id| {
+        self.dependencies(plan).functions.iter().any(|id| {
             plan.functions.get(id.0 as usize).is_some_and(|f| {
                 f.body
                     .contains_op(|op| matches!(op,Operation::Issue{rule:r,..} if *r==rule))
@@ -575,7 +589,11 @@ impl ExecutablePlan {
                     .is_none_or(|s| allowed(*s))
         };
         let mut valid = true;
-        let (presence, functions) = q.walk_dependencies(self, |query, enqueue| {
+        let Dependencies {
+            presence,
+            functions,
+            ..
+        } = q.walk_dependencies(self, |query, enqueue| {
             let mut collection = |source: &CollectionSource| match source {
                 CollectionSource::Relation { relation: r } => relation(r),
                 CollectionSource::Binding { input } => binding(input),

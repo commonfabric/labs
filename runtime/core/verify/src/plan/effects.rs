@@ -182,8 +182,11 @@ impl Schema<'_> {
                 };
                 require(!session, InvalidRule)?;
             }
-            for function in query.dependencies(self.plan).1 {
+            let dependencies = query.dependencies(self.plan);
+            self.charge(dependencies.work)?;
+            for function in dependencies.functions {
                 let reads = &self.function(function)?.effects.reads;
+                self.charge_scan(reads.fields.len())?;
                 require(!reads.fields.iter().any(session_field), InvalidRule)?;
                 for &relation in &reads.relations {
                     require(

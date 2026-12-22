@@ -166,6 +166,9 @@ impl Schema<'_> {
             )?;
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
+            for &handler in self.plan.handlers.keys() {
+                self.charge_scan(self.write_places(handler))?;
+            }
             writers.extend(self.plan.bound_field_writers());
         }
         require(
@@ -804,11 +807,7 @@ impl Schema<'_> {
             }
             let view = self.view(id)?;
             require(
-                view.row_type == output.row_type
-                    && self
-                        .query(view.query)?
-                        .presence_fields(self.plan)
-                        .is_empty(),
+                view.row_type == output.row_type && !self.reads_room(view.query)?,
                 ViewType,
             )?;
             for field in output.fields.values() {
@@ -821,7 +820,7 @@ impl Schema<'_> {
         for export in interface.queries.values() {
             let query = self.query(export.query)?;
             require(
-                query.presence_fields(self.plan).is_empty()
+                !self.reads_room(export.query)?
                     && export.row_type == query.output.row_type
                     && export.parameters == query.parameters,
                 ViewType,
@@ -1134,6 +1133,12 @@ impl Schema<'_> {
     }
 
     fn find_type(&self, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+        self.find_type_by(1, has)
+    }
+
+    /// Finds a type with a test that compares up to `entries` entries for each.
+    fn find_type_by(&self, entries: usize, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+        self.charge_scan(self.plan.types.len().saturating_mul(entries))?;
         self.plan
             .types
             .iter()
@@ -1143,7 +1148,7 @@ impl Schema<'_> {
     }
 
     fn signature_ref(&self, params: &[TypeId], result: TypeId, verb: bool) -> Check<TypeId> {
-        self.find_type(|ty| match ty {
+        self.find_type_by(1 + params.len(), |ty| match ty {
             TypeDef::Reference {
                 kind: RefKind::Verb { signature },
             } if verb => self
@@ -1259,6 +1264,94 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Returns the value of a constant attribute. Every attribute that names a
+    /// constant reads its text again, so each use is charged for the length.
+    fn attribute_constant(&self, id: ConstantId) -> Check<&Literal> {
+        let Constant::Value { value, .. } = self.constant(id)? else {
+            return Err(InvalidConstant);
+        };
+        if let Literal::String { value } = value {
+            self.charge(value.index_key().len() / 32)?;
+        }
+        Ok(value)
+    }
+
+    /// Counts the fields that a handler can write, with one entry for each
+    /// relation that a writable parameter can name.
+    fn write_places(&self, handler: HandlerId) -> usize {
+        self.plan.handlers.get(&handler).map_or(0, |handler| {
+            let effects = &handler.effects;
+            let through = effects.writes_through_parameters.len();
+            effects
+                .writes
+                .len()
+                .saturating_add(through.saturating_mul(self.plan.relations.len()))
+        })
+    }
+
+    /// Estimates the work of reading every contract that a policy sets for its
+    /// writers.
+    fn contract_work(&self) -> usize {
+        fn parameter(value: &AtomParameter) -> usize {
+            match value {
+                AtomParameter::Text { value } => 1 + value.index_key().len() / 32,
+                AtomParameter::Tuple { values } => parameters(values),
+                _ => 1,
+            }
+        }
+        fn parameters(values: &[AtomParameter]) -> usize {
+            values.iter().map(parameter).fold(1, usize::saturating_add)
+        }
+        self.plan
+            .policies
+            .values()
+            .filter_map(|policy| policy.authorized_writers.as_ref())
+            .flat_map(|writers| &writers.clauses)
+            .flat_map(|clause| &clause.alternatives)
+            .map(|atom| parameters(&atom.parameters))
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Estimates the work of one search for a reviewed action or a disclosed
+    /// hole. A search can visit every node, compare the target of each event
+    /// and read each review attribute.
+    fn search_work(&self, node: &TemplateNode) -> usize {
+        let (attributes, events, children) = match node {
+            TemplateNode::Element {
+                attributes,
+                events,
+                children,
+                ..
+            }
+            | TemplateNode::Component {
+                properties: attributes,
+                events,
+                children,
+                ..
+            } => (Some(attributes), events.len(), children.as_slice()),
+            TemplateNode::Fragment { children } => (None, 0, children.as_slice()),
+            _ => (None, 0, [].as_slice()),
+        };
+        let review = attributes
+            .into_iter()
+            .flatten()
+            .map(|(name, attribute)| match attribute {
+                Attribute::Constant { value } if name.index_key().starts_with(b"data-ui-") => {
+                    match self.plan.constants.get(value.0 as usize) {
+                        Some(Constant::Value {
+                            value: Literal::String { value },
+                            ..
+                        }) => 1 + value.index_key().len() / 32,
+                        _ => 1,
+                    }
+                }
+                _ => 1,
+            });
+        review
+            .chain(children.iter().map(|child| self.search_work(child)))
+            .fold(events.saturating_add(1), usize::saturating_add)
+    }
+
     /// Accepts static geometry only. No other template node inherits this namespace.
     fn static_svg(&self, node: &TemplateNode) -> Check {
         let children = match node {
@@ -1291,10 +1384,8 @@ impl Schema<'_> {
                     let Attribute::Constant { value } = attribute else {
                         return Err(InvalidTemplate);
                     };
-                    let Constant::Value { value, .. } = self.constant(*value)? else {
-                        return Err(InvalidTemplate);
-                    };
-                    let text = literal_text(value).ok_or(InvalidTemplate)?;
+                    let text =
+                        literal_text(self.attribute_constant(*value)?).ok_or(InvalidTemplate)?;
                     let valid = match name.index_key() {
                         b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
                         b"fill" | b"stroke" => {
@@ -1366,6 +1457,7 @@ impl Schema<'_> {
                 _ => return Ok(false),
             };
         let block = &self.function(id)?.body;
+        self.charge_scan(block.instructions.len())?;
         let op = |value: ValueId| {
             block
                 .instructions
@@ -1612,18 +1704,15 @@ impl Schema<'_> {
                         let Attribute::Constant { value } = attribute else {
                             return Err(InvalidTemplate);
                         };
+                        let text = literal_text(self.attribute_constant(*value)?);
                         require(
-                            matches!(self.plan.constants.get(value.0 as usize),
-                                Some(Constant::Value { value: Literal::String { value }, .. })
-                                if String::from_utf16(&value.to_utf16()).is_ok_and(|s| !s.trim().is_empty())),
+                            text.is_some_and(|text| !text.trim().is_empty()),
                             InvalidTemplate,
                         )?;
                     }
                     match attribute {
                         Attribute::Constant { value } => {
-                            let Constant::Value { value, .. } = self.constant(*value)? else {
-                                return Err(InvalidConstant);
-                            };
+                            let value = self.attribute_constant(*value)?;
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
                         Attribute::Hole { hole } => {
@@ -1757,6 +1846,7 @@ impl Schema<'_> {
                     query: self.query(view.query)?,
                 };
                 check.window(view.row_type, window)?;
+                self.charge_scan(check.query.nodes.len())?;
                 check.identity(key)?;
                 require(*key != ElementIdentity::Untraced, QueryIdentity)?;
             }
@@ -1767,6 +1857,8 @@ impl Schema<'_> {
                         let SubPlanMode::PerRow { query } = sub.mode else {
                             return Err(InvalidReferenceOrigin);
                         };
+                        let nodes = self.plan.queries.values().map(|q| q.nodes.len());
+                        self.charge_scan(nodes.fold(0, usize::saturating_add))?;
                         let applied = self.plan.queries.values().flat_map(|q| &q.nodes).any(|node| {
                             matches!(node.operator,Operator::PerRowRef{sub_plan:id,..} if id==*sub_plan)
                         });
@@ -1852,6 +1944,7 @@ impl Schema<'_> {
             EventBindingTarget::Handler { handler }
             | EventBindingTarget::Reviewed { handler, .. } => {
                 if source == EventSource::Guest {
+                    self.charge(self.write_places(*handler))?;
                     require(
                         !self.plan.interface.trusted_actions.contains_key(handler)
                             && !self.plan.interface.reviewed_writers.contains(handler)
@@ -1864,6 +1957,10 @@ impl Schema<'_> {
                     node, discloses, ..
                 } = &event.target
                 {
+                    let searches = 1 + discloses.len();
+                    self.charge(self.search_work(&template.root).saturating_mul(searches))?;
+                    self.charge(self.write_places(*handler))?;
+                    self.charge(self.contract_work())?;
                     require(
                         self.plan.interface.reviewed_writers.contains(handler)
                             && event.prediction == Prediction::ConfirmedOnly
@@ -2022,19 +2119,15 @@ impl Schema<'_> {
         if let Some(handler) = handler {
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
-            require(
-                event.prediction == Prediction::SessionLocal
-                    || !handler.effects.reads.queries.iter().any(|id| {
-                        self.plan
-                            .queries
-                            .get(id)
-                            .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
-                    }),
-                EventPrediction,
-            )?;
+            if event.prediction != Prediction::SessionLocal {
+                for &id in &handler.effects.reads.queries {
+                    require(!self.reads_room(id)?, EventPrediction)?;
+                }
+            }
             let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
             let mut expected = PlanKeys::new();
             for field in &effects.reads.fields {
+                self.charge(1)?;
                 if session(&field.relation) {
                     expected.insert(field.clone());
                 }
