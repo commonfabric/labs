@@ -148,6 +148,16 @@ leave it out there if it is large, as search is.
 _Done when_ each has test vectors that give the same result on every target
 ([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
 
+## Found while building
+
+17. [ ] **Naming a collection must not change its cost.** An ordinary `const` in
+    the pattern body, such as `const open = s.items.filter(...)`, turns a list
+    `map`, a `once`, or a sorted window with a `map` into one function over the
+    whole collection. It then reads no index and is refused past 4,096 rows. The
+    same expression written in place has neither limit.
+    _Done when_ both spellings give the same plan. _Needs_ step 1 and the open
+    pull requests named below.
+
 ## Order
 
 Steps 1, 2, 5, 9, 11, 12 and 13 can start at once. Step 6 follows step 5,
