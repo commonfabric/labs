@@ -512,7 +512,9 @@ can be sent back unchanged. The Rust client returns such text as
   A delta contains only changes. Use `describe` to look up field names.
   Add `--named` to `read` or `follow` to use declared names in `fields`,
   nested records and `removed`, and to print string literal unions such
-  as `"open"` by name. Undescribed fields keep their IDs. This changes
+  as `"open"` by name. Undescribed fields keep their IDs. If nested
+  names would put the combined description over the frame limit, the
+  server uses numeric nested fields for that description. This changes
   only the decoded edits. Projection requests still take numeric IDs
   and the hex bytes keep their ABI encoding. Omit the flag for scripts
   that use field IDs and enum ordinals.

@@ -1179,6 +1179,54 @@ async fn presentation_can_mount_without_becoming_the_web_view() {
 }
 
 #[tokio::test]
+async fn delegated_and_local_exports_keep_repeated_record_names() {
+    use commonfabric_core_abi::describe::Type;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let provider = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, original:[{message:s.title}]
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type State={source:InstanceRef<{title:string}>};
+export const Page = pattern(({source}:PatternState<State>)=>({
+    ...source, local:[{message:source.title}]
+}));
+"#;
+    let board = pattern(&mut owner, space, provider, 1).await;
+    let original = instance(&mut owner, space, &board, 2, &[("title", text("A"))]).await;
+    let page = pattern(&mut owner, space, wrapper, 3).await;
+    let app = instance(
+        &mut owner,
+        space,
+        &page,
+        4,
+        &[("source", Value::Ref(original.1))],
+    )
+    .await;
+    let description = describe_app(&mut owner, app).await;
+    assert_eq!(description.origin("original").unwrap().instance, original.1);
+    for key in ["original", "local"] {
+        let export = description.exports.iter().find(|e| e.name == key).unwrap();
+        let Some(Type::Record(fields)) = &export.rows else {
+            panic!("{export:?}")
+        };
+        let Type::Array(item) = &fields[0].ty else {
+            panic!("{fields:?}")
+        };
+        let Type::Record(row) = item.as_ref() else {
+            panic!("{item:?}")
+        };
+        assert_eq!(row[0].name, "message");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn instance_spread_preserves_live_provider_exports_across_upgrades() {
     use commonfabric_core_client::{
         Client, Credentials, Journal, Read, TypedDelivery, TypedEdit, TypedValue, parse_lenient,
