@@ -10,6 +10,12 @@ opt-level = "z"
 panic = "abort"
 strip = "symbols"
 
+# Full debug information is a large share of a target directory, and each
+# worktree has its own. Line tables keep file and line numbers in backtraces.
+# To inspect variables in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.fips204]
 opt-level = 2
 

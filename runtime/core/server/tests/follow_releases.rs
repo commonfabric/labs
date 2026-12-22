@@ -294,7 +294,19 @@ async fn recover(auto: bool) {
         assert!(follows.to_string().contains("current"), "{follows}");
         saved
     } else {
-        s.call(1, &["save", &base, "main.tsx", "--lock", "profile.lock"])
+        // Retaining the rejected plan installed the same source again.
+        s.call(
+            1,
+            &[
+                "save",
+                &base,
+                "main.tsx",
+                "--lock",
+                "profile.lock",
+                "--revision",
+                "2",
+            ],
+        )
     };
     assert_eq!(
         s.call(1, &["resolve", &format!("{base}/~root")])["target"]["plan_hash"],
@@ -353,6 +365,7 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
             .replace("home.label", "home.name");
         fs::write(root.join(file), earlier).unwrap();
     }
+    // The deployment installed the bundled source in its catalog at startup.
     let earlier = s.call(
         9,
         &[
@@ -362,6 +375,8 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
             "--lock",
             "home.lock",
             "--update-lock",
+            "--revision",
+            "1",
         ],
     );
     s.call(9, &["publish", &catalog, lineage, "--offer-source"]);

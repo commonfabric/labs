@@ -19,6 +19,9 @@ dist/
 # Current and legacy local CLI state
 .cf/
 .ct/
+# The revision a working copy was read at, beside a pattern lock
+*.revisions
+*.revisions.lock
 .cf-harness-artifacts/
 .cf-harness-console*/
 .cf-harness-hostile-demo*/

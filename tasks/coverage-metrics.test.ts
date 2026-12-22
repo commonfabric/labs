@@ -73,6 +73,22 @@ test("source inventory helpers group tracked files by package", () => {
     isTrackedSourcePath("runtime/ui/iframe-board/guest.js"),
     true,
   );
+  assertEquals(isTrackedSourcePath("runtime/core/kernel/src/lib.rs"), true);
+  assertEquals(isTrackedSourcePath("runtime/core/kernel/build.rs"), false);
+  assertEquals(
+    isTrackedSourcePath("runtime/core/abi/examples/vectors.rs"),
+    false,
+  );
+  assertEquals(isTrackedSourcePath("runtime/client/fixture/mod.rs"), false);
+  assertEquals(isTrackedSourcePath("runtime/core/oplib/src/tests.rs"), false);
+  assertEquals(
+    isTrackedSourcePath("runtime/core/store/src/binding/event_crash_tests.rs"),
+    false,
+  );
+  assertEquals(
+    isTrackedSourcePath("runtime/core/ir/src/pattern_test.rs"),
+    true,
+  );
   assertEquals(
     coverageGroup("runtime/client/src/mod.ts"),
     "runtime/client",

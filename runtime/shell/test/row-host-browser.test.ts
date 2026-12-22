@@ -26,10 +26,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   chrome,
   type Page,
-  playwrightInstalled,
   webkit,
   type WebSocketRoute,
 } from "../../client/integration/browser.ts";
+import { playwrightInstalled } from "../../client/integration/playwright.ts";
 import {
   createSpace,
   instantiate,

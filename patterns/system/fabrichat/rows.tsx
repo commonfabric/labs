@@ -261,6 +261,11 @@ type Bubble = {
   quoted: string;
 };
 
+/** The text shown for a quoted message, which can be deleted later. */
+export function quotedText(m: Message): string {
+  return m.status === "live" ? m.body?.text ?? "" : "Message deleted";
+}
+
 /** Projects a message and its quote independently of the visible window. */
 export function bubble(m: Message, viewer: Principal): Bubble {
   return {
@@ -270,11 +275,7 @@ export function bubble(m: Message, viewer: Principal): Bubble {
     edited: m.edited,
     live: m.status === "live",
     text: m.body?.text ?? "",
-    quoted: m.quote === undefined
-      ? ""
-      : m.quote.status === "live"
-      ? m.quote.body?.text ?? ""
-      : "Message deleted",
+    quoted: m.quote === undefined ? "" : quotedText(m.quote),
   };
 }
 

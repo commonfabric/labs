@@ -1,11 +1,11 @@
 /** English BIP39 encoding for the raw seed in a row identity file. */
 
-// deno-lint-ignore no-external-import -- Use the BIP39 version locked for @commonfabric/identity.
+// deno-lint-ignore no-external-import -- Use the BIP39 version the lock file pins.
 import { entropyToMnemonic, mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
 // deno-lint-ignore no-external-import -- Use the matching English word list.
 import { wordlist } from "npm:@scure/bip39@^2.2.0/wordlists/english.js";
 
-import { SigningKey } from "../../../client/src/identity/mod.ts";
+import { SigningKey } from "@commonfabric/identity/principal";
 
 function checkSeed(seed: Uint8Array) {
   if (seed.length !== 32) throw new Error("Expected a 32-byte identity seed");

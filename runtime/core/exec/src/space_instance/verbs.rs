@@ -131,8 +131,8 @@ impl SpaceInstance {
             } else if matches!(verb, SpaceVerb::Withdraw(_)) {
                 Ok(None)
             } else if matches!(verb, SpaceVerb::Delete(_)) && evidence.is_none() {
-                // RULING-PENDING(SPACE-26) Q27. Without evidence of a gesture,
-                // an owner deletes only what no other subject can read.
+                // Without evidence of a gesture, an owner deletes only what no
+                // other subject can read (SPACE-26).
                 match self.shared(actor, now_ms) {
                     Ok(false) => self.check(session, verb, None).map(|_| None),
                     Ok(true) => Err(Reason::new(ReasonClass::Evidence)),
