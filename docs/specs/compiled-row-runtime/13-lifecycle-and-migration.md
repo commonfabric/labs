@@ -226,9 +226,9 @@ that space's queue.
 - **LIFE-17.** There is no downgrade. An earlier state is reached by
   recovery. Earlier source is reached by saving its bundle again with a
   lock that extends the present one (LIFE-56). The save is an upgrade like
-  any other. It takes the next revision, it is refused only for the
-  reasons in LIFE-12, and it keeps every row, even where the plan's hash
-  is one the space ran before.
+  any other: it takes the next revision, it keeps every row, and LIFE-12
+  checks it. That the space ran a plan with the same hash before is no
+  reason to refuse it.
 
 ### Undo and branches
 
