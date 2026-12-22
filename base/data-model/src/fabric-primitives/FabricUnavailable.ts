@@ -174,6 +174,8 @@ export class FabricUnavailable extends BaseFabricPrimitive
           args[2] ?? null,
         ),
       );
+
+    Object.freeze(this);
   }
 
   //
@@ -272,11 +274,6 @@ export class FabricUnavailable extends BaseFabricPrimitive
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   /**
    * The message `.message` returns for each kind when none was stored.
@@ -396,6 +393,11 @@ export class FabricUnavailable extends BaseFabricPrimitive
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [JSON_CODEC](): NonterminalCodec {
