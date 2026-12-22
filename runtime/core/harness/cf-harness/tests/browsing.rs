@@ -685,6 +685,43 @@ fn a_write_marks_later_reads_through_navigation_but_a_fresh_page_starts_clean() 
 }
 
 #[test]
+fn a_passage_of_a_cut_view_comes_from_the_pages_text() {
+    // The title is within its bound, and is longer when it is written in JSON.
+    let host = BrowserHost::start(SITE, |_| {
+        let text = format!("{WORDS} {}", "a".repeat(65_000));
+        let title = "\u{1}".repeat(1000);
+        Some(Reply::page(
+            SITE,
+            json!({"kind":"text","title":title,"text":text}),
+        ))
+    })
+    .unwrap();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let world = World::new(
+        vec![
+            observe(),
+            calls("browser_passage", json!({"text":"{\"title\":"})),
+            calls("browser_passage", json!({"text":WORDS})),
+            says("Done."),
+        ],
+        json!({"providers":[page]}),
+    );
+    releases(&world, json!(Label::default()));
+    let (events, export) = turn(&world, true);
+    let view = &events
+        .iter()
+        .find_map(|e| e.pointer("/body/record/outcome/view"))
+        .unwrap();
+    assert!(view["cut"].is_object());
+    assert!(view["text"].as_str().unwrap().contains("{\"title\":"));
+    let outcomes = outcomes(&events);
+    assert_ne!(outcomes[1]["state"], "ok");
+    assert_eq!(outcomes[2]["state"], "ok");
+    assert_eq!(passage_records(&export).last().unwrap()["text"], WORDS);
+}
+
+#[test]
 fn a_refused_message_preserves_the_runs_earlier_read_for_selection_and_replay() {
     let host = host();
     let mut page = entry(&host, &["browser_observe", "browser_passage"]);

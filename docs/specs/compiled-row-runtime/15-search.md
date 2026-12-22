@@ -109,10 +109,9 @@ placeholders that
   is the score or the distance, the position in the input, and the row
   identifier, and paging forward uses it (VIEW-16).
 - **SEARCH-5.** Each function has a reference implementation in TypeScript
-  in `base/pattern-language/`. The plain-evaluation harness runs it over
-  arrays of the rows the viewer may read (LANG-5), and what it returns is
-  the meaning. The engine returns the same rows, order, scores, distances,
-  spans, labels, and refusals.
+  in `base/pattern-language/`. What it returns over an array of the rows the
+  viewer may read is the meaning (LANG-5). The engine returns the same rows,
+  order, scores, distances, spans, labels, and refusals.
 - **SEARCH-6.** A `Vector` holds 32-bit floating-point components. Its type
   names where it came from: `Vector<"embedder">` is a vector from that sink,
   and `toVector(numbers)` gives a `Vector<"numbers">` whose components are
@@ -547,9 +546,8 @@ export default pattern((state: PatternState<Input>) => {
   several indexes, those of a union (SEARCH-42) or of several spaces
   (SEARCH-37), the rule applies to each, and the result is the best of
   the rows scored in all of them. The reference implementation (SEARCH-5)
-  applies the same rule, and the plain-evaluation harness gives it each
-  row's number in `search_rows`, as it gives a strict read its withheld
-  contributors ([LANG-2](02-pattern-language.md)).
+  applies the same rule, with the position in the input as the row's
+  number.
 
 ### The build
 
