@@ -182,6 +182,44 @@ export const select = test("reads the selected board", t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+// XSPACE-47. An instance that a handler creates answers the same reads as one
+// bound at setup.
+#[test]
+fn a_created_instance_answers_queries() {
+    let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
+type CardState={title:string;notes:string[]};
+export const Card=pattern((s:PatternState<CardState>)=>({
+    title:s.title,
+    other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    [UI]:<p>{s.title}</p>,
+}));
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
+const create=handler<{title:string},State>(({title},s)=>{
+    const card:Ref=Card({title,notes:["one","two","three"]});
+    s.cards.push({card});
+});
+export const Main=pattern((s:PatternState<State>)=>({
+    create:create(s),
+    titles:s.cards.map(r=>r.card.title),
+    found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+}));
+"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Main} from "./main.tsx";
+export const created=test("reads a created card",t=>{
+    const ada=t.owner("Ada");
+    const main=Main({});
+    return [
+        ada.sends(main.create,{title:"Rye"}),
+        ada.sees(main.titles,["Rye"]),
+        ada.sees(main.found,["one three"]),
+    ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
