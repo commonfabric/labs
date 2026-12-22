@@ -1,0 +1,20 @@
+{
+  "name": "addOrder",
+  "title": "addOrder",
+  "description": "Adds an order.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "bread": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "bread"
+    ],
+    "additionalProperties": false
+  },
+  "effect": "change",
+  "concurrent": false,
+  "runs_in": "service"
+}

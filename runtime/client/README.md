@@ -484,10 +484,14 @@ Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
 explicit relative paths or fragments, including the empty string. Style writes
 accept checked CSS declarations and individual properties from the same safe
 subset. That subset includes font stacks, grid and flex layout, bounded stacking
-order, arithmetic with `calc()`, and references to declared inline custom
-properties. The Rust JSX compiler accepts literal style attributes. For a
-state-dependent style, use a conditional view with a literal on each branch. The
-renderer also accepts a verified `Style` hole.
+order, arithmetic with `calc()`, and references without a fallback to declared
+inline custom properties and to the variables that `cf-theme` publishes. A theme
+variable is accepted by name, so `cf-theme` ignores any entry of a theme that is
+not self-contained. A refused declaration removes the whole attribute, and the
+issue names it in `declaration`. For a hole, which can carry row data, the issue
+names at most a supported property. The Rust JSX compiler accepts literal style
+attributes. For a state-dependent style, use a conditional view with a literal
+on each branch. The renderer also accepts a verified `Style` hole.
 
 Static SVG templates accept only geometry and literal presentation attributes.
 Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`

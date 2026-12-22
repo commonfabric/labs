@@ -158,6 +158,27 @@ fn tool(
     })
 }
 
+/// The most characters of a tool's name that every model service accepts.
+const TOOL_NAME_LENGTH: usize = 64;
+
+/// The name of the tool for an export (TOOL-14). It depends on the export's
+/// name alone, so a new plan does not move a name that a profile allows to
+/// another export. A name of the loop's or of this provider's own tools, or
+/// one that no tool can have, is made readable and told apart by its digest.
+fn tool_name(export: &str) -> String {
+    let reserved = export.starts_with("fabric_") || LoopTool::named(export).is_some();
+    if ToolName::matches(export) && export.len() <= TOOL_NAME_LENGTH && !reserved {
+        return export.into();
+    }
+    let readable: String = export
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(38)
+        .collect();
+    let digest = Digest::of(export.as_bytes());
+    format!("fabric_x_{readable}_{}", &digest.as_str()[..16])
+}
+
 fn describe(e: &Export, name: &str, label: Label, window: u64) -> Result<DescribedTool> {
     let mut refs = vec![];
     let input = if e.kind == ExportKind::Verb {
@@ -335,16 +356,7 @@ impl Catalog {
             if !allowed(e, &d, scope) {
                 continue;
             }
-            let name = if ToolName::matches(&e.name)
-                && !e.name.starts_with("fabric_")
-                && !matches!(
-                    e.name.as_str(),
-                    "finish" | "submit_result" | "report_progress" | "delegate"
-                ) {
-                e.name.clone()
-            } else {
-                format!("fabric_x_{}", hex::encode(&e.name))
-            };
+            let name = tool_name(&e.name);
             if !initial
                 && !self
                     .exports
@@ -353,7 +365,8 @@ impl Catalog {
             {
                 continue;
             }
-            let item = describe(e, &name, label.clone(), client.retry_window_ms)?;
+            let mut item = describe(e, &name, label.clone(), client.retry_window_ms)?;
+            item.descriptor.title = e.name.clone();
             if exports.insert(name.clone(), e.clone()).is_some() {
                 return Err("Ambiguous Fabric export".into());
             }
@@ -368,6 +381,8 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -384,5 +399,42 @@ mod tests {
         assert!(indexed(&rows));
         let input = schema(&rows, "", &mut vec![], true);
         assert_eq!(input["items"]["properties"]["order"]["type"], "integer");
+    }
+
+    #[test]
+    fn t_tool_4_an_export_keeps_its_name_or_gets_a_readable_one_of_its_own() {
+        let longest = "a".repeat(TOOL_NAME_LENGTH);
+        for name in [
+            "order",
+            "addOrder",
+            "AddOrder",
+            "add_order",
+            "x_1",
+            &longest,
+        ] {
+            assert_eq!(tool_name(name), name);
+        }
+        let long = format!("{longest}a");
+        let made = [
+            "finish",
+            "fabric_read",
+            "_order",
+            "$order",
+            "2nd",
+            "brötchen",
+            "brätchen",
+            "",
+            &long,
+            &format!("{long}a"),
+        ]
+        .map(tool_name);
+        for name in &made {
+            assert!(ToolName::matches(name), "{name}");
+            assert!(name.len() <= TOOL_NAME_LENGTH, "{name}");
+            assert!(name.starts_with("fabric_x_"), "{name}");
+        }
+        assert!(made[0].starts_with("fabric_x_finish_"));
+        assert!(made[2].starts_with("fabric_x__order_"));
+        assert_eq!(BTreeSet::from(made.clone()).len(), made.len());
     }
 }

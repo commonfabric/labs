@@ -47,7 +47,7 @@ import {
 import { skipListOf } from "@commonfabric/test-support/records";
 import type { CoverageMember } from "@commonfabric/ci/repository";
 import type { CoverageExclusion } from "@commonfabric/ci/selection/policy";
-import { compiledRowTest } from "./compiled-row.ts";
+import { nativeTest } from "./native.ts";
 import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
 import { readWorkspaceMembers } from "../workspace-tests.ts";
 
@@ -250,7 +250,7 @@ async function readMember(
     );
   }
   member.files = (await memberTestFiles(memberDir, tasks.denoTest))
-    .map(relative).filter((path) => !compiledRowTest(path));
+    .map(relative).filter((path) => !nativeTest(path));
   member.run = tasks.denoTest;
   return member;
 }
