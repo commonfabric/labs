@@ -1404,6 +1404,36 @@ impl Live {
         _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
+            // A source may still hold its writer turn when its notification
+            // arrives. Reserve changed instance sources before rendering so
+            // contention cannot publish a temporary withdrawal. finish_sources
+            // schedules the retry in space order.
+            let mut waiting = std::collections::BTreeSet::new();
+            if let Some(directory) = self.application.directory.upgrade() {
+                for (target, &source) in &self.application.leases {
+                    if !matches!(target, crate::exec_core::Target::Handle(_))
+                        || !homes.contains(&source)
+                        || waiting.contains(&source)
+                        || self.application.sources.get_mut().contains_key(&source)
+                    {
+                        continue;
+                    }
+                    match directory.available(source) {
+                        Ok(turn) => {
+                            self.application.sources.get_mut().insert(source, turn);
+                        }
+                        Err(super::create::Unavailable::Busy) => {
+                            waiting.insert(source);
+                        }
+                        Err(super::create::Unavailable::Refused(_)) => {}
+                    }
+                }
+            }
+            self.application.busy_sources.get_mut().extend(&waiting);
+            self.application
+                .remote_dependencies
+                .get_mut()
+                .extend(&waiting);
             for c in engine.clients.values() {
                 if c.peer.upgrade().is_some_and(|p| {
                     p.active()
@@ -1419,6 +1449,20 @@ impl Live {
                                         .is_some_and(|s| homes.contains(s))
                                 }))
                 }) {
+                    if !waiting.is_empty()
+                        && engine
+                            .core
+                            .borrow()
+                            .session_targets(c.session.acting.id)
+                            .any(|target| {
+                                self.application
+                                    .leases
+                                    .get(target)
+                                    .is_some_and(|source| waiting.contains(source))
+                            })
+                    {
+                        continue;
+                    }
                     engine.queue.source_changed(c.session.acting.id);
                 }
             }

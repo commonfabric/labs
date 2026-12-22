@@ -85,6 +85,9 @@ pub(in crate::directory) struct Foreign {
 /// the reader's clearance on every delivery.
 #[derive(Default)]
 struct PreparedExports {
+    // A spread can read from several declaring plans. Keep its upstream
+    // observations for invalidation without treating it as a scalar cache.
+    dependencies_only: bool,
     fields: BTreeMap<String, client::views::Field>,
     homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
     sources: BTreeMap<Space, Observation>,
@@ -488,7 +491,7 @@ impl Live {
                 && source
                     .exports
                     .as_ref()
-                    .is_none_or(|exports| exports.current(worker))
+                    .is_none_or(|exports| !exports.dependencies_only && exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -587,6 +590,79 @@ impl Live {
         }
     }
 
+    // A wrapper keeps its handle while each field is evaluated by the
+    // instance that declares it, with that instance's schema and labels.
+    #[allow(clippy::too_many_arguments)]
+    fn project_inherited(
+        &self,
+        peer: &Peer,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        instance: Space,
+        wrapper: (&Frame, &mut LabelDictionary),
+        site: crate::exec_core::composition::ReferenceSite,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        labels: &mut LabelDictionary,
+    ) -> Option<ProviderExpiry> {
+        let contract = reader.interface.requires.get(&site.interface)?;
+        let mut owners = BTreeMap::new();
+        for (&field, required) in &contract.outputs {
+            let (owner, installed) = self.member_owner(peer, instance, &required.name).ok()??;
+            if installed.existence != Default::default() {
+                return None;
+            }
+            owners
+                .entry(owner)
+                .or_insert_with(|| (installed, std::collections::BTreeSet::new()))
+                .1
+                .insert(field);
+        }
+        let mut expiry = ProviderExpiry(None);
+        for (owner, (installed, fields)) in owners {
+            let program = Program::load(self, &installed)?;
+            let mut nested;
+            let extra;
+            let (frame, source) = if owner == instance {
+                (wrapper.0, &mut *wrapper.1)
+            } else {
+                nested = self.projection(peer, owner, &installed, true)?;
+                expiry.include(nested.provider_expiry);
+                extra = nested.frame(installed.hash)?;
+                (&extra, &mut nested.labels)
+            };
+            frame
+                .project_reference(
+                    reader,
+                    crate::exec_core::composition::ReferenceSite {
+                        selected: Some(fields),
+                        handle: site.handle,
+                        interface: site.interface,
+                        role: site.role,
+                        audience: site.audience.clone(),
+                        label: site.label.clone(),
+                    },
+                    &program.declaration(),
+                    &self.application.identity,
+                    labels,
+                    Some((source, site.audience.clone())),
+                    world,
+                    session,
+                )
+                .ok()?;
+        }
+        let name = ExportName {
+            current: "[UI]".into(),
+            former: Default::default(),
+        };
+        let view = self
+            .member_owner(peer, instance, &name)
+            .ok()?
+            .filter(|(_, p)| p.existence == Default::default())
+            .map(|(_, p)| crate::http::web_view(&p.plan).is_some());
+        Frame::project_view(world, site.handle, site.interface, &site.label, view);
+        Some(expiry)
+    }
+
     /// Projects one external instance from this space into a SpaceEngine world.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::directory) fn project_external_handle(
@@ -621,7 +697,7 @@ impl Live {
         }
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
-        if !reader.accepts_slot(interface, &pd.plan) {
+        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
         let mut execution = self.execution();
@@ -653,18 +729,38 @@ impl Live {
             audience: audience.clone(),
             role,
         };
-        frame
-            .project_reference(
+        if target.plan.interface.delegate.is_some() {
+            let previous = self.application.observed.take();
+            let busy = self.application.busy_sources.take();
+            let result = self.project_inherited(
+                peer,
                 reader,
+                *address.instance.as_bytes(),
+                (&frame, &mut nested.labels),
                 site,
-                &pd,
-                &self.application.identity,
-                labels,
-                Some((&mut nested.labels, audience.clone())),
                 world,
                 session,
-            )
-            .ok()?;
+                labels,
+            );
+            let _ = self.application.observed.replace(previous);
+            if !self.application.busy_sources.replace(busy).is_empty() {
+                return None;
+            }
+            result?;
+        } else {
+            frame
+                .project_reference(
+                    reader,
+                    site,
+                    &pd,
+                    &self.application.identity,
+                    labels,
+                    Some((&mut nested.labels, audience.clone())),
+                    world,
+                    session,
+                )
+                .ok()?;
+        }
         if reader.reads_space_members() {
             let members = commonfabric_core_exec::runtime::MemberSnapshot::project(
                 self.core.store(),
@@ -723,7 +819,7 @@ impl Live {
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
-        if !reader.accepts_slot(interface, &pd.plan) {
+        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
         let mut exports = PreparedExports::default();
@@ -795,7 +891,8 @@ impl Live {
             None
         };
         let identity = live.application.identity.clone();
-        let prepared = external.is_some() && nested.provider_rows.is_none();
+        let spread = external.is_some() && target.plan.interface.delegate.is_some();
+        let prepared = external.is_some() && (spread || nested.provider_rows.is_none());
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
             handle,
@@ -805,7 +902,36 @@ impl Live {
             role,
         };
         let mut cacheable = true;
-        if prepared {
+        if spread {
+            let previous = live.application.observed.take();
+            let busy = live.application.busy_sources.take();
+            let result = {
+                let _loan = SourceLoan::new(&self.application, &live.application);
+                live.project_inherited(
+                    peer,
+                    reader,
+                    *id.as_bytes(),
+                    (&frame, &mut nested.labels),
+                    site(),
+                    &mut host.world,
+                    &host.session,
+                    labels,
+                )
+            };
+            exports.dependencies_only = true;
+            exports
+                .sources
+                .extend(live.application.observed.replace(previous));
+            if !live.application.busy_sources.replace(busy).is_empty() {
+                self.application
+                    .busy_sources
+                    .borrow_mut()
+                    .insert(live.core.space_id());
+                return None;
+            }
+            exports.record_sources(&self.application, live.core.space_id())?;
+            nested.provider_expiry.include(result?);
+        } else if prepared {
             let mut counters = Default::default();
             Frame::project_exports(
                 reader,

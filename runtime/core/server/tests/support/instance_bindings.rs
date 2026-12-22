@@ -1817,3 +1817,44 @@ async fn a_missing_optional_instance_can_be_bound_later() {
     shows(open(&server, 1, app, &page).await, "present");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_remote_spread_reads_local_and_inherited_fields_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, local:page.title+" here"
+}));
+"#;
+    let card = pattern(&mut owner, other, CARD, 1).await;
+    let leaf = instance(&mut owner, other, &card, 2, &[("title", text("old"))]).await;
+    let middle = pattern(&mut owner, other, wrapper, 3).await;
+    let page = instance(
+        &mut owner,
+        other,
+        &middle,
+        4,
+        &[("page", Value::Ref(leaf.1))],
+    )
+    .await;
+    let source = DIRECT
+        .replace("title:string", "title:string;local:string")
+        .replace("s.card.title", r#"s.card.local+" "+s.card.title"#);
+    let viewer = pattern(&mut owner, space, &source, 5).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&other.0),
+        hex::encode(page.1)
+    ));
+    let app = instance(&mut owner, space, &viewer, 6, &[("card", address)]).await;
+    let mut reader = watch(&server, 1, app, &viewer, "old here old").await;
+    bind_title(&mut owner, other, leaf.1, &card, 7, text("new")).await;
+    assert_value(&direct_delta(&mut reader).await, text("new here new"));
+    shows(open(&server, 1, app, &viewer).await, "new here new");
+    server.stop().await;
+}
