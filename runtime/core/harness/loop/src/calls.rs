@@ -353,7 +353,7 @@ impl Run {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }
-        if self.now() >= self.deadline {
+        if self.active_ms() >= self.active_deadline {
             return Err(Stop::Fail(failure::limit(LimitName::ElapsedTime)));
         }
         Ok(())
@@ -887,7 +887,7 @@ impl Run {
             conversation: head.conversation.clone(),
             evidence: self.evidence(),
             delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
-            deadline: self.deadline,
+            deadline: self.call_deadline(),
         }
     }
 

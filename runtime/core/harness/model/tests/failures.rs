@@ -1286,3 +1286,87 @@ async fn a_tap_is_shown_each_exchange_without_the_credential() {
             .all(|(name, _)| name != "authorization")
     );
 }
+
+#[tokio::test]
+async fn streaming_and_non_streaming_idle_bounds_apply_independently_to_delayed_first_response() {
+    let bounds_cfg = |stream: bool| {
+        json!({
+            "stream": stream,
+            "bounds": { "idle_ms": 600, "stream_idle_ms": 100, "retry_delay_ms": 10 }
+        })
+    };
+    let json_body = json!({
+        "id": "resp_delayed",
+        "model": "gpt-test",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Delayed reply"}]
+        }]
+    });
+    let completed_event = json!({
+        "type": "response.completed",
+        "response": { "id": "resp_stream", "model": "gpt-test", "status": "completed", "output": [] }
+    });
+
+    // 1. Streaming request with a 220 ms delay before the first response byte
+    //    times out at `stream_idle_ms` (100 ms) rather than `idle_ms` (600 ms).
+    let completed = completed_event.clone();
+    let stream_server = Server::start(move |_, _| {
+        vec![
+            Act::Wait(Duration::from_millis(220)),
+            stream_head(),
+            event(&delta_event(WireFormat::Responses)),
+            event(&completed),
+        ]
+    });
+    let stream_gw = select(
+        WireFormat::Responses,
+        &stream_server.url(),
+        bounds_cfg(true),
+    );
+    let stream_err = checked(Ask::default().send(&*stream_gw).await.unwrap_err());
+    assert_eq!(
+        stream_err.message,
+        "The model gateway sent nothing for 100 milliseconds."
+    );
+    assert_eq!(stream_err.retry_after_ms, Some(10));
+
+    // 2. Streaming response whose headers arrive promptly but whose first SSE
+    //    event stalls 220 ms also times out at `stream_idle_ms` (100 ms).
+    let completed = completed_event.clone();
+    let stream_body_server = Server::start(move |_, _| {
+        vec![
+            stream_head(),
+            Act::Wait(Duration::from_millis(220)),
+            event(&delta_event(WireFormat::Responses)),
+            event(&completed),
+        ]
+    });
+    let stream_body_gw = select(
+        WireFormat::Responses,
+        &stream_body_server.url(),
+        bounds_cfg(true),
+    );
+    let stream_body_err = checked(Ask::default().send(&*stream_body_gw).await.unwrap_err());
+    assert_eq!(
+        stream_body_err.message,
+        "The model gateway sent nothing for 100 milliseconds."
+    );
+
+    // 3. Non-streaming request with the exact same 220 ms delay before the
+    //    first response byte succeeds under the wider non-streaming `idle_ms` (600 ms).
+    let non_stream_server = Server::start(move |_, _| {
+        let mut acts = vec![Act::Wait(Duration::from_millis(220))];
+        acts.extend(json_response(200, &json_body));
+        acts
+    });
+    let non_stream_gw = select(
+        WireFormat::Responses,
+        &non_stream_server.url(),
+        bounds_cfg(false),
+    );
+    let ok = Ask::default().send(&*non_stream_gw).await.unwrap();
+    assert_eq!(ok.text.as_deref(), Some("Delayed reply"));
+}

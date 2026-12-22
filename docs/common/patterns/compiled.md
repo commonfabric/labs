@@ -63,7 +63,10 @@ can start a shared collection with public literals such as
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Never reassign the collection field.
+`rows.remove(row)`. Read any field you still need into a `const` before you
+remove its row. A loop collects the rows to remove in an array and removes them
+afterwards, unless each step removes only the row it visits. Never reassign the
+collection field.
 
 ## Choose the lifetime and the readers
 
@@ -440,7 +443,9 @@ app=$(cf instantiate "$space" "$lineage" | jq -er .instance)
 cf read "$app/count"
 ```
 
-Keep `root.lock` with the entry. An upgrade changes every instance of that
+Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
+which lets the next save from this directory refuse to overwrite someone
+else's. Leave that file out of version control. An upgrade changes every instance of that
 lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.

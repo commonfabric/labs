@@ -106,10 +106,11 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)).
 - **IDENT-23.** The engine accepts no other identifier and no other
   signature. An identifier of an Ed25519 key names no principal and no
-  space. A bare Ed25519 signature, a signature in the bound form, a
-  binding statement, and a replacement statement are refused wherever a
-  signature is read: when a session opens, in a genesis, in a delegation,
-  in a revocation, in an event, installing `save`, or batch seal, in
+  space. A signature of any other form, a bare Ed25519 signature among
+  them, and a signature over a message in the namespace the hybrid
+  identity specification reserves are refused wherever a signature is
+  read: when a session opens, in a genesis, in a delegation, in a
+  revocation, in an event, installing `save`, or batch seal, in
   evidence of a gesture, and in a server's description. Every key that the
   engine or a client of it makes is an ML-DSA-65 key: a person's, a
   device's, a space's, a profile's, an agent's, and a deployment's.
@@ -254,15 +255,12 @@ enum Covered<T> { All, Only(Vec<T>) }
   profile as first owner, and is then discarded. The person, and each device
   that represents the person, opens a session as the profile by presenting
   the control statement at the head of the chain. A control statement has
-  this one form. A profile of the runtime this engine replaces is carried
-  with a new key and a new statement
-  ([LIFE-76](13-lifecycle-and-migration.md#the-transition)). A verifier does
-  not tell a profile from another principal. Any principal's statement of
-  this form is a control statement, and whoever issues one has given its
-  delegate everything the issuer's key can do, until the statement is
-  revoked (IDENT-18). A client this repository ships issues one only for a
-  key it then discards, and gives a device a delegation that expires
-  (IDENT-10).
+  this one form. A verifier does not tell a profile from another principal.
+  Any principal's statement of this form is a control statement, and
+  whoever issues one has given its delegate everything the issuer's key can
+  do, until the statement is revoked (IDENT-18). A client this repository
+  ships issues one only for a key it then discards, and gives a device a
+  delegation that expires (IDENT-10).
 - **IDENT-12.** A session is one principal and has no other principal's
   access. A session open as a profile does not read what its person may
   read, and a session open as the person does not read what the profile may
@@ -457,7 +455,6 @@ social space, and a profile exists so that it does not.
 | A server that cannot reach the issuer's home goes on accepting a revoked delegation | IDENT-21 | T-IDENT-10 | E-062 |
 | Two implementations verify a statement differently | IDENT-1 | T-IDENT-1 | E-065 |
 | The engine accepts a signature by a key of the earlier kind, so whoever can forge one acts as any principal that ever had such a key | IDENT-23 | T-IDENT-13 | E-065 |
-| A profile whose key was discarded cannot be carried into this engine, or is carried by trusting an unverified mapping | IDENT-11, LIFE-76 | T-IDENT-11, T-LIFE-23 | E-062 |
 
 ## Tests
 
@@ -534,14 +531,14 @@ social space, and a profile exists so that it does not.
   refused. A chain with a control statement after its first link is refused.
 - **T-IDENT-13. One kind of key.** For a session's opening, a genesis, a
   delegation, a revocation, evidence of a gesture, and a server's
-  description: a signature by an ML-DSA-65 principal is accepted, and a bare
-  Ed25519 signature, a signature in the bound form with a valid binding, and
-  an ML-DSA-65 signature made in the ML-DSA context of an identifier are
-  each refused. Wherever an identifier is text (an address, the
-  configuration, `open`, a delegation), the identifier of an Ed25519 key is
-  refused, and a genesis whose signing key does not hash to the space's
+  description: a signature by an ML-DSA-65 principal is accepted, and a
+  proof as long as a bare Ed25519 signature, a signature followed by 64 more
+  bytes, and an ML-DSA-65 signature made in the ML-DSA context of an
+  identifier are each refused. Wherever an identifier is text (an address,
+  the configuration, `open`, a delegation), the identifier of an Ed25519 key
+  is refused, and a genesis whose signing key does not hash to the space's
   identifier is refused. A search of the engine's sources finds no Ed25519
-  verification outside the transition tool.
+  verification.
 - **T-IDENT-14. Reading for a profile.** A person issues a `reads-for`
   delegation to a profile over the person's home space. On a session open as
   the profile that presents it, a view reads a row labeled for the person, a
@@ -586,7 +583,8 @@ social space, and a profile exists so that it does not.
   its role and refuses reviewed changes from a session that acts for
   another.
 - [Lifecycle and migration](13-lifecycle-and-migration.md#the-transition)
-  carries principals into this engine unchanged.
+  carries no principal into this engine, so every person starts with a new
+  identity.
 - [Releases and following](25-releases-and-following.md) runs an upgrade
   as the owner who recorded a follow, under IDENT-25.
 

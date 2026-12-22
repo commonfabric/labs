@@ -121,14 +121,25 @@ impl std::fmt::Debug for Canceled {
 /// The clock a run reads. The binary supplies the machine's clock, and a
 /// test supplies one it moves.
 pub trait Clock: Send + Sync {
-    /// The time now.
+    /// The wall-clock time now, for event timestamps and lease deadlines.
     fn now(&self) -> Timestamp;
 
-    /// A future that completes when the clock reaches `time`. A run waits on
-    /// it for the limit on its elapsed time, for the deadline of a pending
-    /// call, and for the wait a gateway states before a request is sent
-    /// again.
+    /// A future that completes when the wall clock reaches `time` (for lease
+    /// expiry and persisted pending-call deadlines).
     fn at(&self, time: Timestamp) -> BoxFuture<'static, ()>;
+
+    /// Monotonic active runtime in milliseconds (pauses during system sleep on
+    /// `SystemClock`). Used for run `elapsed_ms` budgets and retry backoff so
+    /// laptop sleep does not kill active runs. Defaults to wall-clock `now()`
+    /// for simple test clocks.
+    fn active_ms(&self) -> u64 {
+        self.now().0
+    }
+
+    /// A future that completes when [`Self::active_ms`] reaches `at_ms`.
+    fn at_active(&self, at_ms: u64) -> BoxFuture<'static, ()> {
+        self.at(Timestamp(at_ms))
+    }
 }
 
 /// Polls calls together until they all return or one fails (AGENT-13).
