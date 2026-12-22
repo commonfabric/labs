@@ -16,9 +16,9 @@ const usage =
   [--iterations 5] [--output FILE] [--report-only]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
-version runs twice, in mirrored order. --limit is the slowdown, in percent,
-that fails the run. With --report-only a slowdown is printed and the run
-passes.`;
+version is built and run once untimed, then runs twice, in mirrored order.
+--limit is the slowdown, in percent, that fails the run. With --report-only a
+slowdown is printed and the run passes.`;
 
 const size = 4800, rtt = 50;
 
@@ -146,6 +146,10 @@ async function main() {
   const old = join(temp, "baseline");
   try {
     await run(root, "git", ["worktree", "add", "--detach", old, commit]);
+    // The first run after a build is slower, so one run of each is discarded.
+    for (const [i, dir] of [root, old].entries()) {
+      await measure(dir, 1, join(temp, "discarded-" + i + ".jsonl"));
+    }
     const before: Run[] = [], after: Run[] = [];
     for (const [i, base] of [true, false, false, true].entries()) {
       (base ? before : after).push(
