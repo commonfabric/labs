@@ -98,13 +98,34 @@ pub fn read(path: &Path, exposure: Exposure) -> Result<Option<Vec<u8>>, String> 
 }
 
 /// Writes `bytes` as the file at `path`, which only its owner may read. The
-/// file appears under its name when it is complete and durable.
+/// file appears under its name when it is complete and durable, and replaces
+/// one that is there.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    place(path, bytes, |unfinished| fs::rename(unfinished, path))
+}
+
+/// Writes `bytes` as `write` does, and fails where anything has the name
+/// `path` already.
+pub fn create(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Unlike a rename, a new link never replaces what has the name.
+    place(path, bytes, |unfinished| {
+        fs::hard_link(unfinished, path)?;
+        fs::remove_file(unfinished)
+    })
+}
+
+/// Writes `bytes` to a new file beside `path`, which `name` then gives the
+/// name `path`.
+fn place(
+    path: &Path,
+    bytes: &[u8],
+    name: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     let failed =
         |error: std::io::Error| format!("The file {} cannot be written: {error}.", path.display());
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".{}.unfinished", random_hexadecimal::<8>()?));
-    let unfinished = path.with_file_name(name);
+    let mut beside = path.file_name().unwrap_or_default().to_owned();
+    beside.push(format!(".{}.unfinished", random_hexadecimal::<8>()?));
+    let unfinished = path.with_file_name(beside);
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -113,7 +134,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .open(&unfinished)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&unfinished, path)?;
+        name(&unfinished)?;
         // The parent of a bare name is an empty path.
         let directory = path
             .parent()
@@ -199,5 +220,18 @@ mod tests {
         write(&path, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_created_replaces_nothing_and_leaves_no_other() {
+        let root = TempDir::new("private").unwrap();
+        let path = root.path().join("file");
+        create(&path, b"one").unwrap();
+        assert!(create(&path, b"two").is_err());
+        assert_eq!(read(&path, Exposure::None), Ok(Some(b"one".to_vec())));
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(root.path().join("nowhere"), &link).unwrap();
+        assert!(create(&link, b"two").is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 }

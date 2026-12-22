@@ -1,0 +1,342 @@
+//! `config init`: the first configuration and the first profile of a home
+//! (RUN-21). Every value of one deployment, such as an address or a model's
+//! name, is an argument of the command, and the binary supplies none
+//! (AGENT-6).
+
+use std::{num::NonZeroU32, path::Path};
+
+use harness_model::{Adapter, Format};
+use harness_records::{
+    ContextReplacement, EnforcementMode, Label, Limits, LoopTool, ModelChoice, NetworkPosture,
+    Profile, ProfileSet, ProviderEntry, ProviderSource,
+};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    configuration::Configuration,
+    home::{self, Home},
+    private::{self, Exposure},
+    service,
+};
+
+/// The name of the gateway and of the profile where the command states none.
+const NAME: &str = "main";
+
+/// The owner of a stored credential where the command states none.
+const OWNER: &str = "operator";
+
+/// What the command states.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Options {
+    pub(crate) adapter: String,
+    pub(crate) format: Option<String>,
+    pub(crate) address: String,
+    pub(crate) model: String,
+    pub(crate) gateway: Option<String>,
+    pub(crate) profile: Option<String>,
+    /// The owner of the credential that the home stores.
+    pub(crate) owner: Option<String>,
+    /// The variable that holds the API key.
+    pub(crate) key_variable: Option<String>,
+    /// Whether the gateway takes no credential.
+    pub(crate) no_key: bool,
+    pub(crate) sign_in_address: Option<String>,
+    pub(crate) client_id: Option<String>,
+    /// The file that holds a profile's entry for the Fabric provider.
+    pub(crate) fabric: Option<String>,
+}
+
+/// What a person does before the first run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Credential {
+    None,
+    Key,
+    Variable(String),
+    SignIn,
+}
+
+/// The two files of a home, checked and not yet written.
+#[derive(Debug)]
+pub(crate) struct Files {
+    configuration: Value,
+    profiles: ProfileSet,
+    gateway: String,
+    profile: String,
+    credential: Credential,
+}
+
+/// A name that a later command is given: it needs no quotes in a shell and
+/// is never read as an option.
+fn name(stated: Option<String>, what: &str) -> Result<String, String> {
+    let name = stated.unwrap_or_else(|| NAME.into());
+    let held = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    if name.is_empty() || name.starts_with('-') || !name.bytes().all(held) {
+        return Err(format!(
+            "The name of the {what} holds letters, digits, `.`, `_`, and `-`, and does not start \
+             with `-`."
+        ));
+    }
+    Ok(name)
+}
+
+/// Whether `text` can name a variable. A key given in place of the name
+/// would otherwise be written into the configuration.
+fn names_variable(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|first: char| first.is_ascii_digit())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The Fabric provider's entry in the file at `path`. An entry of another
+/// kind is refused: a tool endpoint's holds a secret.
+fn fabric(path: &str) -> Result<ProviderEntry, String> {
+    let path = Path::new(path);
+    let bytes = private::read(path, Exposure::Read)?
+        .ok_or_else(|| format!("There is no file {}.", path.display()))?;
+    let entry: ProviderEntry = home::parse(path, &bytes)?;
+    match &entry.source {
+        ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
+            harness_fabric::Fabric::new(settings)
+                .map_err(|fault| format!("{}: {}", path.display(), fault.message))?;
+        }
+        _ => {
+            return Err(format!(
+                "The file {} holds no entry of the built-in provider `fabric`.",
+                path.display()
+            ));
+        }
+    }
+    Ok(entry)
+}
+
+impl Files {
+    /// The files `options` describe. Nothing is written, and a refusal says
+    /// which argument cannot be used.
+    pub(crate) fn new(home: &Home, options: Options) -> Result<Self, String> {
+        let gateway = name(options.gateway, "gateway")?;
+        let profile = name(options.profile, "profile")?;
+        if options.model.is_empty() {
+            return Err("`--model` names no model.".into());
+        }
+        let adapter = Adapter::ALL
+            .into_iter()
+            .find(|adapter| adapter.name() == options.adapter)
+            .ok_or_else(|| {
+                let names = Adapter::ALL.map(|adapter| format!("`{}`", adapter.name()));
+                format!("`--adapter` is one of {}.", names.join(" and "))
+            })?;
+        let formats = adapter.formats();
+        let format = match (&options.format, formats) {
+            (None, [only]) => *only,
+            (stated, _) => *formats
+                .iter()
+                .find(|format| Some(format.name()) == stated.as_deref())
+                .ok_or_else(|| {
+                    let names: Vec<_> = formats
+                        .iter()
+                        .map(|format| format!("`{}`", format.name()))
+                        .collect();
+                    format!(
+                        "The adapter `{}` needs `--format`, which is one of {}.",
+                        adapter.name(),
+                        names.join(" and ")
+                    )
+                })?,
+        };
+
+        let owned = options.owner.is_some();
+        let owner = options.owner.unwrap_or_else(|| OWNER.into());
+        let mut entry = json!({
+            "adapter": adapter,
+            "format": format,
+            "address": options.address,
+            "service": Label::default(),
+            "models": { &options.model: {} },
+        });
+        let credential = match adapter {
+            Adapter::Codex => {
+                let (Some(address), Some(client_id), None, false) = (
+                    options.sign_in_address,
+                    options.client_id,
+                    &options.key_variable,
+                    options.no_key,
+                ) else {
+                    return Err(
+                        "The adapter `codex` takes the credential of a sign-in. It needs \
+                         `--sign-in-address` and `--client-id`, and takes neither \
+                         `--key-variable` nor `--no-key`."
+                            .into(),
+                    );
+                };
+                entry["credential"] = json!({ "kind": "sign-in", "owner": owner });
+                entry["sign_in"] = json!({ "address": address, "client_id": client_id });
+                Credential::SignIn
+            }
+            Adapter::OpenaiCompatible => {
+                if options.sign_in_address.is_some() || options.client_id.is_some() {
+                    return Err(
+                        "`--sign-in-address` and `--client-id` are options of the adapter `codex`."
+                            .into(),
+                    );
+                }
+                let (stated, credential) = match (options.key_variable, options.no_key, owned) {
+                    (None, false, _) => (
+                        json!({ "kind": "api-key", "owner": owner }),
+                        Credential::Key,
+                    ),
+                    (Some(variable), false, false) => {
+                        if !names_variable(&variable) {
+                            return Err("`--key-variable` takes the name of a variable, which \
+                                        holds letters, digits, and `_`. It does not take the key."
+                                .into());
+                        }
+                        (
+                            json!({ "kind": "api-key", "variable": variable }),
+                            Credential::Variable(variable),
+                        )
+                    }
+                    (None, true, false) => (json!({ "kind": "none" }), Credential::None),
+                    _ => {
+                        return Err(
+                            "The command takes one of `--owner`, `--key-variable`, and `--no-key`."
+                                .into(),
+                        );
+                    }
+                };
+                entry["credential"] = stated;
+                credential
+            }
+        };
+
+        let configuration = json!({ "gateways": { &gateway: entry } });
+        let read: Configuration = home::parse(
+            &home.configuration_file(),
+            configuration.to_string().as_bytes(),
+        )?;
+        service::gateways(home, &read)?;
+
+        let providers = options.fabric.as_deref().map(fabric).transpose()?;
+        let profiles = ProfileSet {
+            profiles: [(
+                profile.as_str().into(),
+                starter(&gateway, options.model, providers),
+            )]
+            .into(),
+        };
+        Ok(Self {
+            configuration,
+            profiles,
+            gateway,
+            profile,
+            credential,
+        })
+    }
+
+    /// Writes both files, or neither where the home holds one of them.
+    pub(crate) fn write(&self, home: &Home) -> Result<(), String> {
+        let paths = [home.profiles_file(), home.configuration_file()];
+        for path in &paths {
+            // A link that leads nowhere is there too.
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "The file {} cannot be read: {error}.",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "The file {} exists, and `config init` changes no file. Nothing was \
+                         written. Edit the file, or name another home with `--home`.",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        let text = |value: Value| format!("{value:#}\n").into_bytes();
+        let profiles = serde_json::to_value(&self.profiles).map_err(|error| error.to_string())?;
+        let [profiles_file, configuration_file] = &paths;
+        private::create(profiles_file, &text(profiles))?;
+        private::create(configuration_file, &text(self.configuration.clone())).map_err(|problem| {
+            // Only this command's own file is removed: `create` made it.
+            match std::fs::remove_file(profiles_file) {
+                Ok(()) => problem,
+                Err(error) => format!(
+                    "{problem} The file {} was written and cannot be removed: {error}.",
+                    profiles_file.display()
+                ),
+            }
+        })
+    }
+
+    /// The commands that lead from the files to a first run. `home` is the
+    /// directory they have to name, where the command line named it.
+    pub(crate) fn next(&self, home: Option<&Path>) -> String {
+        let home = home
+            .map(|path| {
+                let path = path.display().to_string().replace('\'', r"'\''");
+                format!(" --home '{path}'")
+            })
+            .unwrap_or_default();
+        let gateway = &self.gateway;
+        let credential = match &self.credential {
+            Credential::None => String::new(),
+            Credential::Key => format!(
+                "Store the gateway's API key, which the command reads from standard input:\n  \
+                 cf-harness auth key {gateway}{home} < KEY-FILE\n"
+            ),
+            Credential::Variable(variable) => {
+                format!("Set the variable {variable} to the gateway's API key.\n")
+            }
+            Credential::SignIn => {
+                format!("Sign in to the gateway:\n  cf-harness auth login {gateway}{home}\n")
+            }
+        };
+        format!(
+            "{credential}Run a prompt:\n  cf-harness run --profile {}{home} \"Say hello.\"",
+            self.profile
+        )
+    }
+}
+
+/// A profile whose session is shown public material alone, reaches no file
+/// and no network, and has the tools of `provider` and no other provider's.
+fn starter(gateway: &str, model: String, provider: Option<ProviderEntry>) -> Profile {
+    Profile {
+        instructions: None,
+        model: ModelChoice {
+            gateway: gateway.into(),
+            model,
+            controls: Map::new(),
+            native_tools: Vec::new(),
+        },
+        limits: Limits {
+            model_requests: 20,
+            tool_calls: 40,
+            elapsed_ms: 600_000,
+            output_bytes: 1024 * 1024,
+            model_attempts: NonZeroU32::MIN.saturating_add(2),
+            context_tokens: None,
+            cost: None,
+        },
+        ceiling: Label::default(),
+        prompt_confidentiality: None,
+        enforcement: EnforcementMode::EnforceStrict,
+        context_replacement: ContextReplacement::Never {},
+        providers: provider.into_iter().collect(),
+        loop_tools: vec![LoopTool::Finish],
+        child_profiles: Vec::new(),
+        mounts: Vec::new(),
+        working_directory: "/".into(),
+        network: NetworkPosture::None {},
+        skills: Vec::new(),
+        owes: Vec::new(),
+        owed_reminders: None,
+        attachments: None,
+        idle_ms: None,
+        pending_ms: None,
+    }
+}
