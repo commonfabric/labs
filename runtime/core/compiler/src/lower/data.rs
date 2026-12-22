@@ -278,6 +278,9 @@ impl<'a> Lower<'a, '_> {
         if ty == v.ty {
             return Ok(v);
         }
+        if let Some(value) = self.convert_null(f, &v, ty, checked)? {
+            return Ok(value);
+        }
         if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize]
             && !self.variants.contains_key(&ty)
         {
@@ -360,8 +363,10 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The verifier needs a local proof even when an earlier guard returned.
+    /// The value is neither absent nor `null`.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
-        self.present_or(f, v, None)
+        let v = self.present_or(f, v, None)?;
+        self.not_null(f, v)
     }
 
     pub(super) fn present_or(
@@ -620,6 +625,10 @@ impl<'a> Lower<'a, '_> {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            // `?.` on a null gives undefined, as in JavaScript.
+            if link.optional() && self.admits_null(value.ty) {
+                value = self.absent_if_null(f, value)?;
+            }
             value = self.map_optional(f, value, |lower, frame, row| {
                 lower.member(frame, row, name, link.span())
             })?;
@@ -1038,6 +1047,24 @@ impl<'a> Lower<'a, '_> {
         use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
         let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
+        if self.is_null(v.ty) {
+            return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: false }));
+        }
+        if self.nullable_payload(v.ty).is_some() {
+            return self.match_null(
+                f,
+                v,
+                boolean,
+                |this, arm| {
+                    Ok(Some(this.literal(
+                        arm,
+                        TypeDef::Bool,
+                        Literal::Bool { value: false },
+                    )))
+                },
+                |this, arm, value| this.truthy(arm, value),
+            );
+        }
         match self.plan.types[v.ty.0 as usize] {
             TypeDef::Optional { value } => {
                 let some = f.push(
@@ -1162,7 +1189,10 @@ impl<'a> Lower<'a, '_> {
         let absent_ref = and
             && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
             if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
-        let ty = if absent_ref {
+        let null = self.admits_null(left.ty);
+        let ty = if (null && op != "||") || self.admits_null(other.ty) {
+            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+        } else if absent_ref {
             self.optional(other.ty)
         } else if and
             && matches!(
@@ -1181,7 +1211,9 @@ impl<'a> Lower<'a, '_> {
             (self.forwarding_arm(f, Some(ty), exit)?, left.allocations)
         } else {
             let mut keep = self.branch_frame(f, u32::from(and))?;
-            let first = if absent_ref {
+            let first = if and && null {
+                self.falsy(&mut keep, left, ty)?
+            } else if absent_ref {
                 keep.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 let value = if op == "??"

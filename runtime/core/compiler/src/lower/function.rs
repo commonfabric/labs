@@ -1459,6 +1459,10 @@ impl<'a> Lower<'a, '_> {
                     self.library(f, Op::StringConcat, TypeDef::String, parts)
                 })
             }
+            Expression::NullLiteral(_) => {
+                let ty = self.null_type();
+                Ok(f.push(ty, Operation::Null, Trace::new()))
+            }
             Expression::StringLiteral(l) => Ok(self.literal(
                 f,
                 TypeDef::String,
@@ -1494,6 +1498,12 @@ impl<'a> Lower<'a, '_> {
             {
                 let v = self.expr(f, &b.left)?;
                 let ty = self.ty(TypeDef::Bool);
+                // A helper is compiled for the types of its arguments, so a
+                // parameter that may be absent can hold a type that never is.
+                if !matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. }) {
+                    let value = b.operator.as_str() == "!==";
+                    return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value }));
+                }
                 let some = f.push(ty, Operation::OptionalIsSome { value: v.id }, v.trace);
                 if b.operator.as_str() == "===" {
                     Ok(f.push(ty, Operation::Not { value: some.id }, some.trace))
@@ -1826,10 +1836,7 @@ impl<'a> Lower<'a, '_> {
                     let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
                     return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
                 }
-                if l.operator.as_str() != "&&"
-                    && (self.undefined(f, &l.left)
-                        || matches!(l.left.get_inner_expression(), Expression::NullLiteral(_)))
-                {
+                if l.operator.as_str() != "&&" && self.undefined(f, &l.left) {
                     return self.expr(f, &l.right);
                 }
                 let left = self.expr(f, &l.left)?;
@@ -1947,7 +1954,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
         let joined = self.graph.checked(&f.file, span)?;
-        let optional = if matches!(joined, Ty::Optional(_)) {
+        let optional = if matches!(joined, Ty::Optional(_) | Ty::Nullable(_)) {
             Some(self.scalar(&joined.clone())?)
         } else {
             None
@@ -2211,6 +2218,14 @@ impl<'a> Lower<'a, '_> {
             || matches!(self.plan.types[b.ty.0 as usize], TypeDef::Optional { .. })
         {
             return self.compare_optional(f, a, op, b);
+        }
+        if self.admits_null(a.ty) || self.admits_null(b.ty) {
+            if matches!(op, "===" | "!==") {
+                return self.equal_null(f, a, op, b);
+            }
+            let a = self.present(f, a)?;
+            let b = self.present(f, b)?;
+            return self.binary(f, a, op, b);
         }
         // Tags are comparable only within the same enum.
         let (a, b) = if a.ty == b.ty && matches!(op, "===" | "!==") {
@@ -2507,6 +2522,19 @@ impl<'a> Lower<'a, '_> {
         mut values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
+        // The helper's body can read a `null` as the declared type.
+        if let Ty::Function(params, ..) = signature {
+            for (value, declared) in values.iter_mut().zip(params.iter()) {
+                if let Binding::Local(v) = value
+                    && declared.admits_null()
+                    && self.admits_null(v.ty)
+                {
+                    let ty = self.scalar(declared)?;
+                    let v = Rc::unwrap_or_clone(v.clone());
+                    *value = Binding::Local(self.convert_value(f, v, ty)?.into());
+                }
+            }
+        }
         inner.take_call_heap(f);
         let call = inner.rows.call;
         let mut arguments = vec![];

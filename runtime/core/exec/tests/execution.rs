@@ -6236,6 +6236,10 @@ mod json;
 #[path = "execution/lookup.rs"]
 mod lookup;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
 #[path = "execution/authorship.rs"]
 mod authorship;
 

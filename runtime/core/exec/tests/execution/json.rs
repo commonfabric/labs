@@ -29,7 +29,7 @@ const JSON_PAGE: &str = r#"
 "#;
 
 /// One instance of a compiled pattern whose state fields all hold text.
-struct App {
+pub(super) struct App {
     compiled: Box<CompiledPlan>,
     installed: InstalledPlan,
     labels: LabelDictionary,
@@ -38,7 +38,7 @@ struct App {
 }
 
 impl App {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         let compiled = compile_pattern(source);
         let installed =
             InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
@@ -128,14 +128,14 @@ impl App {
         (run, outcome)
     }
 
-    fn load(&mut self, source: &str) -> Run {
+    pub(super) fn load(&mut self, source: &str) -> Run {
         let event = Datum::new(text(source), self.labels.public());
         self.send("load", Value::Record([(0, event)].into()), "alice")
             .0
     }
 
     /// The text that a run wrote to a field.
-    fn written(&self, run: &Run, name: &str) -> Value {
+    pub(super) fn written(&self, run: &Run, name: &str) -> Value {
         let field = self.field(name);
         run.changes
             .iter()

@@ -214,6 +214,14 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Reports whether `null` is one of the type's values.
+    pub(crate) fn admits_null(&self) -> bool {
+        match self {
+            Self::Null | Self::Nullable(_) => true,
+            Self::Optional(x) => x.admits_null(),
+            _ => false,
+        }
+    }
     /// The type of `value` in `value ?? fallback` where the fallback is not
     /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
     /// replaces both.
