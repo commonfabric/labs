@@ -385,7 +385,7 @@ struct MembershipChange {
 | A member added to a space reads what was shared there earlier, and nobody who shared it was told | SPACE-18 | T-SPACE-7 | E-057 |
 | A deleted space is told apart from a missing one by a principal with no role, or its identifier is taken by a new space | SPACE-23 | T-SPACE-9 | E-026 |
 | A server lists its spaces or a principal's spaces to a caller | SPACE-24 | T-SPACE-10 | E-043 |
-| Removing a person whose host is torn down with nobody present needs a gesture nobody can make, or deletes a space that another principal reads | SPACE-26 | T-SPACE-14 | |
+| Removing a person whose host is torn down with nobody present needs a gesture nobody can make, or deletes a space that another principal reads | SPACE-26 | T-SPACE-9 | |
 
 ## Tests
 
@@ -448,7 +448,23 @@ struct MembershipChange {
   and from a principal that never had a role returns equal bytes, which
   are the bytes for an identifier that never had a space. A `create` with
   the original genesis is refused. A second server given the directory
-  refuses it too.
+  refuses it too. A `delete` with no evidence from the only owner, on a
+  session of its own key, is refused with class `evidence` while another
+  principal holds `owner`, while another holds `reader`, while
+  `everyone` does, while another principal holds `sender`, while an
+  invitation is active, and while the space has a publication with
+  audience `everyone`. It is refused when its evidence cannot be read, on a session of the owner's key with a scope,
+  and on a device's session and an agent's session under the owner's
+  delegations. It commits once nothing else remains. A principal's home
+  space names a `sender` and lists a space only the principal reads, a
+  space with a publication, a space where the principal is now a reader,
+  and a profile on another server, and the principal owns a fifth space
+  the home space does not list. The command line retires the identity with
+  its input not a terminal. The first space and the home space then read
+  as missing, the second, third and fourth are kept and named, and the
+  fifth is unchanged. A confirmation that names another identity, and a
+  session with a scope, delete nothing. A second run deletes nothing,
+  names the home space as missing, and succeeds.
 - **T-SPACE-10. No listing.** Every message kind and every route of the
   server is called by a principal with roles in two spaces: no response
   contains the identifier of a space the request did not name.
@@ -488,24 +504,6 @@ struct MembershipChange {
   `members(room).length` for each, and a room in a space where the
   viewer has no role reads as `refused`. In plain evaluation the harness
   states the entries.
-- **T-SPACE-14. Deletion with no evidence, and retirement.** A `delete`
-  with no evidence from the only owner, on a session of its own key, is
-  refused with class `evidence` while another principal holds `owner`,
-  while another holds `reader`, while `everyone` does, while another
-  principal holds `sender`, while an invitation is active, and while the
-  space has a publication with audience `everyone`. It is refused when its
-  evidence cannot be read, on a session of the owner's key with a scope,
-  and on a device's session and an agent's session under the owner's
-  delegations. It commits once nothing else remains. A principal's home
-  space names a `sender` and lists a space only the principal reads, a
-  space with a publication, a space where the principal is now a reader,
-  and a profile on another server, and the principal owns a fifth space
-  the home space does not list. The command line retires the identity with
-  its input not a terminal. The first space and the home space then read
-  as missing, the second, third and fourth are kept and named, and the
-  fifth is unchanged. A confirmation that names another identity, and a
-  session with a scope, delete nothing. A second run deletes nothing,
-  names the home space as missing, and succeeds.
 
 ## Interfaces to other modules
 

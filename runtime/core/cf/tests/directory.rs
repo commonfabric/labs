@@ -4440,7 +4440,7 @@ fn list_in_home(s: &Server, home: &str, space: &str) {
 }
 
 #[test]
-fn t_space_14_retirement_deletes_only_what_nobody_else_reads() {
+fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
     let s = Server::start();
     let home = s.ok(&["home", "setup"])["address"]
         .as_str()

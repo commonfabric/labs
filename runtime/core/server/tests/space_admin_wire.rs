@@ -374,7 +374,7 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
 }
 
 #[tokio::test]
-async fn t_space_14_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
+async fn t_space_9_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
     use commonfabric_core_client::{
         Client, ClientError, Credentials, Journal, Surface, parse_lenient,
     };
