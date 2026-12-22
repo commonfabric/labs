@@ -1,6 +1,6 @@
 # Agent browsing with separate WebKit sessions
 
-**Status:** active · **Updated:** 2026-11-30
+**Status:** active · **Updated:** 2026-12-21
 
 ## Why
 
@@ -661,7 +661,9 @@ mail sender's domain in a declassifier, it asks the Weaver with `site-of`
 
 For the Rust provider, see the [browser host protocol](../../runtime/core/harness/browsing/README.md)
 and [host implementation](../../runtime/core/harness/browsing/src/host.rs).
-The Weaver integration described below requires a bridge to
+The [Labs session companion](../../runtime/agent-browsing/README.md)
+implements the harness side of the Weaver contract. It exchanges requests
+and withdrawals with the job runner over private pipes. CFS must bridge these to
 `apple/PillCore/AgentBrowserProtocol.swift` and `AgentBrowserPump` through
 the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`).
 
@@ -1258,8 +1260,10 @@ Nothing decides, before a job starts, whether it will browse (BD33 of the CFC
 specification). A job runs as any job does, and its agent reads what its
 ceiling admits, the person's data included. Where the agent judges that the
 web would help with what the person asked, it **starts a browsing run** with
-the `start_browsing` tool. The [Rust browsing provider](../../runtime/core/harness/browsing/README.md)
-uses `delegate` to start a child profile.
+the `start_browsing` tool. The runner presents this tool through TOOL-40, starts isolated Rust
+harness sessions for the companion's model requests and retains each
+session's complete browsing labels. The [site-bound Rust provider](../../runtime/core/harness/browsing/README.md)
+uses `delegate` within its own profile tree.
 The run's main agent is a child of the job's agent, which is the run's
 **starter**. The run's answer returns to the starter with its whole label,
 and the starter observes it only where its own read ceiling and observation
