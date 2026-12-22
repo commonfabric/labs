@@ -583,8 +583,13 @@ impl Schema<'_> {
             else {
                 return Err(InvalidReferenceKind);
             };
+            // The engine projects only the contracts a plan requires.
             let export = &self
-                .interface(*interface)?
+                .plan
+                .interface
+                .requires
+                .get(interface)
+                .ok_or(UnknownInterface(*interface))?
                 .outputs
                 .get(&member.export)
                 .ok_or(InvalidBinding)?

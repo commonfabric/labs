@@ -10216,6 +10216,10 @@ export default Page;
         assert!(!verify(id, label, export));
         assert!(!verify(InputId(u32::MAX), instance, export));
     }
+    let mut forged = child.clone();
+    let contracts = std::mem::take(&mut forged.interface.requires);
+    forged.interface.provides.extend(contracts);
+    assert!(verify_plan(&forged).is_err());
 }
 
 // The child reads the whole list through the instance it receives, so the
