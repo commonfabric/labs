@@ -154,7 +154,7 @@ impl Sessions {
         }
         registry.sessions.retain(|_, s| {
             if s.requirements.check(&features).is_err() {
-                s.end.send_replace(Some(Closing::Features));
+                close(&s.end, Closing::Features);
                 return false;
             }
             true

@@ -263,7 +263,7 @@ async fn a_revocation_during_a_check_ends_the_session() {
 }
 
 #[tokio::test]
-async fn a_session_that_ends_during_a_check_keeps_its_reason() {
+async fn a_session_keeps_the_first_reason_it_ended_for() {
     let provider = Arc::new(Parked::default());
     let host = deployment(provider.clone());
     let (lease, _) = open(&host).unwrap();
@@ -272,12 +272,20 @@ async fn a_session_that_ends_during_a_check_keeps_its_reason() {
         ..Default::default()
     };
     let end = || {
-        host.sessions.set_features(features);
+        host.sessions.set_features(features.clone());
         provider.revoked.store(true, Ordering::SeqCst);
     };
     let live = parked(&provider, &host.sessions, 0, || lease.live(), end);
     assert_eq!(live, Err(Closing::Features));
     assert_eq!(lease.live(), Err(Closing::Features));
+
+    provider.revoked.store(false, Ordering::SeqCst);
+    host.sessions.set_features(Features::default());
+    let (lease, _) = open(&host).unwrap();
+    provider.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(lease.live(), Err(Closing::Authority));
+    host.sessions.set_features(features);
+    assert_eq!(lease.live(), Err(Closing::Authority));
 }
 
 /// Asks a server over the caller's own runtime, as a database client does.
