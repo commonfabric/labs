@@ -149,7 +149,7 @@ describe("url-parameter", () => {
         );
         expect(renderer.apply([mount(1, 4)])).toEqual([]);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        expect(events.map(({ payload }) => payload.detail)).toEqual(sent);
+        expect(events.map(({ payload }) => payload?.detail)).toEqual(sent);
         expect(query.get("topic")).toBe(left);
       }
     });
