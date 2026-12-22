@@ -232,7 +232,7 @@ tools from the target's `described` interface.
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
-| Stop a run | EFFECT-39, CALL-26 | The agent's pattern exports `stop`, which is called like any verb. |
+| Stop a run | EFFECT-39, EFFECT-55, CALL-26 | The agent's pattern exports `stop`, and the queue of harness requests exports `cancel`. Each is called like any verb. |
 | Cancel an event that was sent | Not served | CALL-26 defines no message that cancels an event, and an admitted event settles. |
 
 ## CFS and Loom

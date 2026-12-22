@@ -239,7 +239,8 @@ of a session of its own (AGENT-39).
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
   request to cancel is stored when it arrives, before it is answered, so a run
   whose process ends after a cancel was accepted is canceled when it is resumed
-  and is not continued. A call that was sent before its run ended, by a cancel
+  and is not continued. The requester's cancellation of a request from a pattern
+  ([EFFECT-55](10-effects-and-agents.md)) is such a request to cancel. A call that was sent before its run ended, by a cancel
   or by a limit, is never recorded as not run. Its provider is asked to cancel
   it and then for its outcome, within a bound, and an outcome it gives is
   recorded as the call's. Where it gives none, the record says that the call was

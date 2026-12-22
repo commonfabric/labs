@@ -76,9 +76,12 @@ interface AgentNotice {
   queue: string;
 }
 
+/** One agent request. `title` is its identifier. */
 interface Run {
   title: string;
   status: string;
+  space: Default<string, "">;
+  queue: Default<string, "">;
 }
 
 interface Journal {
@@ -146,7 +149,10 @@ interface SpaceAct {
   complete: boolean;
 }
 
-/** Home keeps the queue address only while a request is active. */
+/**
+ * Follows one request. The notice lasts while the request is active, and the
+ * run stays listed with its queue until the requester removes the request.
+ */
 const announceAgent = handler<
   RequiresOwner<
     { requestId: string; space: string; queue: string; status: string }
@@ -155,11 +161,16 @@ const announceAgent = handler<
 >(({ requestId, space, queue, status }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const run = state.runs.find((r) => r.title === requestId);
+  const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  if (status === "removed") {
+    if (notice !== undefined) state.agentNotices.remove(notice);
+    if (run !== undefined) state.runs.remove(run);
+    return;
+  }
   if (
     run !== undefined &&
     (run.status === "Completed" || run.status === "Canceled")
   ) return;
-  const notice = state.agentNotices.find((r) => r.requestId === requestId);
   if (status === "completed" || status === "canceled") {
     if (notice !== undefined) state.agentNotices.remove(notice);
   } else if (notice === undefined) {
@@ -172,8 +183,9 @@ const announceAgent = handler<
     : status === "claimed"
     ? "In progress"
     : "Waiting for a harness";
-  if (run === undefined) state.runs.push({ title: requestId, status: label });
-  else run.status = label;
+  if (run === undefined) {
+    state.runs.push({ title: requestId, status: label, space, queue });
+  } else run.status = label;
 });
 
 const startSpaceAct = handler<

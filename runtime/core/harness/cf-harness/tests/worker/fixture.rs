@@ -69,6 +69,8 @@ pub struct Pattern {
     pub history: Vec<(u8, u64)>,
     pub until: u64,
     pub result: Option<String>,
+    /// The requester has canceled the request.
+    pub canceled: bool,
 }
 
 impl Pattern {
@@ -87,6 +89,7 @@ impl Pattern {
             history: vec![],
             until: 0,
             result: None,
+            canceled: false,
         }
     }
 
@@ -204,7 +207,9 @@ impl Pattern {
             .iter()
             .map(|&(n, at)| Some(Data::Record([(0, seconds(at)), (1, principal(n))].into())))
             .collect();
-        let status = if self.result.is_some() {
+        let status = if self.canceled {
+            "canceled"
+        } else if self.result.is_some() {
             "completed"
         } else if self.history.is_empty() {
             "pending"
@@ -347,6 +352,7 @@ impl Pattern {
         let accepted = worker.elevated == self.response.is_some()
             && self.requester == 1
             && self.result.is_none()
+            && !self.canceled
             && match event.handler {
                 CLAIM => self.until <= time && worker.lease <= 45_000,
                 RENEW => self.holds(worker.signer) && worker.lease <= 45_000,
@@ -578,18 +584,23 @@ impl Worker {
     }
 
     pub fn superseded(&mut self) {
+        self.reports("superseded");
+    }
+
+    /// Waits until the worker's standard error contains `text`.
+    pub fn reports(&mut self, text: &'static str) {
         let stderr = self.child.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains("superseded") {
+                if line.contains(text) {
                     let _ = tx.send(());
                     break;
                 }
             }
         });
         rx.recv_timeout(super::support::LIMIT)
-            .expect("a durable superseded failure");
+            .unwrap_or_else(|_| panic!("the worker never reported {text:?}"));
     }
 
     fn next(&mut self) -> ClientMessage {

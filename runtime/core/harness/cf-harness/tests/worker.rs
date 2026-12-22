@@ -504,6 +504,89 @@ fn run_27_superseding_a_stored_parent_ends_its_child() {
     assert_eq!(world.gateway.recorded().len(), 2);
 }
 
+/// How many events of `kind` the world's store holds.
+fn events(world: &World, kind: &str) -> usize {
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT count(*) FROM event WHERE kind = ?", [kind], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn t_run_16_a_canceled_request_stops_its_run() {
+    let mut pattern = Pattern::new();
+    let world = World::with_bakery(vec![held(calls("place_order", json!({})))]);
+    let mut worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    pattern.canceled = true;
+    worker.update(&pattern);
+    assert!(world.gateway.wait_for_close(0, LIMIT));
+    worker.reports("canceled by its requester");
+    world.gateway.release(0);
+    worker.stop();
+    assert_eq!(in_flight(&world), 0);
+    assert_eq!(events(&world, "cancel-requested"), 1);
+    assert_eq!(events(&world, "run-cancelled"), 1);
+    assert_eq!(events(&world, "run-failed"), 0);
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
+}
+
+#[test]
+fn t_run_16_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    let claim = worker.event(CLAIM);
+    pattern.canceled = true;
+    assert!(!pattern.apply(&mut worker, &claim, ""));
+    worker.update(&pattern);
+    let mut control = worker.control();
+    assert!(control.connect(None, &[]).is_ok());
+    let listed = control.raw("list", "session.list", json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn t_run_16_a_result_that_loses_to_a_cancellation_is_refused() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![says("late")], json!({}));
+    let mut worker = run(&mut pattern, &world);
+    let result = worker.event(RESULT);
+    pattern.canceled = true;
+    assert!(!pattern.apply(&mut worker, &result, "late"));
+    worker.update(&pattern);
+    worker.reports("canceled by its requester");
+    assert_eq!(pattern.result, None);
+    worker.stop();
+    assert_eq!(in_flight(&world), 0);
+}
+
+#[test]
+fn t_run_16_restart_after_a_cancellation_ends_the_run_and_its_child() {
+    let mut pattern = Pattern::new();
+    let delegate = calls("delegate", json!({"goal":"Say hello.", "profile":"helper"}));
+    let mut world = World::new(vec![delegate, held(says("never"))], json!({}));
+    let helper = world.profile.clone();
+    world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+    let worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(1, LIMIT));
+    drop(worker);
+    assert_eq!(in_flight(&world), 2);
+    pattern.canceled = true;
+    let mut restarted = pattern.start(&world, 2, 10_000);
+    restarted.reports("canceled by its requester");
+    restarted.stop();
+    assert_eq!(in_flight(&world), 0);
+    assert_eq!(events(&world, "run-cancelled"), 2);
+    assert_eq!(events(&world, "run-failed"), 0);
+    assert_eq!(world.gateway.recorded().len(), 2);
+}
+
 #[test]
 fn run_27_a_terminal_turn_closes_without_reopening_providers() {
     let mut pattern = Pattern::new();

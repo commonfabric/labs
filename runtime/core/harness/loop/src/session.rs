@@ -320,6 +320,14 @@ impl Draft {
     }
 }
 
+/// Why a stored run ends without its session being restored.
+enum Unrestored {
+    /// The snapshot's named field differs.
+    Differs(&'static str),
+    Superseded,
+    Canceled,
+}
+
 /// A session's parts before its tools are known.
 struct Assembled {
     gateway: Arc<dyn Gateway>,
@@ -953,7 +961,8 @@ impl Harness {
     /// the session had in flight fails with the class `interrupted`
     /// (RUN-25). Neither says what either side holds there.
     pub async fn refuse_restore(&self, session: &SessionId, field: &'static str) -> Failure {
-        if let Err(failure) = self.end_unrestored(session, Some(field)).await {
+        let differs = Unrestored::Differs(field);
+        if let Err(failure) = self.end_unrestored(session, differs).await {
             return failure;
         }
         configuration_at(
@@ -965,16 +974,18 @@ impl Harness {
     /// Ends a stored request after another worker took over. No gateway
     /// or provider is opened, even for an outstanding call (RUN-27).
     pub async fn supersede_stored(&self, session: &SessionId) -> Result<(), Failure> {
-        self.end_unrestored(session, None).await
+        self.end_unrestored(session, Unrestored::Superseded).await
+    }
+
+    /// Ends a stored request that its requester canceled as `cancelled`.
+    /// No gateway or provider is opened (RUN-27).
+    pub async fn cancel_stored(&self, session: &SessionId) -> Result<(), Failure> {
+        self.end_unrestored(session, Unrestored::Canceled).await
     }
 
     /// Ends the run in flight of a session that is not restored. The run
     /// reads its log alone: no provider is opened, and no request is sent.
-    async fn end_unrestored(
-        &self,
-        session: &SessionId,
-        field: Option<&'static str>,
-    ) -> Result<(), Failure> {
+    async fn end_unrestored(&self, session: &SessionId, reason: Unrestored) -> Result<(), Failure> {
         let store = &self.setup().store;
         let Some(stored) = store.session(session).map_err(failure::store)? else {
             return Ok(());
@@ -1004,12 +1015,20 @@ impl Harness {
             .map_err(failure::store)?;
         let flight = lock(&live.flight).clone();
         if let Some(flight) = flight {
-            if field.is_none() {
-                flight.canceled.supersede();
-            }
+            let differs = match reason {
+                Unrestored::Differs(field) => Some(field),
+                Unrestored::Superseded => {
+                    flight.canceled.supersede();
+                    None
+                }
+                Unrestored::Canceled => {
+                    flight.canceled.cancel();
+                    None
+                }
+            };
             let run = flight.run.clone();
             Run::load(self.clone(), Arc::new(live), flight, None)?
-                .interrupt(field)
+                .interrupt(differs, false)
                 .await?;
             lock(&self.shared.active_deadlines).remove(&run);
         }
@@ -1679,7 +1698,7 @@ impl Harness {
             .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
         let run_id = flight.run.clone();
         let run = Run::load(self.clone(), live.clone(), flight, None)?;
-        let report = run.interrupt(None).await?;
+        let report = run.interrupt(None, true).await?;
         lock(&self.shared.active_deadlines).remove(&run_id);
         *lock(&live.flight) = None;
         Ok(report)

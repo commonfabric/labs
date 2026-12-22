@@ -259,8 +259,14 @@ positive `leaseMs` (default 30,000). The connector refuses durations above
 duration if the configured maximum is below 30,000. Only the current signing key
 can renew a live lease. Once it expires, another worker can claim the row. A
 session's write floor must fit the request's response label. Only the current
-claimant can call `recordResult` with `requestId` and the text `result`. See
-`tests/support/harness_delivery.rs` for the complete server and worker setup.
+claimant can call `recordResult` with `requestId` and the text `result`.
+
+The requester can call `cancel` on a pending or claimed row and `remove` on a
+completed or canceled one, both with `requestId`. The server admits them only in
+the requester's own session and refuses one that acts for them. Cancellation
+settles the original effect with a `canceled` error. `remove` returns busy until
+the effect has its response. See `tests/support/harness_delivery.rs` for the
+complete server and worker setup.
 
 ## Standalone delivery
 

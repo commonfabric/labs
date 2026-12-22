@@ -354,7 +354,10 @@ leaves from a handler's commit.
   claims, renews, and records there
   ([RUN-15](28-harness-runs-and-records.md#the-worker)). The connector removes
   the notice, by a second event, when the request's row has a result or is
-  canceled. A notice is a row of the requester's home and is read by nobody
+  canceled. The home keeps a _run_ for the request, which holds its identifier,
+  the addresses of its space and its queue, and its status, so that the person
+  can find a request that has ended. A third event removes the run when the
+  request's row is removed. A notice or a run is a row of the requester's home and is read by nobody
   else. Where the requester has no home space, no notice is written and the
   request waits.
 
@@ -502,6 +505,23 @@ and the server treats its events as it treats any session's.
   The response confidentiality bounds writes to the request (IDENT-26).
   Completion supplies the durable response to the original effect.
   The server opens no connection to the harness.
+
+  The requester ends a request with the verb `cancel` and deletes an ended
+  one with `remove`. The connector admits both only in a session of the
+  requester's own (IDENT-9), so neither an agent acting for the requester,
+  another writer nor an owner of the space can send them. `cancel` takes a
+  pending or a claimed row, whether or not its lease has expired, and leaves
+  the status `canceled`, which is terminal. The original effect then has an
+  error response of kind `canceled`. `remove` deletes the row, with its prompt,
+  its progress and its result, once the row is completed or canceled. The
+  server refuses it as busy until the response to the effect is recorded, so
+  removal loses no response.
+
+  The space orders these verbs with those of the workers. Of a cancellation and
+  a result, the first to commit stands and the other is refused. After a
+  cancellation commits, `claim`, `renew`, `recordProgress` and `recordResult`
+  are refused, so an expired lease cannot be taken over. A claim that commits
+  first does not prevent the cancellation.
 
 ### Results that are large
 
@@ -751,6 +771,15 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request, renews and completes it. The displaced worker can do neither.
   Reopen the store and check the response, attempt count and delivery to
   the requesting handler.
+- **T-EFFECT-22. Canceling a harness request.** With a public and with a
+  private response, the requester cancels a queued request, a claimed one and
+  one whose lease has expired. No worker can claim, renew or complete any of
+  them, and each effect's response is `canceled`. A cancellation is sent
+  together with a claim, and the request ends canceled in either order. One is
+  sent together with a result, and exactly one of the two commits. An agent
+  acting for the requester, another writer and that writer's agent are refused
+  both verbs. A request that has not ended cannot be removed. After every
+  request is removed the queue is empty and the responses remain.
 
 ## Interfaces to other modules
 

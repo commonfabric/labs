@@ -892,10 +892,12 @@ impl Run {
 
     /// Ends the run as failed with the class `interrupted` (RUN-25).
     /// `differs` is the field of the session's snapshot for which the
-    /// session was refused a restore, where it was.
+    /// session was refused a restore, where it was. `restored` says whether
+    /// the session holds its providers. A canceled run ends as `cancelled`.
     pub(crate) async fn interrupt(
         mut self,
         differs: Option<&'static str>,
+        restored: bool,
     ) -> Result<TerminalReport, Failure> {
         let message = match differs {
             None => "The run was in flight when its process ended, and it was not resumed.".into(),
@@ -914,12 +916,9 @@ impl Run {
                 )
             },
         };
-        self.end(
-            interrupted,
-            differs.is_none() && !self.flight.canceled.superseded(),
-        )
-        .await?
-        .ok_or_else(|| failure::corrupt("a failed run did not end"))
+        self.end(interrupted, restored)
+            .await?
+            .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
 
     fn status(&self, status: RunStatus) {

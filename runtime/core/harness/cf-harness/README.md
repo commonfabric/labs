@@ -111,12 +111,20 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
-with progress enabled, the worker sends the latest `report_progress` message in
-each interval. A refused progress write leaves the run in flight. The worker
-intersects the profile's read bound with the request's `readCeiling` before
-opening the run and writing to the queue. A structured request supplies the
-schema that `submit_result` must satisfy.
+exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
+request with progress enabled, the worker sends the latest `report_progress`
+message in each interval. A refused progress write leaves the run in flight. The
+worker intersects the profile's read bound with the request's `readCeiling`
+before opening the run and writing to the queue. A structured request supplies
+the schema that `submit_result` must satisfy.
+
+The requester can stop a request with the pattern's `cancel` verb or
+[`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
+worker reads the canceled row, stops the model request, tool calls and child
+runs, and ends the run as `cancelled`. It never claims a canceled request. A
+worker that follows Home and is stopped at that moment does not see the row
+again after it restarts, because Home lists only active requests. The stored run
+then stays in flight and does nothing.
 
 ## Who may give a command
 
