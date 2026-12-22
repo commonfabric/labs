@@ -86,6 +86,33 @@ impl<'a> Window<'a> {
     }
 }
 
+/// Reads a window of an array the reader already holds whole. A mounted child
+/// does so, because its parent projects the instance for both of them.
+pub(crate) fn window(
+    array: &Datum,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+    remaining: &mut u64,
+) -> Result<(Datum, usize), Refusal> {
+    let window = Window::new(args)?;
+    let Value::Array(items) = &*array.value else {
+        return Err(Refusal::InvalidInput);
+    };
+    let mut membership = array.label.clone();
+    let mut values = Vec::with_capacity(window.count.min(items.len()));
+    for item in items {
+        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+        if window.include(item, &Translation::Copy, &mut membership, labels, remaining)?
+            && values.len() < window.count
+        {
+            values.push(item.clone());
+        }
+    }
+    let value = Datum::new(Value::Array(values), membership);
+    let bytes = transfer_size(&value)?;
+    Ok((value, bytes))
+}
+
 /// Keeps an already admitted executable and its imports alive for one read.
 pub trait SourcePlan {
     fn plan(&self) -> VerifiedPlan<'_>;

@@ -2469,6 +2469,14 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Leaf>}>)=>({
 }));
 "#;
 
+/// `title` is an error when the number of digits is out of range.
+const FAILING: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string,digits:number}>)=>({
+    title:(1).toFixed(s.digits), own:s.title
+}));
+"#;
+
 fn page(contract: &str, body: &str) -> String {
     format!(
         r#"
@@ -2562,12 +2570,6 @@ async fn revocation_withdraws_open_views_of_the_source() {
 #[tokio::test]
 async fn a_guard_can_replace_the_value_it_tests() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
-    let failing = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string,digits:number}>)=>({
-    title:(1).toFixed(s.digits), own:s.title
-}));
-"#;
     let shapes = [
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title+\"!\"}</p>",
@@ -2577,7 +2579,7 @@ export const Page = pattern((s:PatternState<{title:string,digits:number}>)=>({
     let digits = |n: f64| ("digits", Value::Number(n.to_bits()));
     let mut providers = Vec::new();
     for (n, space) in [(1, near), (4, middle)] {
-        let lock = pattern(&mut owner, space, failing, n).await;
+        let lock = pattern(&mut owner, space, FAILING, n).await;
         let bindings = [("title", text("own")), digits(200.0)];
         providers.push(instance(&mut owner, space, &lock, n + 1, &bindings).await);
     }
@@ -2638,5 +2640,214 @@ async fn a_denied_source_leaves_the_middle_page_readable() {
     assert_value(&first.rows, text("secret"));
     let first = shows(open(&server, 2, app, &lock).await, "middle");
     assert_value(&first.rows, text("gone"));
+    server.stop().await;
+}
+
+/// Reports whether a mounted child, rather than its parent, shows a value.
+fn child_shows(table: &[u8], delta: bool, expected: &str) -> bool {
+    commonfabric_core_abi::resolve::mount_delivery(table, delta)
+        .unwrap()
+        .windows
+        .iter()
+        .any(|window| contains_value(&table[window.clone()], text(expected)))
+}
+
+fn parent(slot: &str, contract: &str, child: &str, body: &str) -> String {
+    format!(
+        r#"
+import {{pattern,isUnavailable,type InstanceRef,type PatternState,UI}} from "@commonfabric/pattern-language";
+type Board={contract};
+const Child = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div>{child}</div> }}));
+const Outer = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div><Child source={{s.source}}/></div> }}));
+export const Page = pattern((s:PatternState<{{{slot}:InstanceRef<Board>}}>)=>({{ [UI]: <div>{body}</div> }}));
+export default Page;
+"#
+    )
+}
+
+// VIEW-80. A mounted child reads the instance its parent passes, for every
+// kind of member and whatever else the parent reads from that instance.
+#[tokio::test]
+async fn a_mounted_child_reads_the_instance_its_parent_passes() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let contract = "{items:{title:string}[],title:string,note?:string}";
+    let list = "{s.source.items.map(row=><span>{row.title}</span>)}";
+    let scalar = "<p>{s.source.title}</p>";
+    let slice = r#"<p>{s.source.items.slice(0,1).at(0)?.title ?? "empty"}</p>"#;
+    let pass = "<Child source={s.card}/>";
+    let present = "{s.card !== undefined && <Child source={s.card}/>}";
+    let sliced = r#"<p>{s.card.items.slice(0,1).at(0)?.title ?? "empty"}</p>"#;
+    let cases = [
+        ("list", "card", list, pass.to_owned()),
+        ("scalar", "card", scalar, pass.to_owned()),
+        ("slice", "card", slice, pass.to_owned()),
+        (
+            "absent member",
+            "card",
+            r#"<p>{s.source.title}{s.source.note ?? "bare"}</p>"#,
+            pass.to_owned(),
+        ),
+        ("parent slice", "card", list, format!("{sliced}{pass}")),
+        ("both slice", "card", slice, format!("{sliced}{pass}")),
+        (
+            "parent list",
+            "card",
+            list,
+            format!("{{s.card.items.map(r=><p>{{r.title}}</p>)}}{pass}"),
+        ),
+        (
+            "one per row",
+            "card",
+            scalar,
+            "{s.card.items.map(r=><Child source={s.card}/>)}".to_owned(),
+        ),
+        ("optional list", "card?", list, present.to_owned()),
+        ("optional scalar", "card?", scalar, present.to_owned()),
+        (
+            "grandchild",
+            "card",
+            list,
+            "<Outer source={s.card}/>".to_owned(),
+        ),
+    ];
+    let mut providers = Vec::new();
+    for (n, space) in [(1, near), (4, middle)] {
+        let leaf = pattern(&mut owner, space, LEAF, n).await;
+        let [Value::Array(one), Value::Array(two)] = [items(&leaf, "one"), items(&leaf, "two")]
+        else {
+            unreachable!()
+        };
+        let both = Value::Array(one.into_iter().chain(two).collect());
+        let bindings = [("title", text("one")), ("items", both)];
+        let made = instance(&mut owner, space, &leaf, n + 1, &bindings).await;
+        providers.push((space, made, leaf));
+    }
+    let mut pages = Vec::new();
+    let mut n = 10;
+    for (name, slot, child, body) in &cases {
+        let source = parent(slot, contract, child, body);
+        let lock = pattern(&mut owner, near, &source, n).await;
+        for (i, (_, provider, _)) in providers.iter().enumerate() {
+            let card = if i == 0 {
+                Value::Ref(provider.1)
+            } else {
+                address(&server, *provider)
+            };
+            n += 1;
+            let app = instance(&mut owner, near, &lock, n, &[("card", card)]).await;
+            pages.push((format!("{name} from provider {i}"), app, lock.clone()));
+        }
+        n += 1;
+    }
+    let mut failures = Vec::new();
+    let mut readers = Vec::new();
+    for (name, app, lock) in pages {
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+        let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
+        match ServerMessage::decode(&exchange(&mut tab, request).await).unwrap() {
+            ServerMessage::First(first)
+                if child_shows(&first.dictionaries.identifiers, false, "one") =>
+            {
+                readers.push((name, tab));
+            }
+            ServerMessage::First(_) => failures.push(format!("{name}: no value in the child")),
+            other => failures.push(format!("{name}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    for (n, (space, provider, leaf)) in (200..).zip(&providers) {
+        bind_title(&mut owner, *space, provider.1, leaf, n, text("two")).await;
+    }
+    for (name, reader) in &mut readers {
+        let updated = until(reader, |frame, ended| {
+            assert_eq!(ended, 0, "{name}");
+            child_shows(&frame.dictionaries.identifiers, true, "two")
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), updated)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the child kept its old value"));
+    }
+    server.stop().await;
+}
+
+// VIEW-79 to VIEW-81 inside a mounted child.
+#[tokio::test]
+async fn a_mounted_child_can_replace_an_unavailable_member() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = parent(
+        "card",
+        "{title:string,own:string}",
+        r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
+        "<Child source={s.card}/>",
+    );
+    let lock = pattern(&mut owner, near, &source, 10).await;
+    for (n, space) in [(1, near), (4, middle)] {
+        let failing = pattern(&mut owner, space, FAILING, n).await;
+        let digits = ("digits", Value::Number(200f64.to_bits()));
+        let bindings = [("title", text("own")), digits];
+        let provider = instance(&mut owner, space, &failing, n + 1, &bindings).await;
+        let card = if space.0 == near.0 {
+            Value::Ref(provider.1)
+        } else {
+            address(&server, provider)
+        };
+        let app = instance(&mut owner, near, &lock, n + 10, &[("card", card)]).await;
+        let ServerMessage::First(first) = open(&server, 2, app, &lock).await else {
+            panic!("the page is refused for provider {n}")
+        };
+        for expected in ["own", "gone"] {
+            let table = &first.dictionaries.identifiers;
+            assert!(child_shows(table, false, expected), "{expected} from {n}");
+        }
+    }
+    server.stop().await;
+}
+
+// The choice of an instance is an observation. What a child reads from the
+// chosen instance carries the label of the data that chose it.
+#[tokio::test]
+async fn a_child_labels_an_instance_chosen_by_private_data() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let source = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={title:string};
+type Private=Confidential<boolean,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
+const Child = pattern((s:PatternState<{source:InstanceRef<Board>}>)=>({ [UI]: <p>{s.source.title}</p> }));
+export const Page = pattern((s:PatternState<{first:Private,one:InstanceRef<Board>,two:InstanceRef<Board>}>)=>({
+    [UI]: <div><Child source={s.first ? s.one : s.two}/></div>
+}));
+export default Page;
+"#
+    .replace("OWNER", &did(&id(1)));
+    let card = pattern(&mut owner, near, CARD, 1).await;
+    let one = instance(&mut owner, near, &card, 2, &[("title", text("one"))]).await;
+    let two = instance(&mut owner, near, &card, 3, &[("title", text("two"))]).await;
+    let lock = pattern(&mut owner, near, &source, 4).await;
+    let bindings = [
+        ("first", Value::Bool(true)),
+        ("one", Value::Ref(one.1)),
+        ("two", Value::Ref(two.1)),
+    ];
+    let app = instance(&mut owner, near, &lock, 5, &bindings).await;
+    let ServerMessage::First(first) = open(&server, 1, app, &lock).await else {
+        panic!("the owner cannot read the page")
+    };
+    let table = &first.dictionaries.identifiers;
+    assert!(child_shows(table, false, "one"));
+    let owner: Vec<_> = did(&id(1))
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let child = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+    assert!(
+        child.windows.iter().all(|window| table[window.clone()]
+            .windows(owner.len())
+            .any(|bytes| bytes == owner)),
+        "the child's value lacks the owner's label"
+    );
+    assert!(matches!(
+        open(&server, 2, app, &lock).await,
+        ServerMessage::Refusal(_)
+    ));
     server.stop().await;
 }

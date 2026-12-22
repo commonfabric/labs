@@ -1714,7 +1714,7 @@ impl<'a> Lower<'a, '_> {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
             {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
+                for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let input =
@@ -1755,6 +1755,15 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
+                    if !self.entry {
+                        self.plan.interface.member_inputs.insert(
+                            input,
+                            MemberInput {
+                                instance: slot.input,
+                                export,
+                            },
+                        );
+                    }
                     self.projections.insert((name.clone(), label), input);
                 }
             }

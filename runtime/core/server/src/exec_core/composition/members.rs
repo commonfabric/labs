@@ -158,26 +158,21 @@ impl Declaration<'_> {
             };
             let input = InputId(argument);
             world.member_arrays.remove(&input);
-            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
-                if self.plan.array_type(required).is_some() {
-                    world.member_arrays.insert(
-                        input,
-                        commonfabric_core_exec::runtime::ArraySource::Member(id, interface, export),
-                    );
+            match projected_member(world, id, interface, export) {
+                Some(value) if !matches!(*value.value, Value::Reason(_)) => {
+                    if self.plan.array_type(required).is_some() {
+                        world.member_arrays.insert(
+                            input,
+                            commonfabric_core_exec::runtime::ArraySource::Member(
+                                id, interface, export,
+                            ),
+                        );
+                    }
+                    arguments.insert(input, value);
                 }
-                arguments.insert(input, value.clone());
-            } else {
-                // VIEW-80. A computation of this input reads the reason and
-                // its label (VIEW-83) in place of the value. An array read
-                // only through its window has neither.
-                let reason = world
-                    .member_unavailable
-                    .get(&(id, interface, Some(export)))
-                    .map(|mark| {
-                        let reason = Value::Reason(UnavailableReason::Refused);
-                        Datum::new(reason, mark.label.clone())
-                    });
-                missing.insert(input, reason);
+                reason => {
+                    missing.insert(input, reason);
+                }
             }
         }
         for (&q, query) in &self.plan.queries {
@@ -198,6 +193,23 @@ impl Declaration<'_> {
         }
         Ok(arguments)
     }
+}
+
+/// The argument for an input that reads one projected member. VIEW-80 has a
+/// computation of a withheld member read the reason, with its label (VIEW-83),
+/// in place of the value. An array read only through its window has neither.
+pub(crate) fn projected_member(
+    world: &World,
+    handle: Id,
+    interface: InterfaceId,
+    export: ExportFieldId,
+) -> Option<Datum> {
+    let slot = (handle, interface, Some(export));
+    world.member_values.get(&slot).cloned().or_else(|| {
+        let mark = world.member_unavailable.get(&slot)?;
+        let reason = Value::Reason(UnavailableReason::Refused);
+        Some(Datum::new(reason, mark.label.clone()))
+    })
 }
 
 impl Frame {

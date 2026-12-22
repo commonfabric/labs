@@ -325,11 +325,52 @@ impl ExecutablePlan {
         self.reads_member_operation(interface, field, |kind| kind == LibraryOpId::MEMBER_WINDOW)
     }
 
+    /// Reports whether a mounted child can receive an instance of a contract.
+    /// A column is matched by its ID in any row, which can only add a match.
+    fn passes_instance(&self, interface: InterfaceId) -> bool {
+        let instance = |ty: TypeId| {
+            let ty = match self.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            matches!(self.types[ty.0 as usize],
+                TypeDef::Reference { kind: RefKind::Instance { interface: id } } if id == interface)
+        };
+        let mut pending: Vec<_> = self.templates.values().map(|t| &t.root).collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => pending.extend(children),
+                TemplateNode::Application { bindings, .. }
+                    if bindings.values().any(|binding| match binding {
+                        Binding::Input { input } => instance(self.inputs[input].ty),
+                        Binding::Compute { function } => {
+                            let signature = self.functions[function.0 as usize].signature;
+                            matches!(self.types[signature.0 as usize],
+                                TypeDef::Signature { result, .. } if instance(result))
+                        }
+                        Binding::Column { field } => self.types.iter().any(|ty| {
+                            matches!(ty, TypeDef::Row { fields }
+                                if fields.get(field).is_some_and(|f| instance(f.ty)))
+                        }),
+                        _ => false,
+                    }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// A window can replace a full transfer only if no other use needs it.
     /// Older direct reads and handlers can use synthetic scalar inputs. Keep
     /// those whenever a parameter uses the same type.
     pub fn window_only(&self, interface: InterfaceId, field: ExportFieldId) -> bool {
         if !self.reads_window(interface, Some(field))
+            || self.passes_instance(interface)
             || self.reads_member_operation(interface, Some(field), |kind| {
                 matches!(
                     kind,

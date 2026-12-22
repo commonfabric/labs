@@ -554,8 +554,7 @@ impl Machine<'_, '_, '_> {
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&member))
-                                .ok_or_else(Failure::read_refused)?;
+                                .and_then(|sources| sources.get(&member));
                             let contract = self
                                 .plan
                                 .interface
@@ -564,8 +563,8 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let (value, bytes) = source
-                                .call(
+                            let result = if let Some(source) = source {
+                                source.call(
                                     self.environment,
                                     contract,
                                     member,
@@ -573,10 +572,23 @@ impl Machine<'_, '_, '_> {
                                     self.labels,
                                     &mut remaining,
                                 )
-                                .map_err(|err| match err {
-                                    crate::Refusal::Limit => Failure::limit(),
-                                    _ => Failure::read_refused(),
-                                })?;
+                            } else {
+                                let array = world
+                                    .member_values
+                                    .get(&(handle, interface, Some(field)))
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW)
+                                    .ok_or_else(Failure::read_refused)?;
+                                crate::eval::member::window(
+                                    array,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
+                                )
+                            };
+                            let (value, bytes) = result.map_err(|err| match err {
+                                crate::Refusal::Limit => Failure::limit(),
+                                _ => Failure::read_refused(),
+                            })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;

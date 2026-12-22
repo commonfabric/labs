@@ -577,6 +577,32 @@ impl Schema<'_> {
         for view in &interface.sequences {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
         }
+        for (&id, member) in &interface.member_inputs {
+            let RefKind::Instance { interface } =
+                self.reference(self.input(member.instance)?.ty)?
+            else {
+                return Err(InvalidReferenceKind);
+            };
+            let export = &self
+                .interface(*interface)?
+                .outputs
+                .get(&member.export)
+                .ok_or(InvalidBinding)?
+                .ty;
+            let input = self.input(id)?;
+            let ty = match self.ty(input.ty)? {
+                TypeDef::Optional { value } if export.optional => *value,
+                _ if export.optional => return Err(InvalidBinding),
+                _ => input.ty,
+            };
+            require(
+                ty == export.ty
+                    && input.requires_integrity == export.requires_integrity
+                    && input.wish.is_none()
+                    && input.default.is_none(),
+                InvalidBinding,
+            )?;
+        }
         if let Some(input) = interface.delegate {
             let def = self.input(input)?;
             let RefKind::Instance { interface: id } = self.reference(def.ty)? else {
