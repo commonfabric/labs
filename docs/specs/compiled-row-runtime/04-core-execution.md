@@ -49,8 +49,9 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
 [Targets and measurement](01-targets-and-measurement.md#floors)),
-`workloads` (plans written by hand, and the builder for them), and `tests`
-(harnesses that span crates).
+`workloads` (plans written by hand, and the builder for them), `testgen`
+([generators](14-verification.md#generators) of plans and states), and
+`tests` (harnesses that span crates).
 
 - **CORE-1.** `reference` does not depend on `exec` or `store`, and `exec`
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
