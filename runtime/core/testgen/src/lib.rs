@@ -7,6 +7,7 @@ pub mod case;
 pub mod choices;
 pub mod coverage;
 pub mod handlers;
+pub mod mutations;
 pub mod reduce;
 pub mod render;
 pub mod schema;
