@@ -374,6 +374,146 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
 }
 
 #[tokio::test]
+async fn t_space_14_an_owner_deletes_without_evidence_only_what_nobody_else_reads() {
+    use commonfabric_core_client::{
+        Client, ClientError, Credentials, Journal, Surface, parse_lenient,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let delete = |n, evidence| event(target, n, SpaceVerbId::Delete, one(target.0), evidence);
+    let evidence = |f: FrameMessage| {
+        matches!(&f.outcomes[0].kind, Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Evidence)
+    };
+    // Another owner reads the space.
+    commit(
+        &mut owner,
+        target,
+        30,
+        SpaceVerb::Grant(person(2), Role::Owner),
+    )
+    .await;
+    assert!(evidence(invoke(&mut owner, delete(31, None)).await));
+    commit(&mut owner, target, 32, SpaceVerb::Revoke(person(2))).await;
+    // Evidence that does not decode is not the absence of evidence.
+    assert!(evidence(
+        invoke(&mut owner, delete(36, Some(vec![1, 2, 3]))).await
+    ));
+    drop(owner);
+    // A device's session holds a delegation, not the principal's own key.
+    let start = now() / 1000 * 1000;
+    for (n, kind) in [(37, Kind::Represents), (38, Kind::ActsFor)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            kind,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let (mut device, _) = server.open(2, vec![link.encode().unwrap()]).await;
+        assert!(evidence(invoke(&mut device, delete(n, None)).await));
+    }
+    let origin = format!("ws://{}", server.addr);
+    let connect = |scope| {
+        Client::connect(
+            &origin,
+            Arc::new(Credentials {
+                signer: key(1),
+                chain: vec![],
+                scope,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join("journal")),
+            None,
+        )
+    };
+    let base = format!("cf://{}/{}", server.addr, did(&target.0));
+    let space = parse_lenient(&base, None).unwrap();
+    let outcome = |reply: serde_json::Value| (reply["status"].clone(), reply["class"].clone());
+    let committed = (json!("committed"), serde_json::Value::Null);
+    let refused = (json!("refused"), json!("evidence"));
+    // A session of the principal's own key with a scope deletes nothing.
+    let bound = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![did(&target.0).parse().unwrap()]),
+        ..Scope::ALL
+    };
+    let mut bounded = connect(Some(bound)).await.unwrap();
+    let reply = bounded.delete_unshared(&space, [50; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), refused);
+    drop(bounded);
+    let mut client = connect(None).await.unwrap();
+    let verb = |name: &str| parse_lenient(&format!("{base}/~space/{name}"), None).unwrap();
+    // An open invitation lets its addressee read the space's preview.
+    let invite = json!({
+        "id": hex::encode([7; 16]),
+        "role": Role::Reader as u8,
+        "expiresAtMs": now() + 50000,
+        "uses": 1,
+        "note": "",
+        "addressee": hex::encode(id(3)),
+    });
+    let reply = client
+        .call_reviewed(
+            &verb("invite"),
+            invite,
+            [60; 32],
+            Surface::Native,
+            &mut |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome(reply.json), committed);
+    let reply = client.delete_unshared(&space, [61; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), refused);
+    let withdraw = json!({"id": hex::encode([7; 16])});
+    let reply = client
+        .call(&verb("withdraw"), withdraw, [62; 32], &mut |_| Ok(false))
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for (n, subject, role) in [
+        (1, hex::encode(id(3)), Role::Reader),
+        (3, String::new(), Role::Reader),
+        (5, hex::encode(id(3)), Role::Sender),
+    ] {
+        let grant = json!({"subject": subject, "role": role as u8});
+        let reply = client
+            .call_reviewed(&verb("grant"), grant, [n; 32], Surface::Native, &mut |_| {
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), committed);
+        let reply = client.delete_unshared(&space, [n + 10; 32]).await.unwrap();
+        assert_eq!(outcome(reply.json), refused);
+        let revoke = json!({"subject": subject});
+        let reply = client
+            .call_reviewed(
+                &verb("revoke"),
+                revoke,
+                [n + 1; 32],
+                Surface::Native,
+                &mut |_| Ok(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome(reply.json), committed);
+    }
+    let reply = client.delete_unshared(&space, [20; 32]).await.unwrap();
+    assert_eq!(outcome(reply.json), committed);
+    let gone = client.read(&verb("me"), Default::default()).await;
+    let gone = ClientError::classify(gone.unwrap_err());
+    assert!(matches!(gone, ClientError::NotFound(_)), "{gone:?}");
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

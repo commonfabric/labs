@@ -821,6 +821,14 @@ impl Live {
                         time,
                     )?);
                 }
+                // RULING-PENDING(SPACE-26) Q27. A `delete` with no evidence
+                // comes only from a session of the principal's own key.
+                if verb.id() == SpaceVerbId::Delete
+                    && evidence.is_none()
+                    && (m.evidence.is_some() || !peer.direct())
+                {
+                    return Err(ReasonClass::Evidence.into());
+                }
                 let writer = if verb.id() == SpaceVerbId::Leave {
                     self.application
                         .writer_turn(self.core.store(), self.engine.as_mut())?
