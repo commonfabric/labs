@@ -3652,10 +3652,10 @@ impl Shared {
                 },
                 |d| {
                     let bytes = d.encode()?;
-                    // The session can append the space key as a tagged field.
-                    let key =
-                        1 + size_of::<u32>() + size_of::<commonfabric_core_identity::PublicKey>();
-                    if bytes.len() > commonfabric_core_protocol::MAX_FRAME_BYTES - key {
+                    if bytes.len()
+                        > commonfabric_core_protocol::MAX_FRAME_BYTES
+                            - peer.verified.description_suffix_bytes
+                    {
                         return None;
                     }
                     let mut ids = peer.ids.lock().unwrap();
