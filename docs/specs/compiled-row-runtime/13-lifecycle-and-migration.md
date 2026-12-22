@@ -724,6 +724,15 @@ an outcome, a retry key, and a place in the batch log
   events under the old plan. With three instances of the pattern in the
   space, all three run the new plan after the one upgrade event, and no
   command upgrades one of them alone (LIFE-15).
+- **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
+  only what `cf init` provisions: no space, no member, and no row of the
+  Cell runtime (LIFE-26, LIFE-27).
+- **T-LIFE-6. What the Cell runtime gave is refused.** An address, a session
+  proof, an invitation, and a delegation of the Cell runtime are each
+  refused, and so is an Ed25519 key. An ML-DSA-65 principal that no one has
+  granted a role holds none in any space (LIFE-31).
+- **T-LIFE-7. No path for importing rows.** The core exports no call that
+  writes rows other than through an event (LIFE-27).
 - **T-LIFE-8. Undo, branch, recovery.** An undo of a field someone else
   changed since leaves it. A restored value lacks the integrity bound to
   the earlier value. A policy tightened on a branch does not affect the
@@ -783,11 +792,9 @@ an outcome, a retry key, and a place in the batch log
   and an upgrade from changed source extend the chain, the second marked
   as having two bundles. After a restart, and after a replay of the log,
   the chain is the same.
-- **T-LIFE-12. Nothing carried.** A new deployment holds only what
-  `cf init` provisions. An address, a session proof, an invitation, and a
-  delegation of the Cell runtime, and an Ed25519 key, are each refused. The core exports
-  no call that writes rows other than through an event. A search of the
-  engine's sources finds no reader of the Cell runtime's store.
+- **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
+  sources finds no reader of the Cell runtime's store and no client of a
+  Cell runtime deployment (LIFE-26, LIFE-27).
 - **T-LIFE-16. A conditional save.** Two editors fetch a bundle at one
   revision. The first saves with its condition and commits. The second
   saves with the same condition and is refused with class `guard`, the
@@ -829,6 +836,10 @@ an outcome, a retry key, and a place in the batch log
   effect, and leaves the main line's positions unchanged. A `save` that
   names the branch reports the upgrade's changes and installs nothing on
   the main line. A `reader` is refused `history` and `branches`.
+- **T-LIFE-23. Data moved by hand.** Rows a client writes through the
+  protocol, from data a person copied by hand, are the rows the same verbs
+  write for any client: they carry that client's labels and integrity, and
+  the client as issuer (LIFE-88).
 - **T-LIFE-24. Pattern tests.** A pattern with one verb a `writer` may call,
   one reviewed verb, an invitation that expires, and a control shown only to
   its owner has a test file with two principals. The run passes, and it
