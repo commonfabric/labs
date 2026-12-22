@@ -798,8 +798,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-96.** A firing at a time has the principal that a record fixes
   ([LABEL-99](08-labels-and-policy.md#the-acting-principal-and-evidence)). For
   an issue in the space scope the record is that of the latest event whose
-  commit changed the time or the event of the call. In the user scope the
-  principal is the user it fires for. For a period it is the record of the
+  commit changed the time or the event of the call. A row that the event refers
+  to is not part of the event. The handler reads it as it is when the firing
+  runs, and each value in it keeps the integrity of whoever wrote it
+  (LABEL-108). In the user scope the principal is the user it fires for. For a period it is the record of the
   instance's creation. The check of VIEW-67 is made for that principal when the
   firing runs. No session of theirs has to be open. A chain that holds only
   `represents` links, none of which narrows the person's access, does not bind
@@ -977,8 +979,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   changed twice sends one event, at the last time, and a removed one sends
   none. A period runs at each of its times, and once for three it missed. The
   firing runs as the last person who changed the time or the event, with their
-  session closed. One set by a delegate whose delegation has expired is
-  refused. A
+  session closed. Where an owner set the time and a writer then changes a value
+  that the event holds, a handler that only an owner may run is refused. Where
+  the writer changes the same value in a row the event refers to, the handler
+  runs as the owner and reads the writer's value without the owner's
+  integrity. An event whose time was set by a delegate whose delegation has
+  expired is refused. A
   trigger query past its fuel fires nothing, and the record of the
   evaluation says that it failed. Two such commits give one report, which
   names the bound, and another rule of the same plan still fires.

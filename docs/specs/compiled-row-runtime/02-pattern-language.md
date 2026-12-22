@@ -1292,8 +1292,17 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   the time the key as well. The call's value reads as pending until the event is
   sent. Nobody has to be connected at that time, and the space need not be
   loaded. An event whose time passed while no server ran is sent once, when one
-  runs. [VIEW-96](07-queries-views-and-rules.md#rules) says which person the
-  event runs as.
+  runs. The event runs as the person who last changed its time or the event
+  itself ([VIEW-96](07-queries-views-and-rules.md#rules)). A reference in an
+  event is the same reference whatever the row it names holds, so a change of
+  that row is not a change of the event. In
+  `once(addMember, { task }, { at: task.due })`, where Ada set the time and Ben
+  then changes `task.assignee`, the event still runs as Ada, and a handler that
+  adds `task.assignee` adds the person Ben chose. An author prevents this in
+  one of three ways: by limiting who may write the field, by putting the value
+  in the event, as `{ who: task.assignee }`, so that Ben's change makes it
+  Ben's event, or by requiring in the handler the integrity the value must have
+  (LABEL-93).
 
   An invented example:
 
