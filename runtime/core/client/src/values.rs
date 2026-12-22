@@ -203,14 +203,21 @@ impl NameBudget {
                 Json::Object(decoded)
             }
             Value::Union(tag, value) => {
-                let payload = match schema {
-                    Some(Type::Union(cases)) => cases
-                        .iter()
-                        .find(|case| case.id == *tag)
-                        .map(|case| &case.ty),
-                    _ => None,
-                };
-                json!({"tag":tag,"value":value.as_ref().map(|v|self.output_as(v,base,payload)).transpose()?})
+                // A named case has the form a call takes.
+                if let Some(Type::Union(cases)) = schema
+                    && let Some(case) = cases.iter().find(|case| case.id == *tag)
+                {
+                    let name = self.copy(&case.name)?;
+                    match value {
+                        Some(v) => {
+                            let payload = self.output_as(v, base, Some(&case.ty))?;
+                            Json::Object([(name, payload)].into_iter().collect())
+                        }
+                        None => Json::String(name),
+                    }
+                } else {
+                    json!({"tag":tag,"value":value.as_ref().map(|v|self.output_as(v,base,None)).transpose()?})
+                }
             }
             Value::Vector(v) => json!(v),
             Value::Blob(v) => {
@@ -776,6 +783,39 @@ mod tests {
             NameBudget(19)
                 .output_as(&rows, &base, Some(&schema))
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_case_has_the_form_a_call_takes() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let field = |id, name: &str, ty| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        };
+        let done = Type::Record(vec![field(0, "by", Type::Scalar("string".into()))]);
+        let schema = Type::Union(vec![
+            field(3, "open", Type::Scalar("unit".into())),
+            field(5, "done", done),
+        ]);
+        let done = Value::Record([(0, Value::Text(b"Ada".to_vec()))].into());
+        let done = Value::Union(5, Some(Box::new(done)));
+        let mut names = NameBudget::default();
+        assert_eq!(
+            names.output_as(&done, &base, Some(&schema))?,
+            json!({"done":{"by":"Ada"}})
+        );
+        assert_eq!(
+            names.output_as(&Value::Union(3, None), &base, Some(&schema))?,
+            json!("open")
+        );
+        assert_eq!(
+            names.output_as(&done, &base, None)?,
+            json!({"tag":5,"value":{"0":"Ada"}})
         );
         Ok(())
     }

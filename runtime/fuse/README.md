@@ -13,6 +13,13 @@ deno run -A runtime/fuse/mod.ts "$MOUNTPOINT" --api-url "$URL" \
   --identity "$IDENTITY" --row-deployment "$DEPLOYMENT"
 ```
 
+A row file holds JSON with the names the pattern declares, inside nested records
+too. A string literal union shows its literal, and a tagged record shows an
+object with its case name, such as `{"closed":{"by":"Ada"}}`. Write an event to
+a verb's file in the same form. If a description is too large to carry its
+nested names, nested fields show their positions as keys, and an event uses
+those keys.
+
 Use `--space` to select spaces, `--row-delegation` for a delegation file and
 `--row-journal` for the journal directory. Run
 `deno test -A --frozen runtime/fuse/` for the platform and projection tests.
