@@ -22,7 +22,7 @@ use commonfabric_core_client::{self as client, Client, ClientError, Credentials,
 use commonfabric_core_identity::{Delegation, MlDsa65Did, Scope, SigningKey, verify_chain};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::describe::{Described, Export, ExportKind};
-use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
+use harness_loop::{BoxFuture, Call, Fault, Opening, Provider, Reference};
 use harness_records::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
