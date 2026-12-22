@@ -1602,6 +1602,17 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("duplicate attribute"));
             }
         }
+        if tag == "cf-url-param"
+            && (events.is_empty()
+                || events
+                    .values()
+                    .any(|event: &EventBinding| event.prediction != Prediction::SessionLocal))
+        {
+            return Err(f.fail(
+                "opening a link sends this event, so bind a handler that reads and writes only \
+                 `PerSession` state",
+            ));
+        }
         if choices.pending.is_empty() {
             self.pair_control(f, p, &attributes, &mut events, choices)?;
         }

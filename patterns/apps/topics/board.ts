@@ -78,7 +78,8 @@ export interface Board extends Filing {
   needle: PerSession<Private<Default<string, "">>>;
   query: PerSession<Private<Default<string, "">>>;
   mode: PerSession<Default<"activity" | "words", "activity">>;
-  selectedNumber: PerSession<Private<Default<number, 0>>>;
+  /** The open topic, or 0. It is shown in the page's URL. */
+  openNumber: PerSession<Default<number, 0>>;
   title: PerSession<Private<Default<string, "">>>;
   body: PerSession<Private<Default<string, "">>>;
   authorName: PerSession<Private<Default<string, "Guest">>>;
@@ -369,12 +370,20 @@ export const setMode = handler<{ mode: Board["mode"] }, Pick<Board, "mode">>(
 );
 export const selectTopic = handler<
   { number: number },
-  Pick<Board, "selectedNumber" | "commentDraft" | "url">
+  Pick<Board, "openNumber" | "commentDraft" | "url">
 >(({ number }, state) => {
-  state.selectedNumber = number;
+  state.openNumber = number;
   state.commentDraft = "";
   state.url = "";
 });
+
+/** Opens the topic a link names. Any other text opens none. */
+export const openLinked = handler<Input, Pick<Board, "openNumber">>(
+  ({ detail }, state) => {
+    const number = Number(detail.value);
+    state.openNumber = Number.isSafeInteger(number) && number > 0 ? number : 0;
+  },
+);
 export const changeWindow = handler<{ more: boolean }, Pick<Board, "shown">>(
   ({ more }, state) => {
     state.shown = Math.max(50, state.shown + (more ? 50 : -50));

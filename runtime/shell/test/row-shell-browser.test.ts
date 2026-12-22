@@ -349,4 +349,58 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("shares the open topic with the page's URL in both directions (T-CLIENT-36)", async () => {
+    await exerciseInstance(
+      new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
+      async (page) => {
+        const topic = () => new URL(page.url()).searchParams.get("topic");
+        const heading = (text: string) =>
+          page.getByRole("heading", { name: text, exact: true });
+        const file = async (title: string) => {
+          await page.getByLabel("Title").locator("input").fill(title);
+          await page.getByLabel("Body").locator("input").fill("Text");
+          await page.getByRole("button", { name: "File Topic", exact: true })
+            .click();
+          await page.getByRole("button", { name: title + " · " }).waitFor();
+        };
+        await page.getByText("New Topic", { exact: true }).click();
+        await file("Lunch");
+        await file("Dinner");
+
+        const entries = await page.evaluate(() => history.length);
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await heading("#1 Lunch").waitFor();
+        await page.waitForURL(/[?]topic=1$/);
+        await page.getByRole("button", { name: "#2 Dinner · " }).click();
+        await heading("#2 Dinner").waitFor();
+        await page.waitForURL(/[?]topic=2$/);
+        expect(await page.evaluate(() => history.length)).toBe(entries);
+
+        await page.reload();
+        await heading("#2 Dinner").waitFor();
+        expect(topic()).toBe("2");
+
+        const peer = await page.context().newPage();
+        await peer.goto(page.url().replace("topic=2", "topic=1"));
+        await peer.getByRole("heading", { name: "#1 Lunch", exact: true })
+          .waitFor();
+        expect(new URL(peer.url()).searchParams.get("topic")).toBe("1");
+        await peer.close();
+        expect(topic()).toBe("2");
+
+        // The search text is private and stays out of the URL.
+        await page.getByLabel("Search").locator("input").fill("lunch");
+        await page.getByRole("button", { name: "#2 Dinner · " }).waitFor({
+          state: "hidden",
+        });
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/[?]topic=1$/);
+
+        await page.goto(page.url().replace("topic=1", "topic=nonsense"));
+        await page.getByText("Select a topic to read the discussion.")
+          .waitFor();
+        await page.waitForURL((url) => !url.search);
+      },
+    );
+  });
 });

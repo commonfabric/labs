@@ -31,6 +31,7 @@ import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
+import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
 type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
@@ -267,6 +268,9 @@ export interface RendererOptions {
 
   /** Receives the mounted root's title, including resets. */
   readonly onTitleChange?: (title: string | undefined) => void;
+
+  /** Holds the parameters of the page whose root pattern this draws. */
+  readonly urlParameters?: UrlParameters;
 
   /** Receives only the values written to this control by its template. */
   readonly onSpaceAct?: (
@@ -677,6 +681,37 @@ export class Renderer {
       };
     }
 
+    const urlValues = new Map<DomNode, (value: unknown) => boolean>();
+    for (const { path, name, change } of blueprint.urlParameters) {
+      const element = atPath(fragment, path);
+      const { eventType, handles, payload } = blueprint.events[change];
+      const inputs = (names: readonly string[], value: string) =>
+        Object.fromEntries(names.map((key) => [key, value]));
+      urlValues.set(
+        element,
+        urlParameterWriter(
+          name,
+          () => mounted.owner ? undefined : this.#options.urlParameters,
+          (value) =>
+            // An event cannot be sent while a delivery is being applied.
+            queueMicrotask(() => {
+              if (this.#disposed || !this.#root.contains(element)) return;
+              this.#options.onEvent?.({
+                instance,
+                bindingIndex: change,
+                eventType,
+                handles: inputs(handles, value),
+                payload: inputs(payload, value),
+              });
+            }),
+        ),
+      );
+    }
+    const urlValue = (node: DomNode, name?: string) => {
+      const write = name === "value" ? urlValues.get(node) : undefined;
+      return write && { write, dispose: undefined };
+    };
+
     if (this.#options.bindEditor) {
       for (const [hole, targets] of blueprint.holes) {
         for (const { path, component, name } of targets) {
@@ -723,7 +758,7 @@ export class Renderer {
                 this.#options.files,
                 () => fileLocation(hole),
               )
-              : proposed(node, name) ?? makeWriter(
+              : proposed(node, name) ?? urlValue(node, name) ?? makeWriter(
                 node,
                 name,
                 sink,
@@ -799,6 +834,7 @@ export class Renderer {
     ) {
       if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
+      if (urlValues.has(element)) continue;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")

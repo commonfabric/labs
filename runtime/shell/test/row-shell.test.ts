@@ -45,6 +45,7 @@ import {
   bootRowShell,
   consumeRowJoin,
   type InvitationClient,
+  pageParameters,
   readLocation,
   rowLocation,
   showUnconfirmed,
@@ -1237,7 +1238,9 @@ describe("Row shell browser", () => {
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);
-    expect(() => readLocation(new URL(url.href + "&secret=x"))).toThrow();
+    for (const query of ["&panel=history", "&cf-secret=x", "&Secret=x"]) {
+      expect(() => readLocation(new URL(url.href + query)), query).toThrow();
+    }
     expect(() => rowLocation(url, { ...state, address: address + "#secret" }))
       .toThrow();
     expect(() =>
@@ -1246,6 +1249,50 @@ describe("Row shell browser", () => {
         address: address.replace("server", "SERVER"),
       })
     ).toThrow();
+  });
+
+  it("reads the pattern's parameters beside the panel in either order (SHARE-29)", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
+    const state = { address, embed: false, panel: "history" as const };
+    const url = rowLocation(new URL(origin), { ...state, parameters });
+    expect(readLocation(url)).toEqual({ ...state, parameters });
+    expect(
+      readLocation(new URL(base + "?q=a%20b%2Bc%26d&panel=history&topic=4819")),
+    )
+      .toEqual({ ...state, parameters });
+    for (
+      const query of [
+        "?topic=1&topic=2",
+        "?topic=1#x",
+        "?topic=" + "1".repeat(2048),
+        "/1?topic=1",
+      ]
+    ) expect(() => readLocation(new URL(base + query)), query).toThrow();
+  });
+
+  it("changes a claimed parameter and drops the ones no pattern claims", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base + "?fbclid=x&topic=1&q=tea");
+    const state = readLocation(new URL(page.location.href));
+    const query = pageParameters(
+      state,
+      (url) => history.replaceState(null, "", url),
+    );
+    expect(query.read("topic")).toBe("1");
+    query.write("topic", "2");
+    expect(page.location.search).toBe("?topic=2");
+    // A second control still receives what the link gave it.
+    expect(query.read("q")).toBe("tea");
+    query.write("q", "tea");
+    expect(page.location.search).toBe("?topic=2&q=tea");
+    state.panel = "history";
+    query.write("topic", undefined);
+    expect(page.location.search).toBe("?panel=history&q=tea");
+    expect(query.read("topic")).toBeUndefined();
+    query.write("q", "x".repeat(4096));
+    expect(page.location.search).toBe("?panel=history");
+    expect(readLocation(new URL(page.location.href)).panel).toBe("history");
   });
 
   it("lists each unsaved action before a trusted reload choice (T-CONN-10)", () => {

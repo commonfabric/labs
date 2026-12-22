@@ -1448,6 +1448,31 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
+                if tag.index_key() == b"cf-url-param" {
+                    // A link raises this event with no gesture, so its handler
+                    // may change nothing outside the session.
+                    let mut events = events.iter();
+                    let (Some((event, binding)), None) = (events.next(), events.next()) else {
+                        return Err(InvalidTemplate);
+                    };
+                    let name = match attributes.get(&Text::from("name")) {
+                        Some(Attribute::Constant { value }) => match self.constant(*value)? {
+                            Constant::Value { value, .. } => literal_text(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    require(
+                        !native
+                            && children.is_empty()
+                            && attributes.len() == 2
+                            && attributes.contains_key(&Text::from("value"))
+                            && name.is_some_and(|name| url_parameter(&name))
+                            && event.index_key() == b"cf-change"
+                            && binding.prediction == Prediction::SessionLocal,
+                        InvalidTemplate,
+                    )?;
+                }
                 if tag.index_key() == b"cf-principal" {
                     let [TemplateNode::Hole { hole }] = children.as_slice() else {
                         return Err(InvalidTemplate);
@@ -2684,8 +2709,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vscroll
-        cf-vstack
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+        cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names
@@ -2719,6 +2744,18 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
         SinkClass::Attribute => true,
         _ => false,
     }
+}
+
+/// Accepts a name that a pattern may give a parameter of its page's URL. The
+/// shell keeps `panel` and every name that begins with `cf-` for itself.
+pub fn url_parameter(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && name != "panel"
+        && !name.starts_with("cf-")
 }
 
 /// Matches the browser renderer's restrictions on named component properties.

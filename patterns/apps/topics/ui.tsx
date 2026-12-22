@@ -17,6 +17,7 @@ import {
   file,
   link,
   mention,
+  openLinked,
   retractComment,
   retractLink,
   revise,
@@ -49,7 +50,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
   const {
     topics,
     shown,
-    selectedNumber,
+    openNumber,
     query,
     needle,
     mode,
@@ -202,6 +203,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
     selectTopic: choose,
     [UI]: (
       <section style="max-width:1200px;margin:0 auto;padding:20px;color:#19334a">
+        <cf-url-param
+          name="topic"
+          value={openNumber === 0 ? "" : String(openNumber)}
+          oncf-change={openLinked(state)}
+        />
         <header style="display:flex;align-items:center;gap:12px">
           <h1>Topics</h1>
           <strong style="background-color:#e5f4ef;padding:6px;border-radius:8px">
@@ -323,12 +329,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ul>
           </aside>
           <article style="width:60%;max-height:75vh;overflow:auto">
-            {selectedNumber === 0 && (
-              <p>Select a topic to read the discussion.</p>
-            )}
-            {selectedNumber !== 0 && (
+            {openNumber === 0 && <p>Select a topic to read the discussion.</p>}
+            {openNumber !== 0 && (
               <>
-                {topics.filter((topic) => topic.number === selectedNumber)
+                {topics.filter((topic) => topic.number === openNumber)
                   .slice(0, 1).map((topic) => (
                     <div>
                       <h2>#{topic.number} {topic.title}</h2>
@@ -428,11 +432,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 <details>
                   <summary>Mention a topic</summary>
                   {topics.slice(0, shown).filter((topic) =>
-                    topic.number !== selectedNumber
+                    topic.number !== openNumber
                   ).map((target) => (
                     <button
                       type="button"
-                      onClick={() => cite({ number: selectedNumber, target })}
+                      onClick={() => cite({ number: openNumber, target })}
                     >
                       Mention #{target.number} {target.title}
                     </button>
@@ -442,10 +446,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </>
             )}
             <ul>
-              {selectedNumber !== 0 && (
+              {openNumber !== 0 && (
                 <>
                   {state.links.filter((row) =>
-                    row.topic.number === selectedNumber &&
+                    row.topic.number === openNumber &&
                     row.retracted === undefined
                   ).slice(0, 4096).map((item) => (
                     <li>
@@ -463,10 +467,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 </>
               )}
             </ul>
-            {selectedNumber !== 0 && (
+            {openNumber !== 0 && (
               <>
                 {state.mentions.filter((edge) =>
-                  edge.source.number === selectedNumber
+                  edge.source.number === openNumber
                 ).slice(0, 200).map((edge) => (
                   <button
                     type="button"
@@ -479,10 +483,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </>
             )}
             <ul>
-              {selectedNumber !== 0 && (
+              {openNumber !== 0 && (
                 <>
                   {state.mentions.filter((row) =>
-                    row.target.number === selectedNumber &&
+                    row.target.number === openNumber &&
                     row.source !== row.target
                   ).slice(0, 200).map((edge) => (
                     <li>
@@ -497,10 +501,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 </>
               )}
             </ul>
-            {selectedNumber !== 0 && (
+            {openNumber !== 0 && (
               <>
                 {state.links.filter((row) =>
-                  row.topic.number === selectedNumber &&
+                  row.topic.number === openNumber &&
                   row.retracted !== undefined
                 ).slice(0, 200).map((row) => (
                   <small>
@@ -509,7 +513,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   </small>
                 ))}
                 {state.comments.filter((row) =>
-                  row.topic.number === selectedNumber &&
+                  row.topic.number === openNumber &&
                   row.retracted !== undefined
                 ).slice(0, 200).map((row) => (
                   <small>
@@ -521,10 +525,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </>
             )}
             <ol>
-              {selectedNumber !== 0 && (
+              {openNumber !== 0 && (
                 <>
                   {state.comments.filter((row) =>
-                    row.topic.number === selectedNumber &&
+                    row.topic.number === openNumber &&
                     row.retracted === undefined
                   ).slice(0, 4096).map((row) => (
                     <li>

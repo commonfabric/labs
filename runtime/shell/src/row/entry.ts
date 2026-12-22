@@ -36,7 +36,12 @@ import {
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
-import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
+import {
+  openExternalUrl,
+  pageParameters,
+  readLocation,
+  rowLocation,
+} from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import {
@@ -316,6 +321,18 @@ async function browserRuntime(
   const current = route === "personal"
     ? readLocation(new URL(location.href))
     : route;
+  // A framed page has no URL that a person can see or copy.
+  const urlParameters = current && !current.embed && self === top
+    ? pageParameters(current, (url) => {
+      try {
+        history.replaceState(history.state, "", url);
+      } catch (error) {
+        // A browser can limit how often a page changes its URL. The next
+        // change writes the value it holds then.
+        if (!(error instanceof DOMException)) throw error;
+      }
+    })
+    : undefined;
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (!session) {
@@ -591,6 +608,9 @@ async function browserRuntime(
                   }
                 },
               {
+                urlParameters: sub.branch === undefined
+                  ? urlParameters
+                  : undefined,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),

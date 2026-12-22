@@ -5499,6 +5499,65 @@ fn t_lang_24_slots_once_and_per_row() {
 }
 
 #[test]
+fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,UI,type Default,type PerSession} from '@commonfabric/pattern-language';
+    type State={open:PerSession<Default<string,"">>; saved:Default<string,"">};
+    type Input={detail:{value:string}};
+    const choose=handler<Input,Pick<State,"open">>(({detail},s)=>{s.open=detail.value;});
+    const save=handler<Input,Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
+    export default pattern((s:PatternState<State>)=>({
+        saved:s.saved, save:save(s),
+        [UI]:<div><cf-url-param name="topic" value={s.open} oncf-change={choose(s)}/></div>
+    }));"#;
+    let (_, plan) = accepted(&request(src));
+    for (from, to) in [
+        (r#"name="topic""#, r#"name="panel""#),
+        (r#"name="topic""#, r#"name="cf-topic""#),
+        (r#"name="topic""#, r#"name="Topic""#),
+        (r#"name="topic""#, "name={s.open}"),
+        (r#"name="topic" "#, ""),
+        ("oncf-change={choose(s)}", ""),
+        ("oncf-change={choose(s)}", "oncf-change={save(s)}"),
+        ("oncf-change={choose(s)}/>", "oncf-change={choose(s)}>x</cf-url-param>"),
+    ] {
+        let bad = src.replace(from, to);
+        assert_ne!(bad, src);
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+
+    // A plan from another compiler is held to the same rules.
+    let reject = |change: &dyn Fn(&mut PlanMap<Text, EventBinding>, &mut Vec<TemplateNode>)| {
+        let mut plan = plan.clone();
+        let node = plan
+            .templates
+            .values_mut()
+            .find_map(|t| match &mut t.root {
+                TemplateNode::Element { children, .. } => children.first_mut(),
+                _ => None,
+            })
+            .unwrap();
+        let TemplateNode::Component {
+            events, children, ..
+        } = node
+        else {
+            panic!("{node:?}")
+        };
+        change(events, children);
+        assert!(verify_plan(&plan).is_err());
+    };
+    reject(&|events, _| events.clear());
+    reject(&|events, _| {
+        events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+    });
+    reject(&|_, children| children.push(TemplateNode::Fragment { children: vec![] }));
+}
+
+#[test]
 fn space_actions_accept_everyone_without_making_it_a_principal() {
     let control = |element| COUNTER.replace("<span>{doubled}</span>", element);
     accepted(&request(&control(

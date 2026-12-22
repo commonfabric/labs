@@ -9,6 +9,7 @@ import type {
   TemplateNode,
 } from "./ir.ts";
 import { isFormDestination, writeAttribute } from "./sinks.ts";
+import { isUrlParameter } from "./url-parameter.ts";
 import { svgNamespace, svgTags, writeGeometry } from "./svg.ts";
 
 type Path = readonly number[];
@@ -61,6 +62,13 @@ interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
   readonly spaceActs: readonly Path[];
+
+  /** Elements that share a value with the page's URL, with their event. */
+  readonly urlParameters: readonly {
+    path: Path;
+    name: string;
+    change: number;
+  }[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
@@ -118,6 +126,7 @@ export function compileTemplate(
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
+  const urlParameters: { path: Path; name: string; change: number }[] = [];
   let rejectedConstants = false;
 
   function addHole(hole: HoleId, path: Path, name?: string, component = false) {
@@ -201,6 +210,18 @@ export function compileTemplate(
             throw new TemplateCompileError("Invalid space control");
           }
           spaceActs.push(path);
+        }
+        if (lowerTag === "cf-url-param") {
+          const name = component ? node.properties.get("name") : undefined;
+          const parameter = name?.kind === "Constant" &&
+            constants.get(name.value);
+          const change = node.events.get("cf-change");
+          if (
+            !component || node.children.length || node.events.size !== 1 ||
+            change?.prediction.kind !== "SessionLocal" ||
+            !isUrlParameter(parameter)
+          ) throw new TemplateCompileError("Invalid URL parameter");
+          urlParameters.push({ path, name: parameter, change: events.length });
         }
         if (lowerTag === "cf-iframe") {
           throw new TemplateCompileError(
@@ -373,6 +394,7 @@ export function compileTemplate(
     guests,
     displays,
     spaceActs,
+    urlParameters,
     rejectedConstants,
     regions,
     lists,
