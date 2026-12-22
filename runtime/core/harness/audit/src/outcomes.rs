@@ -1,8 +1,61 @@
 //! Reconcile decisions, raw outcomes and opaque handles with model views.
 
-use crate::{Records, Result, replay::compared, require};
+use crate::{
+    Records, Result,
+    replay::{compared, enforcing},
+    require,
+};
+use commonfabric_core_kernel as kernel;
 use harness_records::*;
 use std::collections::BTreeSet;
+
+/// An outcome whose view the model was shown, with the label it was shown
+/// under. The loop mints a handle for each referent of such an outcome.
+fn visible(event: &Event) -> Option<(&ToolOutcome, Option<&Label>)> {
+    let EventBody::ToolCallOutcome(out) = &event.body else {
+        return None;
+    };
+    let raw = out.raw.as_ref()?;
+    let outcome = raw.outcome.as_ref()?;
+    let withheld = out
+        .record
+        .decisions
+        .iter()
+        .any(|d| d.check == Check::Ceiling && d.verdict == Verdict::Withheld);
+    (outcome.view.is_some() && !withheld).then_some((outcome, raw.label.as_ref()))
+}
+
+/// A handle's label is the join of every label its referent was returned
+/// with. It can be above the labels in `events`, since the handle is stored
+/// before the outcome's event. It is never below one of them, and has no
+/// integrity that one of them lacks (AGENT-37).
+fn keeps_labels(entry: &HandleEntry, events: &[Event]) -> bool {
+    events.iter().filter_map(visible).all(|(outcome, label)| {
+        outcome
+            .referents
+            .iter()
+            .filter(|r| r.identity == entry.referent.identity)
+            .filter_map(|r| r.label.as_ref().or(label))
+            .all(|returned| {
+                entry
+                    .referent
+                    .label
+                    .as_ref()
+                    .is_some_and(|held| bounded(returned, held))
+            })
+    })
+}
+
+/// Whether `label` has all the confidentiality of `minimum` and none of the
+/// integrity that `minimum` lacks.
+fn bounded(minimum: &Label, label: &Label) -> bool {
+    kernel::within_ceiling(&minimum.0, &label.0)
+        && label
+            .0
+            .integrity
+            .iter()
+            .all(|atom| minimum.0.integrity.contains(atom))
+}
 
 impl Records {
     pub(super) fn outcome(
@@ -22,9 +75,7 @@ impl Records {
         let raw = out.raw.as_ref().ok_or("AUD-9: missing raw outcome")?;
         let written = self.value(input)?;
         let sent = self.value(&raw.input)?;
-        if let Some(provider) = &record.provider
-            && raw.outcome.is_some()
-        {
+        if let Some(provider) = &record.provider {
             let initial = self
                 .snapshot
                 .providers
@@ -107,9 +158,7 @@ impl Records {
                                 .as_ref()
                                 .map(|h| &h.label)
                                 .or(e.referent.label.as_ref())
-                                .is_some_and(|l| {
-                                    commonfabric_core_kernel::within_ceiling(&l.0, &sent.0)
-                                })
+                                .is_some_and(|l| kernel::within_ceiling(&l.0, &sent.0))
                         }),
                     "AUD-3: unaccounted write input",
                 )?;
@@ -118,11 +167,11 @@ impl Records {
         if let Some(d) = find(Check::Destination) {
             require(
                 compared(d, LabelRole::Conversation).is_some_and(|sent| {
-                    commonfabric_core_kernel::within_ceiling(&conversation.0, &sent.0)
+                    kernel::within_ceiling(&conversation.0, &sent.0)
                         && passed
                             .iter()
                             .filter_map(|e| e.held.as_ref())
-                            .all(|v| commonfabric_core_kernel::within_ceiling(&v.label.0, &sent.0))
+                            .all(|v| kernel::within_ceiling(&v.label.0, &sent.0))
                 }),
                 "AGENT-56: outgoing label",
             )?;
@@ -164,10 +213,7 @@ impl Records {
                     returned.origin.is_none()
                         && raw.label.as_ref().is_some_and(|label| {
                             label.0.integrity.is_empty()
-                                && commonfabric_core_kernel::within_ceiling(
-                                    &conversation.0,
-                                    &label.0,
-                                )
+                                && kernel::within_ceiling(&conversation.0, &label.0)
                         }),
                     "BD34: inconsistent reference label",
                 )?;
@@ -179,6 +225,38 @@ impl Records {
                     || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;
+            require(
+                !enforcing(self.snapshot.profile.enforcement)
+                    || record.effect == Some(EffectClass::Read)
+                    || entry.trust == TrustKind::Mediator
+                    || entry.mediator.is_some(),
+                "AUD-21: unmediated change",
+            )?;
+            if entry.trust == TrustKind::LabeledByOrigin && !selection {
+                let ingested = returned.origin.as_ref().and_then(|stated| {
+                    kernel::external_ingest_label(
+                        &stated.origin.clone().into(),
+                        &kernel::IngestStamp {
+                            authenticated_origin: stated.authenticated.clone().map(Into::into),
+                            received_at: stated.received_at.clone(),
+                            value_digest: stated.value_digest.to_bytes(),
+                            confidentiality: entry
+                                .default_label
+                                .as_ref()
+                                .map(|label| label.0.confidentiality.clone())
+                                .unwrap_or_default(),
+                        },
+                    )
+                });
+                require(
+                    match (ingested, &raw.label) {
+                        (Some(minimum), Some(label)) => bounded(&Label(minimum), label),
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    "TOOL-8: origin label",
+                )?;
+            }
             let mut input_assumed = false;
             if entry.trust != TrustKind::Mediator
                 && let Some(label) = &raw.label
@@ -186,7 +264,7 @@ impl Records {
                 for held in passed.iter().filter_map(|e| e.held.as_ref()) {
                     input_assumed |= held.label_assumed;
                     require(
-                        commonfabric_core_kernel::within_ceiling(&held.label.0, &label.0),
+                        kernel::within_ceiling(&held.label.0, &label.0),
                         "AGENT-38: missing held label",
                     )?;
                 }
@@ -202,9 +280,9 @@ impl Records {
             if entry.trust == TrustKind::Unvouched {
                 for minimum in entry.default_label.iter().chain(&returned.label) {
                     require(
-                        raw.label.as_ref().is_some_and(|l| {
-                            commonfabric_core_kernel::within_ceiling(&minimum.0, &l.0)
-                        }),
+                        raw.label
+                            .as_ref()
+                            .is_some_and(|l| kernel::within_ceiling(&minimum.0, &l.0)),
                         "TOOL-9: unvouched label",
                     )?;
                 }
@@ -298,6 +376,7 @@ impl Records {
                     "AUD-5: missing handle",
                 )?;
             }
+            crate::references::complete(view, returned, &self.handles.entries, &passed)?;
         }
         Ok(())
     }
@@ -322,6 +401,7 @@ impl Records {
                 )?;
                 self.value(&value.content)?;
             }
+            require(keeps_labels(entry, &self.events), "AUD-24: handle label")?;
             match &entry.source {
                 HandleSource::Outcome(call) => {
                     let returned = self.events.iter().any(|event| {
@@ -384,9 +464,43 @@ impl Records {
                             }),
                         "AGENT-40: inherited handle",
                     )?;
+                    if let Some(parent) = parent {
+                        self.delegated(parent, call, entry)?;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// A child holds the handles its `delegate` call named and no other,
+    /// each with at least the label the parent had for it at that call.
+    fn delegated(&self, parent: &Records, call: &CallId, entry: &HandleEntry) -> Result<()> {
+        let (position, input) = parent
+            .events
+            .iter()
+            .enumerate()
+            .find_map(|(i, event)| {
+                let EventBody::ModelMessage(message) = &event.body else {
+                    return None;
+                };
+                let ordinal = message.calls.iter().position(|c| &c.call == call)?;
+                Some((i, message.raw.as_ref()?.inputs.get(ordinal)?))
+            })
+            .ok_or("AGENT-53: missing input")?;
+        let input = parent.value(input)?;
+        let named = input["handles"].as_array().is_some_and(|tokens| {
+            parent
+                .handles
+                .entries
+                .iter()
+                .filter(|held| held.referent.identity == entry.referent.identity)
+                .any(|held| tokens.iter().any(|t| t == held.handle.as_str()))
+        });
+        require(named, "AUD-5: handle the parent did not name")?;
+        require(
+            keeps_labels(entry, &parent.events[..position]),
+            "AUD-24: inherited handle label",
+        )
     }
 }

@@ -9,7 +9,10 @@ mod references;
 mod replay;
 mod usage;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use commonfabric_core_identity::jose::Jws;
 use harness_records::*;
@@ -34,6 +37,10 @@ pub struct Verified {
     pub reduced_assurance: bool,
     /// A standalone child export lacks the parent that authorized it.
     pub missing_parent: bool,
+    /// Files under `outputs/` whose digest is in no event and no handle. A
+    /// process that ended between storing a file and recording its event
+    /// leaves one, so a count above zero is no failure (AUD-3).
+    pub unreferenced_outputs: usize,
 }
 
 /// Verify an export without opening a home, store or gateway. Failures
@@ -57,6 +64,7 @@ fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)>
         events: 0,
         reduced_assurance: false,
         missing_parent: false,
+        unreferenced_outputs: 0,
     };
     let root = session(&mut files, "", None, &mut verified)?;
     verified.missing_parent = root.snapshot.parent.is_some();
@@ -125,8 +133,10 @@ fn session(
             .ok_or("AH-ART-1: incomplete export")
     };
     let snapshot: Snapshot = files::decode(&take("snapshot.json")?)?;
-    let handles: HandleTable = files::decode(&take("handles.json")?)?;
-    let events = files::lines::<Event>(&take("events.jsonl")?)?;
+    let table = take("handles.json")?;
+    let handles: HandleTable = files::decode(&table)?;
+    let log = take("events.jsonl")?;
+    let events = files::lines::<Event>(&log)?;
     let decisions = files::lines::<Event>(&take("decisions.jsonl")?)?;
     let transcript = files::lines::<TranscriptEntry>(&take("transcript.jsonl")?)?;
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
@@ -144,7 +154,7 @@ fn session(
     verified.events += events.len();
     verified.reduced_assurance |= !snapshot.reduced_assurance.is_empty();
     let mut outputs = BTreeMap::new();
-    let mut children = std::collections::BTreeSet::new();
+    let mut children = BTreeSet::new();
     let mut paths = Vec::new();
     for path in files.keys().filter_map(|name| name.strip_prefix(prefix)) {
         if let Some(name) = path.strip_prefix("outputs/") {
@@ -166,6 +176,15 @@ fn session(
         require(digest.as_str() == name, "AGENT-48: output digest")?;
         outputs.insert(digest, content);
     }
+    let named = [&log, &table]
+        .into_iter()
+        .flat_map(|record| record.split(|byte| !byte.is_ascii_hexdigit()))
+        .filter(|digits| digits.len() == 64)
+        .collect::<BTreeSet<_>>();
+    verified.unreferenced_outputs += outputs
+        .keys()
+        .filter(|digest| !named.contains(digest.as_str().as_bytes()))
+        .count();
     let grant = match (&snapshot.parent, parent) {
         (Some(link), Some(parent)) => Some(parent.bindings(&link.call)?),
         _ => None,

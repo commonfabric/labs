@@ -21,7 +21,7 @@ pub(super) fn compared(d: &Decision, role: LabelRole) -> Option<&Label> {
         .map(|l| &l.label)
 }
 
-fn enforcing(mode: EnforcementMode) -> bool {
+pub(super) fn enforcing(mode: EnforcementMode) -> bool {
     matches!(
         mode,
         EnforcementMode::EnforceStrict | EnforcementMode::EnforceExplicit
@@ -115,7 +115,20 @@ impl Records {
                 .eq((!enforcing(mode)).then_some(mode)),
             "AUD-7: enforcement disclosure",
         )?;
+        require(
+            snapshot
+                .reduced_assurance
+                .contains(&ReducedAssurance::GeneralNetwork)
+                == matches!(profile.network, NetworkPosture::General {}),
+            "AUD-14: network disclosure",
+        )?;
         for provider in &profile.providers {
+            require(
+                provider.trust != TrustKind::LabeledByOrigin
+                    || !enforcing(mode)
+                    || provider.default_label.is_some(),
+                "AUD-13: origin without a default label",
+            )?;
             if provider.trust == TrustKind::Unvouched {
                 require(
                     mode != EnforcementMode::EnforceStrict
@@ -384,6 +397,13 @@ impl Records {
                         .as_ref()
                         .and_then(|r| r.inputs.get(ordinal))
                         .ok_or("AGENT-53: missing input")?;
+                    // The loop makes an outcome itself only from a child's return.
+                    require(
+                        record.provider.is_some()
+                            || out.raw.as_ref().is_none_or(|raw| raw.outcome.is_none())
+                            || record.tool == "delegate" && children.contains_key(&record.call),
+                        "AUD-3: outcome without a provider",
+                    )?;
                     self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
@@ -529,6 +549,10 @@ impl Records {
                 d.warning.is_none() && matches!(d.reason.as_deref(), None | Some(reason::DIRECT)),
                 "AUD-3: unsupported write reason",
             )?;
+            require(
+                d.reason.is_none() || profile.enforcement == EnforcementMode::EnforceExplicit,
+                "AUD-2: reason of another mode",
+            )?;
             return Ok(false);
         };
         require(
@@ -657,6 +681,10 @@ impl Records {
         require(
             mode != EnforcementMode::Disabled,
             "AUD-2: decision under disabled",
+        )?;
+        require(
+            d.check == Check::Gate || d.reason.is_none() && d.warning.is_none(),
+            "AUD-2: reason of another check",
         )?;
         let roles: &[LabelRole] = match d.check {
             Check::Gate => &[LabelRole::Conversation],
