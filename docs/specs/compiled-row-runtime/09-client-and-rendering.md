@@ -827,6 +827,11 @@ the server and in the browser.
   holds a token. It shows the bytes only through elements that run no
   script from them, an image, an audio or a video element, and a
   download, and it never navigates to them or places them in a frame.
+  No other value names what such an element loads: a source is requested
+  as soon as the view is drawn, so an address there could carry row data
+  to its host with no act of the person. The verifier and the renderer
+  refuse a `src` that holds text. A picture elsewhere is shown as an
+  outside link, or stored first.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1646,6 +1651,7 @@ presence.
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A pattern draws another instance's view nearly invisible, and a person's click in the pattern commits an event there | CLIENT-132 | T-CLIENT-36 | |
+| A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-133 | T-CLIENT-37 | |
 
 ## Tests
@@ -1839,7 +1845,9 @@ run in a native application in place of a browser.
   to a second member. The page's document, its history, and the requests
   it sent hold no location with a token or a hash. A stored HTML file
   and a stored picture that holds a script, shown as an image and
-  offered as a download, run no script in the shell's origin.
+  offered as a download, run no script in the shell's origin. A picture
+  in an optional field is shown in the same way. A plan that gives any
+  element a text `src` is refused.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the

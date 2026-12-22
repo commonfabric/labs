@@ -1515,9 +1515,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1539,7 +1537,7 @@ impl<'a> Lower<'a, '_> {
                                 }
                             }
                         } else if key == "src" {
-                            SinkClass::Url
+                            return Err(f.fail("expected a stored file for src"));
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
                                 property: key.into(),

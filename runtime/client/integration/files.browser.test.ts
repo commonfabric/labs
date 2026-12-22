@@ -26,6 +26,38 @@ const image = new TextEncoder().encode(
 );
 const html = new TextEncoder().encode(script);
 
+/** Admits the small files here and refuses one byte more than a kilobyte. */
+const uploads = {
+  max_file_bytes: 1024,
+  max_pending_file_bytes: 4096,
+  upload_lifetime_ms: 60000,
+  file_retention_ms: 50,
+};
+
+/** Gives `page` the numbered viewer's identity before it opens the server. */
+async function signIn(
+  page: Page,
+  origin: string,
+  dir: string,
+  index: number,
+  identity: string,
+  space: string,
+) {
+  await page.addInitScript(({ origin, value }) => {
+    if (location.origin === origin) {
+      sessionStorage.setItem("row-fixture", value);
+    }
+  }, {
+    origin,
+    value: JSON.stringify({
+      seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
+        .toHex(),
+      identity,
+      space,
+    }),
+  });
+}
+
 describe("T-CLIENT-26", { ignore: unitOnly }, () => {
   it("treats an HTML file supplied to an image as inert bytes", async () => {
     const bundle = await run(Deno.execPath(), [
@@ -89,12 +121,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       dir,
       undefined,
       undefined,
-      {
-        max_file_bytes: 1024,
-        max_pending_file_bytes: 4096,
-        upload_lifetime_ms: 60000,
-        file_retention_ms: 50,
-      },
+      uploads,
     );
     const svg = join(dir, "picture.svg");
     const clip = join(dir, "video.webm");
@@ -114,19 +141,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       const locations: string[] = [];
       const origin = child.native;
       const visit = async (page: Page, index: number) => {
-        await page.addInitScript(({ origin, value }) => {
-          if (location.origin === origin) {
-            sessionStorage.setItem("row-fixture", value);
-          }
-        }, {
-          origin,
-          value: JSON.stringify({
-            seed: (await Deno.readFile(join(dir, "viewer-" + index + ".seed")))
-              .toHex(),
-            identity: signers.identity,
-            space: ids[0],
-          }),
-        });
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
         page.on("request", (request) => {
           locations.push(request.url());
           if (!request.url().startsWith(origin + "/api/")) return;
@@ -230,6 +245,44 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           source.url,
         ),
       ).toBe(false);
+    });
+  });
+
+  it("shows a picture held in an optional field to another member", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    await build(
+      fromFileUrl(new URL("patterns/examples/image/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      undefined,
+      undefined,
+      uploads,
+    );
+    const svg = join(dir, "picture.svg");
+    await Deno.writeFile(svg, image);
+    await chrome(async (writer) => {
+      const viewer = await writer.context().newPage();
+      const origin = child.native;
+      for (const [index, page] of [writer, viewer].entries()) {
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      await writer.locator("cf-file input").setInputFiles([svg]);
+      const picture = viewer.locator("img[src^='blob:']");
+      await picture.waitFor();
+      expect(
+        await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return el.naturalWidth;
+        }),
+      ).toBe(12);
     });
   });
 });

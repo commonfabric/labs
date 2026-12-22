@@ -151,7 +151,7 @@ export declare namespace JSX {
         event: { files: { file: BlobRef; name: string }[] },
       ) => void;
     };
-    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: BlobRef };
     audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
     video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
     "cf-space-act": {

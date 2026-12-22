@@ -387,7 +387,7 @@ export const LunchPoll = pattern(
             <article>
               <h2>{option.title}</h2>
               {option.imageUrl !== undefined && (
-                <img alt="" src={option.imageUrl} />
+                <a href={option.imageUrl}>Picture</a>
               )}
               {joined &&
                 colors.map((color) => (

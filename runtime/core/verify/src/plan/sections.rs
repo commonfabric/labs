@@ -140,8 +140,12 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
+                let file = match self.ty(hole.ty)? {
+                    TypeDef::Optional { value } => self.ty(*value)?,
+                    ty => ty,
+                } == &TypeDef::Blob;
                 require(
-                    (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
+                    (hole.sink == SinkClass::BlobSource) == file,
                     InvalidTemplate,
                 )?;
                 match hole.sink {
@@ -2770,6 +2774,13 @@ fn common_attribute(name: &[u8]) -> bool {
 }
 
 fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bool {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/53
+    // A `src` is loaded without a gesture, so it takes a stored file and never
+    // an address.
+    if *sink == SinkClass::BlobSource {
+        return name.index_key() == b"src"
+            && matches!(tag.index_key(), b"img" | b"audio" | b"video" | b"cf-file");
+    }
     let Some(expected) = destination(name) else {
         return false;
     };
@@ -2779,10 +2790,6 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     }
     if tag.index_key() == b"a" && name.index_key().eq_ignore_ascii_case(b"href") {
         return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
-    }
-    if *sink == SinkClass::BlobSource {
-        return name.index_key() == b"src"
-            && matches!(tag.index_key(), b"img" | b"audio" | b"video" | b"cf-file");
     }
     if let SinkClass::ComponentProperty { property } = sink {
         if !safe_property(property) {
@@ -2814,7 +2821,6 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     }
     // Every other component value reaches a declared property.
     if !native
-        && name.index_key() != b"src"
         && !common_attribute(&name.index_key().to_ascii_lowercase())
         && (tag.index_key(), name.index_key()) != (b"cf-markdown", b"content")
     {
@@ -2840,6 +2846,7 @@ fn destination(name: &Text) -> Option<SinkClass> {
         b"outertext",
         b"ping",
         b"prototype",
+        b"src",
         b"srcdoc",
         b"srcset",
         b"textcontent",
@@ -2856,7 +2863,6 @@ fn destination(name: &Text) -> Option<SinkClass> {
         b"manifest",
         b"poster",
         b"profile",
-        b"src",
         b"usemap",
         b"xlink:href",
     ];

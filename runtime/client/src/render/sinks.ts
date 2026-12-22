@@ -101,9 +101,9 @@ const URL_ATTRIBUTES = new Set([
 export const elementAttributes: ReadonlyMap<string, readonly string[]> =
   new Map([
     ["a", "href".split(" ")],
-    ["audio", "controls src".split(" ")],
+    ["audio", ["controls"]],
     ["button", "disabled name placeholder type value".split(" ")],
-    ["img", "alt src".split(" ")],
+    ["img", ["alt"]],
     [
       "input",
       "checked disabled name placeholder readonly required type value".split(
@@ -121,7 +121,7 @@ export const elementAttributes: ReadonlyMap<string, readonly string[]> =
       "disabled name placeholder readonly required rows type value".split(" "),
     ],
     ["time", "datetime".split(" ")],
-    ["video", "controls src".split(" ")],
+    ["video", ["controls"]],
   ]);
 const COMMON_ATTRIBUTES = new Set([
   "class",
@@ -418,7 +418,7 @@ function acceptsAttribute(tag: string, name: string): boolean {
   ) return true;
   // Every other component value reaches a declared property.
   if (tag.includes("-")) {
-    return name === "src" || (tag === "cf-markdown" && name === "content");
+    return tag === "cf-markdown" && name === "content";
   }
   return elementAttributes.get(tag)?.includes(name) ?? false;
 }

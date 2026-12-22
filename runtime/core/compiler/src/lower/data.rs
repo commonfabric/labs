@@ -359,6 +359,15 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
+    /// Whether `ty` is a stored file, which can be absent.
+    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Blob => true,
+            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            _ => false,
+        }
+    }
+
     /// The verifier needs a local proof even when an earlier guard returned.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         self.present_or(f, v, None)

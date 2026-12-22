@@ -268,20 +268,6 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
     let identity = SpaceIdentity::new(&[1; 32]);
     for (tag, name, sink, kind, text) in [
         (
-            "img",
-            "src",
-            SinkClass::Url,
-            SinkKind::Url,
-            "https://example.org/private",
-        ),
-        (
-            "video",
-            "poster",
-            SinkClass::Url,
-            SinkKind::Url,
-            "javascript:private",
-        ),
-        (
             "div",
             "style",
             SinkClass::Attribute,
@@ -307,18 +293,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "private",
         ),
     ] {
-        let (mut plan, relation) = display_plan(tag, name, sink);
-        if tag == "img" {
-            let root = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root;
-            *root = TemplateNode::Fragment {
-                children: vec![
-                    root.clone(),
-                    display_plan("video", "poster", SinkClass::Url).0.templates[&TemplateId(0)]
-                        .root
-                        .clone(),
-                ],
-            };
-        }
+        let (plan, relation) = display_plan(tag, name, sink);
         if tag == "cf-unknown" {
             // Unregistered components must be rejected before release.
             assert!(verify_plan(&plan).is_err());
@@ -364,11 +339,18 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         assert!(!format!("{cause:?}").contains(text));
         assert_eq!(diagnose(|| ()).1, None);
     }
-    let (anchor, _) = display_plan("a", "href", SinkClass::Url);
-    assert_eq!(
-        verify_plan(&anchor).unwrap_err(),
-        commonfabric_core_verify::PlanRejection::InvalidTemplate
-    );
+    for (tag, name) in [
+        ("a", "href"),
+        ("img", "src"),
+        ("video", "poster"),
+        ("cf-avatar", "src"),
+    ] {
+        assert_eq!(
+            verify_plan(&display_plan(tag, name, SinkClass::Url).0).unwrap_err(),
+            commonfabric_core_verify::PlanRejection::InvalidTemplate,
+            "{tag} {name}"
+        );
+    }
     let (unknown, _) = display_plan(
         "cf-unknown",
         "content",

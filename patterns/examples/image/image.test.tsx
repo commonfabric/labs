@@ -1,6 +1,6 @@
 /** Checks the image bindings with and without a visible caption. */
 
-import { test } from "@commonfabric/pattern-language/test";
+import { mockFile, test } from "@commonfabric/pattern-language/test";
 
 import Image from "./main.tsx";
 
@@ -25,6 +25,24 @@ export const captions =
       reader.sees(bare.alt, "Image"),
       reader.sees(bare.caption, ""),
       reader.sees(bare.hasCaption, false),
+    ];
+  });
+
+/** The picker accepts a picture and nothing else. */
+export const stored =
+  test("shows a stored picture in place of the address", (t) => {
+    const owner = t.owner("Ada");
+    const reader = t.reader("Ben");
+    const image = Image({ url: "https://example.com/harbor.jpg" });
+    return [
+      reader.sees(image.file, undefined),
+      owner.sends(image.choose, {
+        files: [{ name: "a.txt", file: mockFile("text/plain", "text") }],
+      }).refused("handler"),
+      owner.sends(image.choose, {
+        files: [{ name: "a.png", file: mockFile("image/png", "png") }],
+      }),
+      reader.sees(image.file, (file) => file !== undefined),
     ];
   });
 

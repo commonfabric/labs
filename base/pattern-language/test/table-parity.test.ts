@@ -325,7 +325,6 @@ describe("T-LANG-20", () => {
           "alt": "?string",
           "name": "?string",
           "size": "?string",
-          "src": "?string",
         },
       },
       "cf-badge": {

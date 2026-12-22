@@ -3921,10 +3921,10 @@ fn stored_expiry_is_inclusive_and_support_never_contributes_to_a_group() {
 fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
     let mut plan = fixture();
     let mut unrelated = plan.templates[&TemplateId(0)].clone();
-    unrelated.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
+    unrelated.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Style;
     unrelated.root = TemplateNode::Element {
-        tag: "img".into(),
-        attributes: [("src".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+        tag: "div".into(),
+        attributes: [("style".into(), Attribute::Hole { hole: HoleId(0) })].into(),
         children: vec![],
         events: BTreeMap::new(),
     };
