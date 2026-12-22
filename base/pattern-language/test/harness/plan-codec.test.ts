@@ -255,6 +255,45 @@ describe("plan-codec", () => {
       ).toThrow("InvalidInteger");
     });
 
+    it("round-trips the names that a component property carries", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const shape = {
+        name: "",
+        kind: "record",
+        fields: [{ name: "size", kind: "number", fields: [] }],
+      };
+      const root = {
+        variant: "Component",
+        component: "cf-card",
+        properties: new Map([
+          ["font", { variant: "Named" as const, hole: 0, shape }],
+        ]),
+        events: new Map(),
+        children: [],
+      } as const;
+      const template = plan.templates.get(0)!;
+      const executable = {
+        ...plan,
+        templates: new Map([...plan.templates, [0, { ...template, root }]]),
+      };
+      const { bytes } = encodeExecutablePlan(executable);
+      expect(decodeExecutablePlan(bytes)).toEqual(executable);
+      // The Rust definition of `Attribute` assigns tag 2 to a named hole.
+      const ascii = (value: string) => new TextEncoder().encode(value);
+      const encoded = concat(
+        Uint8Array.of(4),
+        ascii("font"),
+        Uint8Array.of(2, 0, 0, 6),
+        ascii("record"),
+        Uint8Array.of(1, 4),
+        ascii("size"),
+        Uint8Array.of(6),
+        ascii("number"),
+        Uint8Array.of(0),
+      );
+      expect(bytes.toHex()).toContain(encoded.toHex());
+    });
+
     it("encodes ordered collection defaults only when present", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       const row = {

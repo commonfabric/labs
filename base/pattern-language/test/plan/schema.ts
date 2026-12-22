@@ -894,9 +894,19 @@ const labelTarget = tagged({
 /** Label target. */
 export type LabelTarget = Value<typeof labelTarget>;
 
+/** Names in a value's type, in the order of its columns or cases. */
+type ValueShape = { name: string; kind: string; fields: readonly ValueShape[] };
+
+const valueShape: Codec<ValueShape> = record({
+  name: text,
+  kind: text,
+  fields: list(lazy<ValueShape>(() => valueShape)),
+});
+
 const attribute = tagged({
   Constant: [0, { value: u32 }],
   Hole: [1, { hole: u32 }],
+  Named: [2, { hole: u32, shape: valueShape }],
 });
 
 /** Attribute. */
@@ -1561,14 +1571,6 @@ export const policyClause = record({
 /** Policy clause. */
 export type PolicyClause = Value<typeof policyClause>;
 
-/** Bridge field names and verified wire types in projection order. */
-type GuestShape = { name: string; kind: string; fields: readonly GuestShape[] };
-
-const guestShape: Codec<GuestShape> = record({
-  name: text,
-  kind: text,
-  fields: list(lazy<GuestShape>(() => guestShape)),
-});
 const guestFile = record({
   specifier: text,
   path: text,
@@ -1588,7 +1590,7 @@ const guestFrame = record({
       name: text,
       hole: option(u32),
       ty: u32,
-      shape: guestShape,
+      shape: valueShape,
     }),
   ),
 });
