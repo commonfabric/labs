@@ -1,7 +1,7 @@
 /** Tagged address resolution requests and replies (ADDR-14). */
 
 import { parseAddressStrict } from "../address/mod.ts";
-import { PUBLIC_KEY_LENGTH } from "./cose.ts";
+import { PUBLIC_KEY_LENGTH } from "@commonfabric/identity/cose";
 import {
   type Bytes,
   FrameReader,

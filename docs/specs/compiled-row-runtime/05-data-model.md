@@ -186,8 +186,8 @@ A _reference_ is a value that names something. There are seven kinds:
   [Across spaces and servers](12-across-spaces-and-servers.md).
 
 - **DATA-60.** A value that arrives from outside takes the data path. A
-  connector's response, a client's argument, and a value the transition
-  tool carries never become a reference because of their shape.
+  connector's response and a client's argument never become a reference
+  because of their shape.
 - **DATA-61.** An event that names a row is decided by the dereference rule.
   A row the session's principal may not read gives the same refusal as an
   identifier that names nothing.
@@ -731,7 +731,7 @@ they typed.
 | A reader has to restate a provider's columns to read from it | DATA-34, DATA-43, DATA-48 | T-DATA-9, T-DATA-10 | C-016 |
 | A pattern cannot be given a query that captures a provider's data and takes the remaining parameters, and a source is fetched whole on every read | DATA-52 | T-DATA-18 | B-010, B-101, C-134 |
 | A row type invented after a reader shipped has no place in the reader's list | DATA-43 to DATA-45 | T-DATA-12 | B-011 |
-| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-66. There is no importer ([LIFE-28](13-lifecycle-and-migration.md#the-transition)). | T-DATA-1, T-DATA-2 | B-138 |
+| An importer leaves an allocator behind the identifiers it imported, so the next row reuses one | DATA-66. There is no importer ([LIFE-27](13-lifecycle-and-migration.md#the-transition)). | T-DATA-1, T-DATA-2 | B-138 |
 | A member adds a private row to a shared relation and makes every strict read of it fail | DATA-4 | T-LABEL-13 | A-052 |
 | A decoder at the executor's boundary changes the bytes of a string that is used as a key | DATA-1. No string is an identity, so a changed string cannot select another row. | The two-builds test in [Verification](14-verification.md) | C-058 |
 | A binding between two patterns written apart is matched by field identifier, which only a registry shared by every author could make equal | DATA-6, DATA-34 | T-DATA-9 | D-016 |
@@ -808,9 +808,9 @@ they typed.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.
-- **T-DATA-16. Outside values.** A carried value, a connector's response,
-  and an event argument that each have the shape of a reference are stored
-  as data. None can be dereferenced.
+- **T-DATA-16. Outside values.** A connector's response and an event
+  argument that each have the shape of a reference are stored as data.
+  None can be dereferenced.
 - **T-DATA-17. One field, two instances.** Two instances are bound to the
   same field reference. A write admitted through either is read through the
   other, and through a reference kept from before the write.

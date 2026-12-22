@@ -4,10 +4,15 @@
  * server's description (CONN-4).
  */
 
+import { readCoseSign1 } from "@commonfabric/identity/cose";
+import {
+  type SigningKey,
+  verifyCose,
+  verifySignature,
+} from "@commonfabric/identity/principal";
+
 import type { Bytes } from "../protocol/binary.ts";
-import { readCoseSign1 } from "../protocol/cose.ts";
 import { joseToBeSigned, readJws } from "../protocol/jose.ts";
-import { type SigningKey, verifyCose, verifySignature } from "./principal.ts";
 
 const utf8 = new TextEncoder();
 
