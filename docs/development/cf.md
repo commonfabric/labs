@@ -575,9 +575,9 @@ with the queue's address. These commands show only the caller's own requests.
 - `cf agent ls` prints every request the home lists as `id`, `queue` and
   `status`. The status is `pending`, `claimed`, `completed` or `canceled`.
 - `cf agent show ID` adds the prompt, claimant, lease, progress and result.
-- `cf agent cancel ID` stops a pending or claimed request for good. A worker that
-  runs it stops when it reads the change. The pattern that asked receives a
-  `canceled` error. A request that has already ended is rejected (exit 24).
+- `cf agent cancel ID` stops a pending or claimed request for good. A worker
+  that runs it stops when it reads the change. The pattern that asked receives
+  a `canceled` error. A request that has already ended is rejected (exit 24).
 - `cf agent remove ID` deletes a completed or canceled request with its prompt,
   progress and result. Cancel an active request first.
 

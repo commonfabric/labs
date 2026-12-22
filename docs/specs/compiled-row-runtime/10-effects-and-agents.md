@@ -354,12 +354,12 @@ leaves from a handler's commit.
   claims, renews, and records there
   ([RUN-15](28-harness-runs-and-records.md#the-worker)). The connector removes
   the notice, by a second event, when the request's row has a result or is
-  canceled. The home keeps a _run_ for the request, which holds its identifier,
-  the addresses of its space and its queue, and its status, so that the person
-  can find a request that has ended. A third event removes the run when the
-  request's row is removed. A notice or a run is a row of the requester's home and is read by nobody
-  else. Where the requester has no home space, no notice is written and the
-  request waits.
+  canceled. The home keeps a _run_ for the request, which holds its
+  identifier, the addresses of its space and its queue, and its status, so
+  that the person can find a request that has ended. A third event removes the
+  run when the request's row is removed. A notice or a run is a row of the
+  requester's home and is read by nobody else. Where the requester has no home
+  space, no notice is written and the request waits.
 
 ### Streaming
 
