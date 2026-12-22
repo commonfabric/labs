@@ -805,11 +805,6 @@ export function listWithSkip<T>(rows: readonly T[]): readonly T[] {
 }
 
 /** Withholds a projected value when its source lacks the required evidence. */
-export function requireIntegrity<Requirement extends readonly unknown[]>(
-  value: string,
-): string {
-  if (!hasIntegrity<Requirement>(value)) {
-    throw new Error("Missing integrity evidence.");
-  }
-  return value;
-}
+export declare function requireIntegrity<
+  Requirement extends readonly unknown[],
+>(value: string): string;

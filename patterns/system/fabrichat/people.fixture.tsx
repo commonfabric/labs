@@ -28,10 +28,12 @@ interface State {
 
 const rename = handler<{ displayName: string }, State>(
   ({ displayName }, state, { issuer }) => {
+    const name = displayName.trim();
+    if (name === "") throw new Error("Enter a name.");
     for (const r of state.records.filter((r) => r.principal === issuer)) {
       state.records.remove(r);
     }
-    state.records.push({ principal: issuer, displayName });
+    state.records.push({ principal: issuer, displayName: name });
   },
 );
 

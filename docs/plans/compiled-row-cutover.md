@@ -179,7 +179,10 @@ fixtures and agreement across Rust, the browser and the authoring tools.
 4. [ ] Reconcile compound keys in the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
        with the operation library's scalar input restriction. Replay the Map
        and Set vectors in native and WebAssembly builds.
-5. [x] Round-trip the following values through the native client (CONN-2).
+5. [x] Compare compiled values with a JavaScript engine's (LANG-5). The
+       [comparison](../../base/pattern-language/test/README.md) runs the
+       language fixtures and generated programs in both.
+6. [x] Round-trip the following values through the native client (CONN-2).
    - [x] Preserve nonfinite numbers and signed zero in [client JSON](../development/cf.md#read-and-call).
          At [`cc296e1155`](https://github.com/commonfabric/labs/commit/cc296e115557fe06a39cac89a4a53f62521bc0cf),
          the client tests compare event and query bytes with typed
@@ -196,16 +199,16 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          The event bytes match for signed 64-bit limits, integers just
          outside the JavaScript safe range, empty and nonempty bytes
          and both forms of same-space row reference.
-6. [ ] Complete the value inventory in module 05 with per-type encodings,
+7. [ ] Complete the value inventory in module 05 with per-type encodings,
        limits and handling of unknown types.
-7. [x] Compare all nine orderable field types across store scans, indexes
+8. [x] Compare all nine orderable field types across store scans, indexes
        and windows (CORE-91). At [`346b32e177`](https://github.com/commonfabric/labs/commit/346b32e17725e9a8b5b6ec43bdea92789472ba18),
        the store tests promote packed fields, reopen SQLite and compare
        full rows from SQLite and in-memory windows against a scan.
        Both sort directions put missing fields last and break ties by
        ascending row ID. The checks cover a limit inside a tie and
        lookups by value and by absence.
-8. [ ] Specify mixed sends, verb failure details and result checking for
+9. [ ] Specify mixed sends, verb failure details and result checking for
        `once<Result>` across patterns (CORE-102, LANG-136).
 
 ### Security, parity and performance
