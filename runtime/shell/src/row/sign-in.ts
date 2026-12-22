@@ -397,12 +397,14 @@ export function deviceLogin(
               throw error;
             }
             connection = opened;
-            if (!renewing) {
-              // On a monolithic server, the enrollment handshake establishes
-              // the personal space synchronously. On a distributed router,
-              // Open terminates at the router without creating storage; check
-              // whether the personal space exists and fall back to
-              // registerHome if absent or refused.
+            if (
+              !renewing && !opened.welcome.offers?.includes("release-session")
+            ) {
+              // A monolithic server (which advertises "release-session")
+              // establishes the personal space synchronously during the
+              // enrollment handshake. A distributed router terminates Open
+              // without creating storage; probe whether the personal space
+              // exists and fall back to registerHome if absent or refused.
               let personalSpaceMissing = false;
               try {
                 const resolved = await opened.driver.resolve(
