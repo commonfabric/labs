@@ -78,7 +78,15 @@ async fn instance(
             .collect(),
     );
     request.client_event_id = vec![n; 32];
-    let reply = invoke(owner, request).await;
+    // Another turn can hold a provider's space for a moment. The server says
+    // when to send the event again.
+    let reply = loop {
+        let reply = invoke(owner, request.clone()).await;
+        let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
+            break reply;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    };
     let Value::Bytes(id) = result(&reply) else {
         panic!("{reply:?}")
     };
@@ -2631,12 +2639,19 @@ fn child_shows(table: &[u8], delta: bool, expected: &str) -> bool {
 }
 
 fn parent(slot: &str, contract: &str, child: &str, body: &str) -> String {
+    // Not every kind of read is available through a record.
+    let boxed = if body.contains("<Boxed") {
+        child.replace("s.source", "s.box.source")
+    } else {
+        String::new()
+    };
     format!(
         r#"
 import {{pattern,isUnavailable,members,type InstanceRef,type PatternState,UI}} from "@commonfabric/pattern-language";
 type Board={contract};
 const Child = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div>{child}</div> }}));
 const Outer = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div><Child source={{s.source}}/></div> }}));
+const Boxed = pattern((s:PatternState<{{box:{{source:InstanceRef<Board>}}}}>)=>({{ [UI]: <div>{boxed}</div> }}));
 export const Page = pattern((s:PatternState<{{{slot}:InstanceRef<Board>}}>)=>({{ [UI]: <div>{body}</div> }}));
 export default Page;
 "#
@@ -2655,6 +2670,8 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
     let pass = "<Child source={s.card}/>";
     let present = "{s.card !== undefined && <Child source={s.card}/>}";
     let sliced = r#"<p>{s.card.items.slice(0,1).at(0)?.title ?? "empty"}</p>"#;
+    let joined = r#"<p>{s.source.items.map(row=>row.title).at(0) ?? "empty"}</p>"#;
+    let boxed = "<Boxed box={{source:s.card}}/>";
     let cases = [
         ("list", "card", list, pass.to_owned()),
         ("scalar", "card", scalar, pass.to_owned()),
@@ -2684,6 +2701,12 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
             "card",
             list,
             format!("{sliced}{{members().map(m=><Child source={{s.card}}/>)}}"),
+        ),
+        (
+            "parent slice and a record",
+            "card",
+            joined,
+            format!("{sliced}{boxed}"),
         ),
         ("optional list", "card?", list, present.to_owned()),
         ("optional scalar", "card?", scalar, present.to_owned()),

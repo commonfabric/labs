@@ -60,10 +60,17 @@ impl Worker {
         let held = self.held.borrow();
         let follows =
             held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
-        if !follows {
+        if follows {
+            self.height.set(self.height.get().max(1));
+        } else {
             self.cuts.borrow_mut().insert(space);
         }
         follows
+    }
+
+    /// Counts the edge to a provider that itself read `height` edges deep.
+    fn rise(&self, height: usize) {
+        self.height.set(self.height.get().max(height + 1));
     }
 
     /// Takes over the edges a provider's read could not follow. An edge back
@@ -123,6 +130,8 @@ struct PreparedExports {
     fields: BTreeMap<String, client::views::Field>,
     homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
     sources: BTreeMap<Space, Observation>,
+    /// The number of edges on the longest path the provider followed.
+    height: usize,
     #[cfg(test)]
     after_read: RefCell<Option<crate::protocol::EventMessage>>,
 }
@@ -137,14 +146,13 @@ impl PreparedExports {
         Some(())
     }
 
-    /// A prepared value that read a space on the current path would answer
-    /// an edge that a cold read cuts. Both must give the same result.
+    /// A prepared value that read a space on the current path, or that ends
+    /// past the hop limit from here, would answer an edge that a cold read
+    /// cuts. Both must give the same result.
     fn crosses(&self, worker: &Worker) -> bool {
-        worker
-            .held
-            .borrow()
-            .iter()
-            .any(|space| self.sources.contains_key(space))
+        let held = worker.held.borrow();
+        held.len() + self.height >= super::super::wave::MAX_DERIVATION_HOPS
+            || held.iter().any(|space| self.sources.contains_key(space))
     }
 
     fn current(&self, worker: &Worker) -> bool {
@@ -597,6 +605,7 @@ impl Live {
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
+                    worker.rise(exports.height);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
                         advance_source(worker, peer, write).unwrap();
@@ -969,6 +978,7 @@ impl Live {
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
+            let height = live.application.height.take();
             let projection = {
                 let _loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
@@ -976,6 +986,8 @@ impl Live {
             };
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
+            exports.height = live.application.height.replace(height);
+            self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
             if !live.application.busy_sources.replace(busy).is_empty() {
                 self.application
@@ -1040,6 +1052,7 @@ impl Live {
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
             let cuts = live.application.cuts.take();
+            let height = live.application.height.take();
             let result = {
                 let _loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
@@ -1056,6 +1069,8 @@ impl Live {
             };
             let cuts = live.application.cuts.replace(cuts);
             self.application.absorb_cuts(self.core.space_id(), cuts);
+            exports.height = exports.height.max(live.application.height.replace(height));
+            self.application.rise(exports.height);
             exports.dependencies_only = true;
             exports
                 .sources
@@ -2520,8 +2535,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     };
     use commonfabric_core_abi::session::ClientKind;
     use commonfabric_core_client::{
-        Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
-        parse_lenient, space,
+        Address, BusyRetry, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle,
+        at, parse_lenient, space,
     };
     use futures_util::SinkExt;
     use serde_json::json;
@@ -2532,12 +2547,13 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         install_with_bindings(client, n, text, false).await
     }
 
-    async fn install_with_bindings(
+    // Saves a source in a space of its own. Returns the space's
+    // `instantiate` verb and the saved reply.
+    async fn save_source(
         client: &mut Client,
         n: u8,
         text: &str,
-        intersecting: bool,
-    ) -> HostResult<Address> {
+    ) -> HostResult<(Address, serde_json::Value)> {
         let created = client.create(false, None, [n; 32]).await?;
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
         let save = Save {
@@ -2555,6 +2571,16 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         let saved = client.send_save(&base, save).await?;
         assert_eq!(saved["status"], "committed", "{saved}");
         let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+        Ok((verb, saved))
+    }
+
+    async fn install_with_bindings(
+        client: &mut Client,
+        n: u8,
+        text: &str,
+        intersecting: bool,
+    ) -> HostResult<Address> {
+        let (verb, saved) = save_source(client, n, text).await?;
         let bindings = if intersecting {
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input =
@@ -3276,6 +3302,61 @@ export const Book = pattern((s:PatternState<State>)=>({
         let warm = exchange(&mut socket, subscribe("headings", true, 2)).await;
         assert_eq!(titles(warm), ["Empty", "Empty"]);
         drop(held);
+        // A provider that another turn holds is busy, not missing. The same
+        // event creates the instance once the provider is free.
+        let (create, saved) = save_source(
+            &mut client,
+            60,
+            r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)=>({title:s.piece.title}));
+export default Page;
+"#,
+        )
+        .await?;
+        let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+        let input = lock.exports.active["input:entry#Page.piece"].to_string();
+        let args = json!({
+            "lineage": saved["lineage"], "bindings": {(input): note.to_string()}, "root": false
+        });
+        let held = shared.turn(shelf).await.unwrap();
+        client.set_busy_retry(None);
+        let reply = client
+            .call(&create, args, [63; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "busy", "{reply}");
+        drop(held);
+        client.set_busy_retry(Some(BusyRetry::default()));
+        let reply = client.replay([63; 32]).await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        // XSPACE-59. At the hop limit the shelf's own edge is cut, with the
+        // shelf's exports prepared or not. This view stays open when it is.
+        let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
+        assert_eq!(titles(guarded), ["Empty", "Empty"]);
+        let mut consumer = shared.turn(space(&book)?).await.unwrap();
+        consumer.slot.update(|mut live| {
+            let limit = super::super::wave::MAX_DERIVATION_HOPS;
+            for (hops, warm, cut) in [
+                (limit - 2, true, vec![]),
+                (limit - 1, true, vec![leaf]),
+                (limit - 1, false, vec![leaf]),
+                (limit - 2, true, vec![]),
+            ] {
+                if !warm {
+                    live.application.foreign.get_mut().clear();
+                }
+                let path = (0..hops).map(|n| [n as u8; 32]).collect();
+                live.application.held.replace(path);
+                live = live.refresh_home([shelf].into(), &shared.policy)?;
+                let cuts = live.application.cuts.take();
+                assert_eq!(Vec::from_iter(cuts), cut, "{hops} {warm}");
+                assert!(live.application.observed.get_mut().contains_key(&shelf));
+                shared.finish_sources(&mut live)?;
+            }
+            live.application.held.take();
+            Ok(live)
+        })?;
+        drop(consumer);
         stop.cancel();
         server.await??;
         return Ok(());

@@ -10216,6 +10216,35 @@ export default Page;
         assert!(!verify(id, label, export));
         assert!(!verify(InputId(u32::MAX), instance, export));
     }
+    let mut forged = child.clone();
+    let contracts = std::mem::take(&mut forged.interface.requires);
+    forged.interface.provides.extend(contracts);
+    assert!(verify_plan(&forged).is_err());
+}
+
+// The child reads the whole list through the instance it receives, so the
+// parent has to transfer more than its own window.
+#[test]
+fn a_record_can_pass_an_instance_to_a_child() {
+    let source = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+type Pair={board:InstanceRef<Board>};
+const Child = pattern((s:PatternState<{pair:Pair}>)=>({
+    [UI]: <p>{s.pair.board.items.map(row=>row.title).join(",")}</p>
+}));
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>,pair:Pair}>)=>({
+    [UI]: <div>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}<Child pair={PASS}/></div>
+}));
+export default Page;
+"#;
+    for pass in ["s.pair", "{board:s.board}"] {
+        let (_, plan) = linked(&request(&source.replace("PASS", pass)));
+        let (&interface, contract) = plan.interface.requires.iter().next().unwrap();
+        for &field in contract.outputs.keys() {
+            assert!(!plan.window_only(interface, field), "{pass}");
+        }
+    }
 }
 
 #[test]
