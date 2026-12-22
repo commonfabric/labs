@@ -293,10 +293,10 @@ source of this repository's headers. Consult the test's coverage table in
 the private repository for the compared domains and unsupported inputs.
 A passing differential test gives evidence for those cases only.
 
-The private proof package at `cfc/formal-rust/proofs` checks five native
-decisions at its selected revision. Read the build configuration, domain
-conditions and trusted library models in its report before relying on a
-result. A passing snapshot check establishes neither extraction freshness
+The private proof package at `cfc/formal-rust/proofs` checks native
+decisions at its selected revision. Its sibling `NATIVE-COVERAGE.md`
+records the checked results, build configuration, domain conditions and
+trusted library models. A passing snapshot check establishes neither extraction freshness
 nor a proof for this checkout.
 
 ## Enforcement sites

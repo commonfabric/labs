@@ -115,25 +115,38 @@ pub fn verify_required_integrity_coherent(
     consumed: &[&[IntegrityAtom]],
     check: &IntegrityCheck<'_, impl Eq>,
 ) -> bool {
-    let bindings = check.bindings;
-    if !bindings.iter().enumerate().all(|(index, (name, value))| {
-        bindings[..index]
-            .iter()
-            .all(|(prior_name, prior_value)| name != prior_name || value == prior_value)
-    }) {
+    if !bindings_agree(check.bindings) {
         return false;
     }
     let Some((first, rest)) = consumed.split_first() else {
         return required.is_empty();
     };
+    let witnesses = Witnesses { first, rest, check };
+    required.iter().all(|pattern| witnesses.share(pattern))
+}
 
-    // Supported atoms have no projection scope, so equality with a matching
-    // atom checks both its witness key and its match in every label.
-    required.iter().all(|pattern| {
-        first.iter().any(|witness| {
-            check.env.matches(pattern, witness) && rest.iter().all(|label| label.contains(witness))
-        })
+fn bindings_agree<K: Eq, T: Eq>(bindings: &[(K, T)]) -> bool {
+    bindings.iter().enumerate().all(|(i, (name, value))| {
+        bindings[..i]
+            .iter()
+            .all(|(prior_name, prior_value)| name != prior_name || value == prior_value)
     })
+}
+
+// Unscoped witnesses use the complete atom as the key in every label.
+struct Witnesses<'a, T> {
+    first: &'a [IntegrityAtom],
+    rest: &'a [&'a [IntegrityAtom]],
+    check: &'a IntegrityCheck<'a, T>,
+}
+
+impl<T> Witnesses<'_, T> {
+    fn share(&self, pattern: &IntegrityPattern) -> bool {
+        self.first.iter().any(|witness| {
+            self.check.env.matches(pattern, witness)
+                && self.rest.iter().all(|label| label.contains(witness))
+        })
+    }
 }
 
 /// Requires the exact implementation identity in the field's writer set.
