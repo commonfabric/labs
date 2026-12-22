@@ -1646,3 +1646,74 @@ async fn agent_17_the_attempt_that_fails_a_run_and_the_runs_end_are_stored_toget
     assert_eq!(failure.message, "The gateway failed.");
     assert_eq!(world.events(&session).len(), 4);
 }
+
+#[tokio::test]
+async fn sleep_after_cross_process_restore_preserves_remaining_active_budget_while_pre_restore_wall_time_counts()
+ {
+    // 1. Sleep between cross-process `restore` and `drive` must NOT expire the
+    //    recovered run once the wall-clock debit has been taken at recovery.
+    let mut prof = profile();
+    prof.limits.elapsed_ms = 500;
+    let mut world = World::new(prof.clone(), Vec::new());
+    world.script.push([says("recovered after sleep")]);
+    let session = world.open("sleep-after-restore").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.clock.advance(50);
+    world.restart(None);
+    assert_eq!(
+        world.harness.restore(&session, None).await.unwrap(),
+        SessionStatus::Open
+    );
+    // 20-minute wall-only sleep after recovery leaves 450 ms of active budget.
+    world.clock.advance_wall(1_200_000);
+    let report = world.harness.drive(&session).await.unwrap();
+    assert!(
+        matches!(report.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report.outcome
+    );
+    assert_eq!(world.script.seen().len(), 1);
+
+    // 2. Control: wall-clock time spent BEFORE cross-process recovery still
+    //    counts against `elapsed_ms`, expiring the run without a model request.
+    let mut expired = World::new(prof, Vec::new());
+    expired.script.push([says("never sent")]);
+    let expired_session = expired.open("expired-before-restore").await;
+    expired
+        .harness
+        .start(
+            &expired_session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    expired.clock.advance_wall(600);
+    expired.restart(None);
+    assert_eq!(
+        expired
+            .harness
+            .restore(&expired_session, None)
+            .await
+            .unwrap(),
+        SessionStatus::Open
+    );
+    let report = expired.harness.drive(&expired_session).await.unwrap();
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("expected ElapsedTime failure, got {:?}", report.outcome);
+    };
+    assert_eq!(failure.limit, Some(LimitName::ElapsedTime));
+    assert!(expired.script.seen().is_empty());
+}
