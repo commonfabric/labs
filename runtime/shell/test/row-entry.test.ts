@@ -11,10 +11,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   chrome,
   type Page,
-  playwrightInstalled,
   run,
   webkit,
 } from "../../client/integration/browser.ts";
+import { playwrightInstalled } from "../../client/integration/playwright.ts";
 import { assetPath } from "../../client/src/boot/manifest.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
