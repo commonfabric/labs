@@ -540,7 +540,7 @@ impl Deployment {
     /// revokes it as any other.
     ///
     /// `server` is the identity that the router's `challenge` named, which the
-    /// client signed: a delegation has to name it (IDENT-27). Without one a
+    /// client signed: a delegation has to name it (IDENT-30). Without one a
     /// delegation has to name this host.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_routed(

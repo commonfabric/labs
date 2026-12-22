@@ -138,7 +138,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             && self.server.is_none()
     }
 
-    /// IDENT-27 Whether a session on `server` may present the
+    /// IDENT-30 Whether a session on `server` may present the
     /// delegation. A reader of a signature made under the delegation does not
     /// ask: what was signed stays valid on every server.
     pub fn holds_on(&self, server: &MlDsa65Did) -> bool {

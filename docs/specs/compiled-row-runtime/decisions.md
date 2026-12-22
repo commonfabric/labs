@@ -48,7 +48,7 @@ These decisions govern the modules listed here.
 | A session that acts for a principal runs its events as that principal and with its integrity, and records the delegate. The agent as its own acting principal is a later step | The owner. D33 | IDENT-13 and IDENT-16 state it, and the row of "Rulings needed" proposes the issuer |
 | A session open as a profile records its writes as the profile, and nothing another principal reads names the person | The owner | IDENT-9, IDENT-11, and IDENT-12 stand as written |
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
-| A delegation is for one server to act on, and what a delegate signed while it held stays valid for every reader after it is revoked | The owner | IDENT-27. Not taken: a list of the person's homes that each revocation is sent to, which an unreachable home and a saved genesis both defeat |
+| A delegation is for one server to act on, and what a delegate signed while it held stays valid for every reader after it is revoked | The owner | IDENT-30. Not taken: a list of the person's homes that each revocation is sent to, which an unreachable home and a saved genesis both defeat |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
 | Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | SPACE-10 gives the space's roles to its readers and writers, and LABEL-106 governs a field that declares no confidentiality by its space |
 | The server host and compile worker are entry points of the Rust command line | The owner, 2026-12-13. D35 | `cf serve` starts the host. For an isolated compile it runs its own executable with `compile-worker` (SERVER-51), keeping the host and compiler on the same build. |
@@ -170,6 +170,7 @@ and an implementer does not settle one silently.
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
+| Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
 
 ## Rulings the CFC specification has to make
 
@@ -184,7 +185,7 @@ built as proposed and marked.
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
 | Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
-| Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
+| Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops. A device linked by the holder of a root key | IDENT-9 to IDENT-21, IDENT-27 to IDENT-29 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |
 | Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |

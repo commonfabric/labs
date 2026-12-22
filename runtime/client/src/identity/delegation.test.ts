@@ -218,7 +218,7 @@ describe("delegation", () => {
     }
   });
 
-  describe("the server a delegation names (T-IDENT-17)", () => {
+  describe("the server a delegation names (T-IDENT-18)", () => {
     const named = (name: string) =>
       decodeDelegation(
         Uint8Array.fromHex((bound.links as Record<string, string>)[name]),

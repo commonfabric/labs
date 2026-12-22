@@ -683,7 +683,7 @@ impl Client {
     }
 }
 
-/// Refuses a delegation that `server` does not take in a session (IDENT-27).
+/// Refuses a delegation that `server` does not take in a session (IDENT-30).
 fn for_server(
     credentials: &Credentials,
     reads_for: Option<&ReadDelegation>,

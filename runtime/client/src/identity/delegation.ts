@@ -301,7 +301,7 @@ export function isControl(link: Unsigned) {
 }
 
 /**
- * Whether a session on `server` may present the delegation (IDENT-27). A
+ * Whether a session on `server` may present the delegation (IDENT-30). A
  * reader of a signature made under the delegation does not ask: what was
  * signed stays valid on every server.
  */

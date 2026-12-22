@@ -302,7 +302,7 @@ export class Connection {
       throw new Error("Session limit reached");
     }
     // The server waits for an `open` once it is asked for a session, so a
-    // delegation it would refuse (IDENT-27) is found before asking.
+    // delegation it would refuse (IDENT-30) is found before asking.
     const { chain = [], readsFor } = options;
     const server = this.#identity;
     if (

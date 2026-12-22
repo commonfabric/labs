@@ -10,10 +10,7 @@
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
-import {
-  createPlanLockForTestingOnly as createPlanLock,
-  serializePlanLockForTestingOnly as serializePlanLock,
-} from "@commonfabric/pattern-language/for-testing-only";
+import { emptyPlanLockForTestingOnly as emptyPlanLock } from "@commonfabric/pattern-language/for-testing-only";
 import {
   type Bytes,
   type Control,
@@ -679,7 +676,7 @@ addEventListener("message",function listen(event) {
           }
         }
         try {
-          const lock = encode(serializePlanLock(createPlanLock(lineage)));
+          const lock = encode(emptyPlanLock(lineage));
           const preview = await driver.save(
             { entry: "main.tsx", modules, lock },
             "update",

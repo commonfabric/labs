@@ -199,7 +199,7 @@ reads them only after it has sent `welcome`.
   bytes. It verifies the signature with the public key, derives the
   signing key's identifier from that key, tests the chain against the
   identifier and against its own identity
-  ([IDENT-27](22-identity-and-delegation.md#a-delegation)), and derives
+  ([IDENT-30](22-identity-and-delegation.md#a-delegation)), and derives
   `session_anchor` (CONN-26) from the public key. The signed bytes do not
   name the signer: the signer is the key the signature verifies with.
   A connection presents each public key once. The first `open` that a key

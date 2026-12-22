@@ -347,7 +347,7 @@ pub(super) fn verify_session(
 ///
 /// `server` is the server that the client opened its session on, or none where
 /// no delegation is taken. A delegation that names another is refused
-/// (IDENT-27), and so is one that names none, except a control statement. The
+/// (IDENT-30), and so is one that names none, except a control statement. The
 /// check comes before `home` can establish a home, so a saved genesis cannot
 /// make one for a delegation that this server refuses.
 #[allow(clippy::too_many_arguments)]

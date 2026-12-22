@@ -1872,7 +1872,7 @@ async fn regression_foreign_delegation_needs_verified_revocations() {
     b.stop().await;
 }
 
-/// T-IDENT-17. One person has a home on each of two servers that do not know
+/// T-IDENT-18. One person has a home on each of two servers that do not know
 /// of each other, and one device key with a delegation for each server.
 #[tokio::test]
 async fn a_delegation_revoked_at_one_home_opens_no_session_at_another() {
