@@ -231,8 +231,9 @@ crate of `runtime/core` is a coverage member over its Rust files, whose
 measured set is the targets of that crate that build without features the
 suite leaves off, which the `cargo` suite's driver builds with
 `-C instrument-coverage` and reports as LCOV (`base/ci/README.md`, "Rust
-suites"). Only Rust files inside `runtime/core` are counted, less modules of
-tests (`tests.rs` and `*_tests.rs`), build scripts, examples and benchmarks.
+suites"). Only Rust files inside `runtime/core` are counted, less what lies
+under a `test` or `tests` directory, modules of tests (`tests.rs` and
+`*_tests.rs`), build scripts, examples and benchmarks.
 A crate whose code is all for wasm32 (`WASM_ONLY_CRATES` in
 `tasks/test-topology/cargo.ts`) has no measured set, since the host's build of
 it, which is what the tests run, holds none of that code, and its lines are owed
