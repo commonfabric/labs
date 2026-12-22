@@ -9,7 +9,10 @@ import {
   type SigningKey,
   verifyCose,
 } from "../identity/mod.ts";
-import { PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH } from "../protocol/cose.ts";
+import {
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
+} from "@commonfabric/identity/cose";
 import {
   type Bytes,
   FrameReader,

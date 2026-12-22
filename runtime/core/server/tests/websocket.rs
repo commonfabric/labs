@@ -14,7 +14,7 @@ fn vector_key() -> SigningKey {
 }
 
 #[test]
-fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements() {
+fn t_ident_13_review_takes_the_empty_context_and_refuses_the_reserved_namespace() {
     use commonfabric_core_exec::label_test::Authenticate;
     use commonfabric_core_kernel::trusted::VerifiedSigner;
     use commonfabric_core_server::plans::ReviewCrypto;
@@ -26,7 +26,8 @@ fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements()
     let corpus = vectors();
     let key = vector_key();
     let surface = ReviewedSurface(key.did().clone());
-    let legacy = corpus["seeds"][0]["ed25519Did"].as_str().unwrap();
+    // The identifier of an Ed25519 key, which names no principal (D30).
+    let legacy = "did:key:z6MkgwKKVdGMXumSZmYtVmW65DwSoTNs8wRyMp87b9KaLskx";
     assert!(parse_did(legacy).is_none());
     assert!(space_digest(legacy).is_none());
     assert_eq!(space_digest(key.did().as_str()), Some(key.did().digest()));
@@ -43,7 +44,7 @@ fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements()
     // the empty ML-DSA context is the only one that verifies. A review
     // accepts none of them, because each covers the payload itself and a
     // review's signature covers the `Sig_structure`.
-    for index in [0, 6, 7, 11, 15] {
+    for index in [0, 6, 7] {
         assert_eq!(cases[index]["payload"], cases[0]["payload"]);
         // A vector holds a key and then a signature, where one holds both.
         let proof = hex::decode(cases[index]["signature"].as_str().unwrap()).unwrap();
@@ -53,7 +54,7 @@ fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements()
         assert_eq!(
             VerifiedSigner::verify(&ReviewCrypto, key.did().digest(), held, &payload, signature)
                 .is_some(),
-            index == 15
+            index == 7
         );
     }
     let signed = cose::to_be_signed(&payload);
@@ -69,13 +70,22 @@ fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements()
             key.public_key()
         )
     ));
-    for kind in ["bindingStatements", "replacementStatements"] {
-        let statement = &corpus[kind][0];
-        let bytes = hex::decode(statement["bytes"].as_str().unwrap()).unwrap();
-        let proof = hex::decode(statement["signature"].as_str().unwrap()).unwrap();
-        assert!(!surface.verify(&bytes, &proof));
-        assert!(key.try_sign(&bytes).is_err());
-    }
+    let reserved = cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| {
+            case["payload"]
+                .as_str()
+                .unwrap()
+                .starts_with(&hex::encode("commonfabric/identity/"))
+        })
+        .unwrap();
+    let bytes = hex::decode(reserved["payload"].as_str().unwrap()).unwrap();
+    let proof = hex::decode(reserved["signature"].as_str().unwrap()).unwrap();
+    assert!(bytes.starts_with(b"commonfabric/identity/"));
+    assert!(!surface.verify(&bytes, &evidence(&proof[1952..], &proof[..1952])));
+    assert!(key.try_sign(&bytes).is_err());
 }
 
 #[test]
@@ -100,6 +110,8 @@ fn t_ident_13_succession_signer_requires_its_own_key_and_signature() {
     assert_eq!(verify(key.public_key(), &signature).unwrap().key(), signer);
     assert!(verify(key.public_key(), &signature[..64]).is_none());
     assert!(verify(&[], &signature).is_none());
+    // A signature followed by 64 more bytes, which no verifier accepts.
+    assert!(verify(key.public_key(), &[signature.as_slice(), &[0; 64]].concat()).is_none());
     let other = SigningKey::from_seed(&[23; 32]);
     let foreign = other.try_sign(&bytes).unwrap();
     assert!(verify(other.public_key(), &foreign).is_none());

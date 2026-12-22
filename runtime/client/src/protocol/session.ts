@@ -7,7 +7,11 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
-import { PUBLIC_KEY_LENGTH, readCoseSign1, SIGNATURE_LENGTH } from "./cose.ts";
+import {
+  PUBLIC_KEY_LENGTH,
+  readCoseSign1,
+  SIGNATURE_LENGTH,
+} from "@commonfabric/identity/cose";
 import { checkPresenceLimits, type PresenceLimits } from "./presence.ts";
 
 /** Formats and execution profiles accepted by an engine. */
