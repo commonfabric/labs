@@ -75,7 +75,7 @@ export const LABS_DIALS: ChosenDials = {
   LANES_MAX: 30,
   // GitHub's job-matrix limit.
   FULL_LANES_MAX: 256,
-  UNMEASURED_COST_SECONDS: 1,
+  UNMEASURED_COST_SECONDS: 30,
   VALUE_FLOOR: 0.05,
   WEIGHT_PROVEN: 0.55,
   WEIGHT_BREADTH: 0.25,
