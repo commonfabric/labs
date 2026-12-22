@@ -244,12 +244,15 @@ carries that SHA-256 digest. CSS belongs to the browser host.
   provider change recomputes each subscribed root. The shared Rust library in
   `host/` shares one signed session across surfaces. Each surface owns its
   subscription, control handles and latest frame. Refusals appear as
-  `actionError` on the frame. A withdrawn view ends its stream. Ratatui uses the
-  Rust API. SwiftUI uses the C interface and Android calls the same functions
-  through JNI. The library decodes deliveries and resolves opaque control
-  handles against the current frame. The light web panel uses this same host
-  through its C interface. The WebGL scene uses `render.py` and `cf session` for
-  ordinary interactions. Python also launches the disposable server and installs
+  `actionError` on the frame. An action can run before the server answers `busy`
+  or the connection ends. The library then asks for the outcome of that event,
+  also after a reconnect, and accepts no other action from the surface until it
+  knows. A withdrawn view ends its stream. Ratatui uses the Rust API. SwiftUI
+  uses the C interface and Android calls the same functions through JNI. The
+  library decodes deliveries and resolves opaque control handles against the
+  current frame. The light web panel uses this same host through its C
+  interface. The WebGL scene uses `render.py` and `cf session` for ordinary
+  interactions. Python also launches the disposable server and installs
   fixtures.
 - Ordinary controls carry arguments for a new signed event. The server withholds
   those controls when the composition sees confidential data.

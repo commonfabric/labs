@@ -77,6 +77,12 @@ impl Publisher {
         {
             value["actionError"] = error.clone();
         }
+        // An explicit `null` drops an unread notice. Renderers never see it.
+        if value.get("actionError").is_some_and(Value::is_null)
+            && let Some(frame) = value.as_object_mut()
+        {
+            frame.remove("actionError");
+        }
         if slot.replace(Pending { value, retained }).is_none() {
             self.ready.try_send(()).map_err(|e| match e {
                 TrySendError::Disconnected(_) => "Renderer unavailable",
@@ -162,6 +168,16 @@ mod tests {
         );
         tx.publish(serde_json::json!({"root":3})).unwrap();
         assert!(frames.recv().unwrap().get("actionError").is_none());
+    }
+
+    #[test]
+    fn null_drops_an_unread_notice_and_its_key() {
+        let (tx, frames) = channel();
+        tx.publish(serde_json::json!({"actionError":"Checking","root":1}))
+            .unwrap();
+        tx.publish(serde_json::json!({"actionError":null,"root":2}))
+            .unwrap();
+        assert_eq!(frames.recv().unwrap(), serde_json::json!({"root":2}));
     }
 
     #[test]

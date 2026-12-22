@@ -190,9 +190,10 @@ impl Client {
 
     /// Submits without a gesture against the declaring plan. Use the plan hash
     /// from `Described::origin` for an inherited verb and `Described::plan_hash`
-    /// for a local verb. A `busy` reply means the server did not admit the call,
-    /// so the client retries within the outage budget. For any other incomplete
-    /// outcome the caller can check the journal before deciding to replay.
+    /// for a local verb. The client resends a `busy` call under the same ID
+    /// within the outage budget. A call that is still `busy` may have run
+    /// (SERVER-65). For that or any other incomplete outcome, use
+    /// [`outcome`](Self::outcome) or [`replay`](Self::replay) with the same ID.
     pub async fn call_pinned(
         &mut self,
         address: &Address,
@@ -403,6 +404,10 @@ impl Client {
 
     /// Trusted shell entry point. The local host supplies the
     /// exact reviewed descriptor and receipt after activation in its own UI.
+    /// The client sends the gesture once. After a `busy` reply it may have run
+    /// (SERVER-65), so the host calls [`replay`](Self::replay) with the same ID.
+    /// The status `fresh-gesture-required` then shows that it did not run, and
+    /// the host can accept another activation.
     pub async fn mounted_gesture(
         &mut self,
         address: &Address,
@@ -544,7 +549,6 @@ impl Client {
         signed.signature = self.credentials.signer.try_sign_cose(&payload)?.to_vec();
         m.evidence = Some(signed.encode().map_err(|_| "Invalid proof")?);
         let bytes = ClientMessage::Event(m).encode_scoped(None)?;
-        // The host must present the current control again after a busy reply.
         Ok(self
             .submit_once(
                 id,

@@ -254,6 +254,10 @@ async fn signed_presenter_gesture_uses_the_provider_verb_despite_a_mounted_handl
     let after = descriptor(&update.json);
     assert_eq!(after["locked"], true);
     assert_eq!(after["shown"]["level"], "20");
+    // A host that lost the reply asks under the same ID.
+    let asked = client.replay([12; 32]).await.unwrap();
+    assert_eq!(asked["status"], "committed", "{asked}");
+    assert_eq!(asked["position"], reply["position"]);
     rows.unfollow().await.unwrap();
     mount.unmount().await.unwrap();
     drop(client);

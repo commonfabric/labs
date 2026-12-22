@@ -7,14 +7,16 @@ mod frames;
 mod guest;
 #[cfg(test)]
 mod refusals;
+#[cfg(test)]
+mod repeated_taps;
 mod web;
 mod widget;
 pub use frames::Frames;
 pub use web::WebView;
 
 use commonfabric_core_client::{
-    Address, Client, ClientError, Credentials, FollowHandle, Journal, Read, Replica, Result,
-    parse_lenient, random,
+    Address, BusyRetry, Client, ClientError, Credentials, FollowHandle, Id, Journal, Read, Replica,
+    Result, parse_lenient, random,
 };
 use commonfabric_core_identity::SigningKey;
 use frame::{Action, Frame, fill};
@@ -22,8 +24,10 @@ use serde_json::{Value as J, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     thread,
+    time::Duration,
 };
 use tokio::sync::{mpsc as channel, oneshot};
 use zeroize::Zeroizing;
@@ -589,13 +593,22 @@ enum Status {
     Stored,
 }
 
-trait Backend {
+trait Backend: Clone + 'static {
     type Feed;
     async fn follow(&mut self, address: &Address, cursor: u64, pin: &J) -> Result<Self::Feed>;
     async fn next(&mut self, feed: &mut Self::Feed) -> Result<(J, Status)>;
     async fn unfollow(&mut self, feed: Self::Feed) -> Result<()>;
-    async fn call(&mut self, address: &Address, args: J) -> Result<J>;
-    async fn mounted_gesture(&mut self, address: &Address, review: &J, pin: &J) -> Result<J>;
+    async fn call(&mut self, address: &Address, args: J, id: Id) -> Result<J>;
+    async fn mounted_gesture(
+        &mut self,
+        address: &Address,
+        id: Id,
+        review: &J,
+        pin: &J,
+    ) -> Result<J>;
+    /// Asks for the outcome of `id`. Sends an ordinary event again, under the
+    /// same ID, if the server does not hold it.
+    async fn replay(&mut self, id: Id) -> Result<J>;
 }
 
 #[derive(Clone)]
@@ -663,23 +676,41 @@ impl Backend for Remote {
     async fn unfollow(&mut self, feed: Subscription) -> Result<()> {
         Ok(feed.handle.unfollow().await?)
     }
-    async fn call(&mut self, address: &Address, args: J) -> Result<J> {
-        self.0
-            .call(address, args, random()?, &mut |_| Ok(false))
-            .await
+    async fn call(&mut self, address: &Address, args: J, id: Id) -> Result<J> {
+        self.0.call(address, args, id, &mut |_| Ok(false)).await
     }
-    async fn mounted_gesture(&mut self, address: &Address, review: &J, pin: &J) -> Result<J> {
-        self.0
-            .mounted_gesture(address, random()?, review, pin)
-            .await
+    async fn mounted_gesture(
+        &mut self,
+        address: &Address,
+        id: Id,
+        review: &J,
+        pin: &J,
+    ) -> Result<J> {
+        self.0.mounted_gesture(address, id, review, pin).await
+    }
+    async fn replay(&mut self, id: Id) -> Result<J> {
+        match self.0.replay(id).await.map_err(ClientError::classify) {
+            // The retry window has passed.
+            Err(ClientError::Usage(_)) => Ok(json!({"status":"unknowable"})),
+            result => Ok(result?),
+        }
     }
 }
 
+const CHECKING: &str = "Checking whether the action ran.";
+const NOT_RUN: &str = "The action did not run. Check it and try again.";
+const UNKNOWN: &str = "Cannot tell whether the action ran. Check the view before trying again.";
+const EXPIRED: &str = "Review expired. Check the new details before trying again.";
+
+#[derive(Debug, PartialEq)]
 enum Decision {
     Committed,
-    Busy,
+    /// The action may have run. Ask again after this many milliseconds.
+    Busy(u32),
     Refused,
     StaleRender,
+    NotRun,
+    Unknown,
 }
 
 fn decision(reply: Result<J>) -> Result<Decision> {
@@ -687,14 +718,62 @@ fn decision(reply: Result<J>) -> Result<Decision> {
         Ok(reply) => match reply["status"].as_str() {
             Some("committed" | "withheld") => Ok(Decision::Committed),
             Some("rejected" | "refused") => Ok(Decision::Refused),
-            Some("busy") => Ok(Decision::Busy),
+            Some("busy" | "admitted") => {
+                let after = reply["retry_after_ms"].as_u64().unwrap_or(0);
+                Ok(Decision::Busy(u32::try_from(after).unwrap_or(u32::MAX)))
+            }
+            Some("fresh-gesture-required") => Ok(Decision::NotRun),
+            Some("unknowable") => Ok(Decision::Unknown),
             _ => Err("Unknown action outcome".into()),
         },
         Err(ClientError::Protocol(reason)) if reason == "StaleRender" => Ok(Decision::StaleRender),
-        Err(error) if error.is_busy() => Ok(Decision::Busy),
+        // The journal records an event before it is sent, so this one was not.
+        Err(ClientError::JournalUnknown(_)) => Ok(Decision::NotRun),
+        Err(error) if error.is_busy() => Ok(Decision::Busy(error.retry_after_ms().unwrap_or(0))),
         Err(error) if error.is_refused() => Ok(Decision::Refused),
         Err(error) => Err(error.into()),
     }
+}
+
+type Check = Pin<Box<dyn Future<Output = Result<Decision>>>>;
+
+// Asks about one event until the server reports its outcome. A new event
+// could repeat an action that ran before the server answered `busy`.
+fn check(mut client: impl Backend, id: Id, mut after: u32) -> Check {
+    Box::pin(async move {
+        let policy = BusyRetry::default();
+        let mut attempt = 0;
+        loop {
+            let roll = u64::from_le_bytes(random()?);
+            let wait = policy
+                .delay_for_attempt(after, attempt, Duration::ZERO, roll)
+                .unwrap_or(policy.max_delay);
+            tokio::time::sleep(wait).await;
+            match decision(client.replay(id).await)? {
+                Decision::Busy(delay) => after = delay,
+                outcome => return Ok(outcome),
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    })
+}
+
+async fn outcome(checking: &mut Option<Check>) -> Result<Decision> {
+    match checking {
+        Some(check) => check.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn notice(snapshot: &J, text: &str) -> J {
+    let mut frame = snapshot.clone();
+    frame["actionError"] = json!(text);
+    frame
+}
+
+enum Input {
+    Tap(J),
+    Outcome(Decision),
 }
 
 struct Mount {
@@ -702,6 +781,9 @@ struct Mount {
     events: channel::Receiver<J>,
     cursor: u64,
     generation: u64,
+    // An action that may have run. It outlives the connection that sent it,
+    // and the next one asks for its outcome before it sends another.
+    unsettled: Option<Id>,
 }
 
 impl Mount {
@@ -711,6 +793,7 @@ impl Mount {
             events,
             cursor,
             generation: 0,
+            unsettled: None,
         }
     }
 
@@ -809,7 +892,9 @@ impl Mount {
             }
         };
 
-        let mut stale = false;
+        let mut checking = self.unsettled.map(|id| check(client.clone(), id, 0));
+        // The notice for the first frame of the next subscription.
+        let mut opening = None;
         loop {
             self.generation += 1;
             let generation = self.generation;
@@ -819,7 +904,7 @@ impl Mount {
             let mut snapshot = J::Null;
             let mut frame = Frame::default();
             loop {
-                let event = tokio::select! {
+                let input = tokio::select! {
                     biased;
                     packet = client.next(&mut stream) => {
                         let (receipt,status) = packet?;
@@ -829,9 +914,10 @@ impl Mount {
                             snapshot = json!({"root":root, "cursor":generation,
                                 "status": if status==Status::Stored {"stored"} else {"current"}});
                             let mut display = snapshot.clone();
-                            if stale {
-                                display["actionError"] = json!("Review expired. Check the new details before trying again.");
-                                stale = false;
+                            if checking.is_some() {
+                                display["actionError"] = json!(CHECKING);
+                            } else if let Some(text) = opening.take() {
+                                display["actionError"] = text;
                             }
                             frames.publish(display)?;
                             if let Some(signal) = first.take() {
@@ -840,80 +926,100 @@ impl Mount {
                         }
                         continue;
                     }
-                    event = self.events.recv() => event,
+                    outcome = outcome(&mut checking), if !snapshot.is_null() => {
+                        checking = None;
+                        Input::Outcome(outcome?)
+                    }
+                    event = self.events.recv() => {
+                        let Some(event) = event else { return Ok(()) };
+                        Input::Tap(event)
+                    }
                 };
-                let Some(event) = event else { return Ok(()) };
-                let Some(token) = event["action"].as_str() else {
-                    continue;
-                };
-                let Some((value, action)) = frame.controls.get(token) else {
-                    continue;
-                };
-                if event["value"] != *value {
-                    continue;
-                }
-                match action {
-                    Action::Gesture(_, review) => {
-                        if event["implementedUI"] != review["shown"]["surface"] {
-                            let mut notice = snapshot.clone();
-                            notice["actionError"] = json!("Mismatched reviewed UI");
-                            frames.publish(notice)?;
+                let (outcome, tapped) = match input {
+                    Input::Outcome(outcome) => (outcome, None),
+                    Input::Tap(event) => {
+                        let Some(token) = event["action"].as_str() else {
+                            continue;
+                        };
+                        let Some((value, action)) = frame.controls.get(token) else {
+                            continue;
+                        };
+                        if event["value"] != *value {
                             continue;
                         }
-                    }
-                    _ if !event["implementedUI"].is_null() => continue,
-                    _ => {}
-                }
-                let reply = match action {
-                    Action::Select => {
-                        self.cursor = *value;
-                        trace("cancel", generation);
-                        client.unfollow(stream).await?;
-                        break;
-                    }
-                    Action::Call(addr, args) => {
-                        let mut args = args.clone();
-                        if fill(&mut args, &event, &pin["viewer"]).is_err() {
-                            let mut notice = snapshot.clone();
-                            notice["actionError"] = json!("Invalid action input");
-                            frames.publish(notice)?;
+                        match action {
+                            Action::Gesture(_, review) => {
+                                if event["implementedUI"] != review["shown"]["surface"] {
+                                    frames.publish(notice(&snapshot, "Mismatched reviewed UI"))?;
+                                    continue;
+                                }
+                            }
+                            _ if !event["implementedUI"].is_null() => continue,
+                            _ => {}
+                        }
+                        if checking.is_some() && !matches!(action, Action::Select) {
+                            frames.publish(notice(&snapshot, CHECKING))?;
                             continue;
                         }
-                        trace("call", generation);
-                        client.call(&parse_lenient(addr, None)?, args).await
-                    }
-                    Action::Gesture(addr, review) => {
-                        trace("gesture", generation);
-                        client
-                            .mounted_gesture(&parse_lenient(addr, None)?, review, pin)
-                            .await
+                        let id = random()?;
+                        let reply = match action {
+                            Action::Select => {
+                                self.cursor = *value;
+                                trace("cancel", generation);
+                                client.unfollow(stream).await?;
+                                break;
+                            }
+                            Action::Call(addr, args) => {
+                                let mut args = args.clone();
+                                if fill(&mut args, &event, &pin["viewer"]).is_err() {
+                                    frames.publish(notice(&snapshot, "Invalid action input"))?;
+                                    continue;
+                                }
+                                let target = parse_lenient(addr, None)?;
+                                trace("call", generation);
+                                self.unsettled = Some(id);
+                                client.call(&target, args, id).await
+                            }
+                            Action::Gesture(addr, review) => {
+                                let target = parse_lenient(addr, None)?;
+                                trace("gesture", generation);
+                                self.unsettled = Some(id);
+                                client.mounted_gesture(&target, id, review, pin).await
+                            }
+                        };
+                        (decision(reply)?, Some(token.to_owned()))
                     }
                 };
-                match decision(reply)? {
-                    Decision::Committed => (),
-                    Decision::Busy => {
-                        let mut notice = snapshot.clone();
-                        notice["actionError"] =
-                            json!("Service busy. Check the action and try again.");
-                        frames.publish(notice)?;
-                        continue;
-                    }
-                    Decision::Refused => {
-                        let mut notice = snapshot.clone();
-                        notice["actionError"] = json!("Action refused");
-                        frames.publish(notice)?;
-                        continue;
-                    }
-                    Decision::StaleRender => {
-                        // Refresh the view only. A new control and receipt require
-                        // another activation by the person reviewing the action.
-                        stale = true;
-                        client.unfollow(stream).await?;
-                        break;
-                    }
+                if let Decision::Busy(after) = outcome {
+                    checking = self.unsettled.map(|id| check(client.clone(), id, after));
+                    frames.publish(notice(&snapshot, CHECKING))?;
+                    continue;
                 }
-                frame.controls.remove(token);
-                trace("committed", generation);
+                self.unsettled = None;
+                opening = match (outcome, tapped) {
+                    (Decision::Committed, Some(token)) => {
+                        frame.controls.remove(&token);
+                        trace("committed", generation);
+                        continue;
+                    }
+                    (Decision::Refused, _) => {
+                        frames.publish(notice(&snapshot, "Action refused"))?;
+                        continue;
+                    }
+                    (Decision::NotRun, _) => {
+                        frames.publish(notice(&snapshot, NOT_RUN))?;
+                        continue;
+                    }
+                    // Refresh the view only. A new control and receipt require
+                    // another activation by the person reviewing the action.
+                    (Decision::StaleRender, _) => Some(json!(EXPIRED)),
+                    (Decision::Unknown, _) => Some(json!(UNKNOWN)),
+                    // This frame can show the state before a late outcome. The
+                    // next tap needs the state after it, without the notice.
+                    _ => Some(J::Null),
+                };
+                client.unfollow(stream).await?;
+                break;
             }
         }
     }
@@ -1003,16 +1109,25 @@ mod surface_tests {
     }
 
     #[test]
-    fn only_a_stale_receipt_requests_a_fresh_review() -> Result<()> {
+    fn each_answer_says_whether_the_action_ran() -> Result<()> {
         let busy = ClientError::Busy {
             message: "Moving".into(),
             retry_after_ms: Some(50),
         };
-        assert!(matches!(decision(Err(busy.into()))?, Decision::Busy));
-        assert!(matches!(
-            decision(Ok(json!({"status":"busy"})))?,
-            Decision::Busy
-        ));
+        assert_eq!(decision(Err(busy.into()))?, Decision::Busy(50));
+        assert_eq!(
+            decision(Ok(json!({"status":"busy","retry_after_ms":u64::MAX})))?,
+            Decision::Busy(u32::MAX)
+        );
+        for (status, expected) in [
+            ("admitted", Decision::Busy(0)),
+            ("fresh-gesture-required", Decision::NotRun),
+            ("unknowable", Decision::Unknown),
+        ] {
+            assert_eq!(decision(Ok(json!({"status":status})))?, expected);
+        }
+        let unsent = ClientError::JournalUnknown("00".into());
+        assert_eq!(decision(Err(unsent.into()))?, Decision::NotRun);
         let stale = ClientError::Protocol("StaleRender".into());
         assert!(matches!(
             decision(Err(stale.into()))?,
