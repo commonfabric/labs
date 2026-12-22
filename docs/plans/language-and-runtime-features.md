@@ -51,8 +51,8 @@ the same pull request.
    stores a due time and wakes the space, but no pattern can write a schedule,
    no rule sets the due time, and the wake fires nothing. Add one time per row,
    written `once(remind, { task }, { at: task.due })`, and a period, written
-   `every({ hours: 1 }, check, {})`, of one minute at the least. The key of
-   `once` moves into the same options. A wake works in a space with nothing in
+   `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
+   LANG-136 passes as the third argument of `once` moves into the same options. A wake works in a space with nothing in
    memory (STORE-60). A wake that was missed while the server was down fires
    once. A firing by the clock is an event of the rule's principal (VIEW-63). A
    run at a set time has the authority of the person who set the time, checked
@@ -144,10 +144,11 @@ Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
 11. [ ] **JSON.** The specification lists `JSON.parse` and `JSON.stringify` as
-    supported, and the compiler refuses both. Make them work. Parsing into a
-    declared type faults on the first value that does not match, so one
-    malformed item refuses a whole page. Add a form that returns the items that
-    match, and the position and reason of each that does not.
+    supported, and the compiler refuses both. Make them work on the server and
+    in the browser. Parsing into a declared type faults on the first value that
+    does not match, so one malformed item refuses a whole page. Add a form that
+    returns the items that match, and the position and reason of each that does
+    not.
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
@@ -176,14 +177,6 @@ bytes from outside keep the label they arrived with.
     handles character sets and nested parts. A malformed message gives the parts
     that could be read and a list of problems. _Needs_ step 12.
 
-18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. The compiler refuses the type, and the
-    verifier refuses a stored null. Most JSON from services holds nulls, such as
-    `"closed_at": null`. Accept null in functions first, then in stored fields,
-    with the comparisons of LANG-98 in filters, grouping and indexes.
-    _Done when_ a list of issues with an absent, a null and a dated `closed_at`
-    decodes, is stored, and is filtered by each of the three.
-
 Steps 15 and 16 are built in for now and are meant to move into WebAssembly
 modules once patterns can use them. Keep each a function of its arguments, with
 no option that exposes how it is implemented, so that a module can replace it
@@ -207,6 +200,17 @@ result on every target
     _Done when_ each form gives the same plan with and without the name. _Needs_
     steps 1 and 7, which change the same files.
 
+## Null
+
+18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
+    in a function and in a stored field. The compiler refuses a `null` value in
+    a function, and a nullable field in a record, an event or stored state. The
+    verifier refuses a stored null. Most JSON from services holds nulls, such as
+    `"closed_at": null`. Accept null in functions first, then in stored fields,
+    with the comparisons of LANG-98 in filters, grouping and indexes.
+    _Done when_ a list of issues with an absent, a null and a dated `closed_at`
+    decodes, is stored, and is filtered by each of the three.
+
 ## Order
 
 Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2,
@@ -216,18 +220,21 @@ step 17 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-The browser module is one byte under its enforced size limit (CORE-17). Step 11
-raises the limit by the size of JSON. Every other step keeps code that only the
-server runs out of the browser build. Steps 3 and 18 add code that the browser
-needs, so a separate change first makes room by merging repeated generic code.
+The browser module is one byte under the size that continuous integration
+enforces (`runtime/core/wasm-size-ceiling.txt`), and CORE-17 does not allow a
+raise. Steps 3, 11 and 18 add code that the browser needs, and steps 12 and 14
+may. A separate change that makes room merges before the first of them. Every
+step keeps code that only the server runs out of the browser build, and measures
+what it adds.
 
 ## After the cutover
 
-- **Daily limits.** Until this exists, a rule that calls a model with no viewer
-  present has only a rate limit. Count model calls per day for each pattern
-  instance and for each space, separately for each label class (VIEW-69), so
-  that reaching a limit does not show one person that another was active. Show
-  the operator a total. A single hard total for a space discloses activity, so
+These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
+
+- **Daily limits.** Count model calls per day for each pattern instance and for
+  each space, separately for each label class (VIEW-69), so that reaching a
+  limit does not show one person that another was active. Show the operator a
+  total. A single hard total for a space discloses activity, so
   it is optional and off by default. Let an author set a daily limit on `once`
   and `agent` in the same way, where a run over the limit is held and shown.
 
