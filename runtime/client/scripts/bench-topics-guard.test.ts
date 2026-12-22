@@ -21,10 +21,10 @@ describe("bench-topics-guard", () => {
   }
 
   describe("compareRuns()", () => {
-    it("returns the change between the means of each version's runs", () => {
+    it("returns the change between the fastest runs of each version", () => {
       const [cold] = compareRuns(
-        [timed(900), timed(1100)],
-        [timed(1000), timed(1200)],
+        [timed(1000), timed(1100)],
+        [timed(1900), timed(1100)],
         15,
       );
       expect(cold).toMatchObject({

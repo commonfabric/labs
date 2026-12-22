@@ -7,6 +7,8 @@ import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, join, resolve } from "@std/path";
 import { z } from "zod";
 
+import { minOf } from "@commonfabric/collections/math";
+
 import baseline from "../bench/topics-timing-baseline.json" with {
   type: "json",
 };
@@ -16,7 +18,8 @@ const usage =
   [--iterations 5] [--output FILE] [--report-only]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
-version is built and run once untimed, then runs twice, in mirrored order.
+version is built and run once untimed, then runs twice, in mirrored order, and
+its faster run counts.
 --limit is the slowdown, in percent, that fails the run. With --report-only a
 slowdown is printed and the run passes.`;
 
@@ -41,7 +44,7 @@ const recordSchema = z.object({
 /** The parts of a benchmark record that the comparison reads. */
 export type Run = z.infer<typeof recordSchema>;
 
-/** One action's mean of medians for each version. */
+/** One action's fastest run, by median, for each version. */
 export interface Change {
   action: Action;
   before: number;
@@ -66,18 +69,17 @@ export function compareRuns(
         "that generates the current one.",
     );
   }
-  const mean = (runs: Run[], action: Action) => {
+  // Other work on the machine slows a run, so the fastest one is compared.
+  const fastest = (runs: Run[], action: Action) => {
     const key = `${rtt}ms.topics.scale.${size}.${action}`;
-    let sum = 0;
-    for (const run of runs) {
+    return minOf(runs.map((run) => {
       const timing = run.browser[key];
       if (!timing) throw new Error("Missing timing " + key);
-      sum += timing.medianMs;
-    }
-    return sum / runs.length;
+      return timing.medianMs;
+    }));
   };
   return (Object.keys(actions) as Action[]).map((action) => {
-    const from = mean(before, action), to = mean(after, action);
+    const from = fastest(before, action), to = fastest(after, action);
     const percent = (to / from - 1) * 100;
     return {
       action,
