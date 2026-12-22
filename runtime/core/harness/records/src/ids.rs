@@ -230,9 +230,12 @@ formed_string!(
     /// The name of a tool, unique in a session (TOOL-3).
     ToolName,
     "a tool name",
-    "^[a-z][a-z0-9_]*$",
+    "^[A-Za-z][A-Za-z0-9_]*$",
     None,
-    |text| starts_lower_then(text, |byte| lower_or_digit(byte) || byte == b'_')
+    |text| text.starts_with(|first: char| first.is_ascii_alphabetic())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 );
 
 formed_string!(

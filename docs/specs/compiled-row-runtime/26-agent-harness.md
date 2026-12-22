@@ -259,7 +259,8 @@ of a session of its own (AGENT-39).
   (AH-CFC-5). A replacement that fails is tried again at a later step or
   fails the run. It is never turned off for the rest of the session.
 - **AGENT-53.** A model view larger than its tool's bound is cut, the cut
-  is stated in the view, and the whole output is kept in the raw output.
+  is stated in the view, and the whole output is kept in the raw output. A
+  cut view shows the start of the view's text with its fields after it.
 
 ### The model gateway
 

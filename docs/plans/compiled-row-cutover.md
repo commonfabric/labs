@@ -128,7 +128,7 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        and LANG-96. Store `null` as a present value. Preserve absent fields
        on upgrade. Check optional and nullable declarations independently
        through compilation, the wire, SQLite, identity keys and replay.
-       Include the lazy fallback in the plain evaluator and compiled tests.
+       Include the lazy fallback in the compiled tests.
    - [x] Preserve missing optional fields when promoting packed values
          to indexed columns. The scan and window checks in item 8
          distinguish missing fields from present values after restart.
@@ -176,11 +176,12 @@ fixtures and agreement across Rust, the browser and the authoring tools.
          the upgrade tests reject unavailable profiles on handler plans,
          source roots and imports. Trimming the last event that needs
          the unavailable profile lets the upgrade proceed.
-4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
-       in plain evaluation (LANG-2). Reconcile compound keys with the
-       operation library's scalar input restriction. Replay the Map and
-       Set vectors in native and WebAssembly builds.
-5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
+4. [ ] Reconcile compound keys in the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
+       with the operation library's scalar input restriction. Replay the Map
+       and Set vectors in native and WebAssembly builds.
+5. [x] Compare compiled values with a JavaScript engine's (LANG-5). The
+       [comparison](../../base/pattern-language/test/README.md) runs the
+       language fixtures and generated programs in both.
 6. [x] Round-trip the following values through the native client (CONN-2).
    - [x] Preserve nonfinite numbers and signed zero in [client JSON](../development/cf.md#read-and-call).
          At [`cc296e1155`](https://github.com/commonfabric/labs/commit/cc296e115557fe06a39cac89a4a53f62521bc0cf),

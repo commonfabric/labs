@@ -44,6 +44,17 @@ reader and writer counters in `CF_WORK_LOG`. SQLite result rows include
 metadata queries, so use `hydration_rows` for collection hydration. Check
 the first selection after startup for work moved off the opening path.
 
+The generated Topics boards follow the shape of the team's board, measured on
+2026-12-21: the spread of replies, links and mentions per topic, the lengths of
+titles, bodies and replies, and how often words repeat. Their text is invented.
+[The generator](../../runtime/client/bench/bench-generated-topics.ts) holds the
+tables. Averages alone hide the cost of long discussions and of filing. When
+you replace a table, rename `generatedShape` so that the new timings are not
+compared with timings of the earlier shape. A snapshot may give each reply a
+`sentAt` number. Replies are then submitted in that order, which decides what
+heads the Activity list. `--topics-sizes 4800` generates a board of about the
+team board's size.
+
 Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and
