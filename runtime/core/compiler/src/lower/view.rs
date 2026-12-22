@@ -1559,6 +1559,12 @@ impl<'a> Lower<'a, '_> {
                         {
                             value = self.instance(f, value)?.0;
                         }
+                        let shape =
+                            if component && matches!(sink, SinkClass::ComponentProperty { .. }) {
+                                self.property_shape(f, tag, key, value.ty)?
+                            } else {
+                                None
+                            };
                         let hole = p.hole(value, sink);
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
@@ -1571,7 +1577,13 @@ impl<'a> Lower<'a, '_> {
                                     .ok_or_else(|| f.fail("editor needs a writable field"))?,
                             );
                         }
-                        Attribute::Hole { hole }
+                        match shape {
+                            Some(shape) => Attribute::Named {
+                                hole,
+                                shape: shape.into(),
+                            },
+                            None => Attribute::Hole { hole },
+                        }
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {

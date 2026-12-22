@@ -417,28 +417,31 @@ export function safeUrl(value: string): boolean {
   return URL.canParse(value, "https://row-client.invalid/");
 }
 
-/** Structural record columns are numbered in field-name order. */
+/**
+ * Reads a position by its field names. A plan without names numbers the
+ * columns in field-name order.
+ */
 function mapPosition(value: unknown) {
-  if (
-    !isPlainObject(value) || typeof value[0] !== "number" ||
-    typeof value[1] !== "number"
-  ) {
+  if (!isPlainObject(value)) throw new TypeError("Expected a map position");
+  const lat = value.lat ?? value[0], lng = value.lng ?? value[1];
+  if (typeof lat !== "number" || typeof lng !== "number") {
     throw new TypeError("Expected a map position");
   }
-  return { lat: value[0], lng: value[1] };
+  return { lat, lng };
 }
 
-/** Restores the map's named properties at the compiled row boundary. */
+/** Checks the values that a view supplies for the map's properties. */
 function mapProperty(property: string, value: unknown) {
   if (property === "center") return mapPosition(value);
   if (property !== "markers") return value;
   if (!Array.isArray(value)) throw new TypeError("Expected map markers");
   return value.map((item: unknown) => {
-    if (
-      !isPlainObject(item) ||
-      item[1] !== undefined && typeof item[1] !== "string"
-    ) throw new TypeError("Expected a map marker");
-    return { position: mapPosition(item[0]), title: item[1] };
+    if (!isPlainObject(item)) throw new TypeError("Expected a map marker");
+    const title = item.title ?? item[1];
+    if (title !== undefined && typeof title !== "string") {
+      throw new TypeError("Expected a map marker");
+    }
+    return { position: mapPosition(item.position ?? item[0]), title };
   });
 }
 
