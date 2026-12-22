@@ -599,12 +599,10 @@ impl Sweeper {
         let (signal, receiver) = mpsc::sync_channel(1);
         shared.registry.lock().unwrap().signal = Some(signal.clone());
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        // Opening a space can start tasks, which belong to the host's runtime.
-        let host = tokio::runtime::Handle::try_current().ok();
+        shared.adopt_runtime();
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
-                let _host = host.as_ref().map(|host| host.enter());
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let mut trimmed = swept;
@@ -614,6 +612,9 @@ impl Sweeper {
                     crate::auth::log_error("File collection failed", error);
                 }
                 while !shared.stop.is_cancelled() {
+                    // Opening a space can start tasks, which belong to the
+                    // host's runtime.
+                    let host = shared.runtime.get().map(|host| host.enter());
                     if host.is_some() {
                         shared.reopen_due(Instant::now());
                     }
@@ -851,6 +852,8 @@ pub(crate) struct Shared {
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
+    /// The host's runtime. The directory can open before it starts.
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
     /// gate admits it.
     recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
@@ -1151,6 +1154,7 @@ impl Directory {
             departed_consumers: Default::default(),
             weak: weak.clone(),
             gate,
+            runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
@@ -1768,12 +1772,26 @@ impl Shared {
         Ok(turn)
     }
 
+    /// Keeps the caller's runtime for the sweeper, if it has none yet. The
+    /// sweeper's own runtime must not call this, because it runs no tasks.
+    fn adopt_runtime(&self) {
+        if self.runtime.get().is_none()
+            && let Ok(host) = tokio::runtime::Handle::try_current()
+            && self.runtime.set(host).is_ok()
+            && let Some(signal) = &self.registry.lock().unwrap().signal
+        {
+            // Spaces that wait to reopen now can.
+            let _ = signal.try_send(());
+        }
+    }
+
     /// Waits for the writer on behalf of work the gate has already admitted,
     /// whose permit the turn then holds.
     // A source cannot publish the next writer's rows until its rule
     // consumers have evaluated the current cut. Projection reads still
     // need the source turn while that wave is in flight.
     pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
+        self.adopt_runtime();
         let mut turn = loop {
             let turn = self.projection_turn(id).await;
             let wave = self.waves.lock().unwrap().reserved.get(&id).cloned();

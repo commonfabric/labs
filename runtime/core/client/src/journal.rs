@@ -627,8 +627,9 @@ impl Client {
             if resend_at >= entry.timestamp.saturating_add(self.retry_window_ms) {
                 return result;
             }
-            // The server answers a repeated write that it already holds with
-            // the stored outcome, so resend it without asking first.
+            // A busy server may or may not hold the write. It answers one that
+            // it holds with the stored outcome and runs one that it does not,
+            // so resend it without asking first.
             self.busy.lock().unwrap().insert(id);
             outage.pause(after, wait).await;
             if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {

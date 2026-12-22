@@ -475,6 +475,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_directory_opened_before_the_hosts_runtime_starts_reopens_its_spaces() -> HostResult<()> {
+        let mut space = Fixture::new()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let grant = space.grant(5).await?;
+            space.fail(&StoreError::WritePoisoned).await?;
+            let outcome = space.resend(&grant).await?;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     async fn an_event_that_failed_before_its_commit_commits_once_the_cause_passes() -> HostResult<()>
     {

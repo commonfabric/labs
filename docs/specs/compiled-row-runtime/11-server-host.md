@@ -428,7 +428,9 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   `unavailable` to a resolution. A `busy` signed request does not use its
   sequence number. HTTP requests get status 503 with `Retry-After`. After the
   space reopens, a repeated event that had committed gets its stored outcome
-  (CALL-9), and one that had not runs. The space's membership is in the closed
+  (CALL-9), and one that had not runs. An `unsubscribe` has no answer. Fencing
+  a space ends its subscriptions, and closes each connection that held one, so
+  that the client connects and subscribes again. The space's membership is in the closed
   files, so any signed-in session that names the space gets the same answer.
 - **SERVER-37.** A `fault` result names no cause to a caller, because the
   cause may depend on data the caller cannot read
