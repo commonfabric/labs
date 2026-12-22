@@ -11,6 +11,17 @@ else:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_related_bodies_meet_at_the_join(self):
+        # The middle body shares distinct sequences with both neighbors.
+        # Its larger match forms a pair before the last body joins it.
+        short = b"abcdefgh"
+        long = b"0123456789abcdef"
+        bodies = [short, long, short + long]
+        order = layout.layout([[], [], []], bodies)
+        self.assertEqual(order[1], 2)
+        mirrored = [short + long, long, short]
+        self.assertEqual(layout.layout([[], [], []], mirrored)[1], 0)
+
     def test_group_limit_includes_body_length_prefixes(self):
         # The matching bodies fit together by one byte before framing.
         # With both length prefixes they must stay in separate groups,
