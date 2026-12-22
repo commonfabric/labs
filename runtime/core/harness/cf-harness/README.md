@@ -21,6 +21,7 @@ providers
 | Closed sessions (RUN-20)                                      | `src/service/retention.rs` |
 | The configuration                                             | `src/configuration.rs`     |
 | The harness's home (RUN-21)                                   | `src/home.rs`              |
+| `config init`                                                 | `src/init.rs`              |
 | What is said of a document that cannot be read                | `src/unread.rs`            |
 | Files that only the harness's user may reach                  | `src/private.rs`           |
 | The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
@@ -30,6 +31,63 @@ providers
 | Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
 
 `cf-harness help` prints the commands.
+
+## A first run
+
+`cf-harness config init` writes `configuration.json` and `profiles.json` into a
+home that has neither. The binary has no default address, model or price, so the
+command takes the address and the model as arguments and states no price.
+
+For a gateway that speaks the OpenAI Responses or chat completions format, state
+which one it speaks. The harness adds `/v1/responses` or `/v1/chat/completions`
+to the address, so leave `/v1` out of it.
+
+```sh
+cf-harness config init --adapter openai-compatible --format responses \
+  --address https://gateway.example --model "$model"
+cf-harness auth key main < "$key_file"
+cf-harness run --profile main "Say hello."
+```
+
+`auth key` reads the key from standard input and stores it in
+`model-credentials.json`. To take the key from an environment variable instead,
+pass the variable's name with `--key-variable`. For a gateway that takes no
+credential, pass `--no-key`. Neither needs the `auth` command.
+
+For a ChatGPT subscription, use the adapter `codex` and sign in. These are the
+address and the client identifier that OpenAI's own Codex client uses.
+
+```sh
+cf-harness config init --adapter codex --address https://chatgpt.com \
+  --sign-in-address https://auth.openai.com \
+  --client-id app_EMoamEEZ73f0CkXaXp7hrann --model "$model"
+cf-harness auth login main
+cf-harness run --profile main "Say hello."
+```
+
+The gateway and the profile are both named `main` unless `--gateway` and
+`--profile` name them. A stored credential belongs to the owner `operator`
+unless `--owner` names another. If either file exists, the command writes
+nothing and exits with the status 1. `cf-harness config check` reads both files
+and reports what cannot be used.
+
+The profile starts with these restrictions. Edit `profiles.json` to change them.
+
+| Field         | Starts as                                                                                      |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `enforcement` | `enforce-strict`                                                                               |
+| `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
+| `loop_tools`  | `finish`                                                                                       |
+| `providers`   | None, or the entry of `--fabric`                                                               |
+| `mounts`      | None                                                                                           |
+| `network`     | None                                                                                           |
+
+`--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
+The file holds that one object, as a profile's `providers` lists it. The command
+refuses an entry of any other kind, because the entry of a tool endpoint holds a
+secret. The public ceiling still applies, so a session reads public rows alone
+until you raise both labels.
 
 ## The harness's home
 
