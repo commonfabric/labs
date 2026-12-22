@@ -501,8 +501,7 @@ struct MembershipChange {
   that copies the list into a field that a principal outside the space
   may read is refused. A list of rooms in ten spaces shows
   `members(room).length` for each, and a room in a space where the
-  viewer has no role reads as `refused`. In plain evaluation the harness
-  states the entries.
+  viewer has no role reads as `refused`.
 
 ## Interfaces to other modules
 

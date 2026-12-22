@@ -968,7 +968,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-29. An integrity a reader requires.** Over rows whose field
   carries the integrity a reader requires and rows whose field does not, a
   strict read is refused and a `skip` read returns the first set where the
-  schema permits `skip`, in the engine and in plain evaluation. A handler
+  schema permits `skip`. A handler
   that requires the integrity runs for an input that carries it and is not
   run for one that does not, with the event refused and nothing written. A
   derived value over an input that lacks it is unavailable and refused,
@@ -1303,6 +1303,7 @@ proposed.
 | Comparing hidden atoms across sessions | [CLIENT-20 and CLIENT-89](09-client-and-rendering.md#the-protocol) scope a commitment to one issuer on one deployment. The question is which comparisons of hidden label metadata §4.6.4 permits. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
 | An agent writes after stating a read bound | [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal) proposes the stated bound as a confidentiality floor on every event argument. The specification leaves this floor open. |
+| A device linked by the holder of a root key | [IDENT-27 to IDENT-29](22-identity-and-delegation.md#linking-a-device-through-the-root-keys-holder) let a service that holds a person's root key sign a device's `represents` delegation as the person, on a one-time code, and renew it on the device key's signed request with nobody present, bounded only by a link that lapses when the device is not used, until the person removes the device. §4.9.5 attributes a delegation to the principal whose signature establishes it and does not consider a key that another party holds. §8.12.7 (route 2c) and §8.12.10 accept, for an owner release or a restore, a command a trusted host runs as the principal on the principal's own instruction; a renewal that nobody asked for is not such an instruction. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
 | An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |

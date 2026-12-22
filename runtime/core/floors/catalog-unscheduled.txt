@@ -26,3 +26,7 @@ T-REPLICA-12
 T-REPLICA-13
 T-REPLICA-14
 T-SERVER-19
+
+# Identity and delegation: a device linked by the holder of a root key.
+# Run by the product that holds the root key (CFS), against this server.
+T-IDENT-17

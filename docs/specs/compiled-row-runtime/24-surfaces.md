@@ -329,8 +329,9 @@ and sends gestures to the application (CLIENT-117 to CLIENT-126).
 
 | Need | Served by | How |
 | --- | --- | --- |
-| Pair a device | IDENT-10, IDENT-19 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. |
-| List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20 | The person reads `delegations` in the home space and revokes one, and the device's next use is refused. |
+| Pair a device | IDENT-10, IDENT-19, IDENT-27 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. Where CFS holds the person's root key, the device signs a request with the code and the identifier it expects, and CFS verifies the signature, checks the identifier before it spends the code, issues the delegation and records it. |
+| Keep a paired device linked | IDENT-28, IDENT-29 | The device signs a request, before or after its delegation expires, and CFS issues and records a new one to the same key until the device is removed or has not renewed within the link's period. Removing the device revokes its key, so every delegation to it ends. |
+| List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20, IDENT-29 | The person reads `delegations` in the home space and revokes the device's key, so every delegation to it ends and the device's next use is refused. |
 | Act as a chosen profile | IDENT-11, IDENT-12 | The client presents the profile's control statement, and a session open as a profile reads nothing of its person's. |
 | Apply a read ceiling to a pane | IDENT-17 | The session states a bound on reads, and the server applies it. |
 | Decode values in Swift | CONN-2, READ-8 | The Swift decoder reads every vector of the published file, and a client in another language adds a decoder that reads the same vectors. |

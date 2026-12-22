@@ -593,6 +593,24 @@ async fn t_conn_6_restoring_an_older_file_exposes_the_regression_and_replays_onc
     server.shutdown().await;
 }
 
+/// Any identity can open a session with the deployment, so each space has to
+/// check its own access.
+#[tokio::test]
+async fn a_signed_in_nonmember_cannot_read_the_bootstrap_of_a_space() {
+    let server = Server::start().await;
+    let (_member, _) = server.reader().await;
+    let (_outsider, token) = socket::open_engine(format!("ws://{}/ws", server.addr), 98).await;
+    let (status, body) = get_with_bearer(
+        server.addr,
+        &format!("{}/api/bootstrap", installed::prefix(1)),
+        Some(&hex(&token)),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(body.is_empty());
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn t_conn_7_renewal_keeps_sequence_and_expires_the_header_token() {
     let server = Server::start().await;
