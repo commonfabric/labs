@@ -120,7 +120,6 @@ enum Work {
     #[cfg(feature = "engine")]
     Remove(Id, Option<Withdrawal>),
     Flush(mpsc::Sender<()>),
-    Checkpoint(tokio::sync::oneshot::Sender<u64>),
     Retire,
 }
 
@@ -388,10 +387,6 @@ impl Replica {
                             }
                             #[cfg(feature = "engine")]
                             Work::Remove(id, version) => lock()?.withdraw(id, version),
-                            Work::Checkpoint(ack) => {
-                                let _ = ack.send(lock()?.checkpoint()?);
-                                Ok(())
-                            }
                             Work::Flush(ack) => {
                                 let _ = ack.send(());
                                 Ok(())
@@ -671,6 +666,7 @@ impl Hold {
                 return None;
             }
             Some(crate::read::Retained {
+                offered_updates: false,
                 generation: state["generation"].as_u64()?,
                 positions: commonfabric_core_protocol::protocol::Positions {
                     space: state["position"].as_u64()?,
@@ -716,18 +712,18 @@ impl Hold {
         }
     }
 
-    // The writer withdraws a failed transfer before the replacement
-    // subscribes. Its checkpoint must include that withdrawal. A busy
-    // writer can cost a cache hit, but cannot delay the live retry.
-    pub(crate) async fn recover(&mut self) {
+    // Drain the failed transfer and any queued removal before claiming
+    // the original retirement token. A replacement needs a checkpoint
+    // that includes that withdrawal, even when the writer queue is full.
+    pub(crate) async fn recover(&mut self) -> Result<()> {
+        let replica = self.replica.clone();
+        self.checkpoint = tokio::task::spawn_blocking(move || -> Result<u64> {
+            replica.flush()?;
+            replica.database()?.checkpoint()
+        })
+        .await??;
         self.restart();
-        let (ack, ready) = tokio::sync::oneshot::channel();
-        let _ = self.replica.writer.try_send(Work::Checkpoint(ack));
-        self.checkpoint = tokio::time::timeout(std::time::Duration::from_millis(100), ready)
-            .await
-            .ok()
-            .and_then(|result| result.ok())
-            .unwrap_or(0);
+        Ok(())
     }
 
     // Busy replaces a subscription. A delayed host callback keeps its

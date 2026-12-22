@@ -459,9 +459,7 @@ impl Client {
         // request. Include the session routing suffix in the size check.
         let mut encoded = request.encode_scoped(&ReadOptions::default(), self.branch);
         if !request.held_plan_hashes.is_empty()
-            && !encoded
-                .as_ref()
-                .is_ok_and(|b| self.command(b.clone()).is_ok())
+            && !encoded.as_ref().is_ok_and(|b| self.fits_routed(b))
         {
             request.held_plan_hashes.clear();
 

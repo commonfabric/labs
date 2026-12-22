@@ -32,7 +32,7 @@ pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
 #[derive(Default)]
 struct Storage {
-    retained: Option<Arc<Retained>>,
+    retained: Option<Retained>,
     #[cfg(feature = "replica")]
     hold: Option<crate::replica::Hold>,
     #[cfg(feature = "replica")]
@@ -44,6 +44,7 @@ struct Storage {
 struct RetryBaseline;
 
 pub(crate) struct Retained {
+    pub offered_updates: bool,
     pub positions: commonfabric_core_protocol::protocol::Positions,
     pub generation: u64,
     pub projection: Vec<u8>,
@@ -393,7 +394,7 @@ impl Client {
             .map_err(ClientError::classify)?;
         #[cfg(feature = "replica")]
         let retained = match &hold {
-            Some(h) if !once && self.config.engine => h.resume().await.map(Arc::new),
+            Some(h) if !once && self.config.engine => h.resume().await,
             _ => None,
         };
         #[cfg(not(feature = "replica"))]
@@ -426,7 +427,10 @@ impl Client {
             if result.as_ref().is_err_and(|e| e.is::<RetryBaseline>())
                 && let Some(hold) = &mut hold
             {
-                hold.recover().await;
+                timeout(self.config.request_timeout, hold.recover())
+                    .await
+                    .map_err(|_| ClientError::Timeout)?
+                    .map_err(ClientError::classify)?;
                 continue;
             }
             let result = result.map_err(ClientError::classify);
@@ -616,9 +620,8 @@ impl Client {
     ) -> Result<FollowHandle> {
         let mut storage = storage;
         let (id, inbox, first) = self
-            .start_read(address, instance, view, &read, once, &storage)
+            .start_read(address, instance, view, &read, once, &mut storage)
             .await?;
-        storage.retained = None;
         Ok(FollowHandle {
             #[cfg(feature = "replica")]
             hold: if once { storage.hold.take() } else { None },
@@ -651,9 +654,9 @@ impl Client {
         view: u32,
         read: &Read,
         once: bool,
-        storage: &Storage,
+        storage: &mut Storage,
     ) -> Result<(u32, Inbox, hyper::body::Bytes)> {
-        let retained = &storage.retained;
+        let retained = storage.retained.take();
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
@@ -687,13 +690,14 @@ impl Client {
                 .filter(|_| self.branch.is_none())
                 .and_then(|r| catch_up::RowOffer::new(r.plan, &r.projection)),
         };
-        let bytes = match request.encode_scoped(&options, self.branch) {
-            Ok(bytes) if bytes.len() <= self.limits.message as usize => bytes,
-            _ => {
-                options.row_offer = None;
-                request.encode_scoped(&options, self.branch)?
-            }
-        };
+        let bytes = self.encode_rows(request, &mut options)?;
+        // Both consumers may use only the hints that fit the routed request.
+        let retained = retained
+            .filter(|_| options.row_image.is_some())
+            .map(|mut held| {
+                held.offered_updates = options.row_offer.is_some();
+                Arc::new(held)
+            });
         let (inbox, first) = timeout(self.config.request_timeout, async {
             #[cfg(feature = "replica")]
             let mut inbox = if let Some((output, _)) = &storage.output {
@@ -922,7 +926,7 @@ impl FollowHandle {
                 self.view,
                 &self.read,
                 self.once,
-                &self.storage,
+                &mut self.storage,
             )
             .await?;
         // The old inbox unsubscribes from a subscription already ended.
@@ -971,7 +975,8 @@ pub(crate) fn restore_message(
     if let ServerMessage::First(page) = message
         && catch_up::compressed(page)
     {
-        if page.sub_id != id
+        if !held.offered_updates
+            || page.sub_id != id
             || page.request_id != id
             || generation != Some(held.generation)
             || ServerMessage::decode_restore(wire)?

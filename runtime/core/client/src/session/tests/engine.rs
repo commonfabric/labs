@@ -947,3 +947,50 @@ async fn a_corrupt_reopen_retries_once_and_the_new_window_survives_restart() -> 
     }
     Ok(())
 }
+
+#[cfg(feature = "replica")]
+#[tokio::test]
+async fn row_offers_yield_to_the_routed_message_limit() -> Result<()> {
+    use commonfabric_core_ir::plan::PlanHash;
+    use commonfabric_core_protocol::protocol::{
+        ReadOptions, SubscribeMessage, ViewWindow, catch_up::RowOffer,
+    };
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = signed_session(Journal(dir.path().to_owned()), true).await?;
+    client.session = 1;
+    let request = SubscribeMessage {
+        sub_id: 1,
+        request_id: 1,
+        space: vec![7; 32],
+        instance: vec![8; 32],
+        view: 17,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 40,
+        },
+        held_plan_hashes: vec![],
+        positions: Some(Default::default()),
+        include_changes: false,
+    };
+    let rows = retained_projection(40);
+    let mut options = ReadOptions {
+        rows: true,
+        generation: Some(1),
+        row_image: Some(commonfabric_core_identity::sha256(&rows)),
+        row_offer: RowOffer::new(PlanHash([5; 32]), &rows),
+        ..Default::default()
+    };
+    assert!(options.row_offer.is_some());
+    client.limits.message = request.encode_read(&options)?.len() as u32;
+    let smaller = client.encode_rows(request.clone(), &mut options)?;
+    assert!(options.row_offer.is_none() && options.row_image.is_some());
+    assert_eq!(smaller, request.encode_read(&options)?);
+    client.limits.message = smaller.len() as u32;
+    let cold = client.encode_rows(request, &mut options)?;
+    let (ClientMessage::Subscribe(sub), opts) = ClientMessage::decode_read(&cold)? else {
+        panic!("Expected cold subscription")
+    };
+    assert!(sub.positions.is_none() && opts.generation.is_none() && opts.row_image.is_none());
+    Ok(())
+}
