@@ -224,7 +224,11 @@ that space's queue.
   follow in the mode `auto` installs releases with no rehearsal, which its
   owner chose with the mode.
 - **LIFE-17.** There is no downgrade. An earlier state is reached by
-  recovery.
+  recovery. Earlier source is reached by saving its bundle again with a
+  lock that extends the present one (LIFE-56). The save is an upgrade like
+  any other. It takes the next revision, it is refused only for the
+  reasons in LIFE-12, and it keeps every row, even where the plan's hash
+  is one the space ran before.
 
 ### Undo and branches
 
@@ -722,7 +726,9 @@ an outcome, a retry key, and a place in the batch log
   handler is refused with the stated outcome, and a replay of the log runs old
   events under the old plan. With three instances of the pattern in the
   space, all three run the new plan after the one upgrade event, and no
-  command upgrades one of them alone (LIFE-15).
+  command upgrades one of them alone (LIFE-15). Saving the first version's
+  source again, with a lock that extends the second version's, is accepted
+  as the third revision and keeps every row (LIFE-17).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

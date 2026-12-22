@@ -122,14 +122,13 @@ pub enum SaveRefusal {
     Claim { actual: PlanHash },
     Condition { present_revision: Option<u64> },
     Upgrade(UpgradeRejection),
-    Downgrade,
     MigrationRequired,
 }
 
 impl SaveRefusal {
     pub fn class(self) -> ReasonClass {
         match self {
-            Self::Condition { .. } | Self::Downgrade => ReasonClass::Guard,
+            Self::Condition { .. } => ReasonClass::Guard,
             _ => ReasonClass::Invalid,
         }
     }
@@ -1339,7 +1338,6 @@ impl SpaceInstance {
 
         let base = branch.as_ref().map_or(u64::MAX, Branch::base_batch);
         let mut previous = None;
-        let mut downgrade = false;
         let mut revision = 0;
         if let Some(versions) = self.admin.versions.get(&lineage) {
             for &(_, version) in versions
@@ -1349,9 +1347,6 @@ impl SpaceInstance {
                 previous = version;
                 if let Some(v) = version {
                     revision = v.revision;
-                    downgrade |= v.plan_hash == plan_hash;
-                } else {
-                    downgrade = false;
                 }
             }
         }
@@ -1386,7 +1381,6 @@ impl SpaceInstance {
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
-                    downgrade |= saved.plan_hash == plan_hash;
                     private = Some(plan);
                 }
             }
@@ -1498,18 +1492,6 @@ impl SpaceInstance {
                 && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
             refusal = Some(SaveRefusal::MigrationRequired);
-        }
-        if downgrade && plan_hash != verified.hash() {
-            // FOLLOW-47. After unfollow, recompiling earlier modules against
-            // the release lock is a new revision. The ordinary upgrade checks
-            // above still require the lock to extend the current one.
-            let from_release = match previous {
-                Some(saved) if branch.is_none() => self.release_files(saved)?.is_some(),
-                _ => false,
-            };
-            if !from_release {
-                refusal = Some(SaveRefusal::Downgrade);
-            }
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
