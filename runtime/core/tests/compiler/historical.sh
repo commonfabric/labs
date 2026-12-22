@@ -15,8 +15,13 @@ cmp "$entry" "$tmp/$entry"
   deno run --frozen -A base/pattern-compiler/src/cli/compile.ts "$entry" \
     --out-plan "$tmp/input.plan" --out-lock "$tmp/input.lock"
 )
+(
+  cd runtime/core
+  cargo run --quiet --locked -p commonfabric-core-compiler \
+    --example plan_facts -- "$tmp/input.plan" > "$tmp/facts.json"
+)
 deno run --frozen --allow-read --allow-env runtime/core/tests/compiler/trace.ts \
-  "$tmp/input.plan" "$tmp/input.lock" > "$tmp/trace.json"
+  "$tmp/input.plan" "$tmp/input.lock" "$tmp/facts.json" > "$tmp/trace.json"
 
 # Build today's engines against the historical handler and query contracts.
 # Provide the two newer IR APIs that the current engines need to compile.
