@@ -211,9 +211,10 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   only on that server: every link of a chain, and a `reads-for` delegation,
   names the server the client opened the session on, or is a control
   statement. Where a router carries the session, that server is the one the
-  client's proof names. Any other `open` is refused as an unauthenticated
-  one is, before a home space is created for it (CONN-8). A client refuses
-  to present a delegation to a server it does not name.
+  client's proof names, and a proof that names none admits no delegation.
+  Any other `open` is refused as an unauthenticated one is, before a home
+  space is created for it (CONN-8). A client refuses to present a
+  delegation to a server it does not name.
 
   A person can have a home space on several servers, and none of them knows
   of the others. A revocation (IDENT-18) is recorded at one. Because a

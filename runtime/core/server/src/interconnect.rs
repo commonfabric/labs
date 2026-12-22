@@ -2703,6 +2703,39 @@ mod authority_tests {
         assert!(acts_verified.acts_for());
         drop(acts_lease);
 
+        // A delegation that names this host is refused where the client's
+        // proof names no server.
+        let here = Delegation::issue(
+            &person_key,
+            agent_key.did().clone(),
+            Some(deployment.key.did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            now_ms.saturating_sub(1_000),
+            Some(now_ms + 60_000),
+        )
+        .unwrap();
+        let here = SessionDelegation {
+            chain: vec![here.encode().unwrap()],
+            scope: None,
+            reads_for: None,
+        };
+        let admit = |server| {
+            deployment.admit_routed(
+                acts_for_header.principal,
+                acts_for_header.binding.as_ref(),
+                true,
+                Some(&here),
+                &ClientKind::Row,
+                "router.example.com",
+                None,
+                server,
+                true,
+            )
+        };
+        assert_eq!(admit(None).err(), Some(Closing::Authority));
+        drop(admit(Some(deployment.key.did())).expect("the proof names this host"));
+
         // Revoking the persona -> device delegation rejects admission immediately.
         deployment
             .config

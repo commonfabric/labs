@@ -721,8 +721,9 @@ and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate. Run it on the server that the
-link names. Release statements that the delegate signed before the
-revocation stay valid.
+link names. A profile control statement names none, so revoke it at the
+profile's home on every server that has one. Release statements that the
+delegate signed before the revocation stay valid.
 
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.

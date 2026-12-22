@@ -540,8 +540,8 @@ impl Deployment {
     /// revokes it as any other.
     ///
     /// `server` is the identity that the router's `challenge` named, which the
-    /// client signed: a delegation has to name it (IDENT-30). Without one a
-    /// delegation has to name this host.
+    /// client signed: a delegation has to name it (IDENT-30). A proof that
+    /// names no server admits no delegation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_routed(
         &self,
@@ -579,7 +579,7 @@ impl Deployment {
                     del.reads_for.as_deref(),
                     None,
                     None,
-                    Some(server.unwrap_or(self.key.did())),
+                    server,
                     self.config.delegations.as_ref(),
                     time,
                     *self.key.redaction_key(),

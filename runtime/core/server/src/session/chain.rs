@@ -348,8 +348,8 @@ pub(super) fn verify_session(
 /// `server` is the server that the client opened its session on, or none where
 /// no delegation is taken. A delegation that names another is refused
 /// (IDENT-30), and so is one that names none, except a control statement. The
-/// check comes before `home` can establish a home, so a saved genesis cannot
-/// make one for a delegation that this server refuses.
+/// check comes before a space can be created from the genesis that an `open`
+/// encloses, so a saved genesis is no use with a delegation refused here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delegated(
     signer: MlDsa65Did,
