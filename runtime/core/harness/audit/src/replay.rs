@@ -173,7 +173,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=5)
+                matches!(event.schema.revision, 3..=6)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)

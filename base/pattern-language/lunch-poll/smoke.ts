@@ -3,7 +3,7 @@
 import { expect } from "@std/expect";
 
 // deno-lint-ignore no-external-import -- Match the row client's Playwright pin for this standalone probe.
-import { chromium, type Page } from "npm:playwright-core@1.56.1";
+import { chromium, type Page } from "npm:playwright-core@1.66.1";
 
 const origin = Deno.args[0];
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) {

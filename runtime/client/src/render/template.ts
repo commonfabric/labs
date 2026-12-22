@@ -1,3 +1,4 @@
+import { refusedDeclaration } from "./css.ts";
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
 import type {
   Attribute,
@@ -64,7 +65,10 @@ interface Blueprint {
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
-  readonly rejectedConstants: boolean;
+
+  /** For each refused constant, the style declaration to name, if any. */
+  readonly rejectedConstants: readonly (string | undefined)[];
+
   readonly regions: readonly RegionTarget[];
   readonly lists: readonly { path: Path; windowId: number }[];
   readonly slots: readonly Path[];
@@ -118,7 +122,7 @@ export function compileTemplate(
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
-  let rejectedConstants = false;
+  const rejectedConstants: (string | undefined)[] = [];
 
   function addHole(hole: HoleId, path: Path, name?: string, component = false) {
     const declaration = definition.holes.get(hole);
@@ -329,7 +333,11 @@ export function compileTemplate(
                 value,
               });
             } else if (!writeAttribute(element, name, value)) {
-              rejectedConstants = true;
+              rejectedConstants.push(
+                name.toLowerCase() === "style"
+                  ? refusedDeclaration(element, name, value, true)
+                  : undefined,
+              );
             } else if (
               name.toLowerCase() === "style" &&
               element.style.getPropertyValue?.("transition")

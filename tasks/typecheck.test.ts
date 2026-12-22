@@ -27,7 +27,7 @@ import {
   isPatternSource,
 } from "./pattern-files.ts";
 import { repositoryFiles } from "./repository-files.ts";
-import { compiledRowTest } from "./test-topology/compiled-row.ts";
+import { nativeTest } from "./test-topology/native.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -132,7 +132,7 @@ describe("typecheck", () => {
       const paths = scopes.get("patterns")!;
       const { sources, tests } = await collectRowFiles(REPO_ROOT);
       expect(tests.length).toBeGreaterThan(0);
-      expect(tests.filter((file) => !compiledRowTest(file))).toEqual([]);
+      expect(tests.filter((file) => !nativeTest(file))).toEqual([]);
       expect(paths).toContain("patterns/examples/guest-counter/guest.ts");
       expect(paths).toContain(
         "patterns/showcase/iframe-impossible-machine/guest.tsx",
