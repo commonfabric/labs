@@ -75,6 +75,9 @@ export const LABS_DIALS: ChosenDials = {
   LANES_MAX: 30,
   // GitHub's job-matrix limit.
   FULL_LANES_MAX: 256,
+  // Charged only where a suite has no measured unit at all, since one with
+  // any charges an unmeasured unit what its measured units take. Near the 27
+  // seconds a file of the native suite took when nothing had measured it.
   UNMEASURED_COST_SECONDS: 30,
   VALUE_FLOOR: 0.05,
   WEIGHT_PROVEN: 0.55,

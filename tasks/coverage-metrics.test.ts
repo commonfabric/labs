@@ -75,7 +75,6 @@ test("source inventory helpers group tracked files by package", () => {
   );
   assertEquals(isTrackedSourcePath("runtime/core/kernel/src/lib.rs"), true);
   assertEquals(isTrackedSourcePath("runtime/core/kernel/build.rs"), false);
-  assertEquals(isTrackedSourcePath("runtime/core/wasm/src/lib.rs"), false);
   assertEquals(
     isTrackedSourcePath("runtime/core/abi/examples/vectors.rs"),
     false,

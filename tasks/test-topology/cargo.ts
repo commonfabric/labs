@@ -32,7 +32,7 @@ import {
 import { existsSync } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
-import { isTrackedSourcePath, WASM_ONLY_CRATES } from "../coverage-paths.ts";
+import { isTrackedSourcePath } from "../coverage-paths.ts";
 import { filesIn } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
@@ -41,6 +41,13 @@ const LIBRARY_TESTS = "base/ci/test/cargo";
 
 /** The runtime's Cargo workspace. */
 export const CORE = "runtime/core";
+
+/**
+ * The crates whose code is all for wasm32. The host's build of such a crate,
+ * which is what a lane's tests run and measure, holds none of it, so no
+ * measured set can hold it, and its lines are owed in the figures.
+ */
+const WASM_ONLY_CRATES: readonly string[] = [`${CORE}/wasm`];
 
 /** A file of the runtime's workspace, repository-relative. */
 const core = (file: string) => `${CORE}/${file}`;
@@ -393,7 +400,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
     name === "commonfabric-core-server"
   );
   // Each crate's lines, measured by its own targets' tests, but for a crate
-  // whose lines nothing counts.
+  // the host's build holds none of.
   const measured: MeasuredSet[] = [...byCrate]
     .filter(([crate]) => !WASM_ONLY_CRATES.includes(crate))
     .map(([crate, own]) => ({
