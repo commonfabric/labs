@@ -916,11 +916,16 @@ impl Session for ToySession {
     }
 
     fn export(&mut self) -> Result<Export, DriverError> {
-        let store = self.shared.lock();
-        if store.halted {
+        if self.shared.lock().halted {
             return Err(ended_process());
         }
-        let events: String = store
+        self.stored_export()
+    }
+
+    fn stored_export(&mut self) -> Result<Export, DriverError> {
+        let events: String = self
+            .shared
+            .lock()
             .events
             .iter()
             .map(|event| format!("{event}\n"))
