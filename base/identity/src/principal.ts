@@ -44,6 +44,15 @@ export const HYBRID_SIGNATURE_LENGTH = PUBLIC_KEY_LENGTH + SIGNATURE_LENGTH;
 const MLDSA65_PUB_TAG = Uint8Array.of(0x91, 0x24);
 
 /**
+ * Returns the varint of the multicodec code `mldsa-65-pub`, 0x1211, freshly
+ * copied: the tag a `did:peer:2` puts before an ML-DSA-65 key, and the code by
+ * which varsig names ML-DSA-65.
+ */
+export function mldsa65PubTag(): Uint8Array<ArrayBuffer> {
+  return MLDSA65_PUB_TAG.slice();
+}
+
+/**
  * Derives 32 bytes from `seed` for `purpose`, with HKDF-SHA-256 and an empty
  * salt. A purpose holding a lone surrogate is refused, since UTF-8 encodes
  * every lone surrogate as U+FFFD and two purposes would derive one value.
