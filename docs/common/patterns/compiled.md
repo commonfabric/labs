@@ -108,7 +108,10 @@ no role cannot read the role or the query.
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the
 source rows. Different labels, a large key set or an unsupported predicate
-can require a scan. Check the server's query cost message at binding time.
+can require a scan. When an instance is bound, the server writes a line that
+starts with `Instance query binding` to its log for each query that can scan,
+and says whether an index can serve it. The reply to `cf bind` does not
+include that line.
 
 ## Choose the lifetime and the readers
 

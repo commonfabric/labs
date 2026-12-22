@@ -302,6 +302,31 @@ impl Catalog {
                     kind: Some("instance".into()),
                 });
             }
+            let schema = &mut item.descriptor.input_schema;
+            let pointer = match e.name.as_str() {
+                "bind" => {
+                    schema["properties"]["reference"] = json!({"type":"string","description":"An instance handle, in place of binding"});
+                    schema["required"] = json!(["instance", "input"]);
+                    "/reference"
+                }
+                "instantiate" => {
+                    schema["properties"]["handles"] =
+                        json!({"type":"array","items":{"type":"string"}});
+                    schema["properties"]["references"] = json!({
+                        "type":"object",
+                        "description":"For an instance input, its input ID and an index into handles",
+                        "additionalProperties":{"type":"integer","minimum":0}
+                    });
+                    "/handles"
+                }
+                _ => "",
+            };
+            if !pointer.is_empty() {
+                item.descriptor.references.push(ReferencePosition {
+                    pointer: pointer.into(),
+                    kind: Some("instance".into()),
+                });
+            }
             catalog.tools.insert(name, item);
         }
         catalog.refresh(client, target, scope, true).await?;
