@@ -2556,3 +2556,87 @@ async fn revocation_withdraws_open_views_of_the_source() {
     }
     server.stop().await;
 }
+
+// VIEW-79 to VIEW-81. A guard runs without the value, and the unavailable
+// member does not affect the rest of the page.
+#[tokio::test]
+async fn a_guard_can_replace_the_value_it_tests() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let failing = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string,digits:number}>)=>({
+    title:(1).toFixed(s.digits), own:s.title
+}));
+"#;
+    let shapes = [
+        "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
+        "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title+\"!\"}</p>",
+        "<div>{!isUnavailable(s.card.title) && <b>{s.card.title}</b>}<p>gone</p></div>",
+        "<div>{isUnavailable(s.card.title)?<p>gone</p>:<p>{s.card.title}</p>}</div>",
+    ];
+    let digits = |n: f64| ("digits", Value::Number(n.to_bits()));
+    let mut providers = Vec::new();
+    for (n, space) in [(1, near), (4, middle)] {
+        let lock = pattern(&mut owner, space, failing, n).await;
+        let bindings = [("title", text("own")), digits(200.0)];
+        providers.push(instance(&mut owner, space, &lock, n + 1, &bindings).await);
+    }
+    let mut n = 10;
+    for shape in shapes {
+        let source = page(
+            "{title:string,own:string}",
+            &format!("<section><p>{{s.card.own}}</p>{shape}</section>"),
+        );
+        let lock = pattern(&mut owner, near, &source, n).await;
+        for (i, &provider) in providers.iter().enumerate() {
+            let card = if i == 0 {
+                Value::Ref(provider.1)
+            } else {
+                address(&server, provider)
+            };
+            n += 1;
+            let app = instance(&mut owner, near, &lock, n, &[("card", card)]).await;
+            for viewer in [1, 2] {
+                let ServerMessage::First(first) = open(&server, viewer, app, &lock).await else {
+                    panic!("{shape} refused provider {i} for viewer {viewer}")
+                };
+                let encoded = [first.rows, first.dictionaries.identifiers].concat();
+                for expected in ["own", "gone"] {
+                    assert!(
+                        contains_value(&encoded, text(expected))
+                            || source.contains(&format!("<p>{expected}</p>")),
+                        "{shape} lacks {expected} for provider {i}"
+                    );
+                }
+            }
+        }
+        n += 1;
+    }
+    server.stop().await;
+}
+
+// The middle page answers for itself even though its own source is closed
+// to this viewer.
+#[tokio::test]
+async fn a_denied_source_leaves_the_middle_page_readable() {
+    let (_dir, server, mut owner, [near, middle, far]) = three_spaces().await;
+    commit(&mut owner, far, 40, SpaceVerb::Revoke(person(2))).await;
+    let leaf = pattern(&mut owner, far, LEAF, 1).await;
+    let bindings = [("title", text("secret")), ("items", items(&leaf, "secret"))];
+    let source = instance(&mut owner, far, &leaf, 2, &bindings).await;
+    let forward = pattern(&mut owner, middle, FORWARD, 3).await;
+    let bindings = [("card", address(&server, source))];
+    let through = instance(&mut owner, middle, &forward, 4, &bindings).await;
+    let source = page(
+        "{title:string,own:string}",
+        "<div><p>{s.card.own}</p><p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p></div>",
+    );
+    let lock = pattern(&mut owner, near, &source, 5).await;
+    let bindings = [("card", address(&server, through))];
+    let app = instance(&mut owner, near, &lock, 6, &bindings).await;
+    let first = shows(open(&server, 1, app, &lock).await, "middle");
+    assert_value(&first.rows, text("secret"));
+    let first = shows(open(&server, 2, app, &lock).await, "middle");
+    assert_value(&first.rows, text("gone"));
+    server.stop().await;
+}
