@@ -5326,7 +5326,7 @@ pub(super) mod tests {
         (lease, peer, rx)
     }
 
-    fn create_space(
+    pub(in crate::directory) fn create_space(
         directory: &super::super::Directory,
         peer: &Peer,
     ) -> HostResult<(SpaceId, SpaceId)> {
