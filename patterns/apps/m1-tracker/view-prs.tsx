@@ -157,11 +157,12 @@ export const PrPipelineView = pattern(
                       gap="2"
                       style="flex-wrap:wrap;"
                     >
-                      <cf-markdown
-                        content={isSafeHttpUrl(row.url)
-                          ? `[**${row.key}**](${row.url})`
-                          : `**${row.key}**`}
-                      />
+                      <a
+                        href={isSafeHttpUrl(row.url) ? row.url : ""}
+                        style="font-weight:700;color:#2563eb;text-decoration:none;"
+                      >
+                        {row.key}
+                      </a>
                       <cf-text
                         variant="body-large"
                         style="font-weight:500;flex:1;"
@@ -176,8 +177,9 @@ export const PrPipelineView = pattern(
                         onClick={() =>
                           s.onToggleAnnotator({
                             id: s.editingPrKey === row.key ? "" : row.key,
-                            status: "",
-                            note: "",
+                            status: findAnnotation(s.prAnnotations, row.key)
+                              .priority,
+                            note: findAnnotation(s.prAnnotations, row.key).note,
                           })}
                       >
                         {s.editingPrKey === row.key ? "Close" : "Note"}
