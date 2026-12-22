@@ -34,7 +34,12 @@ export const DecisionsView = pattern((s: PatternState<DecisionsViewInput>) => {
             .filter((d) => matchesDecision(d, s.trackFilter, s.needle))
             .map((d) => (
               <div style="padding:12px;border:1px solid #e5e7eb;border-radius:6px;">
-                <cf-hstack justify="between" align="center" gap="2">
+                <cf-hstack
+                  justify="between"
+                  align="center"
+                  gap="2"
+                  style="flex-wrap:wrap;"
+                >
                   <cf-text variant="body-large" style="font-weight:600;flex:1;">
                     [{trackShortLabel(d.track)}] {d.title}
                   </cf-text>

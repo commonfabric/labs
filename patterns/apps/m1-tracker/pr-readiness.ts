@@ -58,7 +58,7 @@ function normalizeBody(raw: string): string {
 function matchesHoldOrNegation(text: string): boolean {
   const s1 = /(?:previous|earlier|prior)/i.test(text)
     ? text.replace(
-      /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi,
+      /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi,
       "",
     )
     : text;
@@ -153,7 +153,7 @@ function extractOpening(body: string): string {
     first.length < 48 &&
     !first.endsWith(".")
   ) {
-    return `${first} ${second}`;
+    return `${first}\n${second}`;
   }
   return first;
 }

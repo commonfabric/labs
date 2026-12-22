@@ -71,7 +71,12 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
                 .filter((step) => matchesStep(step, s.trackFilter, s.needle))
                 .map((step) => (
                   <div style="padding:10px 12px;border:1px solid #e5e7eb;border-radius:6px;">
-                    <cf-hstack justify="between" align="center" gap="2">
+                    <cf-hstack
+                      justify="between"
+                      align="center"
+                      gap="2"
+                      style="flex-wrap:wrap;"
+                    >
                       <cf-text
                         variant="body-large"
                         style="font-weight:600;flex:1;"
@@ -97,10 +102,18 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
                         {s.editingStepId === step.id ? "Close" : "Edit"}
                       </cf-button>
                     </cf-hstack>
-                    <cf-text variant="body-compact" tone="muted">
+                    <cf-text
+                      variant="body-compact"
+                      tone="muted"
+                      style="display:block;"
+                    >
                       {step.description}
                     </cf-text>
-                    <cf-text variant="caption" tone="muted">
+                    <cf-text
+                      variant="caption"
+                      tone="muted"
+                      style="display:block;"
+                    >
                       {stepMetaText(step.linkedPrs, step.note)}
                     </cf-text>
                   </div>

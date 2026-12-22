@@ -38,28 +38,6 @@ export function editorWrapStyle(open: boolean): string {
   return open ? "display:block;" : "display:none;";
 }
 
-export function quickAddHeading(view: ActiveViewId): string {
-  if (view === "prs") return "Watch PR:";
-  if (view === "topics") return "Track Topic / Pin Question:";
-  return "Add Decision:";
-}
-
-export function quickAddPlaceholderA(view: ActiveViewId): string {
-  if (view === "prs") return "commonfabric/cfs#12852";
-  if (view === "topics") return "Topic # (e.g. 4271)";
-  return "Decision title";
-}
-
-export function quickAddPlaceholderB(view: ActiveViewId): string {
-  if (view === "prs") return "Reason to watch...";
-  if (view === "topics") return "Label or question...";
-  return "Context...";
-}
-
-export function quickAddPlaceholderC(view: ActiveViewId): string {
-  return view === "topics" ? "Role or note..." : "Recommendation...";
-}
-
 export function tabVariant(
   active: ActiveViewId,
   target: ActiveViewId,

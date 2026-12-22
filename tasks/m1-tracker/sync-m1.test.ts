@@ -451,6 +451,24 @@ test("classifyAstraFromNodes handles negation, bodyless approvals, curly apostro
     ).verdict,
     "supports",
   );
+  // 7. Active hold mentioning a previously noted/resolved issue stays holds.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr([
+        "I would hold until the previously noted issue is resolved.",
+      ]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  // 8. Short opening line mentioning "Earlier" preserves newline boundary before support line.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["Earlier I had concerns\nI support merging."]),
+      "mathpirate",
+    ).verdict,
+    "supports",
+  );
 });
 
 test("normalizePrNode downgrades stale Astra approvals when head commit advances", () => {

@@ -224,7 +224,7 @@ const HOLDS_RE = new RegExp(
 );
 
 const RESOLVED_HISTORICAL_CLAUSE_RE =
-  /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi;
+  /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi;
 const HISTORICAL_SUPPORT_CLAUSE_RE =
   /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|earlier|prior)\b[^.\n!?]*\b(?:support(?:ed)?|approv(?:ed|ing)|recommend(?:ed)?|lgtm)\b[^.\n!?]*/gi;
 const RETRACTED_CHANGES_RE = /\bno\s+longer\s+request(?:ing)?\s+changes\b/gi;
@@ -328,7 +328,7 @@ const extractOpeningVerdictText = (body: string): string => {
     !SUPPORTS_RE.test(first) &&
     !matchesHoldOrNegation(first)
   ) {
-    return `${first} ${lines[1]}`;
+    return `${first}\n${lines[1]}`;
   }
   return first;
 };
