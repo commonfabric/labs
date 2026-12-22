@@ -130,6 +130,7 @@ pub enum FullSyncFailure {
     Commit = 1,
     CommitAndCleanup = 2,
     CommitAndCleanupSync = 3,
+    SyncedRecord = 4,
 }
 
 #[cfg(all(

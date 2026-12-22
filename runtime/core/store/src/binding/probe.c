@@ -6,6 +6,7 @@
 #include <string.h>
 
 #if defined(__APPLE__) || defined(__linux__)
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -49,6 +50,9 @@ typedef struct {
 #if defined(__APPLE__) || defined(__linux__)
     sqlite3_int64 last_synced_wal_size;
     sqlite3_int64 wal_write_end;
+    int wal_header_unsynced;
+    sqlite3_int64 wal_unsynced_commit;
+    int synced_fd;
 #endif
 } ObservedFile;
 
@@ -124,7 +128,12 @@ static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
 #if defined(__APPLE__) || defined(__linux__)
-enum { FAIL_COMMIT_SYNC = 1, FAIL_WAL_CLEANUP = 2, FAIL_WAL_CLEANUP_SYNC = 3 };
+enum {
+    FAIL_COMMIT_SYNC = 1,
+    FAIL_WAL_CLEANUP = 2,
+    FAIL_WAL_CLEANUP_SYNC = 3,
+    FAIL_SYNCED_RECORD = 4,
+};
 static _Thread_local int fail_fullfsync;
 
 void cf_store_fail_fullfsync(int fail) {
@@ -141,7 +150,15 @@ static sqlite3_file *underlying(sqlite3_file *file) {
         return ((ObservedFile *)file)->methods->x##name arguments;          \
     }
 
-FORWARD(Close, (sqlite3_file *file), (underlying(file)))
+static int Close(sqlite3_file *file) {
+    ObservedFile *observed = (ObservedFile *)file;
+#if defined(__APPLE__) || defined(__linux__)
+    if (observed->synced_fd >= 0) close(observed->synced_fd);
+    observed->synced_fd = -1;
+#endif
+    return observed->methods->xClose(underlying(file));
+}
+
 static int Truncate(sqlite3_file *file, sqlite3_int64 size) {
     /* A negative count marks a file mutation without a byte payload. */
     observe(file, 0, -1);
@@ -213,6 +230,26 @@ static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
     return end - file->wal_first_frame > file->wal_limit_bytes;
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Finds the first commit frame written since the last sync. SQLite repeats
+ * the frame when it pads a sector, and a sync can cut the last repeat. */
+static void note_commit(ObservedFile *file, const unsigned char *buffer,
+                        int size, sqlite3_int64 offset) {
+    if (offset == 0) {
+        file->wal_header_unsynced = 1;
+        file->wal_unsynced_commit = 0;
+    } else if (size == WAL_FRAME_HEADER_SIZE) {
+        // A transaction that fails before its sync leaves its offsets to the
+        // next one.
+        if (offset <= file->wal_unsynced_commit) file->wal_unsynced_commit = 0;
+        if (file->wal_unsynced_commit == 0 &&
+            (buffer[4] || buffer[5] || buffer[6] || buffer[7])) {
+            file->wal_unsynced_commit = offset;
+        }
+    }
+}
+#endif
+
 static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64 offset) {
     ObservedFile *observed = (ObservedFile *)file;
     observe(file, 0, size);
@@ -240,6 +277,7 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
     if (result == SQLITE_OK) {
         bytes_written += (uint64_t)size;
 #if defined(__APPLE__) || defined(__linux__)
+        if (observed->is_wal) note_commit(observed, buffer, size, offset);
         if (observed->wal_frame_size != 0) {
             // The first write under the WAL writer lock gives the logical
             // end of the prior log. A restarted WAL begins at offset zero.
@@ -301,6 +339,81 @@ static int discard_unsynced_wal(ObservedFile *file, int fd) {
     full_syncs++;
     return SQLITE_OK;
 }
+
+/* Returns -1 with errno set to ENOENT when no store has prepared a record. */
+static int open_synced(const ObservedFile *file) {
+    int stem = (int)strlen(file->path) - (int)strlen("-wal");
+    char *name = sqlite3_mprintf("%.*s-synced", stem, file->path);
+    if (name == NULL) {
+        errno = ENOMEM;
+        return -1;
+    }
+    int fd = open(name, O_WRONLY | O_CLOEXEC);
+    int error = errno;
+    sqlite3_free(name);
+    errno = error;
+    return fd;
+}
+
+static uint32_t big_endian(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
+           (uint32_t)bytes[2] << 8 | bytes[3];
+}
+
+static void put_big_endian(unsigned char *bytes, uint32_t value) {
+    for (int i = 0; i < 4; i++) bytes[i] = (unsigned char)(value >> (24 - 8 * i));
+}
+
+/* Records the end of the commit whose sync just returned (STORE-62). The
+ * layout matches `Synced` in park/synced.rs. The caller holds the WAL writer
+ * lock and SQLite has not published the commit, so no checkpoint copies a
+ * frame that the record leaves out. */
+static int record_commit(ObservedFile *file, sqlite3_int64 commit) {
+    if (fail_fullfsync == FAIL_SYNCED_RECORD) return SQLITE_IOERR_WRITE;
+    if (file->synced_fd < 0) {
+        file->synced_fd = open_synced(file);
+        if (file->synced_fd < 0)
+            return errno == ENOENT ? SQLITE_OK : SQLITE_IOERR_WRITE;
+    }
+    unsigned char header[WAL_FRAME_HEADER_SIZE];
+    int rc = file->methods->xRead(underlying(&file->file), header, sizeof(header), 0);
+    if (rc != SQLITE_OK) return rc;
+    uint64_t end = (uint64_t)commit + WAL_FRAME_HEADER_SIZE + big_endian(header + 8);
+
+    unsigned char record[32] = "cfsynced";
+    memcpy(record + 8, header + 16, 8);
+    put_big_endian(record + 16, (uint32_t)(end >> 32));
+    put_big_endian(record + 20, (uint32_t)end);
+    uint32_t a = 0, b = 0;
+    for (int i = 0; i < 24; i += 8) {
+        a += big_endian(record + i) + b;
+        b += big_endian(record + i + 4) + a;
+    }
+    put_big_endian(record + 24, a);
+    put_big_endian(record + 28, b);
+    if (pwrite(file->synced_fd, record, sizeof(record), 0) != sizeof(record))
+        return SQLITE_IOERR_WRITE;
+    bytes_written += sizeof(record);
+    return SQLITE_OK;
+}
+
+/* A checkpoint calls this after it has chosen its frames and before it copies
+ * them. The database file then never holds part of a commit that recovery
+ * could discard. */
+static int sync_record(ObservedFile *file) {
+    int fd = open_synced(file);
+    if (fd < 0) return errno == ENOENT ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+    int rc = persist(fd) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+    close(fd);
+    if (rc != SQLITE_OK) return rc;
+    observe(&file->file, 0, 0);
+    syncs++;
+    full_syncs++;
+#if CF_TEST_IO
+    process_syncs++;
+#endif
+    return SQLITE_OK;
+}
 #endif
 
 static int Sync(sqlite3_file *file, int flags) {
@@ -321,7 +434,12 @@ static int Sync(sqlite3_file *file, int flags) {
         char *inner = (char *)underlying(file);
         int fd;
         memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
-        int rc = fail_fullfsync || persist(fd) != 0
+        sqlite3_int64 commit = observed->wal_unsynced_commit;
+        int header_only = observed->wal_header_unsynced && commit == 0;
+        observed->wal_unsynced_commit = 0;
+        observed->wal_header_unsynced = 0;
+        int fail = fail_fullfsync && fail_fullfsync != FAIL_SYNCED_RECORD;
+        int rc = fail || persist(fd) != 0
             ? SQLITE_IOERR_FSYNC : sync_directory(observed, inner);
         if (rc != SQLITE_OK) {
             // A checkpoint sync can run on a connection that never wrote
@@ -341,7 +459,14 @@ static int Sync(sqlite3_file *file, int flags) {
             observed->last_synced_wal_size = observed->wal_write_end;
         }
         full_syncs++;
-        return SQLITE_OK;
+        if (observed->is_wal && !header_only) {
+            rc = commit ? record_commit(observed, commit) : sync_record(observed);
+            if (rc != SQLITE_OK && commit && observed->wal_frame_size != 0) {
+                // The commit is on disk, so reopening the store recovers it.
+                observed->wal_abort_unconfirmed = 1;
+            }
+        }
+        return rc;
     }
 #endif
     int result = observed->methods->xSync(underlying(file), flags);
@@ -392,6 +517,9 @@ static sqlite3_io_methods reader_methods;
 static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int flags, int *actual) {
     (void)wrapper;
     memset(file, 0, sizeof(ObservedFile));
+#if defined(__APPLE__) || defined(__linux__)
+    ((ObservedFile *)file)->synced_fd = -1;
+#endif
     sqlite3_file *inner = underlying(file);
     int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
     if (result == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) database_opens++;

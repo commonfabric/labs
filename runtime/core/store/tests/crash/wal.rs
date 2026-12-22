@@ -17,7 +17,7 @@ use crate::{
 
 use std::collections::BTreeMap;
 
-use super::fixture::{RELATION, admit, id, lifecycle, plan, submit, wake};
+use super::fixture::{RELATION, admit, id, lifecycle, plan, submit, wake, wake_writer};
 
 fn committed_files(directory: &Path) -> (PathBuf, Vec<u8>, usize) {
     let path = directory.join("source.sqlite");
@@ -333,4 +333,278 @@ fn zero_wal_magic_discards_the_unsynced_cycle() {
     fs::write(sidecar(&path, "-wal"), [0; 64]).unwrap();
     drop(Store::open(&path).unwrap());
     Store::open(&path).unwrap();
+}
+
+/// One space's files around the sync of its last commit, whose transaction
+/// writes several frames.
+struct LastCommit {
+    source: PathBuf,
+    wal: Vec<u8>,
+    frame: usize,
+    /// Where the last commit's frames start in the WAL.
+    start: usize,
+    /// The synced record while the last commit's sync is running.
+    before: Vec<u8>,
+    /// The synced record once that sync has returned.
+    after: Vec<u8>,
+}
+
+impl LastCommit {
+    fn new(directory: &Path) -> Self {
+        let source = directory.join("source.sqlite");
+        let mut space = lifecycle(&source, 16);
+        let open = wake(&mut space, &source).unwrap();
+        open.install_plan(&plan()).unwrap();
+        for batch in 1..=2 {
+            let event = admit(open, &[batch]);
+            submit(open, vec![event], false, &[]).unwrap();
+        }
+        let event = admit(open, &[3]);
+        let start = fs::metadata(sidecar(&source, "-wal")).unwrap().len() as usize;
+        let before = fs::read(sidecar(&source, "-synced")).unwrap();
+        submit(open, vec![event], false, &[]).unwrap();
+        drop(space);
+        let wal = fs::read(sidecar(&source, "-wal")).unwrap();
+        let after = fs::read(sidecar(&source, "-synced")).unwrap();
+        assert_ne!(before, after);
+        let frame = 24 + u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+        let last = Self {
+            source,
+            wal,
+            frame,
+            start,
+            before,
+            after,
+        };
+        let frames = last.wal[start..].chunks_exact(frame);
+        assert!(frames.remainder().is_empty());
+        let commits: Vec<bool> = frames.map(|frame| frame[4..8] != [0; 4]).collect();
+        assert!(commits.len() > 1, "The last commit needs several frames");
+        assert_eq!(commits.iter().filter(|&&commit| commit).count(), 1);
+        last
+    }
+
+    /// Each way that one frame of the last commit can be damaged.
+    fn damaged(&self) -> Vec<(String, Vec<u8>)> {
+        let mut logs = Vec::new();
+        for start in (self.start..self.wal.len()).step_by(self.frame) {
+            let end = start + self.frame;
+            for (name, range) in [
+                ("whole frame", start..end),
+                ("frame header", start..start + 24),
+                ("page number", start..start + 4),
+                ("commit mark", start + 4..start + 8),
+                ("payload", start + 24..end),
+                (
+                    "second half of the payload",
+                    start + 24 + (self.frame - 24) / 2..end,
+                ),
+            ] {
+                let mut wal = self.wal.clone();
+                wal[range].fill(0);
+                if wal != self.wal {
+                    logs.push((format!("{name} at {start}"), wal));
+                }
+            }
+        }
+        logs
+    }
+
+    fn copy(&self, target: &Path, wal: &[u8], synced: Option<&[u8]>) {
+        copy_without_index(&self.source, target, wal);
+        let record = sidecar(target, "-synced");
+        match synced {
+            Some(synced) => fs::write(record, synced).unwrap(),
+            None if record.exists() => fs::remove_file(record).unwrap(),
+            None => {}
+        }
+    }
+
+    /// Asserts that the open reports corruption and leaves the WAL alone.
+    fn assert_refused(&self, target: &Path, name: &str) {
+        let wal = fs::read(sidecar(target, "-wal")).unwrap();
+        let error = Store::open(target).err().expect(name);
+        assert!(matches!(error, Error::WalCorrupt { .. }), "{name}: {error}");
+        assert_eq!(fs::read(sidecar(target, "-wal")).unwrap(), wal, "{name}");
+    }
+}
+
+#[test]
+fn a_torn_unsynced_commit_is_discarded_and_earlier_commits_stay_readable() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("torn.sqlite");
+    for (name, wal) in last.damaged() {
+        last.copy(&target, &wal, Some(&last.before));
+        for _ in 0..2 {
+            let mut space = lifecycle(&target, 16);
+            let open = wake(&mut space, &target).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(open.durable().batch, 2, "{name}");
+            open.read(|snapshot| {
+                for batch in 1..=2 {
+                    assert!(read_batch(snapshot, 0, batch)?.is_some(), "{name}");
+                    let row = snapshot.get(RELATION, &id(batch * 2))?.unwrap();
+                    assert_eq!(row.fields[&1], Value::Int(batch as i64 * 2), "{name}");
+                }
+                assert!(read_batch(snapshot, 0, 3)?.is_none(), "{name}");
+                Ok(())
+            })
+            .unwrap();
+        }
+        let wal = fs::read(sidecar(&target, "-wal")).unwrap();
+        assert_eq!(wal, last.wal[..last.start], "{name}");
+    }
+
+    // The next commit takes the discarded commit's place in the log.
+    let mut space = lifecycle(&target, 16);
+    let open = wake(&mut space, &target).unwrap();
+    let event = admit(open, b"replacement");
+    submit(open, vec![event], false, &[]).unwrap();
+    drop(space);
+    let mut space = lifecycle(&target, 16);
+    assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 3);
+}
+
+#[test]
+fn damage_to_a_synced_last_commit_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("damaged.sqlite");
+    for (name, wal) in last.damaged() {
+        last.copy(&target, &wal, Some(&last.after));
+        last.assert_refused(&target, &name);
+    }
+    for (name, len) in [
+        ("missing commit", last.start),
+        ("missing last frame", last.wal.len() - last.frame),
+        ("incomplete last frame", last.wal.len() - 1),
+        ("missing frames", 32),
+    ] {
+        last.copy(&target, &last.wal[..len], Some(&last.after));
+        last.assert_refused(&target, name);
+    }
+    let mut stopped = last.wal.clone();
+    stopped[..4].fill(0);
+    last.copy(&target, &stopped, Some(&last.after));
+    last.assert_refused(&target, "header magic");
+}
+
+#[test]
+fn damage_before_a_later_commit_is_refused_under_an_old_synced_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    // The reader keeps the WAL cycle open, so the wake's epoch commit follows
+    // the last commit in the log.
+    let parked = crate::binding::ParkedRead::open(&last.source).unwrap();
+    let mut space = lifecycle(&last.source, 16);
+    wake_writer(&mut space, &last.source).unwrap();
+    drop((space, parked));
+    let later = fs::read(sidecar(&last.source, "-wal")).unwrap();
+    assert!(later.starts_with(&last.wal) && later.len() > last.wal.len());
+    let target = directory.path().join("later.sqlite");
+    for start in (last.start..last.wal.len()).step_by(last.frame) {
+        let mut wal = later.clone();
+        wal[start + last.frame / 2..start + last.frame].fill(0);
+        last.copy(&target, &wal, Some(&last.before));
+        last.assert_refused(&target, &format!("Frame at {start}"));
+    }
+}
+
+#[test]
+fn a_damaged_last_commit_is_refused_without_a_readable_synced_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("unrecorded.sqlite");
+    let mut wal = last.wal.clone();
+    let half = wal.len() - (last.frame - 24) / 2;
+    wal[half..].fill(0);
+    let mut flipped = last.before.clone();
+    flipped[20] ^= 1;
+    for (name, record) in [
+        ("missing record", None),
+        ("empty record", Some(&[][..])),
+        ("short record", Some(&last.before[..31])),
+        ("zeroed record", Some(&[0; 32][..])),
+        ("damaged record", Some(&flipped[..])),
+    ] {
+        last.copy(&target, &wal, record);
+        last.assert_refused(&target, name);
+        // The record is evidence about damage. An intact log needs none.
+        last.copy(&target, &last.wal, record);
+        let mut space = lifecycle(&target, 16);
+        assert_eq!(wake_writer(&mut space, &target).unwrap().durable().batch, 3);
+        drop(space);
+        assert_ne!(
+            fs::read(sidecar(&target, "-synced")).unwrap(),
+            record.unwrap_or_default(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_torn_first_commit_of_a_new_wal_cycle_is_discarded() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    // The wake checkpoints the finished cycle and its epoch commit restarts
+    // the WAL. The record of the finished cycle is the one on disk until then.
+    let mut space = lifecycle(&last.source, 16);
+    wake_writer(&mut space, &last.source).unwrap();
+    drop(space);
+    let restarted = fs::read(sidecar(&last.source, "-wal")).unwrap();
+    assert_ne!(&restarted[16..24], &last.wal[16..24]);
+    let target = directory.path().join("cycle.sqlite");
+    let mut wal = restarted.clone();
+    wal[32 + 24 + 100..].fill(0);
+    last.copy(&target, &wal, Some(&last.after));
+    let mut space = lifecycle(&target, 16);
+    assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 3);
+    drop(space);
+    assert_eq!(fs::read(sidecar(&target, "-wal")).unwrap(), restarted[..32]);
+
+    // SQLite can choose unrelated salts after a header with no frames.
+    let mut space = lifecycle(&target, 16);
+    let open = wake_writer(&mut space, &target).unwrap();
+    assert_eq!(open.durable().batch, 3);
+    drop(space);
+    let mut space = lifecycle(&target, 16);
+    assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 3);
+}
+
+#[test]
+fn a_recovered_commit_is_recorded_before_a_writer_changes_the_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("recovered.sqlite");
+    // The process stopped between the last commit's sync and its record.
+    last.copy(&target, &last.wal, Some(&last.before));
+    crate::park::synced::prepare(&target).unwrap();
+    assert_eq!(fs::read(sidecar(&target, "-synced")).unwrap(), last.after);
+}
+
+#[test]
+fn a_parked_read_ignores_a_torn_unsynced_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("parked.sqlite");
+    let mut wal = last.wal.clone();
+    let half = wal.len() - (last.frame - 24) / 2;
+    wal[half..].fill(0);
+    last.copy(&target, &wal, Some(&last.before));
+    // A parked read requires an existing WAL index, which SQLite rebuilds.
+    drop(Connection::open_with_flags(
+        &target,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ));
+    fs::write(sidecar(&target, "-shm"), []).unwrap();
+    let read = crate::binding::ParkedRead::open(&target).unwrap();
+    assert_eq!(read.head().batch, 2);
+    drop(read);
+    assert_eq!(fs::read(sidecar(&target, "-wal")).unwrap(), wal);
+    last.copy(&target, &wal, Some(&last.after));
+    fs::write(sidecar(&target, "-shm"), []).unwrap();
+    assert!(matches!(
+        crate::binding::ParkedRead::open(&target),
+        Err(Error::WalCorrupt { .. })
+    ));
 }

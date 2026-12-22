@@ -8,9 +8,9 @@ use std::{
 
 use crate::binding::{Error, Result, WAL_PAGE_BOUND};
 
-use super::lock::sidecar;
+use super::{lock::sidecar, synced::Synced};
 
-const HEADER: usize = 32;
+pub(super) const HEADER: usize = 32;
 const FRAME_HEADER: usize = 24;
 const VERSION: u32 = 3_007_000;
 
@@ -22,6 +22,9 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
 /// A parked reader can ignore the uncommitted tail. Only the next
 /// exclusive writer may truncate it before appending frames.
 pub(crate) fn inspect(path: &Path, repair: bool) -> Result<u64> {
+    // Read the record first. A concurrent writer can then only extend the
+    // WAL past it, never leave the WAL short of it.
+    let synced = Synced::read(path);
     let mut file = match OpenOptions::new()
         .read(true)
         .write(repair)
@@ -42,20 +45,19 @@ pub(crate) fn inspect(path: &Path, repair: bool) -> Result<u64> {
     let mut header = [0; HEADER];
     file.read_exact(&mut header)?;
     let error = |offset| Error::WalCorrupt { offset };
-    let mut checksum = Checksum {
-        big_endian: match be(&header[..4]) {
-            0 if !repair => return Ok(HEADER as u64),
-            0 => {
-                file.set_len(0)?;
-                file.sync_all()?;
-                return Ok(HEADER as u64);
-            }
-            0x377f_0682 => false,
-            0x377f_0683 => true,
-            _ => return Err(error(0)),
-        },
-        words: [0; 2],
-    };
+    let synced_end = synced.map(|record| record.end(&header[16..24]));
+    let mut checksum = Checksum::new(match be(&header[..4]) {
+        0 if synced_end > Some(0) => return Err(error(0)),
+        0 if !repair => return Ok(HEADER as u64),
+        0 => {
+            file.set_len(0)?;
+            file.sync_all()?;
+            return Ok(HEADER as u64);
+        }
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Err(error(0)),
+    });
     checksum.add(&header[..24]);
     let page_size = be(&header[8..12]) as usize;
     if be(&header[4..8]) != VERSION
@@ -77,25 +79,44 @@ pub(crate) fn inspect(path: &Path, repair: bool) -> Result<u64> {
     let mut reader = BufReader::new(file.by_ref().take(frames * frame_size));
     let mut committed_end = HEADER as u64;
     let mut damaged = None;
+    let mut damaged_commit_ended = false;
     for item in 0..frames {
         let offset = HEADER as u64 + item * frame_size;
         reader.read_exact(&mut frame)?;
         // The VFS can invalidate the entire unsynced suffix with one zero page number.
-        if be(&frame[..4]) == 0 {
+        let stop = be(&frame[..4]) == 0;
+        if stop && synced_end.is_none() {
             break;
         }
         checksum.add(&frame[..8]);
         checksum.add(&frame[FRAME_HEADER..]);
-        if frame[8..16] != header[16..24] || !checksum.matches(&frame[16..24]) {
+        let same_cycle = frame[8..16] == header[16..24];
+        if stop || !same_cycle || !checksum.matches(&frame[16..24]) {
             damaged.get_or_insert(offset);
         }
-        // A later commit marker makes damage in its transaction fatal.
-        if be(&frame[4..8]) != 0 {
-            if let Some(offset) = damaged {
-                return Err(error(offset));
+        let commit = be(&frame[4..8]) != 0;
+        let Some(first) = damaged else {
+            if commit {
+                committed_end = offset + frame_size;
             }
-            committed_end = offset + frame_size;
+            continue;
+        };
+        if synced_end.is_none() {
+            // Without a record, any damaged commit may have been acknowledged.
+            if commit {
+                return Err(error(first));
+            }
+        } else if same_cycle {
+            // A writer syncs each commit before it writes the next, so a frame
+            // after the damaged commit shows that its sync returned.
+            if damaged_commit_ended {
+                return Err(error(first));
+            }
+            damaged_commit_ended = commit;
         }
+    }
+    if synced_end.is_some_and(|end| committed_end < end) {
+        return Err(error(damaged.unwrap_or(committed_end)));
     }
     // Remove the ignored bytes before a later crash can leave a new frame
     // header above an old payload at the same physical offset.
@@ -107,13 +128,21 @@ pub(crate) fn inspect(path: &Path, repair: bool) -> Result<u64> {
     Ok(bytes_read)
 }
 
-struct Checksum {
+/// SQLite's cumulative WAL checksum, which the synced record also uses.
+pub(super) struct Checksum {
     big_endian: bool,
-    words: [u32; 2],
+    pub(super) words: [u32; 2],
 }
 
 impl Checksum {
-    fn add(&mut self, bytes: &[u8]) {
+    pub(super) fn new(big_endian: bool) -> Self {
+        Self {
+            big_endian,
+            words: [0; 2],
+        }
+    }
+
+    pub(super) fn add(&mut self, bytes: &[u8]) {
         let (pairs, remainder) = bytes.as_chunks::<8>();
         assert!(remainder.is_empty());
         let word = |bytes: &[u8]| {
@@ -132,7 +161,7 @@ impl Checksum {
         self.words = [a, b];
     }
 
-    fn matches(&self, stored: &[u8]) -> bool {
+    pub(super) fn matches(&self, stored: &[u8]) -> bool {
         self.words == [be(&stored[..4]), be(&stored[4..])]
     }
 }
