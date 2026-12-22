@@ -5978,6 +5978,30 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
             element("svg", vec![element(child, vec![])]);
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
     }
+    let constant = ConstantId(plan.constants.len() as u32);
+    for (points, valid) in [
+        ("0,1 -2.5 3e2 4,5e-1", false),
+        ("0,1 -2.5,3e2", true),
+        ("", false),
+        ("0,1 2", false),
+        ("0,1 2,1e309", false),
+        ("0,1 2,x", false),
+    ] {
+        plan.constants.truncate(constant.0 as usize);
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String {
+                value: points.into(),
+            },
+        });
+        let mut polygon = element("polygon", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut polygon else {
+            unreachable!()
+        };
+        attributes.insert("points".into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
+    }
 }
 
 #[test]

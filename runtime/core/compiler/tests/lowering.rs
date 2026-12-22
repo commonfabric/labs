@@ -1935,21 +1935,9 @@ fn svg_numbers_are_finite_decimals() {
     ] {
         refused(&rect(attributes), "PLAN-7");
     }
-    for (view_box, points, valid) in [
-        ("0 -1 1e2 .5", "0,1 2,3", true),
-        ("0 0 1e309 1", "0,1 2,3", false),
-        ("0 0 x 1", "0,1 2,3", false),
-        ("0 0 1 1", "0,1 2,1e309", false),
-        ("0 0 1 1", "0,1 2,x", false),
-    ] {
-        let source = svg(&format!(
-            r#"<svg viewBox="{view_box}"><polygon points="{points}"/></svg>"#
-        ));
-        if valid {
-            accepted(&source);
-        } else {
-            refused(&source, "PLAN-7");
-        }
+    accepted(&svg(r#"<svg viewBox="0 -1 1e2 .5"/>"#));
+    for view_box in ["0 0 1e309 1", "0 0 x 1"] {
+        refused(&svg(&format!(r#"<svg viewBox="{view_box}"/>"#)), "PLAN-7");
     }
 }
 
