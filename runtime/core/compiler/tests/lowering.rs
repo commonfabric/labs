@@ -7524,6 +7524,61 @@ fn t_lang_31_links_opened_and_title() {
 }
 
 #[test]
+fn static_lists_mount_a_stable_child_at_each_position() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
+export const App=pattern((s:PatternState<{}>)=>({
+    [UI]:<div>{["Steps","Topics","PRs","Steps"].map(t=><Leaf text={t}/>)}</div>
+}));
+export default App;
+"#,
+    );
+    let (before, plan) = linked(&req);
+    assert_eq!(plan.sub_plans.len(), 4);
+    let ids = plan
+        .sub_plans
+        .values()
+        .map(|s| s.site)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 4);
+    req.lock = Some(before.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace("Topics", "Updates");
+    assert_eq!(plan.sub_plans, linked(&req).1.sub_plans);
+    req.lock = None;
+    req.lock_mode = LockMode::Init;
+    let text = req.modules.get_mut("main.tsx").unwrap();
+    *text = text.replace(
+        "<Leaf text={t}/>",
+        "<div>{[1,2].map(i=><Leaf text={t}/>)}</div>",
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 8);
+}
+
+#[test]
+fn reading_a_mapped_child_title_shares_its_mount() {
+    let req = request(
+        r#"
+import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Child=pattern((s:PatternState<{name:string}>)=>({
+    [TITLE]:s.name,[UI]:<span>{s.name}</span>
+}));
+export const App=pattern((s:PatternState<{name:string}>)=>({
+    [UI]:<div>{[1,2].map(i=>{
+        const child=Child({name:s.name});
+        return <div title={child[TITLE]}>{child[UI]}</div>;
+    })}</div>
+}));
+export default App;
+"#,
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 2);
+}
+
+#[test]
 fn t_lang_31_child_title() {
     let response = parity(&request(
         r#"
@@ -9944,59 +9999,4 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
             .delegate
             .is_some()
     );
-}
-
-#[test]
-fn static_lists_mount_a_stable_child_at_each_position() {
-    let mut req = request(
-        r#"
-import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
-export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
-export const App=pattern((s:PatternState<{}>)=>({
-    [UI]:<div>{["Steps","Topics","PRs","Steps"].map(t=><Leaf text={t}/>)}</div>
-}));
-export default App;
-"#,
-    );
-    let (before, plan) = linked(&req);
-    assert_eq!(plan.sub_plans.len(), 4);
-    let ids = plan
-        .sub_plans
-        .values()
-        .map(|s| s.site)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids.len(), 4);
-    req.lock = Some(before.updated_lock);
-    req.lock_mode = LockMode::Check;
-    let text = req.modules.get_mut("main.tsx").unwrap();
-    *text = text.replace("Topics", "Updates");
-    assert_eq!(plan.sub_plans, linked(&req).1.sub_plans);
-    req.lock = None;
-    req.lock_mode = LockMode::Init;
-    let text = req.modules.get_mut("main.tsx").unwrap();
-    *text = text.replace(
-        "<Leaf text={t}/>",
-        "<div>{[1,2].map(i=><Leaf text={t}/>)}</div>",
-    );
-    assert_eq!(linked(&req).1.sub_plans.len(), 8);
-}
-
-#[test]
-fn reading_a_mapped_child_title_shares_its_mount() {
-    let req = request(
-        r#"
-import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
-export const Child=pattern((s:PatternState<{name:string}>)=>({
-    [TITLE]:s.name,[UI]:<span>{s.name}</span>
-}));
-export const App=pattern((s:PatternState<{name:string}>)=>({
-    [UI]:<div>{[1,2].map(i=>{
-        const child=Child({name:s.name});
-        return <div title={child[TITLE]}>{child[UI]}</div>;
-    })}</div>
-}));
-export default App;
-"#,
-    );
-    assert_eq!(linked(&req).1.sub_plans.len(), 2);
 }
