@@ -153,6 +153,65 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
 }
 
 #[tokio::test]
+async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Server::configured(first.path(), 99, SessionConfig::default()).await;
+    let b = Server::configured(second.path(), 98, SessionConfig::default()).await;
+    let start = now() / 1000 * 1000;
+    let grant = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 86_400_000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let saved = genesis(1, 1, start);
+    let enroll = |addr| {
+        open_enrolled(
+            addr,
+            2,
+            vec![grant.clone()],
+            None,
+            vec![],
+            vec!["base".into()],
+            Some(saved.clone()),
+        )
+    };
+    assert!(matches!(enroll(a.addr).await.1, Control::Welcome { .. }));
+    let mut owner = a.connect(1).await;
+    let home = (id(1), create(&mut owner, &saved).await);
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Delegate(key(2).did().clone()),
+    )
+    .unwrap();
+    let args = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(proof.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        invoke(
+            &mut owner,
+            event(home, 7, SpaceVerbId::RevokeDelegation, args, None)
+        )
+        .await
+        .outcomes[0]
+            .kind,
+        Outcome::Committed { .. }
+    ));
+    assert!(matches!(enroll(a.addr).await.1, Control::Refused { .. }));
+    // The person has never used the second server.
+    assert!(matches!(enroll(b.addr).await.1, Control::Refused { .. }));
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
 async fn t_space_1_signed_creation_is_serialized_and_survives_restart() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
