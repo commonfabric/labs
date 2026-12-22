@@ -76,10 +76,12 @@ in CFC §4.3.6.
 
 The supported declaration forms are a space reader granted the matching user
 alternative, and a verified local export with optional nested `inputWitness`
-requirements, including the custody seal. The latter rule can drop its clause or
-add the seal as a reader. Unsupported forms give a compile error. An executable
-with a module policy fails PLAN-50 because the kernel cannot install the
-manifest or evaluate the required evidence. Source analysis grants no access.
+requirements, including the custody seal. The latter rule can release its
+alternative or add the seal as a reader. A clause is removed only when every
+alternative in it is released. Unsupported forms give a compile error. An
+executable with a module policy fails PLAN-50 because the kernel cannot install
+the manifest or evaluate the required evidence. Source analysis grants no
+access.
 
 ## Captured lists
 

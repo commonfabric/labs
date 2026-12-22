@@ -1,5 +1,5 @@
 {
-  "specsCommit": "9da81f888d253df87ff51e9184f4656141934fe2",
+  "specsCommit": "4d957a34d768948dbb9d86611cd33b9204e80b2e",
   "sections": [
     "1",
     "1.1",
@@ -782,14 +782,20 @@
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
+      "name": "releaseClauses",
+      "sha256": "e6fc3edc7d85138ec2f9629fdfb556f612b91b8eb45c969c10ff0d1a2171b516"
+    },
+    {
+      "file": "04-label-representation.md",
+      "section": "4.4.5",
       "name": "applyExchangeRule",
-      "sha256": "bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462"
+      "sha256": "bc13625c84f2f0be1867c3da79653a8e5b4ac7b666aa649df5a2cd60f1ce1017"
     },
     {
       "file": "04-label-representation.md",
       "section": "4.4.5",
       "name": "evaluateExchangeRules",
-      "sha256": "bf9e01771ae03eaf9409398edab5fb2131f8c2b4e54caaef5e86c7483bcfd124"
+      "sha256": "2293d29f1911667e2793e444fb178d2c5e8c63b9b1904ee7032847e75873ff4a"
     },
     {
       "file": "04-label-representation.md",
