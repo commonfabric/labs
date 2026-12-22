@@ -10,6 +10,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Live collections and queries through instance references](live-instance-composition.md)
+  covers typed binding, provider reads and the tracker acceptance workloads.
+
 - [Model requests for one tab](session-model-requests.md) proposes a way to
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
