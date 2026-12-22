@@ -5,8 +5,9 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-Today no scheduled benchmark times a page or a shipped app, and nothing fails
-when an app gets slower.
+Today no scheduled benchmark times a page or a shipped app. Tests check that some
+views of the Topics app use an index, but no check fails when an action in an app
+does more work or takes longer.
 
 ## Goals
 
@@ -122,9 +123,9 @@ The order puts first what people use most and what nothing measures today.
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
 | 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages and syncs of each request (`CF_WORK_LOG`). Database steps and messages must be added. |
-| 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. A chat with 10,000 messages took 741 ms to show the author's own message on December 15. The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
+| 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI takes the first set today, but nothing reads it. | Runtime developers | Small: the programs exist. |
-| 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. The burst of 100 votes took 5.2 s to reach a second person's page on December 15. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
+| 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
 | 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
 | 7 | **Information-flow checks as labels grow.** A commit with 10, 100 and 1,000 different labels. | The check runs on every write. Today one size is measured, by hand, and it cannot show growth. | Runtime and security developers | Small: it extends `gate-a`. |

@@ -261,13 +261,18 @@ the job keeps no build cache.
 | `runtime/core/workloads/load.py` | One server under steady load from many signed-in users |
 | `mail-store` (`runtime/core/workloads/mail/`) | A store of up to 1,000,000 messages |
 | `commonfabric-core-floors` and `harness-kit floors` | The least time the same work can take when written by hand; the agent harness |
-| 13 `*.bench.ts` files under `base/` | Encoding, hashing, bytes and collections |
+| The other 13 of the 16 `*.bench.ts` files under `base/` (three run on the schedule above) | Encoding, hashing, bytes and collections |
 
 ### Limits that fail a pull request
 
 - The browser's WebAssembly module and JavaScript have size limits.
 - Tests of the Rust store limit the rows read by single operations.
-- No check limits the time or the work of a shipped app.
+- `runtime/core/server/tests/indexed_views.rs` checks that views of the shipped
+  Topics app find their rows through an index and read no others.
+- No check limits the work of a whole action in a shipped app, such as opening a
+  page or sending a message. No check limits its time.
+- The old read limits for Lunch Poll and Topics survive only as files in
+  `patterns-legacy/`, which CI does not run.
 
 ## How steady the timings are
 
