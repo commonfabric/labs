@@ -2096,6 +2096,7 @@ impl Shared {
         use crate::exec_core::Target;
         live.finish_links();
         live.application.sources.get_mut().clear();
+        live.application.cuts.get_mut().clear();
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
         let busy = std::mem::take(live.application.busy_sources.get_mut());

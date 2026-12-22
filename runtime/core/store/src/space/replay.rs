@@ -72,28 +72,24 @@ pub(crate) enum Mutation {
     Admission(u64, Option<i64>),
     Interface(Key, Key, Vec<u8>, Vec<u32>),
     RemoveInterface(Key, Key),
+    ExternalInstance(Key, Key),
 }
 
 impl Snapshot<'_> {
-    /// Reads the binding written by a committed creation or rebind. A trimmed
-    /// record cannot establish the provider at a branch base.
-    pub(crate) fn binding_change(
-        &self,
-        batch: u64,
-        id: Id,
-        input: InputId,
-    ) -> Result<Option<Binding>> {
+    /// Only a verified creation without this input establishes absence.
+    /// A missing or trimmed record cannot stand in for that creation.
+    pub fn binding_change(&self, batch: u64, id: Id, input: InputId) -> Result<Option<Binding>> {
         let generation = self.image_positions()?.generation;
         let Some(batch) = crate::log::read_batch(self, generation, batch)? else {
-            return Ok(None);
+            return Err(Error::Format("Missing instance binding history"));
         };
         verify(&batch)?;
         let Some(PlaneRecord::Space { record, .. }) = batch.plane_records.last() else {
-            return Ok(None);
+            return Err(Error::Format("Missing instance binding history"));
         };
         let changes: Changes = rmp_serde::from_slice(record)
             .map_err(|_| Error::Format("Invalid space replay record"))?;
-        Ok(changes
+        changes
             .mutations
             .into_iter()
             .rev()
@@ -101,13 +97,16 @@ impl Snapshot<'_> {
                 Mutation::Bind(child, slot, binding)
                     if child == *id.as_bytes() && slot == input.0 =>
                 {
-                    Some(binding)
+                    Some(Some(binding))
                 }
-                Mutation::Create(child, _, _, _, bindings) if child == *id.as_bytes() => bindings
-                    .into_iter()
-                    .find_map(|(slot, binding)| (slot == input.0).then_some(binding)),
+                Mutation::Create(child, _, _, _, bindings) if child == *id.as_bytes() => Some(
+                    bindings
+                        .into_iter()
+                        .find_map(|(slot, binding)| (slot == input.0).then_some(binding)),
+                ),
                 _ => None,
-            }))
+            })
+            .ok_or(Error::Format("Missing instance binding change"))
     }
 }
 
@@ -324,6 +323,12 @@ impl Changes {
                     if let Some(through) = through {
                         crate::events::record_limit(writer, batch, through)?;
                     }
+                }
+                ExternalInstance(space, instance) => {
+                    writer.bind_external_instance(crate::instances::ExternalInstance {
+                        space,
+                        instance: Id::from_bytes(instance),
+                    })?
                 }
                 Bind(id, input, binding) => {
                     writer.rebind(Id::from_bytes(id), InputId(input), &binding)?

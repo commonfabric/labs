@@ -514,6 +514,7 @@ pub enum Command {
         space: String,
         lineage: String,
         /// JSON object keyed by input name or ID. Use [] for an empty collection.
+        /// Use a full instance address for an instance reference.
         #[arg(long, default_value = "{}")]
         #[arg(value_parser=parse_json)]
         bindings: Value,
@@ -532,6 +533,7 @@ pub enum Command {
         space: String,
         instance: String,
         input: u32,
+        /// JSON value. An instance reference takes a quoted instance address.
         #[arg(value_parser=parse_json)]
         value: Value,
     },

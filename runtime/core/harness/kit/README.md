@@ -376,13 +376,16 @@ driver says through `halts_after_events` whether its harness can, and a sweep of
 a harness that cannot is `unsupported`.
 
 During such a run the runner starts the harness again whenever its process has
-ended, and reads from an export what the store held then. A request whose
-attempt the store did not hold may arrive a second time, and the script serves
-it by the same step. A call that reached an endpoint while the store held no
-response that made it fails the sweep (AGENT-46), for a harness whose export
-names the calls of a response. Of any other the kit cannot tell, and a sweep
-that passes says nothing of it. Prompt parts and a close the harness ended in
-are sent again unless the store holds their event.
+ended. Before it does, it reads from an export of the store what the ended
+process had stored. The gateway needs that to tell which step serves a request,
+and a process that is running already has a request in flight, whose limit on a
+silent gateway would run during the read. A request whose attempt the store did
+not hold may arrive a second time, and the script serves it by the same step. A
+call that reached an endpoint while the store held no response that made it
+fails the sweep (AGENT-46), for a harness whose export names the calls of a
+response. Of any other the kit cannot tell, and a sweep that passes says nothing
+of it. Prompt parts and a close the harness ended in are sent again unless the
+store holds their event.
 
 A harness that was started again sends its request while the runner goes on with
 the scenario, and the two have no order of their own. So the gateway answers no
