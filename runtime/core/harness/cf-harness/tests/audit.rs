@@ -1432,3 +1432,55 @@ fn audit_refuses_a_replaced_description_after_a_call_that_ended_the_batch() {
         "AUD-3: incorrect effect",
     );
 }
+
+/// A run closed after a restart prepares its open reads together, so one can
+/// have run under a description that another's outcome replaced.
+#[test]
+fn audit_accepts_a_replaced_description_only_in_a_run_that_did_not_complete() {
+    for (last, refusal) in [
+        (says("Rye."), "AUD-3: incorrect effect"),
+        (
+            json!({"respond":{"status":{"code":401,"body":{}}}}),
+            "RUN-19: broken export hash chain",
+        ),
+    ] {
+        let mut script = bakery();
+        script.calls.push(script.calls[0].clone());
+        let mut again = script.tools[0].clone();
+        again.descriptor.description.push_str(" Again.");
+        script.calls[0].outcome.described.push(again);
+        let world = World::with_endpoint(
+            vec![
+                json!({"respond":{"message":{"calls":[
+                    {"tool":"list_flavors","input":{}},
+                    {"tool":"list_flavors","input":{}}
+                ]}}}),
+                last,
+            ],
+            script,
+            0,
+        );
+        let mut serving = world.serve();
+        let client = &mut serving.client;
+        let session = client.open(None).unwrap().session;
+        client.say(&session, "List the flavors twice.").unwrap();
+        client.after_runs(&session, 1);
+        let path = world.export_directory("closed");
+        let original = client.export(&session, &path);
+        harness_audit::audit(&path, None).unwrap();
+
+        // The second read keeps the class of the description before this one.
+        let mut events = event_lines(&original["events.jsonl"]);
+        let described = events
+            .iter_mut()
+            .find(|e| e["kind"] == "tool-described")
+            .unwrap();
+        change(described, "/body/descriptor/effect", json!("external"));
+        refuses(
+            &path.join("events.jsonl"),
+            &original["events.jsonl"],
+            json_lines(&events).as_bytes(),
+            refusal,
+        );
+    }
+}

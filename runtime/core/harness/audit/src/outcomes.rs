@@ -101,12 +101,18 @@ impl Records {
     /// every earlier outcome before it prepares any other call, which runs
     /// under the newest description. A call refused for its input has no
     /// effect class and no provider, and its tool can still be such a read.
+    ///
+    /// A run that is closed after a restart (`closed`) prepares its open
+    /// calls together, up to the first that is no read, before it records
+    /// any of their outcomes. An export does not show the restart, so this
+    /// holds for every run that did not complete.
     pub(super) fn described_call(
         &self,
         out: &ToolCallOutcome,
         event: &Event,
         input: &Content,
         batch: u64,
+        closed: bool,
     ) -> Result<bool> {
         let record = &out.record;
         let described: Vec<_> = self.described(record, event).collect();
@@ -129,7 +135,7 @@ impl Records {
             .take(replaced + 1)
             .collect();
         let beside = record.effect.is_none_or(|e| e == EffectClass::Read)
-            && descriptors.iter().any(|d| concurrent_read(d));
+            && (closed || descriptors.iter().any(|d| concurrent_read(d)));
         if record.provider.is_none() {
             return Ok(beside);
         }
@@ -147,7 +153,7 @@ impl Records {
             "AGENT-29: unknown tool"
         });
         for (age, descriptor) in descriptors.into_iter().enumerate().skip(usable) {
-            if age > 0 && !concurrent_read(descriptor) {
+            if age > 0 && !closed && !concurrent_read(descriptor) {
                 continue;
             }
             let found = require(

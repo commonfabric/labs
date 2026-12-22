@@ -407,21 +407,26 @@ impl Records {
                             || record.tool == "delegate" && children.contains_key(&record.call),
                         "AUD-3: outcome without a provider",
                     )?;
+                    let closed = self.events[i..]
+                        .iter()
+                        .find_map(terminal)
+                        .is_some_and(|report| {
+                            !matches!(report.outcome, RunOutcome::Completed { .. })
+                        });
                     if let Some(child) = children.get(&record.call) {
                         // A run that ends after its restore was refused does
-                        // not prepare its open calls, so it states no class.
-                        let ended = self.events[i..].iter().find_map(terminal);
+                        // not prepare its open calls, and a call that is
+                        // refused when it is taken up again has no return of
+                        // its child. Neither states a class.
+                        let returned = out.raw.as_ref().is_some_and(|raw| raw.outcome.is_some());
                         require(
-                            record.effect.map_or(
-                                ended.is_some_and(|report| {
-                                    !matches!(report.outcome, RunOutcome::Completed { .. })
-                                }),
-                                |effect| effect >= child.granted(),
-                            ),
+                            record
+                                .effect
+                                .map_or(closed || !returned, |effect| effect >= child.granted()),
                             "AUD-3: incorrect effect",
                         )?;
                     }
-                    if !self.described_call(out, event, input, batch)? {
+                    if !self.described_call(out, event, input, batch, closed)? {
                         batch = event.position;
                     }
                     self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
