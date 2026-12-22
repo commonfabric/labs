@@ -1,6 +1,10 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
+import { fromFileUrl } from "@std/path";
 import { loadNativeSuites, nativeTest } from "./native.ts";
+
+/** The root of this checkout, wherever the tests run from. */
+const ROOT = fromFileUrl(new URL("../../", import.meta.url)).replace(/\/$/, "");
 
 describe("native", () => {
   describe("nativeTest()", () => {
@@ -36,14 +40,14 @@ describe("native", () => {
 
   describe("loadNativeSuites()", () => {
     const context = {
-      root: Deno.cwd(),
+      root: ROOT,
       outputDir: "/output",
       spoolDir: "/spool",
       baseRef: "origin/main",
     };
 
     it("returns the runtime's suites with what each needs", async () => {
-      const suites = await loadNativeSuites(Deno.cwd());
+      const suites = await loadNativeSuites(ROOT);
       expect(suites.map(({ id, needs }) => [id, needs])).toEqual([
         ["native", ["deno", "browser", "cargo", "binaryen"]],
         ["native-webkit", ["deno", "browser", "cargo", "binaryen", "webkit"]],
@@ -63,7 +67,7 @@ describe("native", () => {
     });
 
     it("runs each pattern test by itself and records it under its path", async () => {
-      const patterns = (await loadNativeSuites(Deno.cwd()))
+      const patterns = (await loadNativeSuites(ROOT))
         .find(({ id }) => id === "patterns")!;
       const unit = "patterns/showcase/dice/main.test.tsx";
       expect(patterns.units).toContain(unit);

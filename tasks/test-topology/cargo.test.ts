@@ -1,19 +1,23 @@
 import { removeDirectory } from "@commonfabric/test-support/remove-directory";
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
+import { fromFileUrl } from "@std/path";
 import { crateMembers, loadCargoSuites } from "./cargo.ts";
+
+/** The root of this checkout, wherever the tests run from. */
+const ROOT = fromFileUrl(new URL("../../", import.meta.url)).replace(/\/$/, "");
 
 describe("cargo", () => {
   describe("loadCargoSuites()", () => {
     it("returns a suite over the CI library's tests of its Rust support", async () => {
-      const [suite] = await loadCargoSuites(Deno.cwd());
+      const [suite] = await loadCargoSuites(ROOT);
       expect(suite?.id).toBe("ci-cargo");
       expect(suite?.needs).toEqual(["deno", "cargo"]);
       expect(suite?.units).toEqual(["base/ci/test/cargo/cargo-suite.test.ts"]);
     });
 
     it("returns the runtime's suites, each crate measured by its own targets", async () => {
-      const suites = await loadCargoSuites(Deno.cwd());
+      const suites = await loadCargoSuites(ROOT);
       expect(suites.map(({ id, needs }) => [id, needs])).toEqual([
         ["ci-cargo", ["deno", "cargo"]],
         ["cargo", ["deno", "cargo"]],
@@ -41,7 +45,7 @@ describe("cargo", () => {
       expect(byId.get("cargo")?.units).toContain(`${harness}/providers.rs`);
       expect(byId.get("cargo")?.units).not.toContain(`${harness}/clock.rs`);
       const crates = new Set(
-        (await crateMembers(Deno.cwd())).map(({ name }) => name),
+        (await crateMembers(ROOT)).map(({ name }) => name),
       );
       const measured = byId.get("cargo")?.measured ?? [];
       expect(measured.length).toBeGreaterThan(0);
@@ -52,7 +56,7 @@ describe("cargo", () => {
     });
 
     it("reaches a build through the crates it builds and a lint through nothing", async () => {
-      const suites = await loadCargoSuites(Deno.cwd());
+      const suites = await loadCargoSuites(ROOT);
       const reached = (id: string, file: string) =>
         suites.find((suite) => suite.id === id)!.unitsForChange!(
           new Set([file]),
@@ -71,7 +75,7 @@ describe("cargo", () => {
     });
 
     it("gives each crate's coverage member its counted Rust files alone", async () => {
-      const abi = (await crateMembers(Deno.cwd())).find(({ name }) =>
+      const abi = (await crateMembers(ROOT)).find(({ name }) =>
         name === "runtime/core/abi"
       );
       expect(abi?.sources).toContain("runtime/core/abi/src/batch.rs");

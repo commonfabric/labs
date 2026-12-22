@@ -272,7 +272,10 @@ describe("ci capabilities", () => {
       expect(both.MORE).toBe("1");
       const [first, second, ...rest] = both.PATH!.split(":");
       expect([first, second].sort()).toEqual(["/more/bin", "/tools/bin"]);
-      expect(rest.join(":")).toBe(inherited);
+      // The lane's own path follows, each directory of it once.
+      expect(rest).toEqual([
+        ...new Set(inherited.split(":").filter((one) => one !== "")),
+      ]);
       expect(opened.envFor(["more"]).PATH).toBe(`/more/bin:${inherited}`);
     } finally {
       await opened.close();

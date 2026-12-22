@@ -1,8 +1,12 @@
 import { expect } from "@std/expect";
+import { fromFileUrl } from "@std/path";
 import { openCapabilities } from "@commonfabric/ci/capabilities";
 import { describe, it } from "@commonfabric/test-support/test";
 import { playwrightInstalled } from "../runtime/client/integration/playwright.ts";
 import { CAPABILITIES } from "./ci-capabilities.ts";
+
+/** The root of this checkout, wherever the tests run from. */
+const ROOT = fromFileUrl(new URL("../", import.meta.url)).replace(/\/$/, "");
 
 describe("ci capabilities", () => {
   it("declares only capabilities that are built on declared ones", () => {
@@ -35,18 +39,18 @@ describe("ci capabilities", () => {
 
   it("says what every capability would export without opening one", async () => {
     const opened = await openCapabilities([...CAPABILITIES.keys()], {
-      root: Deno.cwd(),
+      root: ROOT,
       dryRun: true,
       workDir: "/nonexistent",
     }, CAPABILITIES);
     expect(opened.timings.length).toBe(CAPABILITIES.size);
     const every = opened.envFor([...CAPABILITIES.keys()]);
-    expect(every.CF_LABS_ROOT).toBe(Deno.cwd());
+    expect(every.CF_LABS_ROOT).toBe(ROOT);
     // Each capability adds its own directories to the path.
     const paths = every.PATH?.split(":") ?? [];
-    expect(paths).toContain(`${Deno.cwd()}/bin`);
+    expect(paths).toContain(`${ROOT}/bin`);
     expect(paths).toContain(
-      `${Deno.cwd()}/.github/row-binaryen/node_modules/.bin`,
+      `${ROOT}/.github/row-binaryen/node_modules/.bin`,
     );
     await opened.close();
   });
@@ -69,7 +73,7 @@ describe("ci capabilities", () => {
     return {
       ran,
       where,
-      context: { root: Deno.cwd(), dryRun, workDir: "/none", exec },
+      context: { root: ROOT, dryRun, workDir: "/none", exec },
     };
   };
 
@@ -89,12 +93,12 @@ describe("ci capabilities", () => {
         );
       };
       const opened = await CAPABILITIES.get("cargo")!.open({
-        root: Deno.cwd(),
+        root: ROOT,
         dryRun: false,
         workDir: "/none",
         exec,
       });
-      const core = `${Deno.cwd()}/runtime/core`;
+      const core = `${ROOT}/runtime/core`;
       expect(ran.slice(-2)).toEqual([
         ["cargo fetch --locked", core],
         ["rustup show active-toolchain", core],
@@ -158,11 +162,11 @@ describe("ci capabilities", () => {
         "ci",
         "--ignore-scripts",
         "--prefix",
-        `${Deno.cwd()}/.github/row-binaryen`,
+        `${ROOT}/.github/row-binaryen`,
       ]]);
       expect(
         opened.env.PATH?.startsWith(
-          `${Deno.cwd()}/.github/row-binaryen/node_modules/.bin:`,
+          `${ROOT}/.github/row-binaryen/node_modules/.bin:`,
         ),
       ).toBe(true);
     });
