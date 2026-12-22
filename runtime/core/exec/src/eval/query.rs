@@ -1382,6 +1382,7 @@ impl Read<'_, '_> {
                                 .ok_or(Refusal::Refused)?,
                             true,
                         ),
+                        ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
                     let declaration = &self.evaluator.plan.inputs[input];

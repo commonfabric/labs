@@ -203,6 +203,9 @@ fn translate(
     Ok(Datum::new(data, label))
 }
 
+/// The rows that one projected list can hold.
+pub const MAX_ROWS: usize = commonfabric_core_oplib::collections::MAX_ELEMENTS;
+
 /// Select columns before transferring a row. Membership and ordering are
 /// observations even when the selected window is empty.
 pub fn result(
@@ -233,7 +236,7 @@ fn window_result(
     if let Some(floor) = floor {
         membership = join(labels, &membership, floor)?;
     }
-    if window.is_none() && output.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+    if window.is_none() && output.rows.len() > MAX_ROWS {
         return Err(Refusal::Limit);
     }
     let mut values =

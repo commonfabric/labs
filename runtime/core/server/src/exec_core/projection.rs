@@ -822,6 +822,18 @@ impl Read<'_> {
                     .values()
                     .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
             {
+                // A withheld member refuses the read. Any other failure can
+                // have a cause of its own, which the reader does not see.
+                if let Err(error @ (Refusal::InvalidInput | Refusal::Missing)) = walk {
+                    let failure = Failure::new(step, error).at("projection", view_id);
+                    diagnostics::report(
+                        Some(verified.hash()),
+                        Some(view_id),
+                        "projection",
+                        step,
+                        &failure,
+                    );
+                }
                 return Err(Box::new(UnavailableProjection));
             }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;

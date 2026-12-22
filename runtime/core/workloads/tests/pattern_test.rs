@@ -295,15 +295,16 @@ export const select = test("reads the selected board", t=>{
 // XSPACE-47. An instance that a handler creates answers the same reads as one
 // bound at setup.
 #[test]
-fn a_created_instance_answers_queries() {
+fn a_created_instance_answers_queries_and_windows() {
     let main = r#"import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerSpace} from "@commonfabric/pattern-language";
 type CardState={title:string;notes:string[]};
 export const Card=pattern((s:PatternState<CardState>)=>({
     title:s.title,
     other:(q:{than:string})=>s.notes.filter(n=>n!==q.than).map(n=>({text:n})),
+    all:s.notes.map(n=>({text:n})),
     [UI]:<p>{s.title}</p>,
 }));
-type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[]}>;
+type Ref=InstanceRef<{title:string;other:(q:{than:string})=>{text:string}[];all:{text:string}[]}>;
 type State={cards:PerSpace<Default<{card:Ref}[],[]>>};
 const create=handler<{title:string},State>(({title},s)=>{
     const card:Ref=Card({title,notes:["one","two","three"]});
@@ -313,6 +314,7 @@ export const Main=pattern((s:PatternState<State>)=>({
     create:create(s),
     titles:s.cards.map(r=>r.card.title),
     found:s.cards.map(r=>r.card.other({than:"two"}).map(n=>n.text).join(" ")),
+    second:s.cards.map(r=>r.card.all.slice(1,2).at(0)?.text ?? "none"),
 }));
 "#;
     let tests = r#"import {test} from "@commonfabric/pattern-language/test";
@@ -324,6 +326,7 @@ export const created=test("reads a created card",t=>{
         ada.sends(main.create,{title:"Rye"}),
         ada.sees(main.titles,["Rye"]),
         ada.sees(main.found,["one three"]),
+        ada.sees(main.second,["two"]),
     ];
 });"#;
     let report = list_test(main, tests);

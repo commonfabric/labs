@@ -573,11 +573,11 @@ fn application(
             return None;
         }
     }
-    // The child reads an instance through its parent's projection. A linked
-    // child shares the parent's lock, so a contract has one ID in both plans.
-    // The choice of the instance adds its confidentiality to each member, as
-    // it does for a member the child reads in a function.
-    let mut observed = Vec::new();
+    // The child reads an instance through its parent's projection. Both plans
+    // have one ID for the contract, because an ID comes from the program's
+    // lineage and the contract's shape. A contract of another program matches
+    // no projection. The choice of the instance adds its confidentiality to
+    // each member, as it does for a member the child reads in a function.
     for (&id, member) in &child.interface.member_inputs {
         let Some(instance) = values.get(&member.instance) else {
             continue;
@@ -594,8 +594,7 @@ fn application(
         };
         value.label = labels.observe(&value.label, &instance.label).ok()?;
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
-            arrays.insert(id, ArraySource::Member(*handle, interface, export));
-            observed.push(((*handle, interface, Some(export)), value.clone()));
+            arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
         }
         values.entry(id).or_insert(value);
     }
@@ -621,7 +620,6 @@ fn application(
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
-    world.member_values.extend(observed);
     Some(world)
 }
 

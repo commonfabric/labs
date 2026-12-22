@@ -2573,8 +2573,8 @@ async fn a_guard_can_replace_the_value_it_tests() {
     let shapes = [
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title+\"!\"}</p>",
-        "<div>{!isUnavailable(s.card.title) && <b>{s.card.title}</b>}<p>gone</p></div>",
-        "<div>{isUnavailable(s.card.title)?<p>gone</p>:<p>{s.card.title}</p>}</div>",
+        "<div>{!isUnavailable(s.card.title) && <b>{s.card.title}</b>}{isUnavailable(s.card.title)?\"gone\":\"\"}</div>",
+        "<div>{isUnavailable(s.card.title)?<p>{s.card.own}{\"gone\"}</p>:<p>{s.card.title}</p>}</div>",
     ];
     let digits = |n: f64| ("digits", Value::Number(n.to_bits()));
     let mut providers = Vec::new();
@@ -2605,8 +2605,7 @@ async fn a_guard_can_replace_the_value_it_tests() {
                 let encoded = [first.rows, first.dictionaries.identifiers].concat();
                 for expected in ["own", "gone"] {
                     assert!(
-                        contains_value(&encoded, text(expected))
-                            || source.contains(&format!("<p>{expected}</p>")),
+                        contains_value(&encoded, text(expected)),
                         "{shape} lacks {expected} for provider {i}"
                     );
                 }
@@ -2655,7 +2654,7 @@ fn child_shows(table: &[u8], delta: bool, expected: &str) -> bool {
 fn parent(slot: &str, contract: &str, child: &str, body: &str) -> String {
     format!(
         r#"
-import {{pattern,isUnavailable,type InstanceRef,type PatternState,UI}} from "@commonfabric/pattern-language";
+import {{pattern,isUnavailable,members,type InstanceRef,type PatternState,UI}} from "@commonfabric/pattern-language";
 type Board={contract};
 const Child = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div>{child}</div> }}));
 const Outer = pattern((s:PatternState<{{source:InstanceRef<Board>}}>)=>({{ [UI]: <div><Child source={{s.source}}/></div> }}));
@@ -2700,6 +2699,12 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
             "card",
             scalar,
             "{s.card.items.map(r=><Child source={s.card}/>)}".to_owned(),
+        ),
+        (
+            "parent slice and one per row",
+            "card",
+            list,
+            format!("{sliced}{{members().map(m=><Child source={{s.card}}/>)}}"),
         ),
         ("optional list", "card?", list, present.to_owned()),
         ("optional scalar", "card?", scalar, present.to_owned()),
@@ -2849,6 +2854,55 @@ export default Page;
         open(&server, 2, app, &lock).await,
         ServerMessage::Refusal(_)
     ));
+    server.stop().await;
+}
+
+// Each instance input keeps the label of its own choice, also when two inputs
+// receive one instance. An outside link shows the label of its list, because
+// the server releases it only if that label is public.
+#[tokio::test]
+async fn a_child_given_one_instance_twice_labels_each_list_on_its_own() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let leaf = pattern(&mut owner, near, LEAF, 1).await;
+    let bindings = [("title", text("one")), ("items", items(&leaf, "one"))];
+    let card = instance(&mut owner, near, &leaf, 2, &bindings).await;
+    for (n, private, public) in [(10, "a", "b"), (20, "b", "a")] {
+        let source = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+type Private=Confidential<boolean,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
+const Child = pattern((s:PatternState<{a:InstanceRef<Board>,b:InstanceRef<Board>}>)=>({ [UI]: <div>
+    {s.PRIVATE.items.map(row=><p><a href="https://private.example/">{row.title}</a></p>)}
+    {s.PUBLIC.items.map(row=><p><a href="https://public.example/">{row.title}</a></p>)}
+</div> }));
+export const Page = pattern((s:PatternState<{first:Private,one:InstanceRef<Board>,two:InstanceRef<Board>}>)=>({
+    [UI]: <div><Child PRIVATE={s.first ? s.one : s.two} PUBLIC={s.one}/></div>
+}));
+export default Page;
+"#
+        .replace("PRIVATE", private)
+        .replace("PUBLIC", public)
+        .replace("OWNER", &did(&id(1)));
+        let lock = pattern(&mut owner, near, &source, n).await;
+        let bindings = [
+            ("first", Value::Bool(true)),
+            ("one", Value::Ref(card.1)),
+            ("two", Value::Ref(card.1)),
+        ];
+        let app = instance(&mut owner, near, &lock, n + 1, &bindings).await;
+        let ServerMessage::First(first) = open(&server, 1, app, &lock).await else {
+            panic!("the owner cannot read the page")
+        };
+        let table = &first.dictionaries.identifiers;
+        assert!(child_shows(table, false, "one"));
+        let shows = |url: &str| {
+            table
+                .windows(url.len())
+                .any(|bytes| bytes == url.as_bytes())
+        };
+        assert!(!shows("https://private.example/"), "{private} is released");
+        assert!(shows("https://public.example/"), "{public} is withheld");
+    }
     server.stop().await;
 }
 

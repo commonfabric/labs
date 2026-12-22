@@ -573,11 +573,20 @@ impl Machine<'_, '_, '_> {
                                     &mut remaining,
                                 )
                             } else {
+                                let slot = (handle, interface, Some(field));
                                 let array = world
                                     .member_values
-                                    .get(&(handle, interface, Some(field)))
-                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW)
-                                    .ok_or_else(Failure::read_refused)?;
+                                    .get(&slot)
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let Some(array) = array else {
+                                    // VIEW-83. The refusal carries the label of the reason.
+                                    if kind == LibraryOpId::MEMBER_WINDOW
+                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    {
+                                        self.use_read_label(&reason.label)?;
+                                    }
+                                    return Err(Failure::read_refused());
+                                };
                                 crate::eval::member::window(
                                     array,
                                     &arguments[1..],

@@ -336,29 +336,32 @@ impl ExecutablePlan {
             matches!(self.types[ty.0 as usize],
                 TypeDef::Reference { kind: RefKind::Instance { interface: id } } if id == interface)
         };
+        let passes = |bindings: &PlanTable<InputId, Binding>| {
+            bindings.values().any(|binding| match binding {
+                Binding::Input { input } => instance(self.inputs[input].ty),
+                Binding::Compute { function } => {
+                    let signature = self.functions[function.0 as usize].signature;
+                    matches!(self.types[signature.0 as usize],
+                        TypeDef::Signature { result, .. } if instance(result))
+                }
+                Binding::Column { field } => self.types.iter().any(|ty| {
+                    matches!(ty, TypeDef::Row { fields }
+                        if fields.get(field).is_some_and(|f| instance(f.ty)))
+                }),
+                _ => false,
+            })
+        };
+        // A child mounted for each row keeps its bindings on the use.
+        if self.sub_plans.values().any(|sub| passes(&sub.bindings)) {
+            return true;
+        }
         let mut pending: Vec<_> = self.templates.values().map(|t| &t.root).collect();
         while let Some(node) = pending.pop() {
             match node {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => pending.extend(children),
-                TemplateNode::Application { bindings, .. }
-                    if bindings.values().any(|binding| match binding {
-                        Binding::Input { input } => instance(self.inputs[input].ty),
-                        Binding::Compute { function } => {
-                            let signature = self.functions[function.0 as usize].signature;
-                            matches!(self.types[signature.0 as usize],
-                                TypeDef::Signature { result, .. } if instance(result))
-                        }
-                        Binding::Column { field } => self.types.iter().any(|ty| {
-                            matches!(ty, TypeDef::Row { fields }
-                                if fields.get(field).is_some_and(|f| instance(f.ty)))
-                        }),
-                        _ => false,
-                    }) =>
-                {
-                    return true;
-                }
+                TemplateNode::Application { bindings, .. } if passes(bindings) => return true,
                 _ => {}
             }
         }

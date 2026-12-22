@@ -449,6 +449,9 @@ impl ReferenceRead {
 #[derive(Clone, Debug)]
 pub enum ArraySource {
     Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that a parent passed. The value also has the
+    /// label of the choice of that instance.
+    Passed(Id, Datum),
     Capture(Id, Datum),
 }
 

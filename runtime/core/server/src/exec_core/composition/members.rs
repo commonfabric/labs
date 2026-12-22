@@ -1,6 +1,7 @@
 //! Resolves projections, restricted delivery and ordered append operations.
 
 use super::*;
+use crate::exec_core::diagnostics;
 use commonfabric_core_exec::availability::{Reason, Unavailable};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged};
 use commonfabric_core_kernel::TimedLabel;
@@ -211,6 +212,24 @@ pub(crate) fn projected_member(
         let reason = Value::Reason(UnavailableReason::Refused);
         Some(Datum::new(reason, mark.label.clone()))
     })
+}
+
+/// Records a member that its provider failed to compute. The reader learns
+/// only that the member is unavailable.
+fn report_export(decl: &Declaration, view: ViewId, limit: bool) {
+    let variant = if limit {
+        commonfabric_core_exec::Refusal::Limit
+    } else {
+        commonfabric_core_exec::Refusal::InvalidInput
+    };
+    let failure = diagnostics::Failure::new("export", variant);
+    diagnostics::report(
+        Some(decl.plan.hash()),
+        Some(view),
+        "composition",
+        "export",
+        &failure,
+    );
 }
 
 impl Frame {
@@ -535,7 +554,12 @@ impl Frame {
             counters,
         ) {
             Ok(output) => output,
-            Err(unavailable) => return Ok(Err(unavailable.label)),
+            Err(unavailable) => {
+                if let Reason::Error { kind, .. } = &unavailable.reason {
+                    report_export(decl, view, kind == "Limit");
+                }
+                return Ok(Err(unavailable.label));
+            }
         };
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
@@ -557,12 +581,22 @@ impl Frame {
                 &mut 16_777_216,
             ) {
                 // The size of the list decided this, so the reason has the
-                // label of every row that was counted.
+                // label of everything that was counted. Too many rows end the
+                // count before it reaches their contents.
                 Err(commonfabric_core_exec::Refusal::Limit) => {
+                    report_export(decl, view, true);
                     let mut label = output.existence.clone();
-                    let rows = output.rows.iter().map(|row| &row.record.label);
-                    for part in floor.into_iter().chain(rows) {
-                        label = labels.join_ids(&label, part)?;
+                    if let Some(floor) = floor {
+                        label = labels.join_ids(&label, floor)?;
+                    }
+                    let contents =
+                        output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
+                    let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
+                    while let Some(datum) = counted.pop() {
+                        label = labels.join_ids(&label, &datum.label)?;
+                        if contents {
+                            counted.extend(datum.children());
+                        }
                     }
                     let reason = Reason::Error {
                         kind: "Limit".into(),
