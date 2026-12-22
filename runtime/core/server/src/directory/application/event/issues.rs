@@ -376,15 +376,23 @@ impl Live {
     }
 
     /// Tells the operator that a rule did not run for this writer (VIEW-95).
-    /// Later commits evaluate the same query, so only a new line is logged.
+    /// Later commits evaluate the same query, so only a new cause is logged.
     fn report_trigger(
         &mut self,
         instance: [u8; 32],
         installed: &InstancePlan,
         rule: RuleId,
-        actor: PrincipalId,
+        (actor, full): (PrincipalId, bool),
         cause: impl std::fmt::Display,
     ) {
+        // An author names the modules of the site.
+        const SITE: usize = 200;
+        let key = (instance, rule, actor, full);
+        let failure = (installed.hash, cause.to_string());
+        let reported = &mut self.application.failed_triggers;
+        if reported.get(&key) == Some(&failure) {
+            return;
+        }
         let site = installed
             .lock
             .as_deref()
@@ -394,16 +402,17 @@ impl Live {
                 paths.find_map(|(path, number)| (number == rule.0).then_some(path))
             })
             .unwrap_or_else(|| format!("rule {}", rule.0));
-        let line = format!(
-            "The trigger query of {site} in plan {} failed: {cause}",
-            crate::auth::hex(&installed.hash.0)
+        let site = site.chars().take(SITE).collect::<String>();
+        let space = crate::auth::redacted_space(&self.core.space_id());
+        crate::auth::log_error(
+            &format!("Rule did not run for a writer in {space}"),
+            format!(
+                "The trigger query of {site} in plan {} failed: {}",
+                crate::auth::hex(&installed.hash.0),
+                failure.1
+            ),
         );
-        let reported = &mut self.application.failed_triggers;
-        let prior = reported.insert((instance, rule, actor), line.clone());
-        if prior.as_ref() != Some(&line) {
-            let space = crate::auth::redacted_space(&self.core.space_id());
-            crate::auth::log_error(&format!("Rule did not run for a writer in {space}"), line);
-        }
+        reported.insert(key, failure);
     }
 
     fn evaluate_issues(
@@ -424,6 +433,8 @@ impl Live {
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
+        // Some inputs load only for a session that acts as the writer alone.
+        let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
         let mut batches = settled::Batches::default();
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
@@ -455,7 +466,7 @@ impl Live {
                     count
                 });
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
-                    live.report_trigger(instance, installed, id, actor, cause);
+                    live.report_trigger(instance, installed, id, (actor, full), cause);
                     if let Some(scan) = local.as_mut() {
                         scan.failed.insert(id.0);
                     }
@@ -471,7 +482,12 @@ impl Live {
                     let (caller, _) = session.ok()?;
                     Some((p, caller))
                 }) else {
-                    failed(&mut self, &"the rows could not be loaded for the writer");
+                    let cause = if full {
+                        "the rows could not be loaded for the writer"
+                    } else {
+                        "the rows could not be loaded without the writer's own session"
+                    };
+                    failed(&mut self, &cause);
                     continue;
                 };
                 let events = match issues::trigger(
@@ -483,7 +499,7 @@ impl Live {
                     &mut projected.labels,
                 ) {
                     Ok(events) => events,
-                    Err(Failure::Unavailable) => continue,
+                    Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
                         continue;
@@ -491,7 +507,7 @@ impl Live {
                 };
                 self.application
                     .failed_triggers
-                    .remove(&(instance, id, actor));
+                    .remove(&(instance, id, actor, full));
                 // A retry considers only the events it was kept for, so it
                 // does not make up for a query that failed in the first run.
                 if let Some(scan) = local.as_mut()

@@ -1,5 +1,7 @@
 //! ECMAScript numeric string grammar and correctly rounded radix accumulation.
 
+use std::{cmp::Ordering, iter::repeat};
+
 use super::{Fault, Fuel, NAN};
 use crate::text::Text;
 
@@ -26,6 +28,85 @@ pub fn number_from_text(text: &Text, fuel: &mut Fuel) -> Result<f64, Fault> {
 pub fn parse_float(text: &Text, fuel: &mut Fuel) -> Result<f64, Fault> {
     let trimmed = text.trim(true, false, fuel)?;
     Ok(decimal(trimmed.index_key(), false))
+}
+
+/// Reports whether text is a complete decimal number that rounds to a finite
+/// binary64 value. The work follows the length of the text.
+pub fn is_finite_decimal(text: &str) -> bool {
+    // Halfway from the largest finite value to the next power of two. A tie
+    // rounds up, to infinity.
+    const LIMIT: &[u8] = b"\
+        179769313486231580793728971405303415079934132710037826936173778980444968\
+        292764750946649017977587207096330286416692887910946555547851940402630657\
+        488671505820681908902000708383676273854845817711531764475730270069855571\
+        366959622842914819860834936475292719074168444365510704342711559699508093\
+        042880177904174497792";
+    complete_decimal(text)
+        .is_some_and(|(_, number)| number.is_none_or(|number| number.compare(LIMIT, 308).is_lt()))
+}
+
+/// Reports whether text is zero or a complete positive decimal number that
+/// rounds to at most one. The work follows the length of the text.
+pub fn is_unit_decimal(text: &str) -> bool {
+    // Halfway from one to the next binary64 value. A tie rounds down, to one.
+    const LIMIT: &[u8] = b"100000000000000011102230246251565404236316680908203125";
+    complete_decimal(text).is_some_and(|(negative, number)| {
+        number.is_none_or(|number| !negative && number.compare(LIMIT, 0).is_le())
+    })
+}
+
+/// Returns the sign of a complete decimal number, and its digits unless it is
+/// zero.
+fn complete_decimal(text: &str) -> Option<(bool, Option<Scientific<'_>>)> {
+    let (negative, bytes) = sign(text.as_bytes());
+    let (front, after, end) = decimal_parts(bytes)?;
+    (end == bytes.len()).then(|| (negative, Scientific::new(bytes, front, after)))
+}
+
+/// The digits of a nonzero decimal number from the first one that is not
+/// zero. `exponent` is the power of ten of that digit.
+struct Scientific<'a> {
+    whole: &'a [u8],
+    fraction: &'a [u8],
+    exponent: i64,
+}
+
+impl<'a> Scientific<'a> {
+    /// Splits a number that [`decimal_parts`] measured. `bytes` must end where
+    /// the number ends. Returns `None` for zero.
+    fn new(bytes: &'a [u8], front: usize, after: usize) -> Option<Self> {
+        let (whole, rest) = bytes.split_at(front);
+        let point = usize::from(rest.first() == Some(&b'.'));
+        let (fraction, rest) = rest[point..].split_at(after);
+        let zeros = whole.iter().chain(fraction).position(|&b| b != b'0')?;
+        let mut exponent = front as i64 - zeros as i64 - 1;
+        if let [_, power @ ..] = rest {
+            let (negative, digits) = sign(power);
+            let power = digits.iter().fold(0i64, |power, digit| {
+                (power * 10 + i64::from(digit - b'0')).min(1 << 40)
+            });
+            exponent += if negative { -power } else { power };
+        }
+        Some(Self {
+            whole: &whole[zeros.min(front)..],
+            fraction: &fraction[zeros.saturating_sub(front)..],
+            exponent,
+        })
+    }
+
+    fn digits(&self) -> impl Iterator<Item = u8> {
+        self.whole.iter().chain(self.fraction).copied()
+    }
+
+    /// Orders the number against another one. The first of `digits` must not be
+    /// zero, and `exponent` is the power of ten of that digit.
+    fn compare(&self, digits: &[u8], exponent: i64) -> Ordering {
+        self.exponent.cmp(&exponent).then_with(|| {
+            let count = digits.len().max(self.whole.len() + self.fraction.len());
+            let padded = digits.iter().copied().chain(repeat(b'0')).take(count);
+            self.digits().chain(repeat(b'0')).take(count).cmp(padded)
+        })
+    }
 }
 
 /// Converts the leading digits using JavaScript's radix and sign rules.
@@ -65,29 +146,38 @@ fn decimal(bytes: &[u8], exact: bool) -> f64 {
             f64::INFINITY
         };
     }
-    let front = digit_count(unsigned);
+    let Some((front, after, end)) = decimal_parts(unsigned) else {
+        return NAN;
+    };
+    if exact && end != unsigned.len() {
+        return NAN;
+    }
+    let value = decimal_magnitude(&unsigned[..end], front, after);
+    if negative { -value } else { value }
+}
+
+/// Reads the longest unsigned decimal number at the start of the bytes. Returns
+/// the counts of digits before and after its point, and its length.
+fn decimal_parts(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let front = digit_count(bytes);
     let mut end = front;
     let mut after = 0;
-    if unsigned.get(front) == Some(&b'.') {
-        after = digit_count(&unsigned[front + 1..]);
+    if bytes.get(front) == Some(&b'.') {
+        after = digit_count(&bytes[front + 1..]);
         end += after + 1;
     }
     if front + after == 0 {
-        return NAN;
+        return None;
     }
-    if matches!(unsigned.get(end), Some(b'e' | b'E')) {
-        let exponent = &unsigned[end + 1..];
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let exponent = &bytes[end + 1..];
         let (_, digits) = sign(exponent);
         let length = digit_count(digits);
         if length != 0 {
             end += 1 + exponent.len() - digits.len() + length;
         }
     }
-    if exact && end != unsigned.len() {
-        return NAN;
-    }
-    let value = decimal_magnitude(&unsigned[..end], front, after);
-    if negative { -value } else { value }
+    Some((front, after, end))
 }
 
 crate::select_build! {
@@ -110,20 +200,10 @@ crate::select_build! {
 /// coefficient (under 770 digits). Later digits can only break an exact tie.
 #[cfg(any(test, all(feature = "browser", not(feature = "server"))))]
 fn compact_decimal(bytes: &[u8], front: usize, after: usize) -> f64 {
-    let end = front + usize::from(bytes.get(front) == Some(&b'.')) + after;
-    let digits = bytes[..end].iter().copied().filter(|&b| b != b'.');
-    let Some(zeros) = digits.clone().position(|b| b != b'0') else {
+    let Some(number) = Scientific::new(bytes, front, after) else {
         return 0.0;
     };
-    let mut exponent = front as i64 - zeros as i64 - 1;
-    if end < bytes.len() {
-        let (negative, digits) = sign(&bytes[end + 1..]);
-        let mut power = 0i64;
-        for &digit in digits {
-            power = (power * 10 + i64::from(digit - b'0')).min(1 << 40);
-        }
-        exponent += if negative { -power } else { power };
-    }
+    let exponent = number.exponent;
     if exponent < -324 {
         return 0.0;
     }
@@ -131,9 +211,9 @@ fn compact_decimal(bytes: &[u8], front: usize, after: usize) -> f64 {
         return f64::INFINITY;
     }
 
-    let count = (front + after - zeros).min(800);
+    let count = (number.whole.len() + number.fraction.len()).min(800);
     let mut power = exponent as i32 + 1 - count as i32;
-    let mut digits = digits.skip(zeros);
+    let mut digits = number.digits();
     // Both operands are exact, so the hardware rounds just once.
     if count <= 15 && power.abs() <= 22 {
         let mut value = 0.0;
@@ -328,4 +408,106 @@ fn decimal_rounding_matches_binary64_across_the_exponent_range() {
     ] {
         check(text);
     }
+}
+
+#[test]
+fn decimal_ranges_match_the_standard_library() {
+    let mut texts = vec![String::new()];
+    let mut start = 0;
+    for _ in 0..5 {
+        let end = texts.len();
+        for index in start..end {
+            for next in [
+                "0", "1", "9", ".", "+", "-", "e", "E", " ", "inf", "nan", "x",
+            ] {
+                texts.push(format!("{}{next}", texts[index]));
+            }
+        }
+        start = end;
+    }
+    // Step the last digits across each limit, with the point in three places.
+    for (limit, exponent) in [
+        ("10000000000000001110223024625156540423631668090820312", 0),
+        (
+            "17976931348623158079372897140530341507993413271003782693617377898044496829276475094664901797758720709633028641669288791094655554785194040263065748867150582068190890200070838367627385484581771153176447573027006985557136695962284291481986083493647529271907416844436551070434271155969950809304288017790417449779",
+            308,
+        ),
+        ("17976931348623157", 308),
+        ("17976931348623158", 308),
+        ("1", 0),
+        ("1", 1),
+        ("1", 308),
+        ("1", 309),
+        ("9", -1),
+        ("9", 307),
+    ] {
+        // The two long limits end in 5 and 2, so these include both exact ties
+        // and their neighbors.
+        for digits in ["", "0", "1", "2", "5", "9", "20", "21", "50", "51"]
+            .map(|last| format!("{limit}{last}"))
+        {
+            let (first, rest) = digits.split_at(1);
+            for number in [
+                format!("{first}.{rest}e{exponent}"),
+                format!("0.0{digits}e{}", exponent + 2),
+                format!("{digits}.e{}", exponent + 1 - digits.len() as i32),
+            ] {
+                texts.extend(["", "+", "-"].map(|sign| format!("{sign}{number}")));
+            }
+        }
+    }
+    for text in [
+        "Infinity",
+        "\u{661}",
+        "1e99999999999999999999",
+        "0e99999999999999999999",
+    ] {
+        texts.extend(["", "+", "-"].map(|sign| format!("{sign}{text}")));
+    }
+    // Many zeros can cancel a large exponent. The standard parser misreads an
+    // exponent of 655,360 or more, so these state the result.
+    let zeros = "0".repeat(700_000);
+    for (exponent, finite, unit) in [
+        (-700_000, true, true),
+        (-699_999, true, false),
+        (-699_600, false, false),
+    ] {
+        let text = format!("1{zeros}e{exponent}");
+        assert_eq!(is_finite_decimal(&text), finite, "{exponent}");
+        assert_eq!(is_unit_decimal(&text), unit, "{exponent}");
+    }
+    assert!(is_unit_decimal(&format!("0.{zeros}1e700001")));
+    assert!(!is_finite_decimal(&format!("0.{zeros}1e700400")));
+    // Long random digits, with exponents on both sides of each limit.
+    let mut seed = 1u64;
+    let mut random = |bound: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) % bound
+    };
+    for _ in 0..20_000 {
+        let sign = ["", "", "+", "-"][random(4) as usize];
+        let most = [3, 20, 400, 1200][random(4) as usize];
+        let count = 1 + random(most) as usize;
+        let mut digits: String = (0..count).map(|_| random(10).to_string()).collect();
+        if random(3) == 0 {
+            digits.replace_range(..count / 2, &"0".repeat(count / 2));
+        }
+        let point = random(count as u64 + 1) as usize;
+        digits.insert(point, '.');
+        let limit = [0, 308, -324, 0][random(4) as usize];
+        let exponent = limit - point as i64 + random(9) as i64 - 4;
+        let suffix = ["", "", "", "", "", "", "e", "é", "٣", "\0"][random(10) as usize];
+        texts.push(format!("{sign}{digits}e{exponent}{suffix}"));
+        texts.push(format!("{sign}{digits}{suffix}"));
+    }
+    for text in texts {
+        let value = text.parse::<f64>().ok().filter(|value| value.is_finite());
+        assert_eq!(is_finite_decimal(&text), value.is_some(), "{text:?}");
+        // A negative number is refused even where rounding gives zero.
+        let digits = text.split(['e', 'E']).next().unwrap();
+        let negative = text.starts_with('-') && digits.contains(|c| matches!(c, '1'..='9'));
+        let unit = value.is_some_and(|value| (0.0..=1.0).contains(&value)) && !negative;
+        assert_eq!(is_unit_decimal(&text), unit, "{text:?}");
+    }
+    assert!(!is_unit_decimal("-1e-400"));
 }

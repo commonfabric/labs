@@ -1906,6 +1906,42 @@ fn svg_geometry_requires_static_attributes() {
 }
 
 #[test]
+fn svg_numbers_are_finite_decimals() {
+    let svg = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:{content}}}));"#,
+        ))
+    };
+    let rect = |attributes: &str| svg(&format!("<svg><rect {attributes}/></svg>"));
+    for attributes in [
+        r#"width="1e2" height="+.5" x="-3." y="1E-2px" rx="50%""#,
+        r#"opacity="0""#,
+        r#"opacity="1.0""#,
+    ] {
+        accepted(&rect(attributes));
+    }
+    for attributes in [
+        r#"width="""#,
+        r#"width="1e""#,
+        r#"width="0x10""#,
+        r#"width="inf""#,
+        r#"width="Infinity""#,
+        r#"width="1e309""#,
+        r#"width=" 1""#,
+        r#"opacity="nan""#,
+        r#"opacity="1.0000000000000003""#,
+        r#"opacity="-0.1""#,
+    ] {
+        refused(&rect(attributes), "PLAN-7");
+    }
+    accepted(&svg(r#"<svg viewBox="0 -1 1e2 .5"/>"#));
+    for view_box in ["0 0 1e309 1", "0 0 x 1"] {
+        refused(&svg(&format!(r#"<svg viewBox="{view_box}"/>"#)), "PLAN-7");
+    }
+}
+
+#[test]
 fn tagged_arrays_default_to_empty_values() {
     accepted(&request(
         r#"import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -5525,6 +5561,61 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
             "{element}"
         );
     }
+}
+
+#[test]
+fn only_handlers_replacing_an_instance_need_its_writable_input() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+
+    let source = r#"
+        import {pattern, handler, type PatternState, type InstanceRef, type PerSpace, type Default} from "@commonfabric/pattern-language";
+        type Board = InstanceRef<{revision:number}>;
+        type State = {board:PerSpace<Board>, count:PerSpace<Default<number,0>>};
+        function change(s:State, next:Board) { s.count++; }
+        const update=handler<{next:Board},State>(({next}, s)=>{
+            const alias=s;
+            change(alias, next);
+            s.count=s.board.revision;
+        });
+        export const App=pattern((s:PatternState<State>)=>({update:update(s)}));
+    "#;
+    for (action, direct) in [("s.count++;", true), ("s.board=next;", false)] {
+        let (_, plan) = accepted(&request(&source.replace("s.count++;", action)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(
+            handler.state.values().any(|id| matches!(
+                plan.types[plan.inputs[id].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )),
+            direct
+        );
+    }
+}
+
+#[test]
+fn viewer_queries_require_a_guard_on_an_optional_board() {
+    let source = r#"
+        import {pattern, myRole, members, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        type State = {board?:InstanceRef<{revision:number}>};
+        export default pattern((s:PatternState<State>)=>{
+            const board=s.board;
+            return {
+                role:s.board !== undefined ? myRole(s.board) : "reader",
+                count:board !== undefined ? members(board).length : 0,
+            };
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    refused(
+        &request(&source.replace(
+            "s.board !== undefined ? myRole(s.board) : \"reader\"",
+            "myRole(s.board)",
+        )),
+        "Type error",
+    );
 }
 
 // T-LANG-26

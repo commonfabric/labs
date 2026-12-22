@@ -2,12 +2,13 @@
 use super::Candidates;
 use crate::{
     Datum, Refusal, World,
+    availability::Reason,
     cfc::Session,
     eval::{EvalCounters, Evaluator},
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
-    plan::RuleId,
+    plan::{RuleId, UnavailableReason},
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::outcome::Limit;
@@ -29,9 +30,13 @@ pub enum Failure {
     Bound(Limit, u64),
     /// The query read something that the writer may not read.
     Clearance,
-    /// An input has no value, as a wish has none before it is matched. The
-    /// rule waits for it, as a view does (VIEW-79).
-    Unavailable,
+    /// An input is pending or syncing, or it is a wish without a match. The
+    /// rule waits for it.
+    Waiting,
+    /// The offer that a wish matched has no value, or one of another type.
+    Offer,
+    /// An input has no value for another reason (VIEW-79).
+    Input(UnavailableReason),
     Refused(Refusal),
 }
 
@@ -42,7 +47,14 @@ impl std::fmt::Display for Failure {
                 write!(f, "it passed the {} bound of {value}", limit.name())
             }
             Self::Clearance => f.write_str("it read something that the writer may not read"),
-            Self::Unavailable => f.write_str("it read an input that has no value"),
+            Self::Waiting => f.write_str("it waits for an input"),
+            Self::Offer => f.write_str("the offer that a wish matched has no value of its type"),
+            // The message of a failed computation can be private.
+            Self::Input(reason) => f.write_str(match reason {
+                UnavailableReason::Error => "it read an input whose computation failed",
+                UnavailableReason::Obsolete => "it read an input whose source was retired",
+                _ => "it read an input that was refused",
+            }),
             Self::Refused(refusal) => write!(f, "it was refused with {refusal:?}"),
         }
     }
@@ -54,8 +66,15 @@ impl Failure {
             Self::Bound(limit, value)
         } else if counts.clearance_denied {
             Self::Clearance
-        } else if counts.unavailable.is_some() {
-            Self::Unavailable
+        } else if counts.waiting {
+            Self::Waiting
+        } else if let Some(input) = &counts.unavailable {
+            match input.reason {
+                Reason::Pending | Reason::Syncing => Self::Waiting,
+                Reason::Refused => Self::Input(UnavailableReason::Refused),
+                Reason::Error { .. } => Self::Input(UnavailableReason::Error),
+                Reason::Obsolete { .. } => Self::Input(UnavailableReason::Obsolete),
+            }
         } else {
             Self::Refused(refusal)
         }
@@ -76,25 +95,29 @@ pub fn trigger(
     let candidates = Candidates::new(rule);
     world.issues = Some(candidates.clone());
     let mut counts = EvalCounters::default();
-    let result = Evaluator::new(
-        plan,
-        world,
-        session,
-        identity,
-        &Default::default(),
-        &Default::default(),
-    )
-    .query(
+    let (random, instances) = Default::default();
+    let evaluator = Evaluator::new(plan, world, session, identity, &random, &instances);
+    let result = evaluator.query(
         definition.query,
         &[],
         labels,
         definition.budget.fuel,
         &mut counts,
     );
+    let result = result.map_err(|refusal| {
+        let failure = Failure::new(refusal, &counts);
+        // The evaluator gives every wish without a value the same reason.
+        match (failure, counts.refused_wish) {
+            (Failure::Input(_), Some(wish))
+                if evaluator.wish(wish, labels) == Err(crate::wish::Unavailable::Shape) =>
+            {
+                Failure::Offer
+            }
+            _ => failure,
+        }
+    });
     world.issues = None;
-    let existence = result
-        .map_err(|refusal| Failure::new(refusal, &counts))?
-        .existence;
+    let existence = result?.existence;
     let events = candidates.events.take();
     let events = events.into_iter().map(|(marker, (owner, mut value))| {
         value.label = crate::outbox::native::disclosure(&value, labels)
