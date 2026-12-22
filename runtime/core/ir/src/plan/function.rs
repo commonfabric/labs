@@ -325,17 +325,39 @@ impl ExecutablePlan {
         self.reads_member_operation(interface, field, |kind| kind == LibraryOpId::MEMBER_WINDOW)
     }
 
+    /// Reports whether a type holds an instance reference at any depth, of
+    /// one contract or of any.
+    pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::Reference {
+                    kind: RefKind::Instance { interface: id },
+                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
+                    pending.push(*element);
+                }
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                Some(TypeDef::Optional { value } | TypeDef::Available { value }) => {
+                    pending.push(*value);
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Reports whether a mounted child can receive an instance of a contract.
     /// A column is matched by its ID in any row, which can only add a match.
     fn passes_instance(&self, interface: InterfaceId) -> bool {
-        let instance = |ty: TypeId| {
-            let ty = match self.types[ty.0 as usize] {
-                TypeDef::Optional { value } => value,
-                _ => ty,
-            };
-            matches!(self.types[ty.0 as usize],
-                TypeDef::Reference { kind: RefKind::Instance { interface: id } } if id == interface)
-        };
+        let instance = |ty| self.holds_instance(ty, Some(interface));
         let passes = |bindings: &PlanTable<InputId, Binding>| {
             bindings.values().any(|binding| match binding {
                 Binding::Input { input } => instance(self.inputs[input].ty),
@@ -344,10 +366,17 @@ impl ExecutablePlan {
                     matches!(self.types[signature.0 as usize],
                         TypeDef::Signature { result, .. } if instance(result))
                 }
-                Binding::Column { field } => self.types.iter().any(|ty| {
-                    matches!(ty, TypeDef::Row { fields }
-                        if fields.get(field).is_some_and(|f| instance(f.ty)))
-                }),
+                Binding::Query { query, .. } => instance(self.queries[query].output.row_type),
+                Binding::Collection { relation } => self.relations[relation]
+                    .fields
+                    .values()
+                    .any(|f| instance(f.ty.ty)),
+                Binding::Column { field } | Binding::FieldRef { field, .. } => {
+                    self.types.iter().any(|ty| {
+                        matches!(ty, TypeDef::Row { fields }
+                            if fields.get(field).is_some_and(|f| instance(f.ty)))
+                    })
+                }
                 _ => false,
             })
         };
