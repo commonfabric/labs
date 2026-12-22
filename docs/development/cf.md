@@ -546,6 +546,30 @@ can be sent back unchanged. The Rust client returns such text as
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
+## Complete commands in a shell
+
+`cf completion SHELL` prints a script that completes cf's commands and flags,
+values from a fixed list such as roles, and file paths. `SHELL` is `bash`,
+`zsh`, `fish`, `elvish` or `powershell`. The command needs no key or server.
+For zsh, add this line to `~/.zshrc` after the line that runs `compinit`:
+
+```sh
+eval "$(cf completion zsh)"
+```
+
+For bash, add `eval "$(cf completion bash)"` to `~/.bashrc`. For fish, add
+`cf completion fish | source` to `~/.config/fish/config.fish`.
+
+The script lists the commands of the `cf` that printed it. Start a new shell
+to pick up later changes. The script does not look up values that a
+deployment holds, such as spaces, instances and lineages.
+
+The `bin/cf` wrapper never builds for this command, so that a new shell does
+not wait for Cargo. It uses the binary that is already built in the nearest
+checkout, even a stale one. If there is none, the installed wrapper uses the
+one in its default checkout. If neither checkout has a binary, the command
+prints a message to stderr and exits with status 1.
+
 ## Recover a lost reply
 
 `--event-id HEX` selects a fresh 32-byte ID for a write. By default the
