@@ -44,7 +44,23 @@ impl ExecutablePlan {
     /// Reads JSON text as a value of the type that `shape` describes. An object
     /// may hold fields that the type does not declare. They are not kept.
     pub fn parse_json(&self, shape: ConstantId, text: &Text, fuel: &mut Fuel) -> Result<Literal> {
-        let data = collections::read_json(&text.to_utf16(), fuel).map_err(|(error, read)| {
+        self.read_json("JSON.parse", shape, &text.to_utf16(), fuel)
+    }
+
+    /// Reads a value of type `unknown`, which holds its JSON text.
+    pub fn decode_json(&self, shape: ConstantId, item: &Bytes, fuel: &mut Fuel) -> Result<Literal> {
+        self.read_json("decode", shape, &units(item), fuel)
+    }
+
+    /// Reads JSON for the function `name`, which the message of a refusal names.
+    fn read_json(
+        &self,
+        name: &str,
+        shape: ConstantId,
+        units: &[u16],
+        fuel: &mut Fuel,
+    ) -> Result<Literal> {
+        let data = collections::read_json(units, fuel).map_err(|(error, read)| {
             let problem = match error {
                 Error::Fault(Fault::Syntax) => "the text is not valid JSON".into(),
                 Error::Fault(Fault::Range) => format!(
@@ -54,11 +70,12 @@ impl ExecutablePlan {
                 ),
                 error => return JsonError::Operation(error),
             };
-            let mut message = Message::new();
+            let mut message = Message::new(name);
             message.push(&format!(": {problem} near character {}", read + 1));
             JsonError::Refused(message.text.as_str().into())
         })?;
         Reader {
+            name,
             plan: self,
             fuel,
             path: vec![],
@@ -171,6 +188,13 @@ impl ExecutablePlan {
                 Data::Null
             }
             (JsonShape::Scalar, Literal::Null) if is_null(ty) => Data::Null,
+            (JsonShape::Scalar, Literal::Opaque { value }) if *ty == TypeDef::Opaque => {
+                collections::read_json(&units(&value), fuel).map_err(|(error, _)| match error {
+                    // Only a value that no JSON text gave is not JSON.
+                    Error::Fault(Fault::Syntax) => Error::InvalidOperands,
+                    error => error,
+                })?
+            }
             (JsonShape::Scalar | JsonShape::Literals { .. }, value) => {
                 Data::Scalar(match (ty, value) {
                     (TypeDef::Bool, Literal::Bool { value }) => ScalarValue::Bool(value),
@@ -202,6 +226,7 @@ enum Step<'a> {
 }
 
 struct Reader<'a, 'f> {
+    name: &'a str,
     plan: &'a ExecutablePlan,
     fuel: &'f mut Fuel,
     path: Vec<Step<'a>>,
@@ -231,6 +256,13 @@ impl<'a> Reader<'a, '_> {
                 payload: Box::new(self.read_as(whole, *value, data)?),
             },
             (JsonShape::Scalar, Data::Null) if is_null(ty) => Literal::Null,
+            (JsonShape::Scalar, data) if *ty == TypeDef::Opaque => {
+                // The writer escapes unpaired surrogates, so its text is UTF-8.
+                let text = collections::stringify_json(data, self.fuel)?;
+                Literal::Opaque {
+                    value: Bytes(String::from_utf16_lossy(&text).into_bytes()),
+                }
+            }
             (JsonShape::Array { element }, Data::Array(items)) => Literal::Array {
                 elements: items
                     .into_iter()
@@ -430,7 +462,7 @@ impl<'a> Reader<'a, '_> {
     /// Names the place, the values that fit there, and the kind that was found.
     fn describe(&mut self, id: ConstantId, found: Option<&Data>) -> Result<Message> {
         self.fuel.charge(MAX_MESSAGE as u64)?;
-        let mut message = Message::new();
+        let mut message = Message::new(self.name);
         for (index, step) in self.path.iter().enumerate() {
             message.push(if index == 0 { " at " } else { "" });
             match step {
@@ -564,6 +596,7 @@ impl<'a> Expected<'a> {
         let (kind, article) = match ty {
             TypeDef::Bool => ("boolean", "a boolean"),
             TypeDef::Number => ("number", "a number"),
+            TypeDef::Opaque => ("value", "a value"),
             ty if is_null(ty) => ("null", "null"),
             _ => ("string", "a string"),
         };
@@ -587,12 +620,12 @@ struct Message {
 }
 
 impl Message {
-    fn new() -> Self {
+    fn new(name: &str) -> Self {
         let mut message = Self {
             text: String::new(),
             room: MAX_MESSAGE,
         };
-        message.push("JSON.parse");
+        message.push(name);
         message
     }
 
@@ -617,6 +650,11 @@ impl Message {
         self.push("\"");
         Ok(())
     }
+}
+
+/// Returns the text of a value of type `unknown`.
+fn units(item: &Bytes) -> Vec<u16> {
+    String::from_utf8_lossy(&item.0).encode_utf16().collect()
 }
 
 fn is_null(ty: &TypeDef) -> bool {

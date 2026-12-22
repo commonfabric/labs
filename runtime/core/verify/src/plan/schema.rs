@@ -534,7 +534,8 @@ impl<'a> Schema<'a> {
                 JsonShape::Scalar,
             ) => Ok(()),
             (
-                TypeDef::FunctionLocal {
+                TypeDef::Opaque
+                | TypeDef::FunctionLocal {
                     ty: FunctionType::Null,
                 },
                 JsonShape::Scalar,

@@ -628,6 +628,9 @@ impl<'a> Lower<'a, '_> {
                 value.trace,
             ));
         }
+        if name == "decode" {
+            return self.decode(f, c, args[0]);
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {

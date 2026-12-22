@@ -667,6 +667,17 @@ impl LibraryOpId {
     pub const JSON_PARSE: Self = Self(0xffff_0108);
     /// Writes a value of the type that its constant operand describes.
     pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
+    /// Reads a value of type `unknown` as the type that its constant operand
+    /// describes. The result holds the value, or the reason that it does not fit.
+    pub const JSON_DECODE: Self = Self(0xffff_010a);
+
+    /// Reports whether the constant operand is the shape of a type.
+    pub fn is_json(self) -> bool {
+        matches!(
+            self,
+            Self::JSON_PARSE | Self::JSON_STRINGIFY | Self::JSON_DECODE
+        )
+    }
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the

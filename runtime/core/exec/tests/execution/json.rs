@@ -263,7 +263,8 @@ fn stringified(body: &str, source: &str) -> Value {
 #[track_caller]
 fn handled(body: &str, source: &str) -> (App, Run) {
     let pattern = r#"
-        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        interface Order { id: string; note?: string | null }
         type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
         type State = { out: Default<string, ""> };
         const load = handler<{text: string}, State>(({text}, s) => { BODY });
@@ -371,6 +372,90 @@ fn json_keeps_null_apart_from_a_missing_field() {
         ("(string | number | null)[]", r#"["x",null,3]"#),
     ] {
         assert_eq!(stringified(&copy(ty), source), text(source), "{ty}");
+    }
+}
+
+#[test]
+fn decode_gives_a_value_or_a_reason_for_each_item() {
+    let body = r#"
+        const page: { items: unknown[]; next?: string } = JSON.parse(text);
+        const read = (item: unknown): string => {
+            const order = decode<Order>(item);
+            if (order.status === "rejected") return order.reason;
+            return order.value.id + (order.value.note === null ? " null" : order.value.note ?? " absent");
+        };
+        s.out = page.items.map((item) => read(item)).join("; ") + (page.next ?? "");
+    "#;
+    assert_eq!(
+        stringified(
+            body,
+            r#"{"next":".","items":[{"note":null,"id":"a","x":[1]},{"id":1},{"id":"b"},null,[],{"id":"c","note":"!"}]}"#,
+        ),
+        text(
+            "a null; decode at id: expected a string, found a number; b absent; \
+             decode: expected an object, found null; decode: expected an object, found an array; c!."
+        ),
+    );
+    // An unknown value keeps its contents.
+    let item = r#"{"a":[null,true,-1.5,"\ud800\n\u00e9"],"b":{}}"#;
+    let body = "const x: unknown = JSON.parse(text); s.out = JSON.stringify(x);";
+    assert_eq!(
+        stringified(body, item),
+        text(&item.replace(r"\u00e9", "\u{e9}"))
+    );
+    // The outer value still has to match.
+    let body = "const x: { item: unknown } = JSON.parse(text); s.out = JSON.stringify(x);";
+    let (_, run) = handled(body, "{}");
+    assert_eq!(
+        run.result.unwrap_err().fault,
+        RunFault::FailedAssertion("JSON.parse at item: expected a value, found nothing".into())
+    );
+}
+
+#[test]
+fn a_decoded_value_a_reason_and_a_branch_on_them_carry_the_label_of_the_item() {
+    let mut app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { raw: Default<string, "">; value: Default<string, "">; reason: Default<string, "">; status: Default<string, ""> };
+        const load = handler<void, State>((_, s) => {
+            const item: unknown = JSON.parse(s.raw);
+            const order = decode<{ id: string }>(item);
+            if (order.status === "fulfilled") s.value = order.value.id;
+            else s.reason = order.reason;
+        });
+        const look = handler<void, State>((_, s) => {
+            const item: unknown = JSON.parse(s.raw);
+            s.status = decode<{ id: string }>(item).status === "fulfilled" ? "yes" : "no";
+        });
+        export default pattern((s: PatternState<State>) => ({value: s.value, reason: s.reason, status: s.status, load: load(s), look: look(s)}));
+    "#,
+    );
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let raw = app.field("raw");
+    for (source, handler, field, shown) in [
+        (r#"{"id":"a"}"#, "load", "value", "a"),
+        (r#"{"id":"a"}"#, "look", "status", "yes"),
+        (
+            r#"{"id":1}"#,
+            "load",
+            "reason",
+            "decode at id: expected a string, found a number",
+        ),
+        (r#"{"id":1}"#, "look", "status", "no"),
+    ] {
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        let secret = Datum::new(text(source), private.clone());
+        row.fields.insert(raw, secret);
+        let (run, _) = app.send(handler, Value::Record(BTreeMap::new()), "alice");
+        let expected = Datum::new(text(shown), private.clone());
+        assert_eq!(app.stored(&run, field), expected, "{source} {handler}");
     }
 }
 

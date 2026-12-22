@@ -758,6 +758,33 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
             }
+            ("decode", [ty], [x]) => {
+                if self.expr(x, None)? != T::Opaque {
+                    return Err(self.error(
+                        s,
+                        "decode reads a value of type `unknown`. Give the items that you check this type, as in `{ items: unknown[] }`",
+                    ));
+                }
+                if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
+                    return Err(self.error(s, &format!("decode {JSON_TYPES}")));
+                }
+                T::Union(
+                    vec![
+                        T::record([
+                            ("status", T::Literal("fulfilled".into())),
+                            ("value", plain(ty)),
+                        ]),
+                        T::record([
+                            ("reason", T::String),
+                            ("status", T::Literal("rejected".into())),
+                        ]),
+                    ]
+                    .into(),
+                )
+            }
+            ("decode", [], [_]) => {
+                return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
+            }
             ("unavailable", _, [x]) => {
                 let reasons = Self::reasons();
                 let obj = self.checked(x, &reasons)?;
@@ -1371,10 +1398,7 @@ impl<'a> Checker<'a, '_> {
                     .cloned()
                     .ok_or_else(|| self.bad(s, "write the decoded type"))?;
                 if !json_input(&decoded) {
-                    return Err(self.error(
-                        s,
-                        "JSON.parse reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result",
-                    ));
+                    return Err(self.error(s, &format!("JSON.parse {JSON_TYPES}")));
                 }
                 decoded
             }
@@ -1527,11 +1551,34 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// The end of a message about a type that JSON text cannot hold.
+const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
+
+/// Returns the type of a decoded value. It holds copies of a row's fields, and
+/// no row.
+fn plain(t: &Ty) -> Ty {
+    match t {
+        T::Record(fields) | T::Row(_, fields) => {
+            let mut fields = Fields::clone(fields);
+            for field in fields.values_mut() {
+                field.ty = plain(&field.ty);
+            }
+            T::Record(fields.into())
+        }
+        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect()),
+        T::Union(items) => T::Union(items.iter().map(plain).collect()),
+        T::Array(t, mode) => T::Array(plain(t).into(), *mode),
+        T::Optional(t) => plain(t).optional(),
+        T::Nullable(t) => T::Nullable(plain(t).into()),
+        t => t.clone(),
+    }
+}
+
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
         // An absent field is left out.
-        T::Undefined | T::Null => true,
+        T::Undefined | T::Null | T::Opaque => true,
         T::Record(fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
@@ -1551,7 +1598,7 @@ fn json_input(t: &Ty) -> bool {
             .values()
             .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
-        T::Null => true,
+        T::Null | T::Opaque => true,
         T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
             json_input(t)
         }

@@ -1676,6 +1676,21 @@ declarations. Compiling a pattern requires no TypeScript type check.
     text and the number of its values. One event can read an array of 4,096
     records with three short fields each and has about a fifth of its work
     left, or one string of about 900,000 code units.
+- **LANG-142.** `decode<T>(item)` checks one item of parsed JSON. The item has
+  the type `unknown`, as in `const page: { items: unknown[] } =
+  JSON.parse(text)`. The result is `{ status: "fulfilled", value }` or
+  `{ status: "rejected", reason }`, the names that `Promise.allSettled` uses,
+  so one item that does not match leaves the others usable.
+  - `T` follows the rules for the declared type of `JSON.parse` (LANG-141), and
+    the reason is the message that `JSON.parse` would give. The place in it
+    starts at the item.
+  - Both the value and the reason carry the label of the item. A branch on
+    `status` depends on the item too.
+  - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
+    write for it. A record's fields are in the order of their names, and `-0`
+    is `0`. `decode` and `JSON.stringify` are the operations that read it.
+  - The work follows the length of the item's text. `JSON.parse` and `decode`
+    each read it once.
 
 ### The standard library
 

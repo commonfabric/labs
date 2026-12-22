@@ -508,6 +508,48 @@ fn json_parse_reads_only_types_that_json_can_write() {
 }
 
 #[test]
+fn decode_reads_an_unknown_value_as_a_written_type() {
+    let prefix = "import {decode, type Principal} from '@commonfabric/pattern-language'; \
+        interface Item { name: string; note?: string } ";
+    let unknown = "decode reads a value of type `unknown`";
+    let types = "decode reads booleans, numbers, strings, and arrays";
+    for (body, message) in [
+        (
+            "const r = decode<Item>(x); return r.status === 'fulfilled' ? r.value.name : r.reason",
+            None,
+        ),
+        (
+            "const r = decode<string | null>(x); return r.status === 'rejected' ? r.reason : r.value ?? undefined",
+            None,
+        ),
+        (
+            "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
+            None,
+        ),
+        ("return JSON.stringify(x)", None),
+        (
+            "return decode(x)",
+            Some("write the type of the item, as in decode<Order>(item)"),
+        ),
+        ("return decode<Item>('{}')", Some(unknown)),
+        ("return decode<Item>([x])", Some(unknown)),
+        ("return decode<Principal>(x)", Some(types)),
+        ("return decode<Item | undefined>(x)", Some(types)),
+        ("return decode<bigint>(x)", Some(types)),
+        ("const r = decode<Item>(x); return r.value.name", Some("")),
+    ] {
+        let source = format!("{prefix}function read(x: unknown) {{ {body} }}");
+        match (check(&source), message) {
+            (CompileResponse::Analyzed { .. }, None) => {}
+            (CompileResponse::Rejected(ds), Some(message)) => {
+                assert!(ds[0].message.starts_with(message), "{source}: {ds:?}")
+            }
+            (response, _) => panic!("{source}: {response:?}"),
+        }
+    }
+}
+
+#[test]
 fn mixed_optional_chain() {
     let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = { a?: { b: { c: string } } };

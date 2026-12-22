@@ -32,6 +32,34 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Lowers a call of `decode`, whose result the checker gives as a union of
+    /// the records `{ status, value }` and `{ reason, status }`.
+    pub(super) fn decode(
+        &mut self,
+        f: &mut Frame,
+        call: &'a CallExpression<'a>,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let declared = self.graph.checked(&f.file, call.span)?.clone();
+        let value = match &declared {
+            Ty::Union(cases) => cases[0].fields().and_then(|fields| fields.get("value")),
+            _ => None,
+        };
+        let value = value.ok_or_else(|| f.fail("expected the result of decode"))?;
+        let (shape, _) = self.json_shape(f, &value.ty)?;
+        let ty = self.scalar(&declared)?;
+        let item = self.expr(f, argument)?;
+        Ok(f.push(
+            ty,
+            Operation::Library {
+                op: LibraryOpId::JSON_DECODE,
+                arguments: vec![item.id],
+                regex: Some(shape),
+            },
+            item.trace,
+        ))
+    }
+
     fn json_shape(&mut self, f: &Frame, t: &Ty) -> Result<(ConstantId, TypeId)> {
         self.graph.budget.charge(&f.file, 64)?;
         let (ty, shape) = match t {

@@ -166,17 +166,24 @@ impl InstructionCheck<'_, '_, '_> {
                     s.member_record(*element)?;
                     return Ok(0);
                 }
-                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(LibraryArity(*op));
                     };
                     let ty = s.json_constant(*shape)?;
-                    if *op == LibraryOpId::JSON_PARSE {
-                        self.operand(*value, &TypeDef::String)?;
-                        self.exact_result(Some(ty))?;
-                    } else {
-                        self.typed(*value, ty)?;
-                        self.result(&TypeDef::String)?;
+                    match *op {
+                        LibraryOpId::JSON_PARSE => {
+                            self.operand(*value, &TypeDef::String)?;
+                            self.exact_result(Some(ty))?;
+                        }
+                        LibraryOpId::JSON_DECODE => {
+                            self.operand(*value, &TypeDef::Opaque)?;
+                            self.decoded(ty)?;
+                        }
+                        _ => {
+                            self.typed(*value, ty)?;
+                            self.result(&TypeDef::String)?;
+                        }
                     }
                     return Ok(0);
                 }

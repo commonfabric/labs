@@ -607,7 +607,7 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
-                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(Failure::invalid_plan());
                     };

@@ -323,6 +323,16 @@ export declare function principalOf(
   kind: "authored-by" | "represents-principal",
 ): Principal | undefined;
 
+/**
+ * Checks an item of parsed JSON against the type `T`. An item that does not
+ * match gives the reason, and the other items are not affected.
+ */
+export declare function decode<T>(
+  item: unknown,
+):
+  | { status: "fulfilled"; value: T }
+  | { status: "rejected"; reason: string };
+
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
     NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,

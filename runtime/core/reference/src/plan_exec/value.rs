@@ -495,6 +495,9 @@ impl Value {
         Some(match self {
             Self::Undefined => Literal::None,
             Self::Null => Literal::Null,
+            Self::Opaque(value) => Literal::Opaque {
+                value: value.clone(),
+            },
             Self::Bool(value) => Literal::Bool { value: *value },
             Self::Number(value) => Literal::Number { value: *value },
             Self::Text(value) => Literal::String {

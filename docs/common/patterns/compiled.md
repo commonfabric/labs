@@ -111,6 +111,38 @@ more than 1,048,576 characters. The work of an event is limited too. Reading 1,0
 records with three short fields each takes about a fifth of it. Ask a service
 for small pages if it can send more.
 
+One item that does not match refuses the whole text. To keep the others, declare
+the items as `unknown` and check each one with `decode`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Order = { id: string; loaves: number };
+type State = { loaves: Default<number, 0>; problems: Default<string, ""> };
+
+const receive = handler<{ text: string }, State>(({ text }, state) => {
+  const page: { items: unknown[]; next?: string } = JSON.parse(text);
+  for (const item of page.items) {
+    const order = decode<Order>(item);
+    if (order.status === "fulfilled") state.loaves += order.value.loaves;
+    else state.problems += order.reason + "\n";
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  loaves: state.loaves,
+  problems: state.problems,
+  receive: receive(state),
+}));
+```
+
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
