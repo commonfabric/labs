@@ -1,5 +1,8 @@
 use super::*;
 
+mod golden;
+mod wire;
+
 const ROW: TypeId = TypeId(7);
 const RELATION: RelationId = RelationId(1);
 const FIELD: FieldId = FieldId(1);

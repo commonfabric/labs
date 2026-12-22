@@ -336,6 +336,7 @@ pub use layout::sharded_path;
 mod engine;
 pub(crate) use engine::EngineWorlds;
 mod federation;
+mod fence;
 mod gesture;
 mod receipts;
 mod review;
@@ -379,7 +380,7 @@ pub mod measurement {
 
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
-pub(crate) use create::{Shared, rewind_files};
+pub(crate) use create::{Shared, Turn, rewind_files};
 pub(crate) use routing::{DeliveryQueue, Peer};
 mod admin;
 mod branch;

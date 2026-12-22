@@ -1,15 +1,14 @@
 #!/usr/bin/env -S deno run --allow-read --allow-env --allow-run=git
 
 /**
- * Fails when production code outside `base/identity` creates an Ed25519 or
- * P-256 key, or imports a library that makes one.
+ * Fails when production code creates an Ed25519 or P-256 key, or imports a
+ * library that makes one.
  *
  * Every principal's keys come from `base/identity`, which derives an ML-DSA-65
- * key from a seed and signs with it, keeping Ed25519 only for identities made
- * before ML-DSA-65 keys (`docs/specs/hybrid-identity.md`). A key made anywhere
- * else would sign with Ed25519 or P-256 alone, which this repository treats as
- * forgeable, and no verifier would know to refuse it. This check keeps
- * `base/identity` the only place such a key can come from.
+ * key from a seed and signs with it (`docs/specs/hybrid-identity.md`). A key
+ * made anywhere else would sign with Ed25519 or P-256 alone, which this
+ * repository treats as forgeable. This check keeps such a key from being made
+ * anywhere.
  *
  * It flags, in a tracked TypeScript or JavaScript file:
  *
@@ -37,13 +36,10 @@
 import { dirname, fromFileUrl } from "@std/path";
 import ts from "typescript";
 
-import { gitIn, gitLsFiles } from "./repository-files.ts";
+import { gitLsFiles } from "./repository-files.ts";
 import { runOnRoot } from "./root-argument.ts";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
-
-/** The one directory allowed to make these keys. */
-const IDENTITY_PACKAGE = "base/identity/";
 
 /** The WebCrypto calls that make a key. */
 const KEY_CALLS = new Set([
@@ -162,13 +158,10 @@ function refusedAlgorithm(node: ts.Node): string | undefined {
 
 /**
  * Returns the source files under `root` that this check reads: tracked or
- * untracked but not ignored, still present, outside `base/identity`, and not
- * a test by convention or by the `test` attribute, which git applies itself.
+ * untracked but not ignored, still present, and not a test by convention or
+ * by the `test` attribute, which git applies itself.
  */
 async function productionSources(root: string): Promise<string[]> {
-  // Paths are relative to `root`; the identity package is named from the
-  // repository's top, so a scan of a subdirectory still leaves it out.
-  const prefix = (await gitIn(root)("rev-parse", "--show-prefix")).trim();
   const [listed, deleted] = await Promise.all([
     gitLsFiles(root, [
       "--cached",
@@ -182,9 +175,7 @@ async function productionSources(root: string): Promise<string[]> {
   ]);
   const gone = new Set(deleted);
   return listed.filter((path) =>
-    !gone.has(path) && SOURCE.test(path) &&
-    !`${prefix}${path}`.startsWith(IDENTITY_PACKAGE) &&
-    !CONVENTIONAL_TEST.test(path)
+    !gone.has(path) && SOURCE.test(path) && !CONVENTIONAL_TEST.test(path)
   );
 }
 
@@ -206,7 +197,7 @@ export async function main(root: string = REPO_ROOT): Promise<number> {
   const found = await scan(root);
   if (found.length === 0) return 0;
   console.error(
-    "These places make an Ed25519 or P-256 key outside base/identity:\n",
+    "These places make an Ed25519 or P-256 key:\n",
   );
   for (const { path, line, what } of found) {
     console.error(`  ${path}:${line}: ${what}`);

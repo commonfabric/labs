@@ -114,7 +114,7 @@ impl Server {
         fs::create_dir(root.join("spaces")).unwrap();
         fs::write(root.join("spaces/follow.json"), policy.to_string()).unwrap();
         let creation = json!({
-            "creators": { did(1): 4 },
+            "creators": { did(1): 5 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
         });
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
@@ -179,7 +179,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        while line.starts_with("Damaged space ") {
+        // Recovery logs each space that it cannot open before the server listens.
+        while line.starts_with("Damaged space ")
+            || line.starts_with("Space ") && line.contains(" fenced: ")
+        {
             eprint!("{line}");
             line.clear();
             stderr.read_line(&mut line).unwrap();
@@ -546,6 +549,86 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let source = s.ok(&["source", &space, next["plan_hash"].as_str().unwrap()]);
     assert_eq!(source["modules"]["main.tsx"], edited);
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+/// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
+/// every declaration, and so the lock, as it is.
+fn edit_handler(server: &Server, copy: &str, body: &str) {
+    let dir = server.dir.path().join(copy);
+    fs::create_dir_all(&dir).unwrap();
+    let source = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "push({title})",
+            &format!("push({{title:title+\"{body}\"}})"),
+        );
+    fs::write(dir.join("main.tsx"), source).unwrap();
+}
+
+#[test]
+fn a_save_is_refused_after_another_working_copy_saved_a_handler_body() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let mine = ["save", space, "mine/main.tsx", "--lock", "mine/lock"];
+    edit_handler(&s, "mine", " by me");
+    assert_eq!(s.ok(&mine)["revision"], 1);
+
+    edit_handler(&s, "theirs", " by them");
+    let lock = fs::read_to_string(s.dir.path().join("mine/lock")).unwrap();
+    fs::write(s.dir.path().join("theirs/lock"), &lock).unwrap();
+    let theirs = ["save", space, "theirs/main.tsx", "--lock", "theirs/lock"];
+    let other = s.ok(&[&theirs[..], &["--revision", "1"]].concat());
+    assert_eq!(other["revision"], 2);
+    assert_eq!(other["lock"], lock);
+
+    edit_handler(&s, "mine", " by me again");
+    let check = [&["check"], &mine[1..]].concat();
+    let watch = [&mine[..], &["--watch"]].concat();
+    for args in [&mine[..], &check, &watch] {
+        let refused = s.run(1, args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], 2);
+    }
+    let source = s.ok(&["source", space, other["plan_hash"].as_str().unwrap()]);
+    assert_eq!(
+        source["modules"]["main.tsx"],
+        fs::read_to_string(s.dir.path().join("theirs/main.tsx")).unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", space]), "3"), 2);
+
+    // Naming the revision read is enough once. Later saves follow from it.
+    assert_eq!(
+        s.ok(&[&mine[..], &["--revision", "2"]].concat())["revision"],
+        3
+    );
+    edit_handler(&s, "mine", " by me at last");
+    assert_eq!(s.ok(&mine)["revision"], 4);
+    assert_eq!(s.run(1, &theirs, 26)["revision"], 4);
+}
+
+#[test]
+fn a_lock_without_a_recorded_revision_saves_only_into_a_space_without_the_lineage() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    for command in ["check", "save"] {
+        let args = [command, &space, "main.tsx", "--lock", "lock"];
+        let (refused, stderr) = s.run_with_stderr(1, &args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], Value::Null);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("--revision"), "{message}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 1);
+    let created = s.ok(&["create"]);
+    let other = created["address"].as_str().unwrap();
+    for revision in [1, 2] {
+        let saved = s.ok(&["save", other, "main.tsx", "--lock", "lock"]);
+        assert_eq!(saved["revision"], revision);
+    }
+    // The other space's record says nothing about this one.
+    s.run(1, &["save", &space, "main.tsx", "--lock", "lock"], 26);
 }
 
 #[test]
@@ -3607,6 +3690,10 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
     assert_eq!(third["revision"], 3);
     assert_ne!(second["lock"], lock());
     assert_eq!(third["lock"], lock());
+    drop(process);
+    let address = space["address"].as_str().unwrap();
+    let last = s.ok(&["save", address, "main.tsx", "--lock", "pattern.lock"]);
+    assert_eq!(last["revision"], 4);
 }
 
 #[test]
@@ -3960,7 +4047,10 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         let text = fs::read_to_string(directory.join(file)).unwrap();
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }
-    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    // The deployment installed the bundled source in its catalog at startup.
+    let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
+    assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
+    let next = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
     assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);
@@ -4290,7 +4380,9 @@ fn regression_corrupt_space_is_isolated_at_restart() {
     let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
     let good = local(healthy["address"].as_str().unwrap());
     s.ok(&["members", &good]);
-    s.run(1, &["members", &local(space)], 11);
+    // The client repeats its request for as long as its retry policy allows.
+    let (result, _) = s.run_with_stderr(1, &["members", &local(space)], 7);
+    assert_eq!(result["status"], "busy");
     s.ok(&["members", &good]);
 }
 
@@ -4468,4 +4560,98 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
         "guard"
     );
     assert_eq!(read()["edits"], before["edits"]);
+}
+
+/// Lists a space in the home, as the shell does after `create`.
+fn list_in_home(s: &Server, home: &str, space: &str) {
+    let instance = s.ok(&["resolve", &format!("{space}/~space")])["address"].clone();
+    let joined = s.ok(&[
+        "call",
+        &format!("{home}/~root/join"),
+        &json!({
+            "did": space.rsplit('/').next().unwrap(),
+            "instance": instance,
+            "invitationId": "",
+            "needsSecret": false,
+        })
+        .to_string(),
+    ]);
+    let entry = field(&s.ok(&["read", &format!("{space}/~space/me")]), "3");
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/recordSpace"),
+        &json!({"membershipId": entry, "role": "owner", "run": joined["minted"][0]}).to_string(),
+    ]);
+}
+
+#[test]
+fn t_space_9_retirement_deletes_only_what_nobody_else_reads() {
+    let s = Server::start();
+    let home = s.ok(&["home", "setup"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = || s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let (private, demoted, unlisted) = (create(), create(), create());
+    let (published, saved) = release_fixture(&s);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.ok(&["publish", &published, lineage, "--audience", "everyone"]);
+    s.ok(&["grant", &demoted, &did(2), "owner", "--confirm-stdin"]);
+    s.run(
+        2,
+        &["grant", &demoted, &did(1), "reader", "--confirm-stdin"],
+        0,
+    );
+    for space in [&private, &demoted, &published] {
+        list_in_home(&s, &home, space);
+    }
+    // A sender in a home only delivers to its person, so it keeps nothing.
+    s.ok(&["grant", &home, &did(3), "sender", "--confirm-stdin"]);
+    // A profile on another server is named and kept.
+    let instance = s.ok(&["instantiate", &published, lineage])["instance"].clone();
+    let elsewhere = format!(
+        "cf://elsewhere.example/{}",
+        private.rsplit('/').next().unwrap()
+    );
+    s.ok(&[
+        "call",
+        &format!("{home}/~root/addProfile"),
+        &json!({"root": format!("{elsewhere}/~root"), "target": instance}).to_string(),
+    ]);
+
+    s.run(1, &["id", "retire", "--confirm", &did(2)], 2);
+    // A session with a scope would read the spaces outside it as missing.
+    let bounded = json!({"spaces": [home.rsplit('/').next().unwrap()]}).to_string();
+    s.run(
+        1,
+        &["id", "retire", "--confirm", &did(1), "--scope", &bounded],
+        2,
+    );
+    s.ok(&["members", &private]);
+    s.ok(&["members", &home]);
+
+    // Standard input is a pipe, so no person confirms anything.
+    let retired = s.ok(&["identity", "retire", "--confirm", &did(1)]);
+    assert_eq!(
+        retired,
+        json!({
+            "status": "retired",
+            "deleted": [private, home],
+            "kept": [
+                {"space": demoted, "reason": "not-owner"},
+                {"space": published, "reason": "read-by-others"},
+                {"space": elsewhere, "reason": "elsewhere"},
+            ],
+            "missing": [],
+        })
+    );
+    s.run(1, &["members", &private], 11);
+    s.run(1, &["members", &home], 11);
+    s.run(2, &["members", &demoted], 0);
+    s.ok(&["publications", &published]);
+    s.ok(&["members", &unlisted]);
+    assert_eq!(
+        s.ok(&["id", "retire", "--confirm", &did(1)]),
+        json!({"status": "retired", "deleted": [], "kept": [], "missing": [home]})
+    );
 }

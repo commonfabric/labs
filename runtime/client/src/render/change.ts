@@ -137,4 +137,10 @@ export type RenderIssue =
     readonly changeIndex: number;
     readonly templateKey: TemplateKey;
     readonly hole?: HoleId;
+
+    /**
+     * The first style declaration refused: its text for a template constant,
+     * and for a hole only the name of a supported property.
+     */
+    readonly declaration?: string;
   };

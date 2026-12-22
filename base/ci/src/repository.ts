@@ -128,6 +128,13 @@ export interface Repository extends RecordsRepository {
   /** The dials it chooses, which entry points complete with `deriveDials()`. */
   dials: ChosenDials;
 
+  /**
+   * Labels beginning `ci:` that it gives a meaning of its own, exactly as
+   * spelled, which the check of a pull request's run-size labels passes
+   * over. None may be a run-size label.
+   */
+  ownLabels: readonly string[];
+
   /** Every suite the working tree at `root` holds. */
   topology(root: string): Promise<Suite[]>;
 

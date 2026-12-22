@@ -652,12 +652,12 @@ impl ModelGateway {
         reading: Reading,
         parts: &HeldParts<'_>,
         wait: u64,
+        idle: Duration,
         seen: &mut Exchange,
     ) -> Result<Read, Failed> {
         let bounds = &self.entry.config.bounds;
         let bound = bounds.response_bytes;
-        let transport =
-            |error| transport(error, wait, bound, Duration::from_millis(bounds.idle_ms));
+        let transport = |error| transport(error, wait, bound, idle);
         let model = self.model_name.as_str();
         if !seen.streamed {
             let body = reply
@@ -754,21 +754,25 @@ impl ModelGateway {
             repeats_secret: false,
             secrets: Redactor::default(),
         };
+        let request_streamed = !matches!(reading, Reading::Compaction(_)) && self.streams();
+        let request_idle = Duration::from_millis(bounds.idle_ms_for(request_streamed));
         let result = async {
             let mut reply = self
                 .client
-                .send(&self.entry.target, "POST", path, headers, body)
+                .send_with_idle(
+                    &self.entry.target,
+                    "POST",
+                    path,
+                    headers,
+                    body,
+                    request_idle,
+                )
                 .await
-                .map_err(|error| {
-                    transport(
-                        error,
-                        wait,
-                        bounds.response_bytes,
-                        Duration::from_millis(bounds.idle_ms),
-                    )
-                })?;
+                .map_err(|error| transport(error, wait, bounds.response_bytes, request_idle))?;
             seen.status = Some(reply.status);
             seen.streamed = reading.streamed(reply.status, reply.header("content-type"));
+            let body_idle = Duration::from_millis(bounds.idle_ms_for(seen.streamed));
+            reply.set_idle(body_idle);
             seen.response_headers = SHOWN_RESPONSE_HEADERS
                 .iter()
                 .filter_map(|name| Some(((*name).to_owned(), reply.header(name)?.to_owned())))
@@ -782,7 +786,7 @@ impl ModelGateway {
             let parts = HeldParts::new(guard, parts);
             let status = Some(reply.status);
             let read = self
-                .read(&mut reply, reading, &parts, wait, &mut seen)
+                .read(&mut reply, reading, &parts, wait, body_idle, &mut seen)
                 .await
                 .map_err(|failed| Failed { status, ..failed })?;
             if guard.repeated(&read) {

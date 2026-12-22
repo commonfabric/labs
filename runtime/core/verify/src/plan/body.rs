@@ -383,6 +383,50 @@ impl<'p> Body<'_, 'p> {
         Ok((frame.exit_locals, frame.exit_provenance.unwrap_or_default()))
     }
 
+    /// Reports, for each parameter of a loop body, whether every next
+    /// iteration receives the value that this iteration received.
+    fn forwarded(&self, body: &Block) -> Check<Vec<bool>> {
+        let mut forwarded = vec![true; body.parameters.len()];
+        let mut blocks = vec![(body, 0)];
+        while let Some((block, depth)) = blocks.pop() {
+            self.schema
+                .charge(1 + forwarded.len() + block.instructions.len())?;
+            let branches = match &block.exit {
+                Exit::Branch { target } => [Some(target), None],
+                Exit::BranchIf { yes, no, .. } => [Some(yes), Some(no)],
+                _ => [None, None],
+            };
+            for branch in branches.into_iter().flatten() {
+                if !matches!(branch.kind, BranchKind::Continue) || branch.depth != depth {
+                    continue;
+                }
+                for (index, forwarded) in forwarded.iter_mut().enumerate() {
+                    // A nested block numbers its values separately, so its
+                    // arguments do not identify the parameters of the loop.
+                    *forwarded &= depth == 0
+                        && branch.arguments.get(index).map(|value| value.0 as usize) == Some(index);
+                }
+            }
+            for instruction in &block.instructions {
+                let depth = depth + 1;
+                match &instruction.operation {
+                    Operation::Block { arm } => blocks.push((&arm.body, depth)),
+                    Operation::If { yes, no, .. } => {
+                        blocks.extend([(&yes.body, depth), (&no.body, depth)]);
+                    }
+                    Operation::Loop { body, .. } => blocks.push((body, depth)),
+                    Operation::Switch { arms, default, .. } => blocks.extend(
+                        arms.values()
+                            .chain(default.as_deref())
+                            .map(|arm| (&arm.body, depth)),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        Ok(forwarded)
+    }
+
     fn branch(
         &self,
         check: &InstructionCheck<'_, '_, 'p>,
@@ -502,11 +546,22 @@ impl<'p> Body<'_, 'p> {
             Operation::Loop { initial, body } => {
                 require(body.result == check.result, LoopSignature)?;
                 let mut values = check.arguments(initial, &body.parameters, LoopSignature)?;
-                // Later iterations can receive any compatible argument or local reference.
-                for value in &mut values {
+                // Later iterations can receive any compatible argument or
+                // local reference, except where every iteration passes on the
+                // reference it received.
+                let forwarded = self.forwarded(body)?;
+                for (value, forwarded) in values.iter_mut().zip(forwarded) {
                     if self.schema.contains_reference(value.ty)? {
-                        value.provenance =
-                            (value.provenance.origins | self.parameter_origins | UNBOUND).into();
+                        let origins = value.provenance.origins;
+                        // Writes can replace the references inside an array
+                        // or a record. A reference itself cannot change.
+                        value.provenance = if forwarded
+                            && matches!(self.schema.ty(value.ty)?, TypeDef::Reference { .. })
+                        {
+                            origins.into()
+                        } else {
+                            (origins | self.parameter_origins | UNBOUND).into()
+                        };
                     }
                     value.tag = Tag::Unknown;
                 }

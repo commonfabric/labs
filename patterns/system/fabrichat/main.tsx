@@ -30,6 +30,7 @@ import {
   obliterate,
   type PendingFile,
   Preview,
+  quotedText,
   react,
   retitle,
   retitleThread,
@@ -210,6 +211,7 @@ export const FabriChat = pattern(
     const root = s.thread;
     const thread = all.filter((m) => m === root);
     const quote = s.quote;
+    const quoted = quote === undefined ? "" : quotedText(quote);
     const picked = s.picked;
 
     const more = earlier(s);
@@ -252,6 +254,7 @@ export const FabriChat = pattern(
       attach: attach(s),
       uploads: s.uploads.map((u) => ({ name: u.name, file: u.file })),
       messages: s.messages,
+      quoted,
       reactions: s.reactions.length,
       [UI]: (
         <div style="--accent:#315cc8;font-family:'Avenir Next',system-ui;display:flex;height:89vh;min-height:480px;color:#203049;background-color:#ffffff;font-size:15px;line-height:1.4">
@@ -490,7 +493,7 @@ export const FabriChat = pattern(
               })}
               {quote !== undefined && (
                 <div>
-                  Replying to {quote.body?.text ?? "Message deleted"}{" "}
+                  Replying to {quoted}{" "}
                   <button
                     type="button"
                     style={actionStyle}

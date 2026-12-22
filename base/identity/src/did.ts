@@ -7,8 +7,8 @@
  * ` did:key:z…` and `xdid:key:z…` are not DIDs. Nothing else about the string
  * is consulted: the number of colons, the method name, and the
  * method-specific identifier are all free. A caller that needs a narrower
- * answer — a `did:key` in particular, or a space DID of a particular shape —
- * asks that question on top of these, and says so where it asks.
+ * answer — a principal's DID in particular — asks that question on top of
+ * these, and says so where it asks.
  *
  * One rule in one place is what keeps the same string from meaning different
  * things depending on the route it took to get somewhere. Several surfaces
@@ -22,28 +22,11 @@
 /** The prefix that makes a string a DID. */
 export const DID_PREFIX = "did:";
 
-/** The prefix of a DID whose method is `key`. */
-export const DID_KEY_PREFIX = "did:key:";
-
 /** Any decentralized identifier. */
 export type DID = `did:${string}`;
 
-/** A decentralized identifier whose method is `key`. */
-export type DIDKey = `did:key:${string}`;
-
-/** The prefix of a DID whose method is `peer`, in its numeric algorithm 3. */
-export const DID_PEER_3_PREFIX = "did:peer:3";
-
 /** A decentralized identifier whose method is `peer`. */
 export type DIDPeer = `did:peer:${string}`;
-
-/**
- * The DID of a principal: an Ed25519 `did:key`, or the `did:peer:3` of an
- * ML-DSA-65 key (`docs/specs/hybrid-identity.md`). Whether a string is one is
- * decided by `isPrincipalDID` in `@commonfabric/identity`; the type only says
- * which methods may appear.
- */
-export type PrincipalDID = DIDKey | DIDPeer;
 
 /** Whether `input` is a DID: a string carrying the exact prefix `did:`. */
 export function isDID(input: unknown): input is DID {
@@ -74,22 +57,6 @@ const MAX_WELL_FORMED_DID_LENGTH = 256;
 export function isWellFormedDID(input: unknown): input is DID {
   return typeof input === "string" &&
     input.length <= MAX_WELL_FORMED_DID_LENGTH && WELL_FORMED_DID.test(input);
-}
-
-/** Whether `input` is a DID whose method is `key`. */
-export function isDIDKey(input: unknown): input is DIDKey {
-  return typeof input === "string" && input.startsWith(DID_KEY_PREFIX);
-}
-
-/**
- * Whether `input` is a DID of a method a principal's DID has: `did:key`, or
- * `did:peer` in its numeric algorithm 3. Nothing after the method is decoded,
- * so a string of this shape may still name no principal; `isPrincipalDID` in
- * `@commonfabric/identity` decides that.
- */
-export function hasPrincipalMethod(input: unknown): input is PrincipalDID {
-  return isDIDKey(input) ||
-    (typeof input === "string" && input.startsWith(DID_PEER_3_PREFIX));
 }
 
 /** A DID split into the parts that follow its prefix. */

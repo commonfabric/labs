@@ -8,7 +8,7 @@ this package, see the archived specification starting at
 ## Every exported class is frozen
 
 Each class this package exports freezes itself and its prototype as it is
-defined, in a `static` block placed first among its static members:
+defined, in a `static` block placed after its static fields:
 
 ```ts
 static {
@@ -36,11 +36,22 @@ programmatically defines it with `Object.defineProperty()` rather than assigning
 it: an assignment looks for the member up the prototype chain, finds the frozen
 one, and is refused.
 
-Two things follow for a class written here:
+A frozen or sealed object is not extensible. The TC39 proposal "Nonextensible
+applies to private" makes an object that is not extensible refuse a new private
+field or private method as well as a new property. V8 applies that rule behind
+`--js-nonextensible-applies-to-private`, which this package's `deno-test` task
+passes, so the tests catch a class that freezes too early. Three things follow
+for a class written here:
 
-- The block comes first among the static members. Private static fields and
-  later `static` blocks still work after it; a public static field does not,
-  since nothing can be added to a frozen class.
+- The block comes after the last static field, private ones included. A public
+  static field declared after the block throws as the class is defined, and so
+  does a private one wherever the rule applies.
+- An instance is frozen or sealed as the last step of its constructor, never in
+  a base class's constructor, since a subclass adds its own private fields after
+  `super()` returns. A `FabricPrimitive` class cannot be subclassed, and freezes
+  the instance unconditionally. A `FabricInstance` class seals the instance only
+  when `new.target` is that class. A subclass therefore adds its private fields
+  and then must seal the instance itself, in the same way.
 - `test/frozen-classes.test.ts` walks `src/` and fails for any exported class
   that is not frozen, so a new class cannot leave the block out unnoticed.
 

@@ -1044,6 +1044,37 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("no template IDs available"))
     }
 
+    /// Refuses an export that changes a value another export reads. Each
+    /// export evaluates from its own copy of the body's values.
+    fn export_changes(
+        &mut self,
+        f: &Frame,
+        start: (usize, usize),
+        file: &str,
+        name: &str,
+        e: &Expression<'a>,
+        exports: &Map<String, &'a Expression<'a>>,
+    ) -> Result<()> {
+        let mut observed = false;
+        if f.wrote_capture(start, self.graph.budget)? {
+            for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
+                let symbols = self.graph.callback_symbols(file, other.span())?;
+                observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
+            }
+        }
+        if observed {
+            return Err(self.graph.error(
+                file,
+                e.span(),
+                "LANG-116",
+                "This export changes a value that the pattern's body made, and another \
+                 export cannot see the change. Change a copy in the called function, such \
+                 as `[...items]`, and return it.",
+            ));
+        }
+        Ok(())
+    }
+
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
@@ -1596,14 +1627,13 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
+                    let value = crate::frontend::jsx_attribute(l);
+                    if key == "style" {
+                        self.check_style(f, l.span, &String::from_utf16_lossy(&value.to_utf16()))?;
+                    }
                     let ty = self.ty(TypeDef::String);
                     Attribute::Constant {
-                        value: self.constant(
-                            ty,
-                            Literal::String {
-                                value: crate::frontend::jsx_attribute(l),
-                            },
-                        ),
+                        value: self.constant(ty, Literal::String { value }),
                     }
                 }
                 None => {
@@ -1960,7 +1990,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, false) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
@@ -2011,7 +2041,14 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty()
+        let mut captures = false;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
+        }
+        if captures
+            || !self.lists.is_empty()
             || !self.sites.is_empty()
             || !collections.is_empty()
             || self
@@ -2051,6 +2088,7 @@ impl<'a> Lower<'a, '_> {
         let title = outputs.get("[TITLE]").copied();
         // A nested mount must keep the wrapper as the parent of its provider.
         // Give it a private member template, outside the public export set.
+        let exports = outputs.clone();
         let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
         let projections = outputs
             .into_iter()
@@ -2162,6 +2200,7 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
             let caller_slot = queries.get(&name).map(|(_, _, v)| v.id);
+            let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2192,6 +2231,8 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
+                // The pipeline replaces the frame and the changes it records.
+                self.export_changes(&f, start, file, &name, e, &exports)?;
                 let saved = self.projection.replace(ProjectionSnapshot::new(
                     &f,
                     &parameters,
@@ -2335,6 +2376,7 @@ impl<'a> Lower<'a, '_> {
                     (trace, false)
                 }
             };
+            self.export_changes(&f, start, file, &name, e, &exports)?;
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {

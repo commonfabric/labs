@@ -1518,3 +1518,49 @@ async fn a_childs_own_prompt_limits_its_parents_next_write() {
         );
     }
 }
+
+#[tokio::test]
+async fn delegated_child_honors_parent_active_deadline_across_wall_clock_sleep() {
+    let mut p = parent();
+    let mut h = helper(&["slow"]);
+    p.limits.elapsed_ms = 500;
+    h.limits.elapsed_ms = 500;
+    let slow = KitTool {
+        descriptor: descriptor("slow", ToolEffect::Change),
+        label: Some(Label::default()),
+        behavior: Behavior::Hang,
+    };
+    let world = world(p, h, vec![slow]);
+    world
+        .script
+        .push([delegate("make a change"), calls(&[("slow", json!({}))])]);
+    let session = world.open("parent-sleep-child").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![command("delegate it")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    // 20-minute wall sleep + 200 ms active before driving leaves 300 ms of
+    // parent active budget; child's own 500 ms budget must clamp to that 300 ms.
+    world.clock.advance_wall(1_200_000);
+    world.clock.advance_active(200);
+    let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+        world.called(Some("slow")).await;
+        // Another 20-minute wall jump while child is waiting must NOT expire it;
+        // advancing active time by the remaining 300 ms must stop both at parent's
+        // active deadline.
+        world.clock.advance_wall(1_200_000);
+        world.clock.advance_active(300);
+    });
+    let report = report.unwrap();
+    assert!(
+        matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
+    );
+    assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+}

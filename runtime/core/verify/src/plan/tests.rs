@@ -1199,6 +1199,74 @@ fn row_remove_requires_a_proven_reference_origin() {
 }
 
 #[test]
+fn a_loop_keeps_the_origin_of_a_reference_that_every_iteration_passes_on() {
+    let (mut plan, _) = Observation::Remove.fixture(0);
+    let caller = &mut plan.functions[0];
+    caller.effects.context.insert(ContextValue::Owner);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    let next = |depth, arguments| Exit::Branch {
+        target: Branch {
+            depth,
+            kind: BranchKind::Continue,
+            arguments,
+        },
+    };
+    let (proven, unbound) = (ValueId(0), ValueId(1));
+    caller.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::Context {
+                value: ContextValue::Owner,
+            },
+        ),
+        instruction(
+            None,
+            Operation::Loop {
+                initial: vec![ValueId(REF_PARAM.0), ValueId(3)],
+                body: Box::new(Block {
+                    parameters: vec![ROW_REF, ROW_REF],
+                    result: None,
+                    instructions: vec![instruction(None, Operation::RowRemove { row: proven })],
+                    exit: next(0, vec![proven, unbound]),
+                }),
+            },
+        ),
+    ];
+    let refused = |change: &dyn Fn(&mut Vec<ValueId>, &mut Block)| {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            let Operation::Loop { initial, body } =
+                &mut changed.functions[0].body.instructions[1].operation
+            else {
+                unreachable!()
+            };
+            change(initial, body);
+        });
+    };
+    refused(&|initial, _| initial.swap(0, 1));
+    refused(&|_, body| body.exit = next(0, vec![unbound, unbound]));
+    refused(&|_, body| {
+        body.instructions[0].operation = Operation::RowRemove { row: unbound };
+    });
+    // The nested block receives the references in the opposite order.
+    refused(&|_, body| {
+        body.instructions.push(instruction(
+            None,
+            Operation::Block {
+                arm: Box::new(Arm {
+                    arguments: vec![unbound, proven],
+                    body: Block {
+                        parameters: vec![ROW_REF, ROW_REF],
+                        result: None,
+                        instructions: vec![],
+                        exit: next(1, vec![ValueId(0), ValueId(1)]),
+                    },
+                }),
+            },
+        ));
+    });
+}
+
+#[test]
 fn helper_calls_require_proven_row_remove_arguments() {
     for depth in [1, 2] {
         let (mut plan, _) = Observation::Remove.fixture(depth);
@@ -5909,6 +5977,29 @@ fn templates_accept_only_known_html_components_and_static_geometry() {
         plan.templates.get_mut(&TEMPLATE).unwrap().root =
             element("svg", vec![element(child, vec![])]);
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
+    }
+    let constant = ConstantId(plan.constants.len() as u32);
+    for (points, valid) in [
+        ("0,1 -2.5,3e2", true),
+        ("", false),
+        ("0,1 2", false),
+        ("0,1 2,1e309", false),
+        ("0,1 2,x", false),
+    ] {
+        plan.constants.truncate(constant.0 as usize);
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String {
+                value: points.into(),
+            },
+        });
+        let mut polygon = element("polygon", vec![]);
+        let TemplateNode::Element { attributes, .. } = &mut polygon else {
+            unreachable!()
+        };
+        attributes.insert("points".into(), Attribute::Constant { value: constant });
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element("svg", vec![polygon]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{points:?}");
     }
 }
 
