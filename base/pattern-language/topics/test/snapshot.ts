@@ -6,7 +6,7 @@
 import { resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { decodeExecutablePlan, parsePlanLock } from "../../test/plan/mod.ts";
+import type { PlanLock } from "../../test/plan/lock.ts";
 import {
   type Bytes,
   decodeServerMessage,
@@ -187,11 +187,10 @@ export async function seed(
   topics: SnapshotTopic[],
   signers: SessionSigners,
 ) {
-  const lock = parsePlanLock(
+  const lock: PlanLock = JSON.parse(
     await Deno.readTextFile(resolve(dir, "instance.lock")),
   );
   const bytes = await Deno.readFile(resolve(dir, "instance.plan"));
-  const plan = decodeExecutablePlan(bytes);
   const planHash = sha256(bytes).toHex();
   const relation = lock.relations.active["entry#Topics.topics"];
   const root = lock.views.active["entry#Topics.[UI]"];
@@ -217,8 +216,7 @@ export async function seed(
     }
     const submit = async (name: Verb, rows: Field[][]) => {
       const verb = lock.exports.active["verb:entry#Topics." + name];
-      const handler = plan.interface.verbs.get(verb)?.handler;
-      if (handler === undefined) throw new Error(`Missing verb ${name}`);
+      if (verb === undefined) throw new Error(`Missing verb ${name}`);
       // Keep URL validation, duplicate checks, and WAL frame counts bounded.
       const limit = name === "file" ? 16 : name === "comment" ? 8 : 4;
       const ids: Bytes[] = [];

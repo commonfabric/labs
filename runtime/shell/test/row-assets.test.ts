@@ -15,12 +15,12 @@ import {
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
-import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   chrome,
+  packagedAssets,
   root,
   run,
   withServer,
@@ -150,22 +150,7 @@ async function build(dir: string) {
       release: undefined,
     };
   }
-  const result = await runDenoCommandWithTemporaryLock({
-    root: fromFileUrl(root),
-    args: (
-      lock,
-    ) => [
-      "run",
-      "-A",
-      "--frozen",
-      "--lock",
-      lock,
-      "runtime/shell/scripts/row-assets.ts",
-      "--out",
-      assets,
-    ],
-  });
-  expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
+  await packagedAssets(assets);
   const core = new URL("runtime/core/", root);
   const release = Deno.env.get("CF_RELEASE");
   await run("cargo", [
@@ -225,11 +210,15 @@ interface Deployment {
   open(address: string): Promise<void>;
 }
 
-/** Starts a fresh directory before the owner has a Home or a device. */
+/**
+ * Starts a fresh directory before the owner has a Home or a device, with
+ * Chrome started with `chromeArgs`.
+ */
 async function withPatterns(
   visit: (deployment: Deployment) => Promise<void>,
   enableSenders = false,
   reviewedSources: string[] = [],
+  chromeArgs: string[] = [],
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -505,7 +494,7 @@ async function withPatterns(
               }
             },
           });
-        }),
+        }, chromeArgs),
     );
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -651,7 +640,16 @@ it("previews an output from before the pattern had an interface", () =>
       );
       const { branch } = await cli("branch", address, String(latest.fields[1]));
       await Deno.writeTextFile(file, source("[UI]: <div>Live shelf</div>"));
-      await cli("save", address, file, "--lock", lock, "--update-lock");
+      await cli(
+        "save",
+        address,
+        file,
+        "--lock",
+        lock,
+        "--update-lock",
+        "--revision",
+        "1",
+      );
       await open(instance);
       const live = page.getByText("Live shelf");
       await live.waitFor();
@@ -1835,38 +1833,53 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
   }, true));
 
 it("discards an untouched preview on exit after opening History from a live view", () =>
-  withPatterns(async ({ page, install, open }) => {
-    const room = await install("patterns/examples/counter/main.tsx", "root");
-    const roomDigest = spaceDigest(room.split("/")[3]);
-    const discard = Promise.withResolvers<void>();
-    let exiting = false;
-    page.on("websocket", (socket) => {
-      socket.on("framesent", ({ payload }) => {
-        if (!exiting || typeof payload === "string" || payload[5] !== 41) {
-          return;
-        }
-        const event = decodeSigned(new Uint8Array(payload));
-        if (
-          event.kind === "event" &&
-          event.target.handler === spaceVerbs.discard &&
-          spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
-        ) discard.resolve();
+  withPatterns(
+    async ({ page, install, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      const roomDigest = spaceDigest(room.split("/")[3]);
+      const discard = Promise.withResolvers<void>();
+      let exiting = false;
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (!exiting || typeof payload === "string" || payload[5] !== 41) {
+            return;
+          }
+          const event = decodeSigned(new Uint8Array(payload));
+          if (
+            event.kind === "event" &&
+            event.target.handler === spaceVerbs.discard &&
+            spaceDigest(didFromPublicKey(event.spaceId)) === roomDigest
+          ) discard.resolve();
+        });
       });
-    });
-    await open(room);
-    const button = (name: string) =>
-      page.getByRole("button", { name, exact: true });
-    await button("+ Increment").click();
-    await page.getByText("Counter is the 1st number").waitFor();
-    await settled(page);
-    await page.getByRole("link", { name: "History" }).click();
-    await button("Step back").click();
-    await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
-      .waitFor();
-    exiting = true;
-    await page.goto("about:blank");
-    await withStuckNet(discard.promise, "History preview discard on page exit");
-  }));
+      await open(room);
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      await button("+ Increment").click();
+      await page.getByText("Counter is the 1st number").waitFor();
+      await settled(page);
+      await page.getByRole("link", { name: "History" }).click();
+      await button("Step back").click();
+      await page.locator('fieldset[aria-busy="false"]').getByText(/Preview #/)
+        .waitFor();
+      exiting = true;
+      await page.goto("about:blank");
+      await withStuckNet(
+        discard.promise,
+        "History preview discard on page exit",
+      );
+    },
+    false,
+    [],
+    [
+      // Where each document gets a frame host of its own, as Chrome does by
+      // default, neither Playwright nor DevTools reports what the document
+      // being left sends once the navigation commits, though a server still
+      // receives it. This test watches the page's frames, so it keeps the
+      // document in the host it was loaded in.
+      "--disable-features=RenderDocument",
+    ],
+  ));
 
 it("starts the worker before the first screen and waits to run the pattern", () =>
   withPatterns(async ({ page, install, writer, open }) => {

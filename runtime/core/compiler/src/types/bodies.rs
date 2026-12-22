@@ -2,6 +2,13 @@
 use super::*;
 
 impl Ty {
+    fn without_local_effect(self) -> Self {
+        match self {
+            T::Function(args, result, Effect::Local) => T::Function(args, result, Effect::Pure),
+            ty => ty,
+        }
+    }
+
     fn contains_local_collection(&self) -> bool {
         match self {
             T::Map(..) | T::Set(_) => true,
@@ -160,10 +167,16 @@ impl<'a> Checker<'a, '_> {
         {
             let args = self.parameters(&f.params, &[])?;
             let result = self.annotation(&ret.type_annotation)?;
-            self.values
-                .insert(k.clone(), T::Function(args.into(), result.into(), true));
+            self.values.insert(
+                k.clone(),
+                T::Function(args.into(), result.into(), Effect::State),
+            );
         }
         let reads = self.session_reads;
+        let arrow = matches!(v.init, Some(Expression::ArrowFunctionExpression(_)));
+        if let (true, Some(k)) = (arrow, &key) {
+            self.defining.push(k.clone());
+        }
         let t = match (&v.init, expected) {
             (None, None) => return Err(self.bad(v.span, "write a type or initializer")),
             (None, Some(t)) => t,
@@ -200,6 +213,17 @@ impl<'a> Checker<'a, '_> {
                     t.wide()
                 }
             }
+        };
+        if arrow && key.is_some() {
+            self.defining.pop();
+        }
+        let t = if key
+            .as_ref()
+            .is_some_and(|key| self.source().module.contains(&key.1))
+        {
+            t.without_local_effect()
+        } else {
+            t
         };
         if let Some(k) = key {
             self.active.remove(&k);
@@ -255,12 +279,12 @@ impl<'a> Checker<'a, '_> {
         Ok(self.function_with_write(f, &[])?.0)
     }
 
-    /// Returns the first write site when checking the body of an inline callback.
+    /// Returns the first mutation when checking the body of an inline callback.
     pub(super) fn function_with_write(
         &mut self,
         f: &'a Function<'a>,
         context: &[Ty],
-    ) -> Result<(Ty, Option<Span>)> {
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
         let body = f.body.as_ref().ok_or_else(|| {
             self.bad(
                 f.span,
@@ -301,15 +325,25 @@ impl<'a> Checker<'a, '_> {
         if let (Some(k), Some(t)) = (&key, &result) {
             self.values.insert(
                 k.clone(),
-                T::Function(args.clone().into(), t.clone().into(), true),
+                T::Function(args.clone().into(), t.clone().into(), Effect::State),
             );
         }
         if let Some(k) = &key {
             self.functions.push((k.clone(), result.is_some()));
+            self.defining.push(k.clone());
         }
-        let (ty, write) = self.body(body, args, result, false)?;
+        let (mut ty, mut write) = self.body(body, args, result, false)?;
+        // A caller cannot see the local values of a function at module scope.
+        if key
+            .as_ref()
+            .is_some_and(|key| self.source().module.contains(&key.1))
+        {
+            ty = ty.without_local_effect();
+            write = write.filter(|(effect, _)| *effect != Effect::Local);
+        }
         if key.is_some() {
             self.functions.pop();
+            self.defining.pop();
         }
         if let Some(k) = key {
             self.active.remove(&k);
@@ -327,7 +361,7 @@ impl<'a> Checker<'a, '_> {
         f: &'a ArrowFunctionExpression<'a>,
         ctx: &[Ty],
         result: Option<Ty>,
-    ) -> Result<(Ty, Option<Span>)> {
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
         if f.r#async || f.type_parameters.is_some() {
             return Err(self.bad(f.span, "write a synchronous arrow with concrete parameters"));
         }
@@ -352,7 +386,7 @@ impl<'a> Checker<'a, '_> {
         args: Vec<Ty>,
         expected: Option<Ty>,
         expression: bool,
-    ) -> Result<(Ty, Option<Span>)> {
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
         for ((key, path), ty) in &prior.facts {
@@ -370,7 +404,11 @@ impl<'a> Checker<'a, '_> {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
-        let write = std::mem::replace(&mut self.flow, prior).first_write;
+        let flow = std::mem::replace(&mut self.flow, prior);
+        let write = flow
+            .first_write
+            .map(|span| (Effect::State, span))
+            .or_else(|| flow.first_local.map(|span| (Effect::Local, span)));
         if !ends {
             results.push(T::Undefined)
         }
@@ -397,7 +435,11 @@ impl<'a> Checker<'a, '_> {
             return Err(self.error(body.span, "Map and Set must stay in the function"));
         }
         Ok((
-            T::Function(args.into(), result.into(), write.is_some()),
+            T::Function(
+                args.into(),
+                result.into(),
+                write.map_or(Effect::Pure, |(effect, _)| effect),
+            ),
             write,
         ))
     }

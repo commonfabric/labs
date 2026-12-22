@@ -178,25 +178,3 @@ outcome, including the refusal class or the cause of a fault.
 
 The command exits with `0` when all tests pass, `1` on test failure, or
 `2` for a compile or usage error. Argument errors go to stderr.
-
-## Run the rewrite checks
-
-From the repository root, run the [parity suite](../../base/pattern-language/parity/).
-
-```sh
-deno test -A --frozen base/pattern-language/parity/ --shuffle=$(deno task -q test-seed)
-```
-
-Each `patternTest` in a parity map names a test in the
-[native fixtures](../../runtime/core/cf/tests/fixtures/parity/).
-The suite stages the fixtures with source from the current rewrites in
-one temporary directory, runs `cf test --json --seed 42` on those
-files, and compares the passing names with the maps. Run the suite to
-resolve the fixtures' local imports.
-
-These checks cover profile selection in Lunch Poll, author attribution
-and a stranger's filing in Topics, catalog filtering in Home, and the
-paging handler in FabriChat. The suite also runs the full applications
-through plain evaluation and server-delivered gestures. Those checks
-include creation inputs, policy bindings, and nested controls that the
-native pattern tests cannot yet express or execute.

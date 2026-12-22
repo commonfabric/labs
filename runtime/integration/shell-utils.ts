@@ -57,20 +57,9 @@ export async function waitForShellReady(page: Page): Promise<void> {
  * Logs `page`'s shell in as `identity`, passing the key over the boundary. The
  * astral boundary carries only what JSON can express, so the key pair crosses
  * in the `FabricValue` JSON encoding, which is a string.
- *
- * @throws If `identity` is not a `noble` implementation: a key pair holding
- *   handles has no JSON encoding, `CryptoKey` material being unreachable.
  */
 export async function login(page: Page, identity: Identity): Promise<void> {
-  const { keyPair } = identity;
-
-  if (!keyPair.hasMaterial) {
-    throw new Error(
-      "Could not serialize identity. Requires 'noble' implementation.",
-    );
-  }
-
-  const serializedId = jsonFromFabricValue(keyPair);
+  const serializedId = jsonFromFabricValue(identity.keyPair);
 
   // Everything from here on runs against the page, and every way it can fail
   // says nothing about the page it failed against. The runtime handshake below
