@@ -139,23 +139,39 @@ export async function leaveRowSpace(
   return resumeRun(directory, target, id);
 }
 
+/** A link can omit the instance, which a pending Home run already names. */
+interface InvitationTarget {
+  /** Space DID from the link. */
+  did: string;
+
+  /** Instance supplied by the link or a successful preview. */
+  instance?: string;
+
+  /** Previews the invitation only when neither the link nor Home has a route. */
+  open(instance?: string): Promise<MembershipTarget>;
+}
+
 /** Starts redemption, or records a membership already granted by creation. */
 export async function joinRowSpace(
-  target: MembershipTarget,
+  destination: MembershipTarget | InvitationTarget,
   directory: PersonalDirectory,
   invitationId = "",
   secret?: Bytes,
   eventId?: string,
 ) {
+  const { did, instance } = destination;
+  const pending = invitationId || eventId
+    ? (await directory.pending()).find((run) =>
+      run.kind === "join" && run.did === did &&
+      (instance === undefined || run.instance === instance) &&
+      run.invitationId === invitationId && run.needsSecret === !!secret
+    )
+    : undefined;
+  const target = "open" in destination
+    ? await destination.open(instance ?? pending?.instance)
+    : destination;
   checkTarget(directory, target);
-  if (invitationId || eventId) {
-    const pending = (await directory.pending()).find((run) =>
-      run.kind === "join" && run.did === target.did &&
-      run.instance === target.instance && run.invitationId === invitationId &&
-      run.needsSecret === !!secret
-    );
-    if (pending) return resumeRun(directory, target, pending.id, secret);
-  }
+  if (pending) return resumeRun(directory, target, pending.id, secret);
   const id = await directory.join(
     target.did,
     target.instance,

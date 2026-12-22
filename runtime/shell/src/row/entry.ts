@@ -852,19 +852,26 @@ export async function startRowShell(
         { address, instance: route, arguments: { secret, invitationId } },
       ) {
         const { connect, principal, did, remote } = await invitation(address);
-        // A direct join without a route needs the same authenticated preview.
-        const instance = route ?? previewedInstance ??
-          (await previewInvitation(remote, route, invitationId, secret))
-            .instance;
         const personal = await directoryFor(connect, principal);
-        const target = membershipTarget(
-          remote.driver,
-          principal,
-          location.host,
-          did,
-          instance,
+        // A spent invitation cannot be previewed again after a lost receipt.
+        const open = async (instance?: string) => {
+          const id = instance ??
+            (await previewInvitation(remote, route, invitationId, secret))
+              .instance;
+          return membershipTarget(
+            remote.driver,
+            principal,
+            location.host,
+            did,
+            id,
+          );
+        };
+        await joinRowSpace(
+          { did, instance: route ?? previewedInstance, open },
+          personal,
+          invitationId,
+          secret,
         );
-        await joinRowSpace(target, personal, invitationId, secret);
         location.replace(rowLocation(new URL(location.href), {
           address: address.replace(/~space$/, "~root"),
           embed: false,
