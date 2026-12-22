@@ -45,11 +45,32 @@ export const setSearchQueryHandler = handler<
 
 export const toggleEditorHandler = handler<
   { id: string; status: string; note: string },
-  Pick<M1TrackerState, "draftId" | "draftStatus" | "draftNote">
+  Pick<
+    M1TrackerState,
+    "activeView" | "draftId" | "draftStatus" | "draftNote" | "prAnnotations"
+  >
 >(({ id, status, note }, s) => {
   s.draftId = id;
-  s.draftStatus = id === "" ? "" : status;
-  s.draftNote = id === "" ? "" : note;
+  if (id === "") {
+    s.draftStatus = "";
+    s.draftNote = "";
+    return;
+  }
+  if (s.activeView === "prs" && status === "" && note === "") {
+    let foundStatus = "normal";
+    let foundNote = "";
+    for (const a of s.prAnnotations) {
+      if (a.key === id) {
+        foundStatus = `${a.priority}`;
+        foundNote = a.note;
+      }
+    }
+    s.draftStatus = foundStatus;
+    s.draftNote = foundNote;
+    return;
+  }
+  s.draftStatus = status;
+  s.draftNote = note;
 });
 
 export const setDraftIdHandler = handler<

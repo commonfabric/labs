@@ -170,7 +170,7 @@ export const PrPipelineView = pattern(
                         onClick={() =>
                           s.onToggleAnnotator({
                             id: s.editingPrKey === row.key ? "" : row.key,
-                            status: "normal",
+                            status: "",
                             note: "",
                           })}
                       >

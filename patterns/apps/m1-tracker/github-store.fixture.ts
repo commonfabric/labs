@@ -1,6 +1,6 @@
 /**
  * Full-shape compiled-row fixture matching CFS's `cf-github-store` contract
- * (`available` + `pullRequestItems` singleton array projecting all 27
+ * (`available` + `pullRequestItems` singleton array projecting all 26
  * per-field `PerUser<Private<...>>` columns, plus `publish` and `unavailable`).
  * Using the full per-field projection keeps `labs` CI honest against the 4 MiB
  * flow-analysis work budget when binding to the real CFS `cf-github-store`.

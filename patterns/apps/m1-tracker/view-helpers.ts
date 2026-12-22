@@ -163,13 +163,14 @@ export function formatLiveStoreMarkdown(
       : r.draft
       ? "draft"
       : r.state.toLowerCase();
+    const cubic = r.cubicThreadsUnknown
+      ? "unknown"
+      : r.cubicUnresolvedThreads === 0 && r.cubicSignedOff
+      ? "signed off"
+      : `${r.cubicUnresolvedThreads} unresolved`;
     return `- ${ref} — ${
       escapeMarkdownText(r.title)
-    } · \`${state}\` · CI: \`${r.checkRollup.toLowerCase()}\` · Cubic: ${
-      r.cubicThreadsUnknown
-        ? "unknown"
-        : `${r.cubicUnresolvedThreads} unresolved`
-    }`;
+    } · \`${state}\` · CI: \`${r.checkRollup.toLowerCase()}\` · Cubic: ${cubic}`;
   }).join("\n");
 }
 
