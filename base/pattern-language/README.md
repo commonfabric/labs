@@ -1,12 +1,12 @@
-# Compiled row authoring types
+# Pattern authoring types
 
 Import declarations from `@commonfabric/pattern-language`. TypeScript checks
 assignability and the data types visible at these declarations. The
 [Rust compiler](../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
-checks the source against the compiled-row language rules, including
-restrictions on stored values, symbol resolution, and reference provenance.
-Those rules disallow `any` and reserve `unknown` for opaque values. The package
-uses the policy definitions in `@commonfabric/api/cfc-authoring`.
+checks the source against the pattern language rules, including restrictions on
+stored values, symbol resolution, and reference provenance. Those rules disallow
+`any` and reserve `unknown` for opaque values. The package uses the policy
+definitions in `@commonfabric/api/cfc-authoring`.
 
 Use `[UI]` for the default view. A pattern can also return JSX under `[UI.web]`,
 `[UI.terminal]`, `[UI.swiftUI]`, or another static member of the imported `UI`
@@ -208,8 +208,8 @@ vectors hold the resulting scores and distances for the operation library.
 ## Pattern tests
 
 Run `cf test main.test.ts` from the pattern directory. See
-[Testing a compiled row pattern](../../docs/development/pattern-tests.md) for
-setup, examples, and failure reports.
+[Testing a pattern](../../docs/development/pattern-tests.md) for setup,
+examples, and failure reports.
 
 Put exported tests in a sibling `*.test.ts` or `*.test.tsx` module. Import
 patterns, their types, and the test declarations from

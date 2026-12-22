@@ -1,4 +1,4 @@
-//! Runs compiled-row spaces with operator-configured public assets.
+//! Runs spaces with operator-configured public assets.
 
 #![deny(unsafe_code)]
 

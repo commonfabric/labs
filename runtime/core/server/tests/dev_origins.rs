@@ -84,7 +84,7 @@ impl Server {
             .unwrap();
         server.address = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
             .unwrap_or_else(|| panic!("Server failed to start: {line}"))
             .parse()
             .unwrap();

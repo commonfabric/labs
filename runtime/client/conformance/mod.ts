@@ -28,7 +28,7 @@ async function start(server: string, seed: string, config: string) {
       write(chunk) {
         log = (log + chunk).slice(-8192);
         const address =
-          /^Compiled-row server listening on (127\.0\.0\.1:\d+)\n/m.exec(log);
+          /^Common Fabric server listening on (127\.0\.0\.1:\d+)\n/m.exec(log);
         if (address) ready.resolve("http://" + address[1]);
       },
       close() {

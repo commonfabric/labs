@@ -1,4 +1,4 @@
-/** The byte transport for an authenticated compiled-row session. */
+/** The byte transport for an authenticated runtime session. */
 
 import type { EngineView } from "../driver/engine.ts";
 import { parseAddressStrict } from "../address/mod.ts";

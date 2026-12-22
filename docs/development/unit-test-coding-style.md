@@ -9,9 +9,9 @@ browser tests answer to different conventions —
 [`waiting-in-tests.md`](waiting-in-tests.md) for the rule against polling,
 which applies to unit tests too.
 
-For a test under `patterns/`, follow [Testing a compiled row
-pattern](pattern-tests.md). The compiler produces a plan that `cf test`
-runs locally. State which principal acts and what each viewer can observe.
+For a test under `patterns/`, follow [Testing a pattern](pattern-tests.md).
+The compiler produces a plan that `cf test` runs locally. State which
+principal acts and what each viewer can observe.
 
 Not every test file in the tree follows this guide, so a neighboring file is
 not evidence of what to write. A new file follows this guide closely. An edit

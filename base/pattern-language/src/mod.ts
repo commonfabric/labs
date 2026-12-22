@@ -1,4 +1,4 @@
-/** The authoring imports for the compiled row language. */
+/** The authoring imports for the pattern language. */
 
 export type * from "@commonfabric/api/cfc-authoring";
 

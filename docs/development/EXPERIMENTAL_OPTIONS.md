@@ -11,7 +11,7 @@ Record its default, owner, purpose and the condition for removing it.
 
 ## Trusted action endorsement
 
-The compiled-row server owns `require_plan_endorsement` in `creation.json`.
+The server owns `require_plan_endorsement` in `creation.json`.
 The temporary default is `false`. A pattern can declare a trusted action on
 its own verified template. Set it to `true` to require deployment approval
 of the plan hash or the specific binding. Both modes require a signed

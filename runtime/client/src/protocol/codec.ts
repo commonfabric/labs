@@ -1,5 +1,5 @@
 /**
- * Defines the browser-host wire contract for compiled-row session messages
+ * Defines the browser-host wire contract for runtime session messages
  * using the TypeScript CRAB v1 envelope. The browser adapter assigns a
  * separate delivery number to each fragment passed to the core.
  */

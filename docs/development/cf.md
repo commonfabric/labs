@@ -183,7 +183,7 @@ allows imports from `patterns/system/fabrifile`. The paths still select
 the tests. Each selected file and its local imports must resolve inside
 the root, including through symbolic links.
 
-See [Testing a compiled row pattern](pattern-tests.md) for a runnable example,
+See [Testing a pattern](pattern-tests.md) for a runnable example,
 the step functions, and how to reproduce failures.
 
 ## Connect and save a pattern

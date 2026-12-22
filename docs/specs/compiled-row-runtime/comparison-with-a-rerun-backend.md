@@ -1,6 +1,6 @@
 # Comparison with a backend that reruns queries
 
-A comparison that sits beside [the compiled row runtime](README.md). It
+A comparison that sits beside [the Common Fabric runtime](README.md). It
 describes how one production reactive backend commits writes, invalidates
 and reruns queries, limits work, pages, schedules, syncs, and stores data.
 This document calls it the _reference system_ and does not name it. The

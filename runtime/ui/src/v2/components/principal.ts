@@ -1,4 +1,4 @@
-/** Principal controls for a compiled row template. */
+/** Principal controls for a template. */
 
 import { html, LitElement } from "lit";
 

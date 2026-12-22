@@ -1,4 +1,4 @@
-/** Browser entry points for compiled-row shells and their isolated hosts. */
+/** Browser entry points for shells and their isolated hosts. */
 
 export * from "./directory.ts";
 export * from "./membership.ts";

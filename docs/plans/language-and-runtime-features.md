@@ -1,7 +1,7 @@
 # Language and runtime features that patterns in general need
 
-This plan finishes parts of the compiled row runtime that are specified and not
-built, and adds a few small features. Importers, pipelines that react to stored
+This plan finishes parts of the Common Fabric runtime that are specified and
+not built, and adds a few small features. Importers, pipelines that react to stored
 rows, and agents that use patterns all need them, and so do ordinary patterns.
 Larger systems, such as a host for connectors or a queue for model work, are
 planned separately once these exist. The research behind this plan is in the

@@ -1,7 +1,7 @@
 /**
  * Holds the Benchmarks workflow to what the dashboard reads it for: running
  * every benchmark file the dashboard names, and checking the report it
- * uploads. The separate compiled row job publishes JSON Lines outside the
+ * uploads. The separate `compiled-row` job publishes JSON Lines outside the
  * dashboard report.
  *
  * Two of the dashboard's numbers rest on a benchmark named outright -- the

@@ -40,7 +40,7 @@ pub struct InvalidId;
 
 impl fmt::Display for InvalidId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Expected a canonical compiled-row version 1 identifier")
+        formatter.write_str("Expected a canonical version 1 identifier")
     }
 }
 

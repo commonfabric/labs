@@ -1634,7 +1634,7 @@ shown to the reviewer. Neither authorizes new readers.
 
 If only the bakers may read the saved copy, keep that restriction on the
 reviewed copy too. With `UserRole<"bakers">` as the sole reader clause,
-the compiled language has no rule that releases the copy to everyone on
+the pattern language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.

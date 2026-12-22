@@ -1312,7 +1312,7 @@ pub async fn serve(
         .fallback(build_asset)
         .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
-    eprintln!("Compiled-row server listening on {}", state.address);
+    eprintln!("Common Fabric server listening on {}", state.address);
     if let Some(interconnect) = interconnect {
         eprintln!(
             "Accepting routers on {}",

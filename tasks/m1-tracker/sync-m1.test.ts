@@ -1,7 +1,7 @@
 /**
  * Unit tests for `tasks/m1-tracker/sync-m1.ts` Astra, Cubic, CI check
  * classification, head-freshness, operator allowlist, snapshot atomicity,
- * and Compiled Row Runtime v2 lexical record encoding.
+ * and the runtime's lexical record encoding.
  */
 
 import { test } from "@commonfabric/test-support/test";

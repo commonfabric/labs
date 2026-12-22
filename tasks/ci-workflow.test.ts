@@ -1842,7 +1842,7 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("compiled row releases pin both binaries while Watershed consumes Linux", async () => {
+test("runtime releases pin both binaries while Watershed consumes Linux", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const { build, publish, "build-macos-arm64": mac } = release.jobs;
   assertEquals((release.on.push as { branches: string[] }).branches, [

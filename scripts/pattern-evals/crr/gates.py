@@ -1,4 +1,4 @@
-"""Local, model-free compiled-row toolchain and report parsers."""
+"""Local, model-free pattern toolchain and report parsers."""
 import json
 import os
 from pathlib import Path

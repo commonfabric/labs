@@ -42,7 +42,7 @@ impl<'a> Server<'a> {
             let mut line = String::new();
             let length = stderr.read_line(&mut line).unwrap();
             assert_ne!(length, 0, "The server stopped");
-            if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
+            if let Some(addr) = line.strip_prefix("Common Fabric server listening on ") {
                 break addr.trim().to_string();
             }
             eprint!("{line}");

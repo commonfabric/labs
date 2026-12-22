@@ -1,4 +1,4 @@
-# Runtime
+# Common Fabric runtime
 
 Common Fabric compiles each [pattern](02-pattern-language.md) into a
 [verified plan](03-compiler-and-plan.md). The Rust engine executes the plan

@@ -1,6 +1,6 @@
 /**
  * Pure domain helpers (theme pills, labels, parsers, Topics rollups, decisions)
- * for the Artifacts M1 Project Tracker (Compiled Row v2).
+ * for the Artifacts M1 Project Tracker.
  */
 
 import type {

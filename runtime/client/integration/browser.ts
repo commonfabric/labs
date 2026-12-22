@@ -216,7 +216,7 @@ export async function withServer(
       write(chunk) {
         log += chunk;
         const match =
-          /(?:Row shell|Compiled-row server) listening on (127\.0\.0\.1:\d+)\n/
+          /(?:Row shell|Common Fabric server) listening on (127\.0\.0\.1:\d+)\n/
             .exec(
               log,
             );

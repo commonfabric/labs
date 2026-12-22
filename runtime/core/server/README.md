@@ -1,4 +1,4 @@
-# Compiled-row server
+# Common Fabric server
 
 `cf serve` serves a directory of spaces. A signed `create` publishes each space.
 Its durable member relation determines access. A principal can open a session

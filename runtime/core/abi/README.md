@@ -1,4 +1,4 @@
-# Compiled-row byte ABI
+# Byte ABI
 
 The Rust library and WebAssembly exports use the same v1 frames. A frame starts
 with the five bytes `CRAB\x01`. The called entry point determines the rest of

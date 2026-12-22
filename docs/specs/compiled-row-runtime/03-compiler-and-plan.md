@@ -831,7 +831,7 @@ error: this write to a field anyone in the space may read reveals whether
   kernel refuses it for the reads of all paths to it, taken together.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
   (PLAN-79). The native compiler checks patterns written in the
-  compiled-row language (LANG-99).
+  pattern language (LANG-99).
 
 ### The interface
 

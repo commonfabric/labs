@@ -1,4 +1,4 @@
-//! Authenticated transport and fair scheduling for a compiled-row core.
+//! Authenticated transport and fair scheduling for the runtime's core.
 
 #![forbid(unsafe_code)]
 

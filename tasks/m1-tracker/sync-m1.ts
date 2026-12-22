@@ -1,6 +1,6 @@
 #!/usr/bin/env -S deno run --allow-run=gh --allow-env --allow-read
 /**
- * Watershed (Compiled Row Runtime v2) GitHub PR + Topics sync collector for the
+ * Watershed GitHub PR + Topics sync collector for the
  * Artifacts M1 Project Tracker (`patterns/apps/m1-tracker/main.tsx`).
  *
  * Uses your local `gh` CLI authentication (zero GitHub tokens ever touch Fabric

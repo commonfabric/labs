@@ -32,7 +32,7 @@ and the next request, around each tool call, and before the first request.
 - **HTEST-1.** _Harness time_ is the elapsed time of a span, less the time
   the harness spent waiting on a model gateway, on a server of the engine,
   on a tool endpoint, and on a `runsc` command. The kit takes each wait
-  outside the harness: the scripted gateway, the row server, and the kit's
+  outside the harness: the scripted gateway, the server, and the kit's
   tool endpoint each record when a request arrived and when its response
   left, and the kit installs a wrapper as the configured `runsc` command
   that records when it started and when it exited. The harness does not
@@ -387,7 +387,7 @@ behavior are in modules 26 to 28.
 - **To the contracts lane's
   [conformance kit](../../history/plans/compiled-row-runtime/contracts-lane.md).**
   That kit is for clients of the engine. This one is for harnesses. They
-  share the row server's fixtures and nothing else.
+  share the server's fixtures and nothing else.
 
 ## Open questions
 

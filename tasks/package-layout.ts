@@ -10,7 +10,7 @@ import { existsSync } from "@std/fs/exists";
 /** The directories whose subdirectories are packages. */
 export const PACKAGE_PARENTS = ["base", "runtime"] as const;
 
-/** Compiled-row sources share the pattern categories and have their own checker. */
+/** Pattern sources share the pattern categories and have their own checker. */
 export const ROW_PATTERNS_DIR = "patterns";
 
 /** The packages that sit at the top level of the repository. */

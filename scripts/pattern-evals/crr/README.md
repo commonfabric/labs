@@ -1,4 +1,4 @@
-# Pipeline 2 · compiled-row evaluation
+# Pipeline 2 · pattern evaluation
 
 Run from this directory with Python 3.10+ and the sibling `../judge` scripts.
 Use `--labs DIR` to select the checkout under test. The Chrome driver uses the

@@ -1,4 +1,4 @@
-"""Compiled-row runner contracts with local tools and no model calls."""
+"""Curriculum runner contracts with local tools and no model calls."""
 import contextlib
 import io
 import json

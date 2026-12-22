@@ -92,7 +92,7 @@ impl Bakery {
         reader.read_line(&mut line).unwrap();
         let addr = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
             .unwrap_or_else(|| panic!("{line}"));
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut reader, &mut std::io::stderr());

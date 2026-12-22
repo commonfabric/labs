@@ -2,7 +2,7 @@
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
 /**
- * Artifacts M1 Project Tracker — Level 2 Compiled Row Runtime v2 Pattern.
+ * Artifacts M1 Project Tracker — Level 2 pattern.
  *
  * First-class SQLite `PerSpace` row tables + live cross-space `InstanceRef`
  * bindings to Watershed's single Topics board and CFS's `cf-github-store`.
@@ -169,7 +169,7 @@ export const M1Tracker = pattern(
                     <cf-vstack gap="1">
                       <cf-heading level={1} noMargin>{state.title}</cf-heading>
                       <cf-text variant="body-compact" tone="muted">
-                        Compiled Row v2 · Watershed Topics &amp; cf-github-store
+                        Watershed Topics &amp; cf-github-store
                         {viewerDisplayName(state.profile, viewer) !== ""
                           ? ` · ${viewerDisplayName(state.profile, viewer)}`
                           : ""}

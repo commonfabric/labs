@@ -447,7 +447,7 @@ def render_gallery(run_dir, entries, out_path):
 </style>
 </head>
 <body>
-  <h1>Compiled-Row Visual Gallery · {html.escape(run_dir.name)}</h1>
+  <h1>Visual Gallery · {html.escape(run_dir.name)}</h1>
   <p class="sub">Render pass: {smoke_pass}/{total} · Interaction verified: {interactions}/{total}{html.escape(judge_line)}</p>
   {"".join(cards)}
 </body>
@@ -513,7 +513,7 @@ def browser_batch(items, cf_bin, assets_dir, results):
         ])
         serve = [str(cf_bin), "serve", str(deploy_dir), "--assets", str(assets_dir),
                  "--compile-mode", "in-process"]
-        listening = f"Compiled-row server listening on 127.0.0.1:{port}"
+        listening = f"Common Fabric server listening on 127.0.0.1:{port}"
         with runner_process.service(serve, listening):
             manifest_items = []
             for item in items:

@@ -1,5 +1,5 @@
 /**
- * Checks the compiled row sources against the pending ruling inventory.
+ * Checks the runtime sources against the pending ruling inventory.
  * `deno task check-ruling-markers --json` includes each site for owner review.
  * The inventory tracks coverage by requirement, not by implementation site.
  */

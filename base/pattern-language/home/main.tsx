@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** A private, single-owner Home over compiled rows. */
+/** A private, single-owner Home. */
 
 // deno-lint-ignore cf-package/no-self-import -- Exercise the public authoring module.
 import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";

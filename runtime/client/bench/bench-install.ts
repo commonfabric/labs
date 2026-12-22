@@ -376,7 +376,9 @@ export async function install(
         write(chunk) {
           log = (log + chunk).slice(-8192);
           const match =
-            /^Compiled-row server listening on (127\.0\.0\.1:\d+)\n/m.exec(log);
+            /^Common Fabric server listening on (127\.0\.0\.1:\d+)\n/m.exec(
+              log,
+            );
           if (match) ready.resolve(match[1]);
         },
         close() {

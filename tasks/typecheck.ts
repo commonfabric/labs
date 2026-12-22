@@ -119,7 +119,7 @@ export const UNCHECKED_TREES: readonly UncheckedTree[] = [
     because: "the Rust Cargo workspace for the runtime. Its helper " +
       "scripts (`run-wasm-tests.mjs`, vector generators) run under Node or " +
       "standalone Deno outside the Deno workspace graph and are verified by " +
-      "the compiled-row core test suite.",
+      "the runtime core test suite.",
   },
 ];
 

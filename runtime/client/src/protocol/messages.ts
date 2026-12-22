@@ -1,5 +1,5 @@
 /**
- * The routing envelope for the compiled-row session protocol. String
+ * The routing envelope for the runtime session protocol. String
  * identifiers and plan hashes are lowercase hex keys for raw bytes.
  */
 

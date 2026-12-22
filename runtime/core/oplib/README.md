@@ -1,4 +1,4 @@
-# Compiled-row operation library
+# Operation library
 
 The native and WebAssembly builds execute the same Rust operations over binary64
 numbers, bounded signed bigints, extended UTF-8 text, and local data. Runtime

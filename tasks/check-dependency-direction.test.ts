@@ -81,7 +81,7 @@ describe("check-dependency-direction", () => {
       ).toEqual([]);
     });
 
-    it("returns a compiled row pattern's import from a later category", async () => {
+    it("returns a pattern's import from a later category", async () => {
       expect(
         await violationsIn({
           "patterns/system/home/home.tsx":

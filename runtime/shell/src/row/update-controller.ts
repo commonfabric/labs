@@ -1,4 +1,4 @@
-/** Browser lifecycle of the compiled-row shell. */
+/** Browser lifecycle of the shell. */
 
 import {
   type Deployment,

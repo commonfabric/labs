@@ -35,7 +35,7 @@ records the work packages for each module.
 The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
 lists the cell runtime, Memory v2, server execution, transformer, schema
 generator and related designs in [the archive](../history/specs/). Each
-record names its successor in the compiled row specification.
+record names its successor in the runtime specification.
 
 ## Contextual Flow Control
 

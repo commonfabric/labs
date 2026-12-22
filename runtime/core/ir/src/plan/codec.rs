@@ -54,7 +54,7 @@ pub enum CodecError {
 
 impl fmt::Display for CodecError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Invalid compiled-row plan encoding ({self:?})")
+        write!(formatter, "Invalid plan encoding ({self:?})")
     }
 }
 

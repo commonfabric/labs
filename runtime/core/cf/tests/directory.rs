@@ -194,7 +194,7 @@ impl Server {
         }
         let Some(addr) = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
         else {
             return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
         };

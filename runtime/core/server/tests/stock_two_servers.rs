@@ -58,7 +58,7 @@ impl Server {
             .unwrap();
         let addr = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
             .unwrap_or_else(|| panic!("{line}"))
             .parse()
             .unwrap();

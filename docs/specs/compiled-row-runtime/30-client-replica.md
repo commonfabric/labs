@@ -1,6 +1,6 @@
 # Client replica
 
-Module 30 of [the compiled row runtime](README.md). It specifies what an
+Module 30 of [the runtime](README.md). It specifies what an
 engine client keeps on its own device between sessions: a SQLite file that
 holds rows the server sent, the positions they are current at, label
 entries, plans, and unsettled events. It says how a client starts from that

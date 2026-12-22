@@ -1,0 +1,1 @@
+{"date": "2026-12-31", "from": {"k": "unit", "s": "tasks", "n": "check-dependency-direction > findViolations() > returns a compiled row pattern's import from a later category"}, "to": {"k": "unit", "s": "tasks", "n": "check-dependency-direction > findViolations() > returns a pattern's import from a later category"}}

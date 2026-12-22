@@ -29,7 +29,7 @@ The Rapids job declares GitHub's `toolshed` environment, which holds
 production job downloads the selected commit's artifacts itself and fails with
 a message naming that commit if they are absent.
 
-## Fetch a compiled row CLI by commit
+## Fetch the CLI by commit
 
 `compiled-row-publish.yml` publishes `cf` for Linux x86-64 and
 `cf-macos-arm64` for Apple silicon from `main`. After a successful

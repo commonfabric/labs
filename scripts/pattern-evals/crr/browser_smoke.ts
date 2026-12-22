@@ -1,4 +1,4 @@
-/** Headless Chrome smoke & screenshot runner for compiled-row evals. */
+/** Headless Chrome smoke & screenshot runner for pattern evals. */
 
 import { chromium, errors, type Page } from "playwright-core";
 

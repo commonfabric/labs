@@ -294,7 +294,7 @@ citation or marker count alone cannot establish conformance.
 
 For the harness, follow the
 [clause derivation](../specs/agent-harness/04-cfc-spec-correspondence.md)
-and the [compiled runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+and the [runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
 The loop checks observations in `runtime/core/harness/loop/src/labels.rs`.
 The browsing and web providers live in `runtime/core/harness/browsing/` and
 `runtime/core/harness/web/`. Check changes to those boundaries against

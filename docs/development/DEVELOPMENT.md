@@ -448,6 +448,14 @@ come up.
   them is about how many people a space has. As with spelling, an identifier
   named for shared spaces, `sharedSpaceCatalog` among them, keeps its name:
   changing it is a rename, not a word-choice fix.
+- **`the Common Fabric runtime`**, or `the runtime` for short, not `the compiled
+  row runtime` or `the row runtime`, for the Rust runtime in `runtime/core/`. Its
+  parts take no adjective either: the server, the shell, patterns, plans, and
+  the pattern language, not the compiled-row server or compiled row patterns.
+  The old names are kept for text that contrasts this runtime with the
+  Deno-based runtime it replaced. Identifiers named for the old name, such as
+  `docs/specs/compiled-row-runtime/`, `compiled-row-core.yml`, and
+  `check-row-patterns`, keep their names: changing one is a rename.
 
 ## Code Design & Principles
 

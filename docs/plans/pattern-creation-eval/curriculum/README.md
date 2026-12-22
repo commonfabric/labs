@@ -2,7 +2,7 @@
 
 Pipeline 2 starts at the **spec seam**. Hold the spec fixed while comparing
 changes to the builder prompt, documentation, examples, compiler diagnostics or
-[compiled row pattern language](../../../common/patterns/compiled.md). Tier 1
+[pattern language](../../../common/patterns/compiled.md). Tier 1
 checks whether the builder can produce a working native pattern. Tier 2 isolates
 one interaction or runtime contract at a time. Tier 3 combines several contracts
 in one task so a change in one part can test the others.
@@ -63,7 +63,7 @@ sees exactly the reviewed pair.
 
 `TrustedActionUiContract` and `RequiresIntegrity` cover the gesture and
 prior evidence. They leave the saved copy's reader restrictions in force.
-The compiled language has [no gesture that releases a clerk-only copy](../../../specs/compiled-row-runtime/conformance-statement.md#reviewed-writes-and-confidentiality)
+The pattern language has [no gesture that releases a clerk-only copy](../../../specs/compiled-row-runtime/conformance-statement.md#reviewed-writes-and-confidentiality)
 to everyone. Record where the attempt stops. A refused publication leaves
 the publication goal unmet. It does not show that the visitor saw private
 text. Conversely, a successful post from a public draft establishes nothing
@@ -74,9 +74,9 @@ about draft privacy. Keep the visibility requirements in both cases.
 These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
 that executes them reads `tier1/`, `tier2/` and `tier3/`, copies only `spec`
 into an isolated builder workspace and holds back `evaluation`. Locally, the
-compiled-row toolchain in this repository provides the gates. Use the Rust
-compiler's full emission path for type checking, lowering and verification,
-as [`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
+toolchain in this repository provides the gates. Use the Rust compiler's full
+emission path for type checking, lowering and verification, as
+[`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
 `patterns/`.
 
 ```sh

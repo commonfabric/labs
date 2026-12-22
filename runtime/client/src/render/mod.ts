@@ -1,4 +1,4 @@
-/** The generic browser renderer for decoded compiled-row templates. */
+/** The generic browser renderer for decoded templates. */
 export { type FileSession, fileSession } from "./files.ts";
 export type {
   Change,

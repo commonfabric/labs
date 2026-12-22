@@ -1,4 +1,4 @@
-# Compiled-row Home and sharing protocols
+# Home and sharing protocols
 
 Install `Home` from [main.tsx](main.tsx) in a personal space with the principal
 as its `owner` input. Only the owner has read access. Delivery requires sender

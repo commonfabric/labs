@@ -1,4 +1,4 @@
-/** Drives the compiled row shell and its Wasm core in a fresh Chrome profile. */
+/** Drives the shell and its Wasm core in a fresh Chrome profile. */
 
 import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";

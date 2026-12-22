@@ -1,4 +1,4 @@
-# Compiled-row patterns
+# Patterns
 
 Edit these sources for the runtime. The original patterns in `patterns-legacy/`
 are read-only porting references. The language package keeps independent

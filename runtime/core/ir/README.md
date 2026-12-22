@@ -1,4 +1,4 @@
-# Compiled-row plan IR
+# Plan IR
 
 The
 [compiler and plan specification](../../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)

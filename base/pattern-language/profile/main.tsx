@@ -3,7 +3,7 @@
 
 /** Publishes the home owner's display name to readers of the home root. */
 
-// deno-lint-ignore cf-package/no-self-import -- Use the compiled row authoring surface.
+// deno-lint-ignore cf-package/no-self-import -- Use the pattern authoring surface.
 import {
   type AuthoredByCurrentUser,
   type Default,

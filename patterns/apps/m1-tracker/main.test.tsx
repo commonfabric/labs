@@ -1,4 +1,4 @@
-/** Native Compiled Row Runtime v2 tests for the Artifacts M1 Project Tracker. */
+/** Native tests for the Artifacts M1 Project Tracker. */
 
 import { button, field, test } from "@commonfabric/pattern-language/test";
 import { GithubStoreFixture } from "./github-store.fixture.ts";

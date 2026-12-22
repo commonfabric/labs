@@ -1,4 +1,4 @@
-"""Offline tests for the compiled-row browser checks and visual judge."""
+"""Offline tests for the browser checks and visual judge of evaluated patterns."""
 
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,7 +39,7 @@ class BrowserChecks(unittest.TestCase):
         self.item.mkdir(parents=True)
 
     def test_server_requires_the_advertised_address_and_drains_until_exit(self):
-        address = "Compiled-row server listening on 127.0.0.1:3001"
+        address = "Common Fabric server listening on 127.0.0.1:3001"
         command = [sys.executable, "-c",
                    f"import sys; print({address!r}, file=sys.stderr); sys.stderr.write('log\\n' * 100000)"]
         with runner_process.service(command, address):

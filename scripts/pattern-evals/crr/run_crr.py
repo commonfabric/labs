@@ -1,4 +1,4 @@
-"""Run the compiled-row curriculum. See README.md for scoring and isolation."""
+"""Run the pattern curriculum. See README.md for scoring and isolation."""
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -850,7 +850,7 @@ def evaluation_summary(reports, args, smoke=None, gallery=None):
 
 
 def markdown(summary):
-    lines = ["# Compiled-row evaluation", "",
+    lines = ["# Pattern evaluation", "",
              f"{summary['passed']} of {summary['total']} runs passed the selected checks.",
              f"Independent evaluation enabled — {summary['evaluator']}. Evolution enabled — {summary['evolution']}."]
     if summary["evolution"]:
@@ -936,7 +936,7 @@ def options(argv):
     p.add_argument("--visual-judge", action="store_true",
                    help="Run multimodal visual/UX judge on captured screenshots (implies --browser-smoke)")
     p.add_argument("--row-assets", type=Path,
-                   help="Prebuilt row shell assets directory for browser smoke and live inventory checks")
+                   help="Prebuilt shell assets directory for browser smoke and live inventory checks")
     args = p.parse_args(argv)
     if args.jobs < 1:
         p.error("--jobs must be at least 1")

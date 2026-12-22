@@ -296,8 +296,8 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-command-docs` — a public `cf` command missing help or a manual entry
 - `check-test-topology` — test surfaces the lanes fail to account for
 - `check-action-pins` — action revisions that disagree with their release tags
-- `check-host-boundary` — application logic inside compiled row hosts
-- `check-ruling-markers` — invalid compiled row ruling markers
+- `check-host-boundary` — application logic inside runtime hosts
+- `check-ruling-markers` — invalid ruling markers
 - `check-key-creation` — an Ed25519 or P-256 key made in production code
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
