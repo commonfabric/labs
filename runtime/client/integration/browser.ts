@@ -1,7 +1,10 @@
 /** Disposable Chrome and build helpers for the client integration suite. */
 
+import { fromFileUrl, join } from "@std/path";
 import type { Page } from "playwright-core";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { localSessions } from "../demo/session.ts";
+import { testBinDir } from "../scripts/native-fixture.ts";
 
 export type { Page, WebSocketRoute } from "playwright-core";
 
@@ -51,37 +54,6 @@ export async function webkit(run: (page: Page) => Promise<void>) {
     await run(page);
   } finally {
     await browser.close();
-  }
-}
-
-/**
- * Whether Playwright has finished installing a browser whose directory
- * starts with `name`, in its platform's cache or in
- * `PLAYWRIGHT_BROWSERS_PATH`.
- */
-export function playwrightInstalled(name: string) {
-  // Playwright's own choice of cache for each platform. Browsers kept in
-  // the package itself, `0`, are left to the launch to report.
-  const configured = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH");
-  if (configured === "0") return true;
-  const home = Deno.env.get("HOME") ?? "";
-  const cache = configured ??
-    (Deno.build.os === "darwin"
-      ? home + "/Library/Caches/ms-playwright"
-      : Deno.build.os === "windows"
-      ? (Deno.env.get("LOCALAPPDATA") ?? "") + "/ms-playwright"
-      : (Deno.env.get("XDG_CACHE_HOME") ?? home + "/.cache") +
-        "/ms-playwright");
-  try {
-    return [...Deno.readDirSync(cache)].some((entry) =>
-      entry.isDirectory && entry.name.startsWith(name + "-") &&
-      [...Deno.readDirSync(cache + "/" + entry.name)].some((file) =>
-        file.name === "INSTALLATION_COMPLETE"
-      )
-    );
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
   }
 }
 
@@ -135,6 +107,37 @@ export async function run(
   const result = await child.output();
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
   return new TextDecoder().decode(result.stdout);
+}
+
+/**
+ * The `cf` a test runs: the prebuilt one in `CF_TEST_BIN_DIR`, or else the
+ * one Cargo builds from this checkout in its debug profile.
+ */
+export async function cliBinary(): Promise<string> {
+  if (!Deno.env.has("CF_TEST_BIN_DIR")) {
+    const core = new URL("runtime/core/", root);
+    await run("cargo", ["build", "--locked", "--bin", "cf"], core);
+  }
+  return join(testBinDir(), "cf");
+}
+
+/** Packages the shell's assets from this checkout into `out`. */
+export async function packagedAssets(out: string): Promise<string> {
+  const build = await runDenoCommandWithTemporaryLock({
+    root: fromFileUrl(root),
+    args: (lock) => [
+      "run",
+      "-A",
+      "--frozen",
+      "--lock",
+      lock,
+      "runtime/shell/scripts/row-assets.ts",
+      "--out",
+      out,
+    ],
+  });
+  if (!build.success) throw new Error(new TextDecoder().decode(build.stderr));
+  return out;
 }
 
 /** Serves a temporary origin so WebCrypto is available in Chrome. */

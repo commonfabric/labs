@@ -42,7 +42,12 @@ const topicSchema = z.object({
   body: z.string(),
   author: person,
   confidentiality: z.string(),
-  comments: z.array(z.object({ author: person, body: z.string(), removedAt })),
+  comments: z.array(z.object({
+    author: person,
+    body: z.string(),
+    removedAt,
+    sentAt: z.number().optional(),
+  })),
   links: z.array(z.object({
     url: z.string(),
     kind: z.string(),
@@ -284,8 +289,11 @@ export async function replayTopics(
   topics: SnapshotTopic[],
   commit: (name: Verb, batch: Field[][], offset: number) => Promise<string[]>,
 ): Promise<string[]> {
-  /** Keeps each signed event within the execution and storage budgets. */
-  async function submit(name: Verb, rows: Field[][]) {
+  /**
+   * Keeps each signed event within the execution and storage budgets. Rows
+   * with different `times` go in separate events.
+   */
+  async function submit(name: Verb, rows: Field[][], times?: number[]) {
     const ids: string[] = [];
     for (let i = 0; i < rows.length;) {
       // The mention handler scans existing edges to prevent duplicates.
@@ -294,7 +302,9 @@ export async function replayTopics(
         ? Math.max(1, Math.min(4, Math.floor(9400 / (i + 24))))
         : { file: 48, comment: 32, link: 24 }[name];
       let end = i, units = 0;
-      while (end < rows.length && end - i < limit) {
+      while (
+        end < rows.length && end - i < limit && times?.[end] === times?.[i]
+      ) {
         let size = 0;
         for (const field of rows[end]) {
           if (typeof field === "string") size += field.length;
@@ -326,19 +336,16 @@ export async function replayTopics(
   );
   const ids = minted.map((id) => Uint8Array.fromHex(id));
   const byId = new Map(topics.map((t, i) => [t.id, ids[i]]));
-  const comments: Field[][] = [];
+  const comments: { sentAt: number; row: Field[] }[] = [];
   const links: Field[][] = [];
   const mentions: Field[][] = [];
   for (const [i, t] of topics.entries()) {
     for (const c of t.comments) {
       const [text, ...continuation] = parts(c.body.trim());
-      comments.push([
-        author(c.author),
-        continuation,
-        !!c.removedAt,
-        text,
-        ids[i],
-      ]);
+      comments.push({
+        sentAt: c.sentAt ?? 0,
+        row: [author(c.author), continuation, !!c.removedAt, text, ids[i]],
+      });
     }
     for (const l of t.links) {
       links.push([
@@ -360,6 +367,13 @@ export async function replayTopics(
   }
   await submit("link", links);
   await submit("mention", mentions);
-  await submit("comment", comments);
+  // Replies interleave across discussions in the order they were sent. The
+  // server gives all replies of one event the same activity time.
+  comments.sort((a, b) => a.sentAt - b.sentAt);
+  await submit(
+    "comment",
+    comments.map(({ row }) => row),
+    comments.map(({ sentAt }) => sentAt),
+  );
   return minted;
 }

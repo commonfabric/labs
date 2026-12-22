@@ -1580,14 +1580,13 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
+                    let value = crate::frontend::jsx_attribute(l);
+                    if key == "style" {
+                        self.check_style(f, l.span, &String::from_utf16_lossy(&value.to_utf16()))?;
+                    }
                     let ty = self.ty(TypeDef::String);
                     Attribute::Constant {
-                        value: self.constant(
-                            ty,
-                            Literal::String {
-                                value: crate::frontend::jsx_attribute(l),
-                            },
-                        ),
+                        value: self.constant(ty, Literal::String { value }),
                     }
                 }
                 None => {

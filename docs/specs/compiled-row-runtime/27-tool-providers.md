@@ -72,8 +72,8 @@ trait Provider {
   Who bounds what a tool changes, and where its input goes, are in the
   provider's entry of the profile and never in what the provider returns
   (AGENT-29, AGENT-56).
-- **TOOL-3.** A tool's name matches `[a-z][a-z0-9_]*` and is unique in a
-  session. Two providers that describe one name, or a provider that
+- **TOOL-3.** A tool's name matches `[A-Za-z][A-Za-z0-9_]*` and is unique in
+  a session. Two providers that describe one name, or a provider that
   describes a name of the loop's own tools, refuse the session before a
   model request is sent.
 - **TOOL-4.** The tools of a session are those its profile allows among
@@ -162,10 +162,17 @@ engine's protocol, and a _server outcome_ is the outcome of
   that the server's description of the target says the principal meets the
   requirements of or whose requirements are decided at commit
   ([READ-4 to READ-6, READ-9](19-interface-and-reads.md)). A verb whose
-  requirements the principal does not meet gives no tool. A verb's effect
-  class comes from its declared effects. A result that a run owes to a
-  pattern that asked for it is supplied with `submit_result` and written
-  by the worker (RUN-15), and is no tool call of the model's.
+  requirements the principal does not meet gives no tool. The tool has the
+  export's name as its name and its title. An export has another tool name
+  where its own starts with `fabric_`, is the name of one of the loop's
+  tools, is longer than 64 characters, or does not have the form TOOL-3
+  states. That name is `fabric_x_`, the first 38 characters of the export's
+  name with `_` in place of each one that is no ASCII letter or digit, `_`,
+  and the first 16 hexadecimal digits of the SHA-256 of the export's name in
+  UTF-8: the tool for `finish` is `fabric_x_finish_42af43e3616eba4a`. A
+  verb's effect class comes from its declared effects. A result that a run
+  owes to a pattern that asked for it is supplied with `submit_result` and
+  written by the worker (RUN-15), and is no tool call of the model's.
 - **TOOL-15.** Three more tools reach instances other than the target, by
   handle: one returns an instance's description, one reads a query or a
   row, and one calls a verb. The class of a call of the third is the
@@ -421,11 +428,13 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
 - **T-TOOL-4. The target's tools.** For a target that exports three verbs
   and one query, of which the principal meets the requirements of one verb,
   does not meet those of the second, and has the third decided at commit,
-  the session is offered the first and third verbs and the query. Each
-  verb's class is the class of its declared effects. The author's
-  description is in a part marked as quoted material. A read of the query
-  gives an outcome whose label is the join of its rows' labels, and the
-  model names each row by a handle (TOOL-17).
+  the session is offered the first and third verbs and the query. A verb
+  named `addOrder` is offered under that name, and a verb named `finish`
+  under the name TOOL-14 makes from it. Each verb's class is the class of
+  its declared effects. The author's description is in a part marked as
+  quoted material. A read of the query gives an outcome whose label is the
+  join of its rows' labels, and the model names each row by a handle
+  (TOOL-17).
 - **T-TOOL-5. One event for one call.** A scripted response is delivered to
   the harness twice. The server holds one event for each tool call, counted
   by the orders placed. With the connection cut after the event is durable,

@@ -2,8 +2,12 @@
   // Dependency guide: ../../docs/development/DEPENDENCIES.md
   "name": "@commonfabric/ci",
   "version": "0.1.0",
+  "imports": {
+    "@std/toml": "jsr:@std/toml@^1.0.11"
+  },
   "exports": {
     "./capabilities": "./src/ci-capabilities.ts",
+    "./cargo": "./src/cargo/mod.ts",
     "./check-topology": "./src/check-test-topology.ts",
     "./coverage-comment": "./src/post-coverage-comment.ts",
     "./coverage-gate": "./src/coverage-gate.ts",
@@ -49,9 +53,9 @@
     // servers, and read and write temporary trees, so they run with every
     // permission, as the repository tools they serve do.
     "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --frozen=true -A src/",
-    "check": "deno check src/",
-    "fmt": "deno fmt src/",
-    "lint": "deno lint src/"
+    "check": "deno check src/ test/",
+    "fmt": "deno fmt src/ test/",
+    "lint": "deno lint src/ test/"
   },
   "compilerOptions": {
     "noImplicitReturns": true,

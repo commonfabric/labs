@@ -139,6 +139,12 @@ import {
 } from "./test-selection/policy.ts";
 import { appendSummary, clipped, say, setStepOutput } from "./step-summary.ts";
 import {
+  changedSince,
+  CHECKOUT_DIFF,
+  CHECKOUT_STATUS,
+  type CheckoutState,
+} from "./clean-tree.ts";
+import {
   errorExcerpt,
   type FailedCommand,
   printSummary,
@@ -1079,6 +1085,22 @@ function measurementRecord(
 /** One span of time a lane measured about itself, in seconds. */
 function timingRecord(name: string, seconds: number, ok: boolean): TestRecord {
   return measurementRecord(name, seconds * 1000, ok);
+}
+
+/** What git says of the tracked files of the checkout at `root`. */
+async function readCheckout(root: string): Promise<CheckoutState> {
+  return {
+    status: await gitOutput(
+      root,
+      [...CHECKOUT_STATUS],
+      "cannot read the checkout's status",
+    ),
+    diff: await gitOutput(
+      root,
+      [...CHECKOUT_DIFF],
+      "cannot read the checkout's changes",
+    ),
+  };
 }
 
 /** Appends records to the lane's own spool, where it has one. */
@@ -2456,6 +2478,14 @@ export interface LaneDeps {
    * SIGTERM; a lane run from inside a test is stopped by the test.
    */
   stop?: () => LaneStop;
+
+  /**
+   * What git says of the tracked files of the checkout at `root`, which a
+   * lane reads before its batches and after them. The default asks git; a
+   * lane run from inside a test whose root is no checkout says what the
+   * checkout holds.
+   */
+  checkout?: (root: string) => Promise<CheckoutState>;
 }
 
 /**
@@ -3140,6 +3170,14 @@ export async function runLane(
   if (options.partial) {
     spoolRecords(spool, [measurementRecord(PARTIAL_MEASUREMENT_NAME, 0, true)]);
   }
+  // The checkout as the lane found it, before anything it opens or runs
+  // can write into it. A checkout the lane cannot read fails it, once the
+  // lane is far enough along to say so.
+  const checkout = (): Promise<CheckoutState | Error> =>
+    (deps.checkout ?? readCheckout)(options.root).catch((error) =>
+      error instanceof Error ? error : new Error(String(error))
+    );
+  const found = await checkout();
   // Where the work the packer projected starts: opening the capabilities
   // is part of it, and what came before is the prologue.
   const startedAt = performance.now();
@@ -3401,6 +3439,29 @@ export async function runLane(
   // A lane that has passed so far keeps its directory until its coverage
   // is converted, which can still fail it.
   const undecided = ok;
+  // After every batch, and after the capabilities have closed, so that
+  // nothing the lane started writes into the checkout once it has looked.
+  // A lane told to stop ran only part of its plan, and says nothing.
+  if (stop.signal === undefined) {
+    const left = found instanceof Error ? found : await checkout();
+    if (left instanceof Error || found instanceof Error) failLane(left);
+    else {
+      const changed = changedSince(found, left);
+      if (changed.length > 0) {
+        ok = false;
+        // The note is clipped to one line of the summary, so the log holds
+        // every file.
+        console.log("ci-lane: the lane changed these tracked files:");
+        for (const file of changed) console.log(`  ${file}`);
+        notes.push(
+          clipped(
+            `The lane changed ${changed.length} tracked file(s), which a ` +
+              `test run must not: ${changed.join(", ")}.`,
+          ),
+        );
+      }
+    }
+  }
   describeConflicts(conflicts);
   if (rerun !== undefined) describeReruns(rerun, dials);
   // After the capabilities are closed, because a conversion is the lane's
