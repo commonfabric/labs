@@ -737,11 +737,14 @@ async fn changed_export_reuses_only_updates_in_the_fresh_release() {
     };
     assert!(compressed(&page));
     assert!(warm.len() + reply.len() < cold.len() + fresh.len());
-    let first_index = 44 + u32::from_le_bytes(page.rows[40..44].try_into().unwrap()) as usize;
-    let next = first_index + 4;
-    let second_index =
-        next + 4 + u32::from_le_bytes(page.rows[next..next + 4].try_into().unwrap()) as usize;
-    for offset in [4, 36, 40, first_index, second_index] {
+    let word = |at: usize| u32::from_le_bytes(page.rows[at..at + 4].try_into().unwrap()) as usize;
+    let matches = (0..word(36)).fold(40, |at, _| at + 4 + word(at));
+    let first = matches + 4;
+    let first_index = first + 4 + word(first);
+    let second = first_index + 4;
+    let second_index = second + 4 + word(second);
+    assert_ne!(word(first_index), word(second_index));
+    for offset in [4, 36, matches, first, first_index, second_index] {
         let mut damaged = page.clone();
         if offset == second_index {
             damaged

@@ -216,10 +216,10 @@ The implemented output path uses a bounded worker, encrypted SQLite images
 and an independent queue of explicitly prepared scalar calls. The store
 partitions by deployment and delegated reader. A matching complete first
 window can resume at its positions unless a restore gap requires a new
-baseline. A changed view gets a new baseline that can reuse exact updates
-from the retained projection. In the 100-row loopback test after one write,
-the request grew from 122 to 3,418 bytes and the reply fell from 10,994
-to 4,834 bytes. The server still evaluates the whole view. Bounded one-shot preloads
+baseline. A changed view gets a new baseline that can reuse updates from
+the retained projection where the values and labels are unchanged. In the
+100-row loopback test after one write, the request grew from 122 to 3,418
+bytes and the reply fell from 10,994 to 4,834 bytes. The server still evaluates the whole view. Bounded one-shot preloads
 allow local slicing within the retained extent. The queue preserves retry
 deadlines and dependency IDs. The sender checks prerequisite receipts in
 the confirmed generation before replay.

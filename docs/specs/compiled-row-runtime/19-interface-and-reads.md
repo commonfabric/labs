@@ -206,19 +206,29 @@ struct Export {
   On the main branch the reader may also offer tag 11 with tag 10. Its
   32-byte plan hash precedes 1 to 1,024 distinct SHA-256 digests, one
   per update in retained wire order. Each covers the complete encoded
-  update from its tag through its final field. When positions advance
-  within the same partitions, generation and plan, a server may encode
-  the newly released `first` using matching updates. A restore gap that
-  requires notice, support rows or paint rules out this encoding.
+  update from its tag through its final field, with every label class
+  index, and any definition after it, replaced by the SHA-256 digest of
+  the encoded label. A row inserted ahead of an update can renumber the
+  update's classes and leaves its digest unchanged. A different label
+  changes it. When positions advance within the same partitions,
+  generation and plan, a server may encode the newly released `first`
+  using matching updates. A restore gap that requires notice, support
+  rows or paint rules out this encoding.
 
-  The rows payload starts with the little-endian u32 value 2, the SHA-256
-  digest of the complete new projection and a u32 match count. Each match
-  consists of a length-prefixed literal and a zero-based u32 offer index.
-  The rest of the payload is the final literal. Append each literal and
-  the indexed update in sequence, then the final literal. An index may
-  occur only once. Check the frame bound and the complete digest before
-  decoding any rows or label references. A failed reconstruction withdraws
-  the stored window. The reader retries once without positions or offers.
+  The rows payload starts with the little-endian u32 value 2 and the
+  SHA-256 digest of the complete new projection. A u32 count and that many
+  encoded labels list the classes the literals use. A u32 match count
+  follows. Each match consists of a length-prefixed literal and a
+  zero-based u32 offer index. The rest of the payload is the final
+  literal. Append each literal and the indexed update in sequence, then
+  the final literal. An index may occur only once. Literals start after
+  the projection's leading zero word, and each class index in them refers
+  to the list. A copied update takes its labels from the retained
+  projection. Number the classes by first use in the joined edits,
+  writing each definition after its first index. Check the frame bound
+  and the complete digest before decoding any rows or label references. A
+  failed reconstruction withdraws the stored window. The reader retries
+  once without positions or offers.
 
   This encodes a complete current release. The server consults no prior
   row values and sends no removal identifiers. It sends current ordering,
