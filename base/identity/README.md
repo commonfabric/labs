@@ -44,6 +44,7 @@ from a signature.
 import { Identity } from "@commonfabric/identity";
 
 const identity = Identity.fromKeyFile(await Deno.readFile("identity.key"));
+const payload = new TextEncoder().encode("payload");
 const { ok: signature } = await identity.sign(payload);
 identity.verifier.verify({ payload, signature });
 ```

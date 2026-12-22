@@ -317,6 +317,9 @@ function checkDelegations() {
   return delegations.cases.length;
 }
 
+/** The UTF-8 bytes that open every payload in the reserved namespace. */
+const reservedPrefix = new TextEncoder().encode("commonfabric/identity/");
+
 /** Checks key derivation, identifiers, detached signatures and reserved statements. */
 function checkIdentity() {
   for (const v of identity.seeds) {
@@ -346,9 +349,10 @@ function checkIdentity() {
     // proofs it accepts the one made that way and no other.
     // A vector's proof is a key and then a signature.
     // The signer refuses a payload in the reserved namespace.
-    const valid = !new TextDecoder().decode(bytes).startsWith(
-      "commonfabric/identity/",
-    ) && key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
+    const valid = !reservedPrefix.every((byte, index) =>
+      bytes[index] === byte
+    ) &&
+      key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
     const signer = verifySignature(
       proof.subarray(0, PUBLIC_KEY_LENGTH),
       bytes,

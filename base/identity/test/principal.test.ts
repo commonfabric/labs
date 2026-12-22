@@ -33,6 +33,7 @@ import rfc9964Jose from "../../../runtime/core/identity/tests/vectors/rfc9964-jo
 const first = vectors.seeds[0];
 const firstSeed = Uint8Array.fromHex(first.seed);
 const reserved = new TextEncoder().encode("commonfabric/identity/statement");
+const reservedPrefix = new TextEncoder().encode("commonfabric/identity/");
 
 describe("principal", () => {
   describe("the seeds the vectors give", () => {
@@ -75,9 +76,7 @@ describe("principal", () => {
         }
         // The signer refuses a payload in the reserved namespace.
         const emptyContext = proof.length === HYBRID_SIGNATURE_LENGTH &&
-          !new TextDecoder().decode(payload).startsWith(
-            "commonfabric/identity/",
-          ) &&
+          !reservedPrefix.every((byte, index) => payload[index] === byte) &&
           key.publicKey.toHex() + key.sign(payload, true).toHex() ===
             vector.signature;
         expect(

@@ -136,6 +136,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       // The native workflow scans all roots on every pull request. Select
       // the source trees and tests carrying rulings here as well.
       "tasks/check-ruling-markers.ts",
+      "base/identity/src/",
       "runtime/core/*/src/",
       "runtime/core/harness/*/src/",
       "runtime/core/cf/tests/",
