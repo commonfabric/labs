@@ -258,11 +258,11 @@ impl Schema<'_> {
                     } => {
                         nodes.extend(children);
                         for attr in attributes.values() {
-                            if let Attribute::Hole { hole } = attr {
+                            if let Some(hole) = attr.hole() {
                                 require(
                                     template
                                         .holes
-                                        .get(hole)
+                                        .get(&hole)
                                         .is_some_and(|h| h.sink != SinkClass::Title),
                                     InvalidTemplate,
                                 )?;
@@ -1186,7 +1186,7 @@ impl Schema<'_> {
         children: &[TemplateNode],
     ) -> Check {
         let attr = |name: &str| props.get(&Text::from(name));
-        let bound = |name: &str| matches!(attr(name), Some(Attribute::Hole { .. }));
+        let bound = |name: &str| attr(name).is_some_and(|a| a.hole().is_some());
         let constant = |attr: &Attribute| match attr {
             Attribute::Constant { value } => self.plan.constants.get(value.0 as usize),
             _ => None,
@@ -1644,9 +1644,17 @@ impl Schema<'_> {
                             };
                             require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
-                        Attribute::Hole { hole } => {
+                        Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
                             let id = *hole;
                             let hole = template.holes.get(&id).ok_or(UnknownHole(id))?;
+                            if let Attribute::Named { shape, .. } = attribute {
+                                require(
+                                    !native
+                                        && matches!(hole.sink, SinkClass::ComponentProperty { .. }),
+                                    InvalidTemplate,
+                                )?;
+                                self.value_shape(shape, self.ty(hole.ty)?, 0, false)?;
+                            }
                             // These components receive public properties. An attribute
                             // hole would check only the viewer's display clearance.
                             if public_properties && !name.index_key().eq_ignore_ascii_case(b"style")

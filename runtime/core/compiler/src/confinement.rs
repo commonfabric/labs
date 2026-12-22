@@ -37,14 +37,29 @@ unsafe impl GlobalAlloc for CappedHeap {
     }
 }
 
-pub fn enter(limit: usize) {
+pub fn enter(limit: usize, cpu_seconds: Option<u32>) {
     LIMIT.store(limit, Ordering::Relaxed);
     if USED.load(Ordering::Relaxed) > limit {
         exhausted();
     }
-    if !restrict() {
+    if !cpu_seconds.is_none_or(limit_cpu) || !restrict() {
         std::process::exit(74);
     }
+}
+
+#[cfg(unix)]
+fn limit_cpu(seconds: u32) -> bool {
+    let limit = libc::rlimit {
+        rlim_cur: seconds.into(),
+        rlim_max: seconds.into(),
+    };
+    // SAFETY: The kernel copies the live structure during the call.
+    unsafe { libc::setrlimit(libc::RLIMIT_CPU, &limit) == 0 }
+}
+
+#[cfg(not(unix))]
+fn limit_cpu(_: u32) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]

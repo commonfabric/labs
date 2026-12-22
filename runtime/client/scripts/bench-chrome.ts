@@ -23,29 +23,49 @@ declare global {
   }
 }
 
-/** Applies one-way delays to actual socket messages, which CDP leaves unthrottled. */
-function transport(rtt: number) {
+/**
+ * Applies one-way delays and the download rate to actual socket messages. The
+ * messages share one link, so each waits for the bytes ahead of it. A zero
+ * leaves that condition out.
+ */
+function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   document.rowBench ??= { received: [], paint: Promise.resolve(0), start: 0 };
   const { received } = document.rowBench;
   const now = () => performance.timeOrigin + performance.now();
-  const schedule = (task: () => void) => {
-    if (!rtt) return task();
+  const schedule = (task: () => void, transfer = 0) => {
+    if (!rtt && !transfer) return task();
     const scheduler = Reflect.get(globalThis, "scheduler");
-    scheduler.postTask(task, { delay: rtt / 2 });
+    scheduler.postTask(task, { delay: Math.ceil(rtt / 2 + transfer) });
+  };
+  let idleAt = 0;
+  /** Returns the time until the link has carried this message. */
+  const carry = (data: ArrayBuffer | Blob | string) => {
+    if (!mbps) return 0;
+    const bytes = typeof data === "string"
+      ? new TextEncoder().encode(data).length
+      : data instanceof Blob
+      ? data.size
+      : data.byteLength;
+    const start = performance.now();
+    idleAt = Math.max(idleAt, start) + bytes * 8 / (mbps * 1000);
+    return idleAt - start;
   };
   globalThis.WebSocket = class extends WebSocket {
+    /** Deliveries in order of arrival, since timers round their delays. */
+    readonly #waiting: (() => void)[] = [];
+
     constructor(...args: ConstructorParameters<typeof WebSocket>) {
       super(...args);
       this.addEventListener("message", (event) => {
         if (!event.isTrusted) return;
         const delivered = Promise.withResolvers<number>();
         received.push(delivered.promise);
-        if (!rtt) {
+        if (!rtt && !mbps) {
           delivered.resolve(now());
           return;
         }
         event.stopImmediatePropagation();
-        schedule(() => {
+        this.#waiting.push(() => {
           delivered.resolve(now());
           this.dispatchEvent(
             new MessageEvent("message", {
@@ -54,6 +74,7 @@ function transport(rtt: number) {
             }),
           );
         });
+        schedule(() => this.#waiting.shift()!(), carry(event.data));
       });
     }
     override send(data: Parameters<WebSocket["send"]>[0]) {
@@ -75,8 +96,16 @@ async function network(page: Page, rtt: number) {
   });
 }
 
-/** Checks both unmodified and shaped empty WebSocket exchanges before recording a run. */
-export async function calibrate(browser: Browser, port: number, rtt: number) {
+/**
+ * Checks unmodified and shaped WebSocket exchanges before recording a run. An
+ * empty message measures latency and a large one the download rate.
+ */
+export async function calibrate(
+  browser: Browser,
+  port: number,
+  rtt: number,
+  mbps = 0,
+) {
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
     (request) => {
@@ -95,30 +124,36 @@ export async function calibrate(browser: Browser, port: number, rtt: number) {
     try {
       await network(page, rtt);
       await page.goto("http://127.0.0.1:" + port);
-      const echo = () =>
-        page.evaluate(() =>
+      const echo = (bytes = 0) =>
+        page.evaluate((bytes) =>
           new Promise<number>((resolve, reject) => {
             const socket = new WebSocket("ws://" + location.host);
             let start = 0;
             socket.onopen = () => {
               start = performance.now();
-              socket.send("");
+              socket.send(new Uint8Array(bytes));
             };
             socket.onmessage = () => {
               socket.close();
               resolve(performance.now() - start);
             };
             socket.onerror = () => reject(new Error("Echo failed"));
-          })
-        );
+          }), bytes);
       const nativeMs = await echo();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
-      await page.evaluate(transport, delay);
+      await page.evaluate(transport, { rtt: delay, mbps });
       const measuredMs = await echo();
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      return { rtt, delay, nativeMs, measuredMs };
+      const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
+      const transferMs = mbps && await echo(size) - measuredMs;
+      if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
+        throw new Error(
+          `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
+        );
+      }
+      return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
       await page.close();
     }
@@ -306,7 +341,7 @@ async function viewer(
     }
   });
   await network(page, net.rtt);
-  await page.addInitScript(transport, net.delay);
+  await page.addInitScript(transport, { rtt: net.delay, mbps: net.mbps });
   await bindFixture(page, url, await demo.credentials(viewer));
   const ready: Record<string, Parameters<typeof arm>[0]> = {
     home: { selector: 'cf-tab[value="favorites"] button' },
