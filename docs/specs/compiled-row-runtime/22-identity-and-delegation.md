@@ -302,9 +302,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   represents the issuer: its access is narrowed by each link (IDENT-14), it
   carries no evidence of a gesture (IDENT-15), each of its events records
   the delegate (IDENT-16), and what it writes does not carry the issuer's
-  authorship ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)). An agent that is the acting principal of
-  its own events, with integrity of its own, is not provided, and is an open
-  question of this module.
+  authorship
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  An agent that is the acting principal of its own events, with integrity of
+  its own, is not provided, and is an open question of this module.
 - **IDENT-14.** The access of a session with a chain is the access of the
   chain's first issuer, narrowed by every link:
 
@@ -436,7 +437,7 @@ own instrument, and a label that named the device would make data
 unreadable when a phone is replaced. An agent does not, because a person
 did not write what an agent writes, and a policy that asks for a person's
 authorship has to be able to tell. The alternative for an agent is that
-its writes carry the issuer's integrity as well, bounded by the scope.
+its writes carry the issuer's authorship as well, bounded by the scope.
 That would let an agent take any action a policy reserves for the person
 unless every scope excluded it, so it is not proposed. The alternative for
 a profile is that a profile's session acts as the person, as the store

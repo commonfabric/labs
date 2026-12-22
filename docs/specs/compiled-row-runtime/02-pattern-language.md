@@ -382,13 +382,13 @@ or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
 `MaxConfidentiality`, `AuthoredByCurrentUser`, `AuthoredForCurrentUser`,
-`RepresentsCurrentUser`, `AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
-semantics. What a declaration decides is the CFC specification's, and how it
-is represented and enforced is in
-[Labels and policy](08-labels-and-policy.md#policy-representation). The
-three types that say who writes a field, `WriteAuthorizedBy`,
-`TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
-LANG-121 say, and what they decide is §8.15 of that specification.
+`RepresentsCurrentUser`, `AnyOf`, `ExactCopy`, and the atom constructors.
+This module adds no policy semantics. What a declaration decides is the CFC
+specification's, and how it is represented and enforced is in [Labels and
+policy](08-labels-and-policy.md#policy-representation). The three types that
+say who writes a field, `WriteAuthorizedBy`, `TrustedActionWrite`, and
+`WritePolicyAnyOf`, are written as LANG-120 and LANG-121 say, and what they
+decide is §8.15 of that specification.
 
 One wrapper of a handler's event type is not a policy type. `AdmitsSender`
 states that the verb admits a principal whose role is `sender`, and
@@ -1073,9 +1073,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   principal an event names, before it acts on the profile (LANG-34). The
   core writes these atoms, for the acting principal, on a field declared
   `AuthoredByCurrentUser`, `AuthoredForCurrentUser` or
-  `RepresentsCurrentUser`, and no code of a pattern supplies a subject. A statement's author is also its `issuer`
-  (LANG-15). The spelling is a placeholder, and this requirement is
-  proposed with LABEL-104.
+  `RepresentsCurrentUser`, and no code of a pattern supplies a subject. A
+  statement's author is also its `issuer` (LANG-15). The spelling is a
+  placeholder, and this requirement is proposed with LABEL-104.
 - **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
   file's bytes, held outside the row. It is a field's type, an element
   of an array, an event's argument, and an output. `file.type` is its

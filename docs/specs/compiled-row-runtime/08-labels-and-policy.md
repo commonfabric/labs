@@ -313,9 +313,10 @@ Checks run in four places:
   harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
-  `AuthoredBy` for that principal, to a field or to a file it uploads. It does attest that a row represents
-  the principal. The rest of this requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed). What the delegate writes to a field that
+  `AuthoredBy` for that principal, to a field or to a file it uploads. It
+  does attest that a row represents the principal. The rest of this
+  requirement is proposed, and is a row of [Rulings
+  needed](#rulings-needed). What the delegate writes to a field that
   declares authorship carries `AuthoredFor { principal, delegate }`, minted
   by the server from the authenticated delegation. The atom states that the
   delegate wrote the value in a session that acts for the principal. It does
@@ -327,9 +328,9 @@ Checks run in four places:
   above writing for someone. A requirement for `authored-by` is never met by
   `AuthoredFor`. A delegate that sends the principal's own words again is
   still their writer. No sink's configured integrity may hold either atom. A
-  branch refuses a write to a relation that declares authorship, whoever sends
-  it. Every reader of the field can read the delegate's identifier in its
-  label.
+  branch refuses a write to a relation that declares authorship, whoever
+  sends it. Every reader of the field can read the delegate's identifier in
+  its label.
 - **LABEL-26.** The context a boundary check receives carries what §8.10 of
   the specification gives it, including the purpose and the identifier of a
   consumed intent.
@@ -528,18 +529,18 @@ timing the engine reports, and an audit record.
   Until a row holds their reference, the receipt admits only the
   principal that uploaded them (EFFECT-58). The reference in the event's
   argument carries the authorship of whoever uploaded them, which for a
-  session that acts for a principal is the delegate's (LABEL-112), and an `ExternalIngest` atom that the server mints at the
-  upload, bound to the hash, with the upload as its channel and the space
-  as its audience, as the atom registry of the CFC specification defines
-  that atom. Stored, the reference has the label of the field that holds
-  it, joined with what flowed into the write, and the bytes are released
-  only as that value is (EFFECT-59). The media type and the size carry
-  the reference's label. The same bytes held by two fields are released
-  under each field's label apart, and whether one exists is not
-  observable through the other (EFFECT-57). The file's name is an
-  argument the client supplied and is labeled as any argument is. This
-  requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed).
+  session that acts for a principal is the delegate's (LABEL-112), and an
+  `ExternalIngest` atom that the server mints at the upload, bound to the
+  hash, with the upload as its channel and the space as its audience, as the
+  atom registry of the CFC specification defines that atom. Stored, the
+  reference has the label of the field that holds it, joined with what
+  flowed into the write, and the bytes are released only as that value is
+  (EFFECT-59). The media type and the size carry the reference's label. The
+  same bytes held by two fields are released under each field's label apart,
+  and whether one exists is not observable through the other (EFFECT-57).
+  The file's name is an argument the client supplied and is labeled as any
+  argument is. This requirement is proposed, and is a row of [Rulings
+  needed](#rulings-needed).
 - **LABEL-106.** A presence field is governed as any field is. Its declared
   confidentiality, or its space's where it declares none (D38), decides who is
   sent a room's entries and who learns whether a room has any. Publishing an
@@ -1138,9 +1139,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   that acts for them each write the same words to a field that declares
   `authored-by` and a field that declares `authored-for`, and each uploads a
   file. With the setting off, only the person's writes hold a claim. With it
-  on, the delegate's writes to the two declaring fields and the file hold `AuthoredFor`, which meets a requirement
-  for `authored-for` and none for `authored-by`. Each can replace what the
-  other wrote.
+  on, the delegate's writes to the two declaring fields and the file hold
+  `AuthoredFor`, which meets a requirement for `authored-for` and none for
+  `authored-by`. Each can replace what the other wrote.
 
 ## Interfaces to other modules
 

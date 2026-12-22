@@ -237,7 +237,7 @@ and this section is built on its proposal.
      starts the turn the request holds. A request delivered twice opens
      one session. The worker is a surface the configuration names
      (RUN-26): it binds as a direct command the part of the request that
-     carries the person's integrity, to that person, and every other part
+     carries the person's authorship, to that person, and every other part
      is context.
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
@@ -420,7 +420,7 @@ Each test runs through
   one claim commits, and the result is one row the pattern reads. A
   request of a person neither harness holds a chain for is not claimed.
   The run changes a row on the command the request's author wrote, and a
-  request whose command part does not carry the person's integrity runs
+  request whose command part does not carry the person's authorship runs
   with no authority to change anything. With the claiming harness killed
   during its run and restarted, the run resumes and one result is written.
   Restarted after the second harness has taken the request, it makes no
