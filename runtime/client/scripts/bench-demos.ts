@@ -284,6 +284,9 @@ async function demos(config: ReturnType<typeof options>, release: string) {
 /** Collects one record only after all selected layers have completed. */
 async function main() {
   const config = options();
+  console.error(
+    "Diagnostic fixtures use the demo client. For the published shell and installed plans, see docs/development/watershed-benchmarks.md.",
+  );
   for (
     const dir of [
       Deno.env.get("TMPDIR"),
@@ -355,6 +358,7 @@ async function main() {
   );
   const record = {
     schemaVersion: 1,
+    workload: "demo-fixtures",
     timestamp,
     gitSha,
     gitDirty,
