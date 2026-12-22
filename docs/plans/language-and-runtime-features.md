@@ -59,17 +59,18 @@ the same pull request.
    _Done when_ a reminder fires in a parked space, a period repeats, a wake
    missed while the server was down fires once, and a restart neither loses nor
    repeats one. _Needs_ steps 1 and 2.
-4. [ ] **Settle time and a limit, stated by the author.** Let `once` and `agent`
+4. [ ] **Settle time, stated by the author.** Let `once` and `agent`
    wait for further changes before they run. That extends LANG-136, by which a
    later change under the same key sends nothing, and
    [EFFECT-62](../specs/compiled-row-runtime/10-effects-and-agents.md). First
    settle which principal the run has when several writers caused it. It carries
-   the label of every change it combines (VIEW-68). Also let the author set the
-   budget of VIEW-69, which the compiler fixes today, including a budget per
-   day.
+   the label of every change it combines (VIEW-68). Changes with different label
+   classes are combined separately, so that a private change never delays a run
+   that others can see. A longest wait keeps constant editing from postponing the
+   run without end.
    _Done when_ fifty changes within the settle time cause one run with the last
-   value, and a run over the limit is held, is shown, and runs in the next
-   interval. _Needs_ step 3.
+   value, and constant editing still causes a run at the longest wait. _Needs_
+   step 3.
 
 ## Model calls and lookups
 
@@ -202,12 +203,22 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2, step
-4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12, and step 17
-follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to #10804
+Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2,
+step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12, and
+step 17 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to #10804
 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
+
+## After the cutover
+
+- **Daily limits.** Until this exists, a rule that calls a model with no viewer
+  present has only a rate limit. Count model calls per day for each pattern
+  instance and for each space, separately for each label class (VIEW-69), so
+  that reaching a limit does not show one person that another was active. Show
+  the operator a total. A single hard total for a space discloses activity, so
+  it is optional and off by default. Let an author set a daily limit on `once`
+  and `agent` in the same way, where a run over the limit is held and shown.
 
 ## Not in this plan
 
