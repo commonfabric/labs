@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::composition::{Declaration, Frame, MemberSelection},
+    exec_core::composition::{Declaration, Frame, MemberSelection, transfer_export},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
@@ -16,23 +16,31 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
-// A nested read can use the remaining reservations. Active ancestors
-// hold their turns outside the map, so a cycle still finds them busy.
+// A nested read can use the remaining reservations. It also learns which
+// spaces its callers hold, because it can never acquire their turns.
 struct SourceLoan<'a> {
     consumer: &'a Worker,
     provider: &'a Worker,
+    held: Vec<Space>,
 }
 
 impl<'a> SourceLoan<'a> {
-    fn new(consumer: &'a Worker, provider: &'a Worker) -> Self {
+    fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
         consumer.sources.swap(&provider.sources);
-        Self { consumer, provider }
+        let mut held = consumer.held.borrow().clone();
+        held.push(space);
+        Self {
+            consumer,
+            provider,
+            held: provider.held.replace(held),
+        }
     }
 }
 
 impl Drop for SourceLoan<'_> {
     fn drop(&mut self) {
         self.consumer.sources.swap(&self.provider.sources);
+        self.provider.held.replace(std::mem::take(&mut self.held));
     }
 }
 
@@ -45,6 +53,30 @@ pub(in crate::directory) struct Observation {
 }
 
 impl Worker {
+    /// XSPACE-59. An edge back into a space on the current path, or one
+    /// past the hop limit, is unavailable at once. Its turn is held by a
+    /// caller of this read, so waiting for it would never end.
+    fn follows(&self, space: Space) -> bool {
+        let held = self.held.borrow();
+        let follows =
+            held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
+        if !follows {
+            self.cuts.borrow_mut().insert(space);
+        }
+        follows
+    }
+
+    /// Takes over the edges a provider's read could not follow. An edge back
+    /// into `space`, this worker's own, is cut on every path that reads the
+    /// provider from here. Returns whether another cut depends on the path,
+    /// so that the result cannot answer a different one.
+    fn absorb_cuts(&self, space: Space, mut cuts: std::collections::BTreeSet<Space>) -> bool {
+        cuts.remove(&space);
+        let depends = !cuts.is_empty();
+        self.cuts.borrow_mut().append(&mut cuts);
+        depends
+    }
+
     // A diamond can reach the same space through two different providers.
     // Keep the first cut and retry through the edge the consumer watches.
     fn record_observation(&self, provider: Space, observation: Observation) -> Option<()> {
@@ -103,6 +135,16 @@ impl PreparedExports {
             worker.record_observation(provider, source.clone())?;
         }
         Some(())
+    }
+
+    /// A prepared value that read a space on the current path would answer
+    /// an edge that a cold read cuts. Both must give the same result.
+    fn crosses(&self, worker: &Worker) -> bool {
+        worker
+            .held
+            .borrow()
+            .iter()
+            .any(|space| self.sources.contains_key(space))
     }
 
     fn current(&self, worker: &Worker) -> bool {
@@ -504,6 +546,9 @@ impl Live {
                 return None;
             }
             let worker = &self.application;
+            if !worker.follows(address.space) {
+                return None;
+            }
             worker
                 .remote_dependencies
                 .borrow_mut()
@@ -518,10 +563,11 @@ impl Live {
             if let Some(source) = worker.foreign.borrow().get(&key)
                 && let Some(head) = worker.directory.upgrade()?.heads.get(address.space)
                 && source.current(Some(&head))
-                && source
-                    .exports
-                    .as_ref()
-                    .is_none_or(|exports| !exports.dependencies_only && exports.current(worker))
+                && source.exports.as_ref().is_none_or(|exports| {
+                    !exports.dependencies_only
+                        && !exports.crosses(worker)
+                        && exports.current(worker)
+                })
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
@@ -566,14 +612,10 @@ impl Live {
                         &host.session,
                         |name, ty, shape, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
-                            exports
-                                .fields
-                                .get(name)
-                                .map(|field| field.restore(schema, ty, labels))
-                                .transpose()
-                                .map_err(|error| {
-                                    format!("Invalid cached projection: {error:?}").into()
-                                })
+                            let field = exports.fields.get(name).ok_or("Uncached member")?;
+                            field.restore(schema, ty, labels).map(Ok).map_err(|error| {
+                                format!("Invalid cached projection: {error:?}").into()
+                            })
                         },
                     ) {
                         return Some(Err(error));
@@ -887,6 +929,7 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
+        let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
             && (!target.plan.interface.requires.is_empty()
@@ -925,10 +968,14 @@ impl Live {
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
+            let cuts = live.application.cuts.take();
             let projection = {
-                let _loan = SourceLoan::new(&self.application, &live.application);
+                let _loan =
+                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 live.compose_projection(peer, &target, true, current, 0)
             };
+            let cuts = live.application.cuts.replace(cuts);
+            cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
             exports.sources = live.application.observed.replace(previous);
             if !live.application.busy_sources.replace(busy).is_empty() {
                 self.application
@@ -974,7 +1021,6 @@ impl Live {
             audience: audience.clone(),
             role,
         };
-        let mut cacheable = true;
         if spread && external.is_none() {
             let result = live.project_inherited(
                 peer,
@@ -993,8 +1039,10 @@ impl Live {
         } else if spread {
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
+            let cuts = live.application.cuts.take();
             let result = {
-                let _loan = SourceLoan::new(&self.application, &live.application);
+                let _loan =
+                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 live.project_inherited(
                     peer,
                     reader,
@@ -1006,6 +1054,8 @@ impl Live {
                     labels,
                 )
             };
+            let cuts = live.application.cuts.replace(cuts);
+            self.application.absorb_cuts(self.core.space_id(), cuts);
             exports.dependencies_only = true;
             exports
                 .sources
@@ -1033,29 +1083,27 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 |name, ty, shape, labels| {
-                    let Some(export) = frame.export_member(
+                    let export = frame.export_member(
                         &pd,
                         &identity,
                         &mut nested.labels,
                         name,
                         shape,
                         &mut counters,
-                    )?
-                    else {
-                        return Ok(None);
+                    )?;
+                    let value = match transfer_export(export, &nested.labels, labels, &audience)? {
+                        Ok(value) => value,
+                        // The cache holds values. It has no reason labels.
+                        Err(reason) => {
+                            cacheable = false;
+                            return Ok(Err(reason));
+                        }
                     };
-                    let value = commonfabric_core_exec::across::transfer_observing(
-                        &export.datum,
-                        &nested.labels,
-                        labels,
-                        &audience,
-                    )
-                    .map_err(|error| format!("Projection transfer failed: {error:?}"))?;
                     let schema = if shape.is_some() { reader } else { &pd.plan };
                     // The scalar field cache does not encode occurrence IDs.
                     if shape.is_some_and(|s| s.sequence) {
                         cacheable = false;
-                        return Ok(Some(value));
+                        return Ok(Ok(value));
                     }
                     match client::views::Field::pack(schema, ty, &value, labels) {
                         Ok(field) => {
@@ -1063,13 +1111,16 @@ impl Live {
                         }
                         Err(_) => cacheable = false,
                     }
-                    Ok(Some(value))
+                    Ok(Ok(value))
                 },
             ) {
                 return Some(Err(error));
             }
         }
-        if cacheable
+        // Values that cannot be reused still record what they read, so that a
+        // commit in a leaf space reaches this reader.
+        exports.dependencies_only |= !cacheable;
+        if (cacheable || prepared)
             && let Some(address) = external
             && let Some(head) = self
                 .application
@@ -1191,6 +1242,25 @@ pub(crate) fn unavailable_instance(
 }
 
 impl Live {
+    /// A provider that fails is unavailable to its reader (VIEW-80). The next
+    /// read tries it again, because the failure can belong to the host.
+    fn available<T>(
+        &self,
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        projected: Option<HostResult<T>>,
+    ) -> Option<T> {
+        match projected? {
+            Ok(value) => Some(value),
+            Err(error) => {
+                crate::exec_core::diagnostics::provider(&*error);
+                if let Some(address) = external {
+                    self.application.cuts.borrow_mut().insert(address.space);
+                }
+                None
+            }
+        }
+    }
+
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -1309,18 +1379,15 @@ impl Live {
                 current.dependencies.insert(address.space);
             }
             for (interface, mut mark) in edges {
-                if let Some(expiry) = self
-                    .project_handle(
-                        peer,
-                        &mut host,
-                        &d.plan,
-                        (id, interface, &mut mark),
-                        external,
-                        (&mut current.labels, &mut current.dependencies),
-                    )
-                    .transpose()
-                    .ok()?
-                {
+                let projected = self.project_handle(
+                    peer,
+                    &mut host,
+                    &d.plan,
+                    (id, interface, &mut mark),
+                    external,
+                    (&mut current.labels, &mut current.dependencies),
+                );
+                if let Some(expiry) = self.available(external, projected) {
                     current.provider_expiry.include(expiry);
                 } else {
                     unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
@@ -1340,33 +1407,33 @@ impl Live {
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
                 for (_, _, interface, mut mark) in edges {
-                    if let Some(expiry) = self
-                        .project_handle(
-                            peer,
-                            &mut host,
-                            &d.plan,
-                            (id, interface, &mut mark),
-                            external,
-                            (&mut current.labels, &mut current.dependencies),
-                        )
-                        .transpose()
-                        .ok()?
-                    {
-                        current.home_inputs.extend(
-                            program
-                                .external_arguments(id, interface, &mut host.world)
-                                .ok()?,
-                        );
+                    let projected = self.project_handle(
+                        peer,
+                        &mut host,
+                        &d.plan,
+                        (id, interface, &mut mark),
+                        external,
+                        (&mut current.labels, &mut current.dependencies),
+                    );
+                    if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
                     } else {
                         unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
                     }
+                    current.home_inputs.extend(
+                        program
+                            .external_arguments(id, interface, &mut host.world)
+                            .ok()?,
+                    );
                 }
                 continue;
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
                 for (_, _, interface, mark) in edges {
                     unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
+                    program
+                        .external_arguments(id, interface, &mut host.world)
+                        .ok()?;
                 }
                 continue;
             };
@@ -1512,7 +1579,7 @@ impl Live {
                                 let shape = d
                                     .plan
                                     .array_result(&contract.outputs[&export], &declaration.plan);
-                                if let Some(mut value) = owner_frame
+                                if let Ok(mut value) = owner_frame
                                     .export_member(
                                         &declaration,
                                         &self.application.identity,
@@ -1651,7 +1718,7 @@ impl Live {
                         continue;
                     };
                     let shape = d.plan.array_result(required, &pd.plan);
-                    let Some(value) = frame
+                    let export_value = frame
                         .export_member(
                             &pd,
                             &self.application.identity,
@@ -1660,12 +1727,17 @@ impl Live {
                             shape.as_ref(),
                             &mut counters,
                         )
-                        .ok()?
-                    else {
-                        host.world
-                            .member_unavailable
-                            .insert((id, interface, Some(export)), flag(true));
-                        continue;
+                        .ok()?;
+                    let value = match export_value {
+                        Ok(value) => value,
+                        Err(reason) => {
+                            let label = current.labels.join_ids(&mark, &reason).ok()?;
+                            host.world.member_unavailable.insert(
+                                (id, interface, Some(export)),
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), label),
+                            );
+                            continue;
+                        }
                     };
                     match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
                         Ok(true) => {

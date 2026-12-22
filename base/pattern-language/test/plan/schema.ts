@@ -1908,6 +1908,7 @@ const refSites = map(u32, binding);
 const refOutputs = map(u32, u32);
 const recordNames = map(u32, list(text));
 const sequences = set(u32);
+const memberInputs = map(u32, record({ instance: u32, export: u32 }));
 const indexReads = map(u32, record({ relation: u32, index: u32 }));
 
 /** Interface definition, including work at authored expression sites. */
@@ -1931,6 +1932,7 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
   readonly refInputs?: Value<typeof refOutputs>;
   readonly recordNames?: Value<typeof recordNames>;
   readonly sequences?: Value<typeof sequences>;
+  readonly memberInputs?: Value<typeof memberInputs>;
 }
 
 const interfaceDef: Codec<InterfaceDef> = {
@@ -1975,6 +1977,10 @@ const interfaceDef: Codec<InterfaceDef> = {
       writer.tag(0xf2);
       recordNames.write(writer, value.recordNames ?? new Map());
       sequences.write(writer, value.sequences ?? new Set());
+    }
+    if (value.memberInputs?.size) {
+      writer.tag(0xf1);
+      memberInputs.write(writer, value.memberInputs);
     }
   },
   read(reader) {
@@ -2058,6 +2064,14 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty query shape extension");
       }
       exports = { ...exports, recordNames: names, sequences: views };
+    }
+    if (reader.peekTag() === 0xf1) {
+      reader.tag();
+      const members = memberInputs.read(reader);
+      if (!members.size) {
+        reader.fail("InvalidInteger", "empty member input extension");
+      }
+      exports = { ...exports, memberInputs: members };
     }
     return exports;
   },

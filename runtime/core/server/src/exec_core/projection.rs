@@ -805,15 +805,6 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
-            if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
-                && self.host.has_instances(self.policy.instance)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
-            {
-                return Err(Box::new(UnavailableProjection));
-            }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only
                 && counters
@@ -821,6 +812,29 @@ impl Read<'_> {
                     .is_some_and(|id| demand.wishes.contains(&id))
             {
                 return Err(Box::new(roots::WishRefused));
+            }
+            if matches!(
+                walk,
+                Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
+            ) && self.host.has_instances(self.policy.instance)
+                && world
+                    .member_unavailable
+                    .values()
+                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+            {
+                // A withheld member refuses the read. Any other failure can
+                // have a cause of its own, which the reader does not see.
+                if let Err(error @ (Refusal::InvalidInput | Refusal::Missing)) = walk {
+                    let failure = Failure::new(step, error).at("projection", view_id);
+                    diagnostics::report(
+                        Some(verified.hash()),
+                        Some(view_id),
+                        "projection",
+                        step,
+                        &failure,
+                    );
+                }
+                return Err(Box::new(UnavailableProjection));
             }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(

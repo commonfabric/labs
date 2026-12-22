@@ -9,7 +9,7 @@ use commonfabric_core_protocol::describe::Type;
 use tokio::time::sleep;
 
 use super::*;
-use crate::views::{arguments, instance, refer};
+use crate::views::{arguments, bindings, instance, refer};
 
 pub(super) fn plain(disposition: Disposition, label: &Label) -> ToolOutcome {
     let mut out = ToolOutcome::of(disposition);
@@ -259,6 +259,9 @@ impl Engine {
                     return Err("Missing instance".into());
                 };
                 args[field] = json!(hex::encode(row));
+            }
+            if matches!(verb, "instantiate" | "bind") {
+                bindings(call, verb, &mut args)?;
             }
             Some(
                 self.client

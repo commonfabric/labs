@@ -1047,6 +1047,15 @@ impl<'a> Lower<'a, '_> {
     // A stored scalar can enter the arm in a parent slot. Keep the direct
     // slot for session edits, which the browser overlays on the delivered row.
     fn guarded_scalar(&self, f: &Frame, value: &Value) -> bool {
+        // An instance member can be unavailable while the arm that reads it
+        // is inactive.
+        if self.projections.keys().any(|(name, label)| {
+            f.slots
+                .get(&format!("{name}.{label}"))
+                .is_some_and(|slot| slot.id == value.id)
+        }) {
+            return true;
+        }
         let ty = match self.plan.types[value.ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => value.ty,
@@ -1507,6 +1516,13 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
+                    } else if component && let Some((ty, value)) = scalar(e) {
+                        // A literal is part of the template, so the conditions
+                        // around the element add no label to it.
+                        let ty = self.ty(ty);
+                        Attribute::Constant {
+                            value: self.constant(ty, value),
+                        }
                     } else {
                         let mut value = if key == "href" && self.undefined(f, e) {
                             let string = self.ty(TypeDef::String);
@@ -1698,7 +1714,7 @@ impl<'a> Lower<'a, '_> {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
             {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
+                for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let input =
@@ -1739,6 +1755,15 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
+                    if !self.entry {
+                        self.plan.interface.member_inputs.insert(
+                            input,
+                            MemberInput {
+                                instance: slot.input,
+                                export,
+                            },
+                        );
+                    }
                     self.projections.insert((name.clone(), label), input);
                 }
             }
@@ -1851,27 +1876,25 @@ impl<'a> Lower<'a, '_> {
             });
             f.slots.insert(format!("?{name}"), v);
         }
-        for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
-            if let TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } = self.plan.types[ty.0 as usize]
-            {
-                for field in self.plan.interface.requires[&interface].outputs.values() {
-                    let label = String::from_utf16(&field.name.current.to_utf16())
-                        .map_err(|_| f.fail("invalid output name"))?;
-                    let input = self.projections[&(name.clone(), label.clone())];
-                    let ty = self.plan.inputs[&input].ty;
-                    let value = f.param(ty);
-                    f.slots.insert(format!("{name}.{label}"), value.clone());
-                    parameters.push(Parameter {
-                        id: ParameterId(value.id.0),
-                        source: ParameterSource::Input { input },
-                        ty,
-                    });
-                    inputs.insert(ViewInput::Binding { input });
-                }
+        for ((name, label), input) in self.projections.clone() {
+            if !self.state.contains_key(&name) {
+                continue;
             }
+            let ty = self.plan.inputs[&input].ty;
+            let available = self.ty(TypeDef::Available { value: ty });
+            let value = f.param(ty);
+            let wrapper = f.param(available);
+            for id in [value.id, wrapper.id] {
+                parameters.push(Parameter {
+                    id: ParameterId(id.0),
+                    source: ParameterSource::Input { input },
+                    ty,
+                });
+            }
+            inputs.insert(ViewInput::Binding { input });
+            guard_slots.insert(input, wrapper.id);
+            f.slots.insert(format!("?{name}.{label}"), wrapper);
+            f.slots.insert(format!("{name}.{label}"), value);
         }
         if let Some(param) = body.params.items.first() {
             if param.initializer.is_some() {
@@ -3566,4 +3589,23 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a number or a boolean written directly as a component property.
+fn scalar(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let number = |value| {
+        let value = Number::new(value);
+        Some((TypeDef::Number, Literal::Number { value }))
+    };
+    match e.get_inner_expression() {
+        Expression::NumericLiteral(n) => number(n.value),
+        Expression::UnaryExpression(u) if u.operator.as_str() == "-" => {
+            match u.argument.get_inner_expression() {
+                Expression::NumericLiteral(n) => number(-n.value),
+                _ => None,
+            }
+        }
+        Expression::BooleanLiteral(b) => Some((TypeDef::Bool, Literal::Bool { value: b.value })),
+        _ => None,
+    }
 }

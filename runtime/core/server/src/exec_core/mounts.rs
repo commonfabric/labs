@@ -2,7 +2,9 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::web_view};
+use crate::{
+    directory::application::Program, exec_core::composition::projected_member, http::web_view,
+};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -515,7 +517,7 @@ fn application(
     configured: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
-    use commonfabric_core_exec::runtime::ArraySource;
+    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
     use commonfabric_core_ir::plan::Binding as Capture;
     let array_input = |id| {
         let ty = child.inputs.get(&id)?.ty;
@@ -532,32 +534,7 @@ fn application(
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                // Forward a member by its checked binding. Reconstructing a
-                // list from a parent column would replace row IDs with positions.
-                let value = if let Some(source) = eval.world.member_arrays.get(&input) {
-                    arrays.insert(id, source.clone());
-                    match source {
-                        ArraySource::Member(handle, interface, field) => eval
-                            .world
-                            .member_values
-                            .get(&(*handle, *interface, Some(*field)))?
-                            .clone(),
-                        ArraySource::Capture(_, value) => value.clone(),
-                    }
-                } else if let Ok(value) = eval.input(input, labels) {
-                    value
-                } else if array_input(id)?
-                    && !child
-                        .queries
-                        .values()
-                        .any(|query| query.inputs.contains(&ViewInput::Binding { input: id }))
-                {
-                    // A withheld sibling need not participate in this view.
-                    continue;
-                } else {
-                    return None;
-                };
-
+                let value = eval.input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],
@@ -596,12 +573,37 @@ fn application(
             return None;
         }
     }
+    // The child reads an instance through its parent's projection. Both plans
+    // have one ID for the contract, because an ID comes from the program's
+    // lineage and the contract's shape. A contract of another program matches
+    // no projection. The choice of the instance adds its confidentiality to
+    // each member, as it does for a member the child reads in a function.
+    for (&id, member) in &child.interface.member_inputs {
+        let Some(instance) = values.get(&member.instance) else {
+            continue;
+        };
+        let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
+            &*instance.value,
+            instance_interface(child, child.inputs.get(&member.instance)?),
+        ) else {
+            return None;
+        };
+        let export = member.export;
+        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+            continue;
+        };
+        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
+        }
+        values.entry(id).or_insert(value);
+    }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
         }
-        if array_input(id)? {
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays
                 .entry(id)
                 .or_insert_with(|| ArraySource::Capture(row.id, value.clone()));

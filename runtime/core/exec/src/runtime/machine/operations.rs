@@ -554,8 +554,7 @@ impl Machine<'_, '_, '_> {
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&member))
-                                .ok_or_else(Failure::read_refused)?;
+                                .and_then(|sources| sources.get(&member));
                             let contract = self
                                 .plan
                                 .interface
@@ -564,8 +563,8 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let (value, bytes) = source
-                                .call(
+                            let result = if let Some(source) = source {
+                                source.call(
                                     self.environment,
                                     contract,
                                     member,
@@ -573,10 +572,32 @@ impl Machine<'_, '_, '_> {
                                     self.labels,
                                     &mut remaining,
                                 )
-                                .map_err(|err| match err {
-                                    crate::Refusal::Limit => Failure::limit(),
-                                    _ => Failure::read_refused(),
-                                })?;
+                            } else {
+                                let slot = (handle, interface, Some(field));
+                                let array = world
+                                    .member_values
+                                    .get(&slot)
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let Some(array) = array else {
+                                    // VIEW-83. The refusal carries the label of the reason.
+                                    if kind == LibraryOpId::MEMBER_WINDOW
+                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    {
+                                        self.use_read_label(&reason.label)?;
+                                    }
+                                    return Err(Failure::read_refused());
+                                };
+                                crate::eval::member::window(
+                                    array,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
+                                )
+                            };
+                            let (value, bytes) = result.map_err(|err| match err {
+                                crate::Refusal::Limit => Failure::limit(),
+                                _ => Failure::read_refused(),
+                            })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
@@ -601,15 +622,18 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
-                    let mut value = world
-                        .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let slot = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // VIEW-83. The refusal carries the label of the reason.
+                        if let Some(reason) = world.member_unavailable.get(&slot) {
+                            self.use_read_label(&reason.label)?;
+                        }
+                        return Err(Failure::read_refused());
+                    };
                     self.use_read_label(&value.label)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self

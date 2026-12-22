@@ -87,6 +87,25 @@ the order of the two operations. This limits the data that crosses the
 binding. The provider can still scan the source to evaluate the filter.
 Use a query for a changing selection.
 
+Any other read of the list, such as `.length`, a JSX map or a guard, transfers
+the whole list. So does passing the instance to a child pattern whose view
+reads the list. A whole list can hold 4,096 records. A longer one is
+unavailable, while the provider's other members and a direct prefix slice
+stay readable. Publish a count or a query from a provider whose collection
+can grow past that.
+
+Test a member with `isUnavailable` before you read it, to show something else
+when the reader has no access to it or the provider fails. For example,
+`isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
+rest of the page. Without the test, the whole page is unavailable to that
+reader.
+
+A provider can itself read an instance in another space. Such a chain can
+pass through 16 spaces. An instance beyond that, or one that lies in a space
+the chain already passed through, is unavailable to its reader. For example,
+when two pages in different spaces read each other, each page shows the
+other's own fields, and what the other reads back from it is unavailable.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes
@@ -108,7 +127,10 @@ no role cannot read the role or the query.
 Prefer filtering at the provider. A leading equality on a stored field can
 use an index built for that reader's snapshot. Building the index visits the
 source rows. Different labels, a large key set or an unsupported predicate
-can require a scan. Check the server's query cost message at binding time.
+can require a scan. When an instance is bound, the server writes a line that
+starts with `Instance query binding` to its log for each query that can scan,
+and says whether an index can serve it. The reply to `cf bind` does not
+include that line.
 
 ## Choose the lifetime and the readers
 

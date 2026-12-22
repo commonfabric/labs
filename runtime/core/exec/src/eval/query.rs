@@ -435,7 +435,7 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             if matches!(*value.value, Value::Reason(_))
-                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+                && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
                     parameter: parameter.id,
@@ -1382,6 +1382,7 @@ impl Read<'_, '_> {
                                 .ok_or(Refusal::Refused)?,
                             true,
                         ),
+                        ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
                     let declaration = &self.evaluator.plan.inputs[input];
