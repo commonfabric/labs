@@ -343,16 +343,22 @@ u32 hole. Tag 2 carries a u32 hole and the shape of its value. A shape is a name
 text, a kind text and a list of shapes, as in a guest binding. Record fields and
 union cases are in plan order, and each child of a `literal` shape names an enum
 case. The client uses the shape to restore field and case names before it sets
-the property. Kind `value` marks a part that it passes on unchanged. Events are
-lists of event name text and bindings. A binding starts with target tag 0 and
-u32 handler, tag 1 for verb reference, or tag 2 for field reference. The target
-is followed by u32 argument row type, a list of argument fields, a list of
-lookups, a list of session reads, and a prediction tag. Each lookup is a u32
-query and a list of u32 parameter numbers with tagged sources. Each session read
-is a u32 relation and u32 field. An argument field is a u32 field number and a
-tagged source. Source tags 0 through 4 are column (u32), compute (u32), handle
-(text), constant (u32), and payload (text). Prediction tags are 0 confirmed
-only, 1 with a list of u32 hole numbers, and 2 session local.
+the property. Kind `value` marks a part that it passes on unchanged. Only a
+component's property can carry tag 2, and its hole must have the component
+property sink. The verifier refuses a plan that uses the tag on a native element
+or for another sink, whose shape does not match the type of the hole, or whose
+shape has more than 32 levels. An optional record field counts as two levels.
+The client does not set a property when the value does not match the shape. It
+reports a `sink-violation` instead. Events are lists of event name text and
+bindings. A binding starts with target tag 0 and u32 handler, tag 1 for verb
+reference, or tag 2 for field reference. The target is followed by u32 argument
+row type, a list of argument fields, a list of lookups, a list of session reads,
+and a prediction tag. Each lookup is a u32 query and a list of u32 parameter
+numbers with tagged sources. Each session read is a u32 relation and u32 field.
+An argument field is a u32 field number and a tagged source. Source tags 0
+through 4 are column (u32), compute (u32), handle (text), constant (u32), and
+payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
+numbers, and 2 session local.
 
 | Command    | Tag | Payload                                                              |
 | ---------- | --- | -------------------------------------------------------------------- |

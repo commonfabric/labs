@@ -6,8 +6,9 @@ import type { ValueShape } from "./ir.ts";
 
 /**
  * Names the record fields and enum cases of a value by its shape in the plan.
- * A union of records or scalars becomes its current case. A part of any other
- * kind is returned as the core delivered it.
+ * A union of records or scalars becomes its current case. An optional field that
+ * the value leaves out stays absent. A part of any other kind is returned as the
+ * core delivered it.
  */
 export function restoreNames(shape: ValueShape, value: unknown): unknown {
   if (value === undefined) return value;
@@ -15,7 +16,13 @@ export function restoreNames(shape: ValueShape, value: unknown): unknown {
     case "record":
       if (!isPlainObject(value)) throw new TypeError("Expected a record");
       return Object.fromEntries(
-        shape.fields.map((f, i) => [f.name, restoreNames(f, value[i])]),
+        shape.fields.flatMap((f, i) => {
+          if (Object.hasOwn(value, i)) {
+            return [[f.name, restoreNames(f, value[i])]];
+          }
+          if (f.kind === "optional") return [];
+          throw new TypeError("Expected a required field");
+        }),
       );
     case "array":
       if (!Array.isArray(value)) throw new TypeError("Expected an array");

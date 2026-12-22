@@ -60,6 +60,24 @@ describe("names", () => {
       expect(restoreNames(shape("value"), tagged)).toBe(tagged);
     });
 
+    it("leaves out an absent optional field and keeps a present `undefined`", () => {
+      const record = shape("record", [
+        shape("optional", [shape("string")], "accent"),
+        shape("optional", [shape("string")], "border"),
+        shape("string", [], "text"),
+      ]);
+      const named = restoreNames(record, { 1: undefined, 2: "a" });
+      expect(Object.entries(named as object)).toEqual([
+        ["border", undefined],
+        ["text", "a"],
+      ]);
+    });
+
+    it("throws for a record without a required field", () => {
+      const record = shape("record", [shape("string", [], "text")]);
+      expect(() => restoreNames(record, {})).toThrow(TypeError);
+    });
+
     it("throws for a value of another kind", () => {
       expect(() => restoreNames(shape("record"), "red")).toThrow(TypeError);
       expect(() => restoreNames(shape("array", [shape("string")]), {}))
