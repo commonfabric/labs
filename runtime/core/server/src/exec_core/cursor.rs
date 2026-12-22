@@ -572,6 +572,11 @@ pub(super) fn session_inputs(
             };
             let binding = FieldUse { relation, field };
             for id in std::iter::once(input).chain(writable) {
+                // Keep explicit bindings, but let an unbound wish resolve
+                // against its root instead of an empty session column.
+                if id == input && plan.inputs[&input].wish.is_some() {
+                    continue;
+                }
                 if inputs
                     .insert(id, binding.clone())
                     .is_some_and(|old| old != binding)

@@ -38,6 +38,53 @@ fn a_dynamic_member_cannot_supply_a_static_read_set() {
 }
 
 #[test]
+fn child_session_columns_leave_wish_bindings_alone() {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut lock = PlanLock::new("01".repeat(32)).unwrap();
+    lock.relations
+        .active
+        .insert("child/PerSession".into(), REL.0);
+    lock.fields
+        .entry(REL.0)
+        .or_default()
+        .active
+        .insert("count".into(), KEY.0);
+    let input = InputId(17);
+    lock.exports
+        .active
+        .insert("input:child.count".into(), input.0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            }),
+        },
+    );
+    let mut inputs = BTreeMap::new();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert!(!inputs.contains_key(&input));
+    let binding = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    inputs.insert(input, binding.clone());
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
+    plan.inputs.get_mut(&input).unwrap().wish = None;
+    inputs.clear();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
+}
+
+#[test]
 fn a_session_field_needs_a_join_before_windowing() {
     let mut plan = fixture();
     assert!(local_fields(&plan, REL));
