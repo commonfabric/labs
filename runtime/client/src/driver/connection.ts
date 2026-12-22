@@ -5,7 +5,11 @@ import {
   welcomeServerKey,
 } from "../host/session-sockets.ts";
 import type { EngineSession } from "./engine.ts";
-import { deviceInvitation, interactionSession } from "../host/transport.ts";
+import {
+  deviceInvitation,
+  interactionSession,
+  socketAuthority,
+} from "../host/transport.ts";
 import { decodePresence, type PresenceMessage } from "../protocol/presence.ts";
 import {
   type Delegation,
@@ -64,6 +68,9 @@ export interface SessionOptions {
 
   /** The channel can release its own session on a shared socket. */
   readonly releaseSession?: boolean;
+
+  /** Deployment authority bound to the handshake and resolutions (defaults to socket host). */
+  readonly authority?: string;
 }
 
 /** Deliveries recorded in one authenticated session transcript. */
@@ -183,6 +190,7 @@ export class Connection {
   readonly #socket: WebSocket;
   readonly #engine?: EngineSession;
   readonly #identity?: string;
+  readonly #authority?: string;
   readonly #leases = new Map<number, Lease>();
   readonly #closed = Promise.withResolvers<void>();
   #opening?: Opening;
@@ -192,10 +200,16 @@ export class Connection {
   readonly #presented = new Set<string>();
 
   /** Constructs an instance on a new or externally authenticated socket. */
-  constructor(socket: WebSocket, identity?: string, engine?: EngineSession) {
+  constructor(
+    socket: WebSocket,
+    identity?: string,
+    engine?: EngineSession,
+    authority?: string,
+  ) {
     this.#engine = engine;
     this.#socket = socket;
     this.#identity = identity;
+    this.#authority = authority;
     if (!identity) this.#leases.set(0, {});
     socket.binaryType = "arraybuffer";
     socket.onclose = () => {
@@ -266,9 +280,11 @@ export class Connection {
     if (!this.#identity) return deviceInvitation(this.#socket, space, instance);
   }
 
-  /** Socket authority bound to every challenge signature. */
+  /** Deployment authority bound to every challenge signature and resolution
+   * (may differ from the WebSocket host for signed cross-origin endpoints). */
   get authority() {
-    return new URL(this.#socket.url).host;
+    return this.#authority ?? socketAuthority(this.#socket) ??
+      new URL(this.#socket.url).host;
   }
 
   /** Deployments without a session limit support only the first handshake. */

@@ -1130,6 +1130,7 @@ export class RowDriver {
     key: SigningKey,
     engine?: EngineSession,
     devicePrincipal?: string,
+    authority?: string,
   ) {
     if (!digest.test(space)) throw new TypeError("Invalid space ID");
     // Pooled channels expose their physical slot only on Welcome. All
@@ -1139,7 +1140,7 @@ export class RowDriver {
       throw new Error("Unexpected device principal");
     }
     const driver = new RowDriver(
-      new Connection(socket, undefined, engine),
+      new Connection(socket, undefined, engine, authority),
       space,
       key,
       verified && { ...verified, session: 0 },
@@ -1154,10 +1155,15 @@ export class RowDriver {
     space: string,
     key: SigningKey,
     server: string,
-    options: Pick<SessionOptions, "releaseSession"> = {},
+    options: Pick<SessionOptions, "releaseSession" | "authority"> = {},
   ) {
     if (!digest.test(space)) throw new TypeError("Invalid space ID");
-    const connection = new Connection(socket, server);
+    const connection = new Connection(
+      socket,
+      server,
+      undefined,
+      options.authority,
+    );
     const welcome = await connection.open(key, options);
     return new RowDriver(connection, space, key, welcome);
   }
@@ -1171,7 +1177,9 @@ export class RowDriver {
   ) {
     const socket = await sessionSocket(url, server);
     try {
-      return await RowDriver.authenticate(socket, space, key, server);
+      return await RowDriver.authenticate(socket, space, key, server, {
+        authority: new URL(url).host,
+      });
     } catch (error) {
       socket.close();
       throw error;
@@ -1188,7 +1196,12 @@ export class RowDriver {
     const base = url.replace(/\/$/, "");
     const socket = await sessionSocket(base, server);
     try {
-      const connection = new Connection(socket, server);
+      const connection = new Connection(
+        socket,
+        server,
+        undefined,
+        new URL(base).host,
+      );
       const welcome = await connection.open(key);
       const { spaceId, spaceKey, root } = await bootstrap(
         base,

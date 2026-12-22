@@ -264,4 +264,130 @@ describe("manifest", () => {
     });
     expect(verified.socket.href).toBe("wss://server.invalid/socket");
   });
+
+  it("allows signed cross-origin sockets while preventing HTTPS downgrades and tampering", async () => {
+    const key = new SigningKey();
+    const makeSigned = (pageOrigin: URL, socket: string) => {
+      const description = {
+        identity: key.did,
+        requires: ["base"],
+        socket,
+        validFor: 60_000,
+      };
+      const signature = key.sign(
+        joseToBeSigned(descriptionStatement(pageOrigin.host, description)),
+      );
+      return {
+        origin: pageOrigin.origin,
+        received: performance.now(),
+        date: Date.now(),
+        body: JSON.stringify({
+          ...description,
+          ...jws(signature, key.publicKey),
+        }),
+      };
+    };
+
+    // Signed cross-origin wss:// and https:// sockets are accepted from https://.
+    const wssSigned = makeSigned(
+      origin,
+      "wss://ws.server.invalid/api/storage/memory",
+    );
+    const wssEndpoint = await directoryEndpoint(origin, key.did, wssSigned);
+    expect(wssEndpoint.socket.href).toBe(
+      "wss://ws.server.invalid/api/storage/memory",
+    );
+
+    // Unpinned https:// origin allows a subdomain socket, but rejects an
+    // unrelated third-party host; pinning the deployment identity allows it.
+    const unpinnedSubdomain = await directoryEndpoint(
+      origin,
+      undefined,
+      wssSigned,
+    );
+    expect(unpinnedSubdomain.socket.href).toBe(
+      "wss://ws.server.invalid/api/storage/memory",
+    );
+    const unrelatedSigned = makeSigned(
+      origin,
+      "wss://other.invalid/api/storage/memory",
+    );
+    await expect(
+      directoryEndpoint(origin, undefined, unrelatedSigned),
+    ).rejects.toThrow("Unexpected deployment socket");
+    const pinnedUnrelated = await directoryEndpoint(
+      origin,
+      key.did,
+      unrelatedSigned,
+    );
+    expect(pinnedUnrelated.socket.href).toBe(
+      "wss://other.invalid/api/storage/memory",
+    );
+
+    const httpsSigned = makeSigned(
+      origin,
+      "https://ws.server.invalid/api/storage/memory",
+    );
+    const httpsEndpoint = await directoryEndpoint(origin, key.did, httpsSigned);
+    expect(httpsEndpoint.socket.href).toBe(
+      "wss://ws.server.invalid/api/storage/memory",
+    );
+
+    // Tampered cross-origin signed body is rejected.
+    await expect(
+      directoryEndpoint(origin, key.did, {
+        ...wssSigned,
+        body: wssSigned.body.replace(
+          "ws.server.invalid",
+          "evil.server.invalid",
+        ),
+      }),
+    ).rejects.toThrow("signature");
+
+    // Insecure downgrades (ws:// and http://) from https:// are rejected.
+    for (
+      const bad of [
+        "ws://ws.server.invalid/api/storage/memory",
+        "http://ws.server.invalid/api/storage/memory",
+        "wss://user:pass@ws.server.invalid/api/storage/memory",
+        "wss://ws.server.invalid/api/storage/memory?token=1",
+        "wss://ws.server.invalid/api/storage/memory#frag",
+        "ftp://ws.server.invalid/api/storage/memory",
+      ]
+    ) {
+      await expect(
+        directoryEndpoint(origin, key.did, makeSigned(origin, bad)),
+      ).rejects.toThrow("Unexpected deployment socket");
+    }
+
+    // http:// origin allows ws://, wss://, http:// (-> ws://), and https:// (-> wss://).
+    const httpOrigin = new URL("http://server.invalid/");
+    for (
+      const [input, expected] of [
+        [
+          "ws://ws.server.invalid/api/storage/memory",
+          "ws://ws.server.invalid/api/storage/memory",
+        ],
+        [
+          "wss://ws.server.invalid/api/storage/memory",
+          "wss://ws.server.invalid/api/storage/memory",
+        ],
+        [
+          "http://ws.server.invalid/api/storage/memory",
+          "ws://ws.server.invalid/api/storage/memory",
+        ],
+        [
+          "https://ws.server.invalid/api/storage/memory",
+          "wss://ws.server.invalid/api/storage/memory",
+        ],
+      ] as const
+    ) {
+      const endpoint = await directoryEndpoint(
+        httpOrigin,
+        key.did,
+        makeSigned(httpOrigin, input),
+      );
+      expect(endpoint.socket.href).toBe(expected);
+    }
+  });
 });

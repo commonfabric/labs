@@ -27,7 +27,7 @@ import {
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
 import type { EngineSession } from "../../../client/src/driver/engine.ts";
-import { RowDriver } from "../../../client/src/driver/mod.ts";
+import { RowDriver, RowUnavailable } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   detachDelegation,
@@ -66,7 +66,7 @@ export function spaceDigest(did: string) {
   return bytes.toHex();
 }
 
-export { didFromDigest, RowDriver };
+export { didFromDigest, RowDriver, RowUnavailable };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
@@ -427,13 +427,19 @@ export class DeviceIdentity {
   }
 
   /** Binds an authenticated socket without exposing the device signing key. */
-  driver(socket: WebSocket, did: string, engine?: EngineSession) {
+  driver(
+    socket: WebSocket,
+    did: string,
+    engine?: EngineSession,
+    authority?: string,
+  ) {
     return RowDriver.directory(
       socket,
       spaceDigest(did),
       this.#key,
       engine,
       this.principal,
+      authority,
     );
   }
 
@@ -513,6 +519,7 @@ export class DeviceIdentity {
             this.#key,
             [],
             identity,
+            server.host,
           );
         }
         used = true;
