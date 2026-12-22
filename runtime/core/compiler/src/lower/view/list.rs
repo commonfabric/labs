@@ -75,8 +75,10 @@ impl Frame {
             operands(&mut ins.operation, shift)?
         }
         for b in Frame::writable(&mut self.env, &self.file, budget)?.values_mut() {
-            if let Binding::Local(v) = b {
-                shift(&mut std::rc::Rc::make_mut(v).id);
+            if let Binding::Local(v) = b
+                && v.id.0 as usize >= at
+            {
+                Value::make_mut(v, &self.file, budget)?.id.0 += 1;
             }
         }
         self.types.insert(at, ty);
@@ -2571,4 +2573,21 @@ impl<'a> Lower<'a, '_> {
             key,
         })
     }
+}
+
+#[test]
+fn shifting_a_shared_local_charges_for_its_allocation_facts() {
+    let mut frame = Frame::empty("main.tsx", FunctionId(0), true);
+    let ty = TypeId(0);
+    let captured =
+        std::rc::Rc::new(frame.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new()));
+    let key = (frame.file.clone(), crate::types::SymbolId::new(0));
+    frame.env = std::rc::Rc::new([(key, Binding::Local(captured.clone()))].into());
+    let mut limited = Budget(captured.fact_work() - 1);
+    assert!(matches!(frame.item_parameter(ty, &mut limited), Err(d) if d.rule == "D16"));
+    frame
+        .item_parameter(ty, &mut Budget(captured.fact_work()))
+        .unwrap();
+    assert_eq!(captured.id, ValueId(0));
+    assert!(matches!(frame.env.values().next(), Some(Binding::Local(v)) if v.id == ValueId(1)));
 }
