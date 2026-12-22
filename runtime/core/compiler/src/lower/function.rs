@@ -629,21 +629,7 @@ impl<'a> Lower<'a, '_> {
         args: &[Ty],
     ) -> Result<Trace> {
         let mut f = self.frame(file, false);
-        let span = body.body.span;
-        let replaced: Set<_> = self
-            .graph
-            .facts
-            .instance_writes
-            .range((file.to_owned(), span.start)..(file.to_owned(), span.end))
-            .map(|(_, name)| name.clone())
-            .collect();
-        // A helper can replace a field through an alias of its state argument.
-        let writes_through_call = self
-            .graph
-            .facts
-            .calls
-            .range((file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0))
-            .any(|(_, (_, ty, _))| matches!(ty, Ty::Function(_, _, true)));
+        let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
             Ty::Void | Ty::Undefined => Map::new(),
             t => t
@@ -847,8 +833,7 @@ impl<'a> Lower<'a, '_> {
                             // directly. Only a replacing entry needs the writable column.
                             let input = if self.plan.inputs[&slot.input].wish.is_some()
                                 || (self.instance_input(slot)
-                                    && (!self.entry
-                                        || (!replaced.contains(name) && !writes_through_call)))
+                                    && (!self.entry || !replaced.contains(name)))
                                 || matches!(
                                     self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
                                     TypeDef::Reference {

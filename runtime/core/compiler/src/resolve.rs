@@ -112,6 +112,29 @@ pub(crate) fn path(
     Some((resolve(id)?, names))
 }
 
+fn aliases_state(source: &Source, key: &Key, state: &Key, budget: &mut Budget) -> Result<bool> {
+    let mut owner = key.1;
+    while owner != state.1 {
+        budget.charge(&key.0, 8)?;
+        if !source.constant.contains(&owner) {
+            return Ok(false);
+        }
+        let Some(AstKind::VariableDeclarator(decl)) = source.decls.get(&owner) else {
+            return Ok(false);
+        };
+        let Some(Expression::Identifier(id)) =
+            decl.init.as_ref().map(Expression::get_inner_expression)
+        else {
+            return Ok(false);
+        };
+        let Some(next) = source.refs.get(&id.span.start) else {
+            return Ok(false);
+        };
+        owner = *next;
+    }
+    Ok(true)
+}
+
 pub(crate) struct Graph<'a, 'b> {
     pub request: &'b CompileRequest,
     pub sources: &'b BTreeMap<&'a str, Source<'a>>,
@@ -288,6 +311,74 @@ impl<'a> Graph<'a, '_> {
             }
         }
         Ok(states)
+    }
+
+    // Only a write through the handler state needs a writable instance slot.
+    // Follow the same state aliases and positional helper arguments as lowering.
+    pub fn replaced_instances(&mut self, file: &str, body: Body<'a>) -> Result<BTreeSet<String>> {
+        let mut fields = BTreeSet::new();
+        if self.facts.instance_writes.is_empty() {
+            return Ok(fields);
+        }
+        let mut pending = vec![(file.to_owned(), body, 1)];
+        let mut visited = BTreeSet::new();
+        while let Some((file, body, index)) = pending.pop() {
+            let Some(param) = body
+                .params
+                .items
+                .get(index)
+                .and_then(|p| p.pattern.get_binding_identifier())
+                .and_then(|p| p.symbol_id.get())
+            else {
+                continue;
+            };
+            let state = (file.clone(), param);
+            if !visited.insert(state.clone()) {
+                continue;
+            }
+            let span = body.body.span;
+            let source = &self.sources[file.as_str()];
+            for (_, (owner, name)) in self
+                .facts
+                .instance_writes
+                .range((file.clone(), span.start)..(file.clone(), span.end))
+            {
+                self.budget.charge(&file, 16 + name.len())?;
+                if aliases_state(source, owner, &state, self.budget)? {
+                    fields.insert(name.clone());
+                }
+            }
+            for (_, (call, ty, _)) in self
+                .facts
+                .calls
+                .range((file.clone(), span.start, 0)..(file.clone(), span.end, 0))
+            {
+                self.budget.charge(&file, 8)?;
+                if !matches!(ty, Ty::Function(..)) {
+                    continue;
+                }
+                let Expression::Identifier(id) = call.callee.get_inner_expression() else {
+                    continue;
+                };
+                let Some(target) = self.target(&file, id) else {
+                    continue;
+                };
+                let Some(helper) = self.helper(&target) else {
+                    continue;
+                };
+                for (position, arg) in call.arguments.iter().enumerate() {
+                    if let Some(Expression::Identifier(id)) =
+                        arg.as_expression().map(Expression::get_inner_expression)
+                        && let Some(key) = self.symbol(&file, id)
+                        && aliases_state(source, &key, &state, self.budget)?
+                    {
+                        self.budget.charge(&file, 64 + target.0.len())?;
+                        pending.push((target.0.clone(), helper, position));
+                    }
+                }
+            }
+        }
+        Ok(fields)
     }
 
     pub fn helper(&self, key: &Key) -> Option<Body<'a>> {
