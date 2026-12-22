@@ -36,6 +36,13 @@ impl<'a> Checker<'a, '_> {
                     (**t).clone()
                 }
             }
+            (T::Optional(t), T::Null) if matches!(**t, T::Nullable(_)) => {
+                if equal {
+                    T::Null
+                } else {
+                    t.present().optional()
+                }
+            }
             (T::Union(parts), T::Literal(_)) => {
                 let keep: Vec<_> = parts
                     .iter()
@@ -787,18 +794,27 @@ impl<'a> Checker<'a, '_> {
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 c.flow.facts.retain(|k, v| saved.get(k) == Some(v));
-                if op != "&&" && matches!(a, T::Undefined | T::Null) {
+                if matches!((op, &a), ("||" | "??", T::Undefined) | ("||", T::Null)) {
                     b
+                } else if op == "??" {
+                    c.join(a.without_absence(), b, s)?
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
                 } else if op == "&&" && matches!(a.present(), T::Row(..) | T::Ref(_)) {
-                    if matches!(a, T::Optional(_)) {
-                        b.optional()
-                    } else {
-                        b
+                    let mut parts = vec![b];
+                    if let T::Optional(_) = a {
+                        parts.push(T::Undefined)
                     }
-                } else if op == "??" || op == "||" {
+                    if let T::Nullable(_) = a.without_absence() {
+                        parts.push(T::Null)
+                    }
+                    if parts.len() == 1 {
+                        parts.remove(0)
+                    } else {
+                        c.union(parts, s)?
+                    }
+                } else if op == "||" {
                     c.join(a.present(), b, s)?
                 } else {
                     c.join(a.wide(), b.wide(), s)?

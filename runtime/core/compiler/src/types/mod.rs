@@ -214,6 +214,15 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// The type of `value` in `value ?? fallback` where the fallback is not
+    /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
+    /// replaces both.
+    fn without_absence(&self) -> Self {
+        match self {
+            Self::Optional(x) => (**x).clone(),
+            _ => self.clone(),
+        }
+    }
     fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }

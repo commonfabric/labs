@@ -50,6 +50,10 @@ fn narrowing() {
     fixtures("narrowing");
 }
 #[test]
+fn null_and_absence() {
+    fixtures("null_and_absence");
+}
+#[test]
 fn written_types_and_inference() {
     fixtures("written_types_and_inference");
 }

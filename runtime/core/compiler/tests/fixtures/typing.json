@@ -570,5 +570,91 @@
       "Unresolved type",
       "import type {handler} from '@commonfabric/pattern-language';const f=handler<void,{}>(()=>{});"
     ]
+  ],
+  "null_and_absence": [
+    [
+      "ok",
+      "function read(x:string|null):string{return x===null?'none':x}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null):string{if(x!==null)return x;return 'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null|undefined):string{if(x===null)return 'null';if(x===undefined)return 'absent';return x}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null|undefined):string{if(x===undefined||x===null)return 'none';return x}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null):string{return x||'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null):string|null{return x??'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null|undefined):string|null{return x??'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null|undefined):string|null{return x??null}"
+    ],
+    [
+      "ok",
+      "function read(x:{note:string}|null):string{return x?.note??'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null,y:boolean):string|null{return y?x:'none'}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null,y:string|undefined,z:boolean):string|null|undefined{return z?x:y}"
+    ],
+    [
+      "ok",
+      "function read(x:string|null,y:number):string|number|null{return x??y}"
+    ],
+    [
+      "ok",
+      "function read(x:readonly (string|null)[]):number{return x.filter(v=>v===null).length}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{return x??'none'}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null|undefined):string{return x??'none'}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{return x}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string|undefined{return x}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|undefined):string|null{return x}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null|undefined):string{return x===null?'none':x}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null|undefined):string{return x===undefined?'none':x}"
+    ],
+    [
+      "Type error",
+      "function read(x:{note:string|null}|null):string|null{return x?.note}"
+    ]
   ]
 }
