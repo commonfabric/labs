@@ -1709,3 +1709,111 @@ export const Page = pattern(({page}:PatternState<State>):{title:Confidential<str
     ));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn instance_addresses_bind_locally_and_across_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let address = |instance: Space| {
+        text(&format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&instance.0),
+            hex::encode(instance.1)
+        ))
+    };
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let local = instance(&mut owner, target, &card, 2, &[("title", text("local"))]).await;
+    let remote_card = pattern(&mut owner, other, CARD, 3).await;
+    let remote = instance(
+        &mut owner,
+        other,
+        &remote_card,
+        4,
+        &[("title", text("remote"))],
+    )
+    .await;
+    let source = DIRECT.replace("=>({[UI]", "=>({title:s.card.title,[UI]");
+    let page = pattern(&mut owner, target, &source, 5).await;
+    let input = page.exports.active["input:entry#Page.card"];
+    let app = instance(&mut owner, target, &page, 6, &[("card", address(local))]).await;
+    let outer = instance(&mut owner, target, &page, 10, &[("card", address(app))]).await;
+    shows(open(&server, 1, outer, &page).await, "local");
+    let second = instance(&mut owner, target, &page, 8, &[("card", address(remote))]).await;
+    shows(open(&server, 1, second, &page).await, "remote");
+    bind_input(&mut owner, target, second.1, input, 9, address(local)).await;
+    shows(open(&server, 1, second, &page).await, "local");
+
+    let mut reader = watch(&server, 1, app, &page, "local").await;
+    bind_input(&mut owner, target, app.1, input, 7, address(remote)).await;
+    assert_value(&direct_delta(&mut reader).await, text("remote"));
+    let wrong = text(&format!(
+        "cf://elsewhere.invalid/{}/cfrow1:{}",
+        did(&other.0),
+        hex::encode(remote.1)
+    ));
+    let args = arguments(
+        &[
+            (1, Value::Bytes(app.1.to_vec())),
+            (2, Value::Int(input.into())),
+            (3, wrong),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(&mut owner, event(target, 11, SpaceVerbId::Bind, args, None)).await;
+    assert!(matches!(
+        frame.replies[0].kind,
+        Outcome::Rejected { .. } | Outcome::Refused { .. }
+    ));
+    bind_title(
+        &mut owner,
+        other,
+        remote.1,
+        &remote_card,
+        12,
+        text("changed"),
+    )
+    .await;
+    assert_value(&direct_delta(&mut reader).await, text("changed"));
+    shows(open(&server, 1, app, &page).await, "changed");
+    shows(open(&server, 1, outer, &page).await, "changed");
+
+    drop(reader);
+    let updated = source.replace("<p>", "<span>").replace("</p>", "</span>");
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        &updated,
+        Some(page.to_json().unwrap().into_bytes()),
+        options(13, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    shows(open(&server, 1, app, &page).await, "changed");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_optional_instance_can_be_bound_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let a = instance(&mut owner, target, &card, 2, &[("title", text("present"))]).await;
+    let source = DIRECT
+        .replace("card:InstanceRef", "card?:InstanceRef")
+        .replace(
+            "s.card.title",
+            r#"s.card === undefined ? "absent" : s.card.title"#,
+        );
+    let page = pattern(&mut owner, target, &source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    shows(open(&server, 1, app, &page).await, "absent");
+    let input = page.exports.active["input:entry#Page.card"];
+    bind_input(&mut owner, target, app.1, input, 5, Value::Ref(a.1)).await;
+    shows(open(&server, 1, app, &page).await, "present");
+    server.stop().await;
+}

@@ -323,6 +323,39 @@ impl Program {
         reader.input_arguments(input, id, interface, world)
     }
 
+    /// Projected fields of a space-qualified handle enter the same
+    /// parameters as fields read from a provider in the current space.
+    pub(crate) fn external_arguments(
+        &self,
+        id: Id,
+        interface: InterfaceId,
+        world: &mut World,
+    ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
+        let plan = self.declaration().plan;
+        let mut arguments = BTreeMap::new();
+        for (&input, slot) in &plan.inputs {
+            if !matches!(plan.types[slot.ty.0 as usize],TypeDef::Reference{kind:RefKind::Instance{interface:i}} if i==interface)
+            {
+                continue;
+            }
+            let Some((key, field)) = world.inputs.get(&input) else {
+                continue;
+            };
+            let Some(value) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
+                continue;
+            };
+            if *value.value == Value::Reference(Reference::Handle(id))
+                && let Some(name) = self.input_name(input)
+            {
+                arguments.extend(
+                    self.declaration()
+                        .input_arguments(name, id, interface, world)?,
+                );
+            }
+        }
+        Ok(arguments)
+    }
+
     pub(crate) fn declaration(&self) -> Declaration<'_> {
         Declaration {
             plan: self.assets.entries[&self.hash].installed.verified(),
@@ -1071,6 +1104,11 @@ impl Live {
                         external,
                         &mut current.labels,
                     ) {
+                        current.home_inputs.extend(
+                            program
+                                .external_arguments(id, interface, &mut host.world)
+                                .ok()?,
+                        );
                         current.provider_expiry.include(expiry);
                     } else {
                         unavailable_instance(&mut host.world, &d.plan, id, interface, mark);

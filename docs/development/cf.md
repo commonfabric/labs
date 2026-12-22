@@ -333,7 +333,12 @@ cf read "$app/count"
   has ID 5. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
-  `--root` makes the new instance the root.
+  An `InstanceRef` input takes the full instance address returned by
+  `instantiate`. For example, pass `--bindings "$(jq -nc --arg board "$board" '{board:$board}')"`
+  to bind a board in this space or another space on the same server. The
+  server checks the caller's access and the declared interface. An optional
+  reference can be left out and bound later. A text input keeps the same
+  string as text. `--root` makes the new instance the root.
 - `set-root SPACE INSTANCE` lets an owner designate an existing top-level
   instance on the main line. The instance must match the lineage signed
   with `create --root LINEAGE`. A space can make its root only once, even
@@ -341,6 +346,9 @@ cf read "$app/count"
   explicit instance addresses. Open the `instance` returned by
   `instantiate`, or select one from `instances SPACE`.
 - `bind SPACE INSTANCE INPUT VALUE` sets one input to a scalar or array.
+  For an instance input, pass the numeric input ID from the lock and a
+  JSON string, as in `cf bind "$space" "$app" "$input" "$(jq -n --arg ref "$board" '$ref')"`.
+  If the replacement fails validation, the original binding stays in place.
   Use `{"int":7}` for an integer binding and the
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.

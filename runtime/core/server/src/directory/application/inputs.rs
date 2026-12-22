@@ -7,7 +7,7 @@ use commonfabric_core_exec::space_instance::initial_occurrence;
 use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
-    instances::{Instance, InstanceSource},
+    instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
 };
 use std::collections::BTreeSet;
@@ -32,6 +32,7 @@ fn invalid() -> AdminError {
 #[derive(Default)]
 pub(in crate::directory) struct Inputs {
     pub bindings: BTreeMap<InputId, Binding>,
+    pub external: Vec<ExternalInstance>,
     pub derived: BTreeSet<InputId>,
     pub empty_members: BTreeSet<InputId>,
     pub floor: Option<commonfabric_core_kernel::Label>,
@@ -171,6 +172,80 @@ impl Inputs {
         Ok(result)
     }
 
+    /// Both administration verbs receive text. Only a declared instance
+    /// slot can turn an address into a checked edge.
+    pub fn instance(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        input: InputId,
+        value: &Value,
+    ) -> Result<bool> {
+        use commonfabric_core_address::{Entity, parse_strict};
+        let slot = plan.inputs.get(&input).ok_or_else(invalid)?;
+        let Some(interface) =
+            commonfabric_core_exec::space_instance::instance_interface(plan, slot)
+        else {
+            return Ok(false);
+        };
+        let (space, row) = match value {
+            Value::Ref(row) => (live.core.space_id(), *row),
+            Value::Text(bytes) => {
+                let address = parse_strict(std::str::from_utf8(bytes).map_err(|_| invalid())?)
+                    .map_err(|_| invalid())?;
+                if address.authority() != &peer.authority || !address.tokens().is_empty() {
+                    return Err(invalid());
+                }
+                let space = address
+                    .space()
+                    .and_then(crate::auth::space_digest)
+                    .ok_or_else(invalid)?;
+                let Some(Entity::Row(row)) = address.entity() else {
+                    return Err(invalid());
+                };
+                (space, *row)
+            }
+            _ => return Err(invalid()),
+        };
+        let (instance, provider) = if space == live.core.space_id() {
+            (
+                row,
+                validate_handle(live, peer, hash, plan, interface, row)?,
+            )
+        } else {
+            if !peer.verified.covers(&space) {
+                return Err(ReasonClass::NotFound.into());
+            }
+            let turn = live.source(space).ok_or(ReasonClass::NotFound)?;
+            let target = turn.slot.live.as_deref().ok_or(ReasonClass::NotFound)?;
+            let provider = validate_target(live, target, peer, hash, plan, interface, row)?;
+            let address = ExternalInstance {
+                space,
+                instance: Id::from_bytes(row),
+            };
+            self.external.push(address);
+            (*address.handle().as_bytes(), provider)
+        };
+        self.bindings.insert(
+            input,
+            Binding {
+                source: Source::Instance(InstanceSource {
+                    instance,
+                    provider: provider.0,
+                    consumer: hash.0,
+                    input: input.0,
+                    interface: interface.0,
+                    label: 0,
+                }),
+                fields: Default::default(),
+                allow_skip: false,
+            },
+        );
+        Ok(true)
+    }
+
     pub fn resolve(
         &mut self,
         live: &Live,
@@ -180,6 +255,9 @@ impl Inputs {
         input: InputId,
         value: &Value,
     ) -> Result<bool> {
+        if self.instance(live, peer, plan, hash, input, value)? {
+            return Ok(true);
+        }
         let def = plan.inputs.get(&input).ok_or_else(invalid)?;
         match plan.types[def.ty.0 as usize] {
             // A fresh member collection has no scalar binding. The root
@@ -191,29 +269,6 @@ impl Inputs {
                 if !matches!(value,Value::Array(items) if items.is_empty()) {
                     return Err(invalid());
                 }
-            }
-            TypeDef::Reference {
-                kind: RefKind::Instance { interface },
-            } => {
-                let Value::Ref(instance) = value else {
-                    return Err(invalid());
-                };
-                let provider = validate_handle(live, peer, hash, plan, interface, *instance)?;
-                self.bindings.insert(
-                    input,
-                    Binding {
-                        source: Source::Instance(InstanceSource {
-                            instance: *instance,
-                            provider: provider.0,
-                            consumer: hash.0,
-                            input: input.0,
-                            interface: interface.0,
-                            label: 0,
-                        }),
-                        fields: Default::default(),
-                        allow_skip: false,
-                    },
-                );
             }
             TypeDef::Reference {
                 kind: RefKind::Collection { .. },
@@ -371,6 +426,7 @@ impl Inputs {
         actor: PrincipalId,
         state: &mut InitialState,
     ) -> Result<()> {
+        state.external.clone_from(&self.external);
         if !self.defaulted.keys().any(|id| self.derived.contains(id)) {
             return Ok(());
         }
@@ -527,6 +583,7 @@ impl Inputs {
         });
         client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
         Ok(InitialState {
+            external: self.external.clone(),
             descriptor: None,
             members: member_input(plan).into_iter().collect(),
             rows,
@@ -917,6 +974,18 @@ pub(super) fn validate_handle(
     interface: InterfaceId,
     instance: [u8; 32],
 ) -> Result<PlanHash> {
+    validate_target(live, live, peer, hash, plan, interface, instance)
+}
+
+fn validate_target(
+    consumer: &Live,
+    live: &Live,
+    peer: &Peer,
+    hash: PlanHash,
+    plan: &ExecutablePlan,
+    interface: InterfaceId,
+    instance: [u8; 32],
+) -> Result<PlanHash> {
     let target = live
         .instance_plan(peer, instance, None)
         .ok_or(ReasonClass::NotFound)?;
@@ -935,7 +1004,7 @@ pub(super) fn validate_handle(
         .get(&interface)
         .ok_or_else(invalid)?;
     let assets =
-        crate::http::PlanAssets::from_store(live.core.store(), hash).map_err(|_| invalid())?;
+        crate::http::PlanAssets::from_store(consumer.core.store(), hash).map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
         // A minimum can span several plans. Verify each field against the
@@ -1084,8 +1153,10 @@ pub(in crate::directory) fn rebind(
     binding: &Binding,
 ) -> Result<Vec<(RelationKey, commonfabric_core_store::binding::Row)>> {
     let mut result = vec![];
-    let Source::Value(value) = &binding.source else {
-        return Ok(result);
+    let (value, label) = match &binding.source {
+        Source::Value(value) => (value.value.clone(), value.label),
+        Source::Instance(edge) => (Value::Ref(edge.instance), edge.label),
+        _ => return Ok(result),
     };
     let installed = live
         .instance_plan(peer, instance, None)
@@ -1125,8 +1196,8 @@ pub(in crate::directory) fn rebind(
             if row.owner != instance || row.partition != 0 {
                 return Err(invalid());
             }
-            row.fields.insert(field, value.value.clone());
-            row.field_labels.insert(field, value.label);
+            row.fields.insert(field, value.clone());
+            row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
             exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
                 .map_err(|_| invalid())?;
