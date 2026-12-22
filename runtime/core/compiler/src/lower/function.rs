@@ -1240,6 +1240,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
+            .and_then(|value| self.narrow_null(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
@@ -1829,7 +1830,14 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ConditionalExpression(c) => {
                 let condition = self.expr(f, &c.test)?;
-                self.choose(f, &c.test, condition, [&c.consequent, &c.alternate], s)
+                self.choose(
+                    f,
+                    &c.test,
+                    condition,
+                    [&c.consequent, &c.alternate],
+                    s,
+                    None,
+                )
             }
             Expression::LogicalExpression(l) => {
                 if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
@@ -1944,17 +1952,22 @@ impl<'a> Lower<'a, '_> {
         )
     }
 
-    fn choose(
+    /// Lowers a conditional expression. Where its context declares a type, both
+    /// branches have that type.
+    pub(super) fn choose(
         &mut self,
         f: &mut Frame,
         test: &'a Expression<'a>,
         condition: Value,
         branches: [&'a Expression<'a>; 2],
         span: Span,
+        declared: Option<TypeId>,
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
         let joined = self.graph.checked(&f.file, span)?;
-        let optional = if matches!(joined, Ty::Optional(_) | Ty::Nullable(_)) {
+        let optional = if declared.is_some() {
+            declared
+        } else if matches!(joined, Ty::Optional(_) | Ty::Nullable(_)) {
             Some(self.scalar(&joined.clone())?)
         } else {
             None
@@ -1984,6 +1997,8 @@ impl<'a> Lower<'a, '_> {
                 )
             {
                 self.request_value(&mut inner, call, &name, Some((f, &condition, index)))?
+            } else if let Some(ty) = declared {
+                self.expected(&mut inner, branch, ty)?
             } else if matches!(
                 branch.get_inner_expression(),
                 Expression::ObjectExpression(_)
@@ -2725,7 +2740,11 @@ impl<'a> Lower<'a, '_> {
                 {
                     self.action(f, &st.expression)?;
                 } else {
-                    let v = self.expr(f, &st.expression)?;
+                    let v = if let Some(ty) = f.returns {
+                        self.expected(f, &st.expression, ty)?
+                    } else {
+                        self.expr(f, &st.expression)?
+                    };
                     f.block.exit = Exit::Return { value: Some(v.id) };
                     return Ok(Some(v));
                 }

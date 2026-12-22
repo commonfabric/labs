@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use commonfabric_core_ir::plan::FunctionType;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -155,6 +156,9 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Principal => "Principal".into(),
             TypeDef::Time => "Time".into(),
             TypeDef::Date => "Date".into(),
+            TypeDef::FunctionLocal {
+                ty: FunctionType::Null,
+            } => "null".into(),
             TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
@@ -758,6 +762,22 @@ impl<'a> Lower<'a, '_> {
         } else {
             ty
         };
+        if let Expression::ConditionalExpression(c) = e {
+            let condition = self.expr(f, &c.test)?;
+            let branches = [&c.consequent, &c.alternate];
+            return self.choose(f, &c.test, condition, branches, c.span, Some(ty));
+        }
+        if let Some(value) = self.nullable_payload(ty)
+            && matches!(
+                e,
+                Expression::ObjectExpression(_)
+                    | Expression::ArrayExpression(_)
+                    | Expression::StringLiteral(_)
+            )
+        {
+            let v = self.expected(f, e, value)?;
+            return self.cast_value(f, v, ty, e.span());
+        }
         if let Expression::StringLiteral(l) = e
             && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {

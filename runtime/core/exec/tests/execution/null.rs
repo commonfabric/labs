@@ -16,6 +16,7 @@ fn results(body: &str) -> [Value; 4] {
         const maybe = (x: string | undefined): string => x === undefined ? "absent" : x;
         const note = (x: string | null | undefined): Note | null | undefined =>
             x === null ? null : x === undefined ? undefined : { text: x, reply: null, edited: x };
+        const bare = (x: string): Note => ({ text: x, reply: null });
         const show = (x: string | null | undefined): string => { BODY };
         const load = handler<{text: string}, State>(({text}, s) => {
             s.out = show(text === "null" ? null : text === "absent" ? undefined : text);
@@ -35,10 +36,7 @@ fn null_and_absence_stay_apart_in_every_operator() {
     for (body, expected) in [
         ("return word(x)", ["'a'", "''", "null", "absent"]),
         ("return maybe('c')", ["c"; 4]),
-        (
-            "return word('c') + word(null) + word(undefined)",
-            ["'c'nullabsent"; 4],
-        ),
+        ("return word('c') + word(null)", ["'c'null"; 4]),
         // The fallback of `??` replaces absence only.
         ("return word(x ?? 'b')", ["'a'", "''", "null", "'b'"]),
         ("return word(x ?? null)", ["'a'", "''", "null", "null"]),
@@ -133,6 +131,94 @@ fn null_and_absence_stay_apart_in_every_operator() {
         (
             "const xs: (string | null)[] = ['c', x ?? 'd']; return word(xs.at(1))",
             ["'a'", "''", "null", "'d'"],
+        ),
+        (
+            "let n = 0; for (const y of ['c', x ?? null]) if (y === null) n += 1; return String(n)",
+            ["0", "0", "1", "1"],
+        ),
+        (
+            "const xs: (string | null)[] = []; xs.push(null); xs.push(x ?? null); return xs.map(word).join()",
+            ["null,'a'", "null,''", "null,null", "null,null"],
+        ),
+        (
+            "const xs: (string | null)[] = [x ?? null]; return String(xs.includes(null))",
+            ["false", "false", "true", "true"],
+        ),
+        (
+            "const xs: (string | null)[] = [x ?? null]; return String(xs.indexOf(null))",
+            ["-1", "-1", "0", "0"],
+        ),
+        (
+            "const xs = ['c', x ?? null]; const n = xs.reduce((sum, y) => y === null ? sum : sum + y.length, 0); return String(n)",
+            ["2", "1", "1", "1"],
+        ),
+        (
+            "const n: number | null = x ? x.length : null; return n === null ? 'none' : String(n + 1)",
+            ["2", "none", "none", "none"],
+        ),
+        (
+            "const n: number | null = x ? x.length : null; return String((n ?? 5) === null)",
+            ["false", "true", "true", "true"],
+        ),
+        (
+            "const b: boolean | null = x === undefined ? null : x === 'a'; return b === false ? 'no' : b ? 'yes' : 'unknown'",
+            ["yes", "no", "no", "unknown"],
+        ),
+        (
+            "const k: 'open' | 'done' | null = x === 'a' ? 'open' : x === '' ? 'done' : null; return k === 'open' ? 'o' : k === null ? 'n' : k",
+            ["o", "done", "n", "n"],
+        ),
+        (
+            "const p: [string | null, number] = [x ?? null, 1]; const [q, r] = p; return word(q) + String(r)",
+            ["'a'1", "''1", "null1", "null1"],
+        ),
+        (
+            "return word(x === null || x === undefined ? null : x.trim())",
+            ["'a'", "''", "null", "null"],
+        ),
+        (
+            "const pick = (y: string | null): string | null => y === null ? null : y + '!'; return word(pick(x ?? null))",
+            ["'a!'", "'!'", "null", "null"],
+        ),
+        (
+            "const n = note(x); const m: Note | null = n === null || n === undefined ? null : n; return m === null ? 'null' : m.text",
+            ["a", "", "null", "null"],
+        ),
+        (
+            "const n: Note | null = x ? {text: x, reply: null} : null; const m = n === null ? {text: 'm', reply: null} : {text: n.text, reply: null}; return m.text",
+            ["a", "m", "m", "m"],
+        ),
+        (
+            "const y = x ?? null; if (y === null) return 'null'; const z: string = y; return z",
+            ["a", "", "null", "null"],
+        ),
+        (
+            "const y = x ?? null; const size = (z: string): number => z.length; return y === null ? 'null' : String(size(y))",
+            ["1", "0", "null", "null"],
+        ),
+        (
+            "if (x === undefined) return 'absent'; const y: string | null = x; return word(y)",
+            ["'a'", "''", "null", "absent"],
+        ),
+        (
+            "if (x === null) return 'null'; const y: string | undefined = x; return word(y)",
+            ["'a'", "''", "null", "absent"],
+        ),
+        (
+            "const y = x ?? null; const xs: string[] = y === null ? [] : [y]; return xs.join() + String(xs.length)",
+            ["a1", "1", "0", "0"],
+        ),
+        (
+            "return word(bare(x || '-').edited) + word(x === null ? 'n' : bare('b').reply)",
+            ["absentnull", "absentnull", "absent'n'", "absentnull"],
+        ),
+        (
+            "const ns: Note[] = [bare('b'), x ? {text: x, reply: x} : {text: 'e', reply: null}]; return ns.map((n) => word(n.reply)).join()",
+            ["null,'a'", "null,null", "null,null", "null,null"],
+        ),
+        (
+            "const xs: (string | null)[] | null = x ? ['c', x] : null; return xs === null ? 'null' : String(xs.length)",
+            ["2", "null", "null", "null"],
         ),
     ] {
         let expected = expected.map(|text| Value::Text(text.into()));

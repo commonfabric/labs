@@ -123,6 +123,26 @@ impl<'a> Lower<'a, '_> {
         self.match_null(f, v, payload, |_, _| Ok(None), |_, _, value| Ok(value))
     }
 
+    /// Reads the other type where a guard has excluded `null`. The checker
+    /// records the narrower type at each expression.
+    pub(super) fn narrow_null(
+        &mut self,
+        f: &mut Frame,
+        e: &'a Expression<'a>,
+        v: Value,
+    ) -> Result<Value> {
+        let span = e.get_inner_expression().span();
+        if !self.admits_null(v.ty)
+            || self
+                .graph
+                .checked(&f.file, span)
+                .map_or(true, Ty::admits_null)
+        {
+            return Ok(v);
+        }
+        self.map_optional(f, v, |this, f, value| this.not_null(f, value))
+    }
+
     /// Replaces a `null` with absence.
     pub(super) fn absent_if_null(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] {

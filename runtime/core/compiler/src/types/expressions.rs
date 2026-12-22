@@ -856,7 +856,16 @@ impl<'a> Checker<'a, '_> {
                 {
                     return Ok(a);
                 }
-                c.join(a, b, s)?
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                match (c.join(a.clone(), b.clone(), s), expected) {
+                    (Err(_), Some(declared))
+                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
+                    {
+                        declared.clone()
+                    }
+                    (joined, _) => joined?,
+                }
             }
             AssignmentExpression(a) => {
                 let t = c.target(

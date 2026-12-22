@@ -655,6 +655,50 @@
     [
       "Type error",
       "function read(x:{note:string|null}|null):string|null{return x?.note}"
+    ],
+    [
+      "Type error",
+      "function read(x:number|null):boolean{return x<1}"
+    ],
+    [
+      "Type error",
+      "function read(x:number|null):number{return x+1}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{return x+'a'}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{return `${x}`}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{return String(x)}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):number{return x.length}"
+    ],
+    [
+      "Type error",
+      "function read(x:{note:string}|null):string{return x.note}"
+    ],
+    [
+      "Type error",
+      "function read(x:string|null):string{const y=(z:string)=>z;return y(x)}"
+    ],
+    [
+      "ok",
+      "function read(x:string):{a:string,b:string|null}{return x?{a:x,b:null}:{a:'-',b:x}}"
+    ],
+    [
+      "Unresolved type",
+      "function read(x:string):string{const y=x?{a:x,b:null}:{a:'-',b:x};return y.a}"
+    ],
+    [
+      "Type error",
+      "function read(x:string):{a:string,b:string|null}{return x?{a:x,b:null}:{a:'-',b:1}}"
     ]
   ]
 }
