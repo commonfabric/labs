@@ -281,11 +281,26 @@ export function parsePrUrlOrKey(
 // Scorecard Grouping (Latest Per Track + Expandable History)
 // ---------------------------------------------------------------------------
 
+function isoDateKey(value: string): string {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) return trimmed.slice(0, 10);
+  return "";
+}
+
 function isScorecardStrictlyNewer(
   other: RunScorecardRow,
   candidate: RunScorecardRow,
 ): boolean {
-  if (other.date !== candidate.date) return other.date > candidate.date;
+  const otherDate = isoDateKey(other.date);
+  const candidateDate = isoDateKey(candidate.date);
+  if (
+    otherDate !== "" &&
+    candidateDate !== "" &&
+    otherDate !== candidateDate
+  ) {
+    return otherDate > candidateDate;
+  }
   if (other.updatedAt !== candidate.updatedAt) {
     return other.updatedAt > candidate.updatedAt;
   }
