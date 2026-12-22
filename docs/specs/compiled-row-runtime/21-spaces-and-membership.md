@@ -343,7 +343,12 @@ struct MembershipChange {
   principal has a role in, or the spaces a principal created. A person's
   list of spaces is rows in the person's home space, written by the
   clients and products that create a space or redeem an invitation for
-  that person.
+  that person. The root of a home space exports two views of that list,
+  which a host may read: `spaces`, with one record for each space the
+  person created or joined, and `profiles`, with one for each of the
+  person's profiles. The first field of each record, in the order of the
+  fields' names, is a space's identifier in `spaces` and the address of a
+  profile's root in `profiles`.
 - **SPACE-26.** A `delete` that carries no evidence is admitted from a
   session of the principal's own key, meaning one the principal opened
   with its own key, with no delegation and no scope, when no subject other

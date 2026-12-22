@@ -122,7 +122,7 @@ pub async fn run(client: &mut Client, confirm: &str) -> Result<Value> {
                 match (reply["status"].as_str(), reply["class"].as_str()) {
                     (Some("committed"), _) => deleted.push(address),
                     (Some("refused"), Some("evidence")) => {
-                        kept.push(json!({"space": address, "reason": "shared"}))
+                        kept.push(json!({"space": address, "reason": "read-by-others"}))
                     }
                     _ => return Err(Failure(reply).into()),
                 }

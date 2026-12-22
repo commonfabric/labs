@@ -4494,7 +4494,7 @@ fn t_space_14_retirement_deletes_only_what_nobody_else_reads() {
             "deleted": [private, home],
             "kept": [
                 {"space": demoted, "reason": "not-owner"},
-                {"space": published, "reason": "shared"},
+                {"space": published, "reason": "read-by-others"},
                 {"space": elsewhere, "reason": "elsewhere"},
             ],
             "missing": [],

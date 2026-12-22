@@ -713,14 +713,15 @@ principal does not own, and one on another server. It does not touch a
 space the home space does not list. It needs no terminal.
 
 The reply lists the deleted addresses, the home space last, names each
-kept space with its reason, `shared`, `not-owner` or `elsewhere`, and lists
-the spaces that read as missing, such as one an earlier run deleted:
+kept space with its reason, `read-by-others`, `not-owner` or `elsewhere`,
+and lists the spaces that read as missing, such as one an earlier run
+deleted:
 
 ```json
 {
   "status": "retired",
   "deleted": ["cf://HOST/SPACE", "cf://HOST/HOME"],
-  "kept": [{ "space": "cf://HOST/SHARED", "reason": "shared" }],
+  "kept": [{ "space": "cf://HOST/SHARED", "reason": "read-by-others" }],
   "missing": []
 }
 ```
