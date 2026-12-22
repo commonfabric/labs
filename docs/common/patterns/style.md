@@ -119,8 +119,9 @@ Use only the names `cf-theme` publishes. The
 [theme system reference](../../../skills/lit-component/references/theme-system.md#using-theme-css-variables)
 lists them. A `var()` with any other name must refer to a custom property set in
 the same inline `style` or in the inline `style` of an element around it, such as
-`--accent: var(--cf-theme-color-primary)`. Component variables such as
-`--cf-colors-*` and `--cf-spacing-*` are refused.
+`--accent: var(--cf-theme-color-primary)`. That includes component variables
+such as `--cf-colors-*` and `--cf-spacing-*`: a value that only a component's
+stylesheet gives them is not available to an inline style.
 
 The checks that keep a style from loading a resource or leaving its view set
 these limits:
@@ -130,8 +131,8 @@ these limits:
 - `background`, `position`, `z-index`, `cursor` and `transition` accept literal
   values only. For a themed fill use `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
-  function such as `url(...)`, a `;` or an escape is ignored, and the entry from
-  the enclosing theme applies.
+  function such as `url(...)`, a `;` or an escape is ignored. The enclosing
+  theme supplies that entry, or the default theme where there is none.
 
 The compiler reports a literal declaration that breaks one of the first two
 limits at its place in the source. It does not check the names of variables or

@@ -1,6 +1,8 @@
 import { ContextConsumer, createContext } from "@lit/context";
 import type { ReactiveController, ReactiveControllerHost } from "lit";
 
+import { isPlainObject } from "@commonfabric/js-values/types";
+
 /**
  * Color scheme for dynamic theming (SwiftUI-style)
  */
@@ -404,17 +406,29 @@ export function selfContainedValue(value: string): boolean {
       .test(value);
 }
 
-/** Whether every string in a theme entry, at any depth, is self-contained. */
-function selfContainedEntry(entry: unknown): boolean {
-  if (typeof entry === "string") return selfContainedValue(entry);
-  return typeof entry !== "object" || entry === null ||
-    Object.values(entry).every(selfContainedEntry);
+/** Whether `value` is a number or a string that is self-contained. */
+function selfContainedScalar(value: unknown): boolean {
+  return typeof value === "number" ||
+    typeof value === "string" && selfContainedValue(value);
 }
 
-/** Copies `theme` without the entries that are not self-contained. */
-function selfContainedEntries(theme: object): Record<string, unknown> {
+/**
+ * Whether `value` is such a scalar, or a plain token with one for each color
+ * scheme. The two are read by name, as `resolveColor()` reads them.
+ */
+function selfContainedColor(value: unknown): boolean {
+  return isPlainObject(value)
+    ? selfContainedScalar(value.light) && selfContainedScalar(value.dark)
+    : selfContainedScalar(value);
+}
+
+/** Copies the entries of `theme` whose value passes `check`. */
+function checkedEntries(
+  theme: object,
+  check: (value: unknown, name: string) => boolean,
+): Record<string, unknown> {
   return Object.fromEntries(
-    Object.entries(theme).filter(([, entry]) => selfContainedEntry(entry)),
+    Object.entries(theme).filter(([name, value]) => check(value, name)),
   );
 }
 
@@ -436,8 +450,14 @@ export function mergeWithDefaultTheme(
   }
 
   const { colors, ...rest } = partialTheme;
-  partialTheme = selfContainedEntries(rest);
-  if (colors) partialTheme.colors = selfContainedEntries(colors);
+  partialTheme = checkedEntries(
+    rest,
+    (value, name) =>
+      name === "accentColor"
+        ? selfContainedColor(value)
+        : selfContainedScalar(value),
+  );
+  if (colors) partialTheme.colors = checkedEntries(colors, selfContainedColor);
 
   // Handle pattern-style theme objects with specific properties
   const mergedTheme = { ...baseTheme };

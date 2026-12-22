@@ -219,6 +219,32 @@ describe("theme-context", () => {
       }
     });
 
+    it("returns the base for an entry that is not a string, a number or a plain token", () => {
+      const unsafe = "url(https://example.test/x)";
+      const inherited = Object.create({ light: unsafe, dark: unsafe });
+      const hidden = Object.defineProperty({ light: "white" }, "dark", {
+        value: unsafe,
+      });
+      for (const entry of [inherited, hidden, ["red"], new Date(0), true]) {
+        expect(mergeWithDefaultTheme({
+          accentColor: entry,
+          fontFamily: entry,
+          borderRadius: "2px",
+          colors: { text: entry, border: "gray" },
+        })).toEqual({
+          ...defaultTheme,
+          borderRadius: "2px",
+          colors: { ...defaultTheme.colors, border: "gray" },
+        });
+      }
+    });
+
+    it("returns the base for a token where a string is expected", () => {
+      const token = { light: "white", dark: "black" };
+      expect(mergeWithDefaultTheme({ fontFamily: token, borderRadius: token }))
+        .toEqual(defaultTheme);
+    });
+
     it("keeps values that compute or refer to other variables", () => {
       const colors = {
         primary: "color-mix(in srgb, red 20%, transparent)",

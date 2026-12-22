@@ -41,6 +41,30 @@ impl<'a> Lower<'a, '_> {
         Err(self.plan_error(&f.file, span, message))
     }
 
+    /// Checks each literal that `e` can evaluate to, as the text after `prefix`.
+    /// `prefix` names a property, or is empty where `e` is a whole style.
+    fn check_literals(&self, f: &Frame, prefix: &str, e: &Expression<'_>) -> Result<()> {
+        let check = |span, value: &str| self.check_style(f, span, &format!("{prefix}{value}"));
+        match e.get_inner_expression() {
+            Expression::StringLiteral(s) => check(
+                s.span,
+                &String::from_utf16_lossy(&crate::frontend::literal(s).to_utf16()),
+            ),
+            Expression::NumericLiteral(n) => check(n.span, &n.value.to_string()),
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+                match t.quasis[0].value.cooked {
+                    Some(text) => check(t.span, &text),
+                    None => Ok(()),
+                }
+            }
+            Expression::ConditionalExpression(c) => {
+                self.check_literals(f, prefix, &c.consequent)?;
+                self.check_literals(f, prefix, &c.alternate)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn style(
         &mut self,
         f: &mut Frame,
@@ -61,18 +85,13 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("name each CSS property"))?;
                 let start = text.len();
                 property(f, &mut text, &key)?;
+                self.check_literals(f, &text[start..], &prop.value)?;
                 match prop.value.get_inner_expression() {
-                    Expression::StringLiteral(s) => {
-                        text.push_str(
-                            &String::from_utf16(&crate::frontend::literal(s).to_utf16())
-                                .map_err(|_| f.fail("invalid CSS text"))?,
-                        );
-                        self.check_style(f, s.span, &text[start..])?;
-                    }
-                    Expression::NumericLiteral(n) => {
-                        text.push_str(&n.value.to_string());
-                        self.check_style(f, n.span, &text[start..])?;
-                    }
+                    Expression::StringLiteral(s) => text.push_str(
+                        &String::from_utf16(&crate::frontend::literal(s).to_utf16())
+                            .map_err(|_| f.fail("invalid CSS text"))?,
+                    ),
+                    Expression::NumericLiteral(n) => text.push_str(&n.value.to_string()),
                     value => {
                         parts.push(self.literal(
                             f,
@@ -108,6 +127,7 @@ impl<'a> Lower<'a, '_> {
             ));
         }
         let v = if parts.is_empty() {
+            self.check_literals(f, "", e)?;
             let value = self.expr(f, e)?;
             if let Some(names) = self.names.get(&value.ty).cloned() {
                 for name in names {
