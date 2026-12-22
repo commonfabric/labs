@@ -7,6 +7,7 @@ const ID: InputId = InputId(12);
 const FLOOR: PolicyId = PolicyId(0);
 enum Payload {
     Number,
+    #[cfg(not(target_arch = "wasm32"))]
     Text(&'static str),
     Profile(&'static str),
     Link,
@@ -30,6 +31,7 @@ impl Root for Source {
             let mut row = key(&self.identity, 1);
             let value = match self.payload {
                 Payload::Number => Value::Int(*n),
+                #[cfg(not(target_arch = "wasm32"))]
                 Payload::Text(text) => Value::Text(text.into()),
                 Payload::Profile(name) => Value::Record(
                     [(0, Datum::new(Value::Text(name.into()), labels.public()))].into(),
@@ -107,6 +109,7 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
     let plan = &mut root.plan;
     let ty = match payload {
         Payload::Link => REF,
+        #[cfg(not(target_arch = "wasm32"))]
         Payload::Text(_) => {
             plan.types.push(TypeDef::String);
             TypeId(plan.types.len() as u32 - 1)
