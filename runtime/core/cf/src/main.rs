@@ -189,6 +189,12 @@ async fn run(cli: Cli) -> Result<Value> {
     if let Journal { pending } = cli.command {
         return Ok(json!({"status":"journal","entries":journal.list(pending)?}));
     }
+    // A session with a scope reads a space outside it as missing.
+    if matches!(cli.command, Identity { action: Some(_) })
+        && (cli.scope.is_some() || !cli.delegation.is_empty())
+    {
+        return Err(usage("This command does not accept --scope or --delegation").into());
+    }
     if cli.branch.is_some()
         && matches!(
             cli.command,
@@ -241,13 +247,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Identity {
             action: Some(args::Identity::Retire { confirm }),
-        } => {
-            // A session with a scope reads a space outside it as missing.
-            if cli.scope.is_some() || !cli.delegation.is_empty() {
-                return Err(usage("This command does not accept --scope or --delegation").into());
-            }
-            retire::run(&mut client, confirm).await
-        }
+        } => retire::run(&mut client, confirm).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }

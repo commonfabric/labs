@@ -707,7 +707,8 @@ principal's role in each space they name. It sends `delete` with no
 evidence of a gesture for each space the principal owns. The server
 admits that only for a space in which no other subject has an entry of
 any role, which has no publication, and to which no invitation is active
-(SPACE-26). The command keeps every other listed space: one shared with
+(SPACE-26). In the home space a `sender` entry does not count, since a
+sender there only delivers to the person. The command keeps every other listed space: one shared with
 another person, a public profile, a space with a publication, one the
 principal does not own, and one on another server. It does not touch a
 space the home space does not list. It needs no terminal.
