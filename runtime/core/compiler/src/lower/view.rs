@@ -1,7 +1,7 @@
 //! A query returns one projected row for a scalar output or a JSX frame.
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
-use crate::limits::Budget;
+use crate::{limits::Budget, types::SymbolId};
 use commonfabric_core_ir::plan::Function;
 mod application;
 mod guest;
@@ -34,6 +34,28 @@ impl ProjectionSnapshot {
             start: f.callback_start(),
         })
     }
+}
+
+/// Only declarations can be skipped. A reference to a local function, query,
+/// view or child counts even when the frame has no value slot for it.
+fn preamble_bindings(statements: &[Statement]) -> Option<Set<SymbolId>> {
+    let mut bindings = Set::new();
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const => {
+                for decl in &v.declarations {
+                    for id in decl.id.get_binding_identifiers() {
+                        bindings.insert(id.symbol_id.get()?);
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                bindings.insert(f.id.as_ref()?.symbol_id.get()?);
+            }
+            _ => return None,
+        }
+    }
+    Some(bindings)
 }
 
 pub(super) struct ExtraArms {
@@ -1745,6 +1767,17 @@ impl<'a> Lower<'a, '_> {
         }
         Ok(())
     }
+
+    fn uses_preamble(&mut self, file: &str, span: Span, bindings: &Set<SymbolId>) -> Result<bool> {
+        for (_, symbol) in self.graph.sources[file].refs.range(span.start..span.end) {
+            self.graph.budget.charge(file, 1)?;
+            if bindings.contains(symbol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn outputs(
         &mut self,
         file: &str,
@@ -1959,7 +1992,16 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
-        for st in &body.body.statements[..body.body.statements.len() - 1] {
+        let preamble = &body.body.statements[..body.body.statements.len() - 1];
+        let mut inputs_only = if outputs.len() > 1
+            && !preamble.is_empty()
+            && let Some(bindings) = preamble_bindings(preamble)
+        {
+            Some((bindings, f.clone_with_budget(self.graph.budget)?))
+        } else {
+            None
+        };
+        for st in preamble {
             if let Statement::ExpressionStatement(statement) = st
                 && let Expression::CallExpression(call) =
                     statement.expression.get_inner_expression()
@@ -2000,6 +2042,28 @@ impl<'a> Lower<'a, '_> {
         {
             self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
+        // The ordinary projection pass decides whether any instruction must
+        // run even if no returned value uses it. Check once before eliding the
+        // declarations from both the export and its replayed list sources.
+        if inputs_only.is_some() {
+            self.graph
+                .budget
+                .charge(file, 64 * f.block.instructions.len())?;
+            let mut unused = f.block.clone();
+            retain_projection(&self.plan.functions, &mut unused, &mut Set::new())?;
+            if f.has_writes() || !unused.instructions.is_empty() {
+                inputs_only = None;
+            }
+        }
+        let mut alternate = match (&self.projection, &inputs_only) {
+            (Some(_), Some((_, frame))) => Some(ProjectionSnapshot::new(
+                frame,
+                &parameters,
+                self.graph.budget,
+            )?),
+            _ => None,
+        };
+        let mut using_inputs_only = false;
         if let Some(source) = delegate {
             let Some(Binding::Field(name)) = self.binding(&f, source) else {
                 return Err(self.graph.error(
@@ -2101,11 +2165,33 @@ impl<'a> Lower<'a, '_> {
                 );
                 continue;
             }
+            let target = UiTarget::from_export(&name);
+            let presentation = target.is_some() || name == "[UI]";
+            let projection_base = if let Some((bindings, frame)) = &inputs_only {
+                // A web presentation also projects its title.
+                let needs_title = if presentation && let Some(title) = title {
+                    self.uses_preamble(file, title.span(), bindings)?
+                } else {
+                    false
+                };
+                let inputs_suffice =
+                    !needs_title && !self.uses_preamble(file, e.span(), bindings)?;
+                if using_inputs_only != inputs_suffice {
+                    std::mem::swap(&mut self.projection, &mut alternate);
+                    using_inputs_only = inputs_suffice;
+                }
+                if inputs_suffice { frame } else { &base }
+            } else {
+                &base
+            };
             self.graph.budget.charge(
                 file,
-                64 * (1 + base.block.instructions.len() + base.env.len() + base.slots.len()),
+                64 * (1
+                    + projection_base.block.instructions.len()
+                    + projection_base.env.len()
+                    + projection_base.slots.len()),
             )?;
-            let mut f = base.clone_with_budget(self.graph.budget)?;
+            let mut f = projection_base.clone_with_budget(self.graph.budget)?;
             if !first {
                 self.fork_projection(&mut f);
             }
@@ -2162,8 +2248,6 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let target = UiTarget::from_export(&name);
-            let presentation = target.is_some() || name == "[UI]";
             let pipeline = if presentation {
                 None
             } else if let Some(returned) = caller
@@ -2535,7 +2619,7 @@ impl<'a> Lower<'a, '_> {
             }
             if prefix == 0 && !indexed && template.is_none() && !f.has_writes() {
                 self.select_sources(
-                    &base,
+                    projection_base,
                     output,
                     &live,
                     &mut f.block,
@@ -2763,6 +2847,9 @@ impl<'a> Lower<'a, '_> {
                     },
                 );
             }
+        }
+        if using_inputs_only {
+            self.projection = alternate;
         }
         if first {
             if !base.block.instructions.is_empty() {

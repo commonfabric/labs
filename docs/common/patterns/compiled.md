@@ -65,6 +65,28 @@ the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
 `rows.remove(row)`. Never reassign the collection field.
 
+## Split a large view
+
+Share a calculation with a local `const` when several outputs use it. The
+compiler can skip an independent group of declarations for an output that
+reads only the inputs. A reference to a local helper, a list callback that
+captures a local or a title used by the UI can bring those declarations
+into the output. If only one output needs an expensive calculation, put the
+call in that output. For a dashboard, give each tab its own child pattern
+and pass it just the inputs it needs.
+
+Read the message after `D16` to choose what to split.
+
+- A module syntax limit counts syntax markers across the file, including
+  shallow JSX. Move a child or helper into an imported module when the file
+  exceeds 2,048 markers.
+- A nesting or operator chain limit applies within an expression. Name
+  intermediate values or extract part of a nested view.
+- Work budget exhaustion measures compilation across modules, including
+  repeated expansion of shared calculations. Moving an unchanged expression
+  into another file can leave that cost in place. Reduce the number of
+  outputs that repeat the calculation or split the work between patterns.
+
 ## Read another instance's rows
 
 Use the same array type for an ordered view and a single array value.
