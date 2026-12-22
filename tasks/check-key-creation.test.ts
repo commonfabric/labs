@@ -71,7 +71,7 @@ describe("check-key-creation", () => {
   });
 
   describe("scan()", () => {
-    it("returns production files outside base/identity, and skips tests and the identity package", async () => {
+    it("returns production files, the identity package's included, and skips tests", async () => {
       const root = await Deno.makeTempDir();
       try {
         const write = async (path: string, text: string) => {
@@ -91,14 +91,12 @@ describe("check-key-creation", () => {
         await git("init", "-q");
         await git("add", ".");
         expect((await scan(root)).map((found) => found.path)).toEqual([
+          "base/identity/src/keys.ts",
           "runtime/a/src/keys.ts",
         ]);
-        // Scanning a subdirectory names paths from it, and still leaves the
-        // identity package out.
-        await write("base/other/src/keys.ts", ed25519);
-        await git("add", ".");
+        // Scanning a subdirectory names paths from it.
         expect((await scan(join(root, "base"))).map((found) => found.path))
-          .toEqual(["other/src/keys.ts"]);
+          .toEqual(["identity/src/keys.ts"]);
       } finally {
         await Deno.remove(root, { recursive: true });
       }

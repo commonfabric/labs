@@ -4,7 +4,7 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
 import { parseAddressStrict, rowPath } from "../address/mod.ts";
-import { didFromDigest, parseDid } from "../identity/principal.ts";
+import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { safeUrl, scalarText } from "../render/sinks.ts";
 
 /** Reads plain field values without invoking an accessor or coercing an object. */

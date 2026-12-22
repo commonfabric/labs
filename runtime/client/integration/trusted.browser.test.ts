@@ -6,7 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { SigningKey } from "../src/identity/mod.ts";
-import { coseToBeSigned } from "../src/protocol/cose.ts";
+import { coseToBeSigned } from "@commonfabric/identity/cose";
 import {
   type GuestEvent,
   type Review,

@@ -16,7 +16,8 @@
  * one digest.
  */
 
-import type { Bytes } from "./binary.ts";
+/** Bytes in a buffer of their own. */
+type Bytes = Uint8Array<ArrayBuffer>;
 
 /** Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form. */
 export const SIGNATURE_LENGTH = 3309;

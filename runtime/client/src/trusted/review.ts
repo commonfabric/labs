@@ -9,7 +9,7 @@ import {
   coseRecord,
   coseRecordLength,
   coseToBeSigned,
-} from "../protocol/cose.ts";
+} from "@commonfabric/identity/cose";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {

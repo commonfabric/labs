@@ -15,7 +15,7 @@ import {
   readCoseRecord,
   readCoseSign1,
   readCoseSign1With,
-} from "../../src/protocol/cose.ts";
+} from "../src/cose.ts";
 
 const utf8 = new TextEncoder();
 const signature = new Uint8Array(3309).fill(7);
