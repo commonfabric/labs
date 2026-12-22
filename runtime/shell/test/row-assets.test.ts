@@ -651,7 +651,16 @@ it("previews an output from before the pattern had an interface", () =>
       );
       const { branch } = await cli("branch", address, String(latest.fields[1]));
       await Deno.writeTextFile(file, source("[UI]: <div>Live shelf</div>"));
-      await cli("save", address, file, "--lock", lock, "--update-lock");
+      await cli(
+        "save",
+        address,
+        file,
+        "--lock",
+        lock,
+        "--update-lock",
+        "--revision",
+        "1",
+      );
       await open(instance);
       const live = page.getByText("Live shelf");
       await live.waitFor();

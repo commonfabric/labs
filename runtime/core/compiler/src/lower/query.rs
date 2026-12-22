@@ -64,6 +64,45 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Reports whether a callback in a chain of collection stages reads a
+    /// binding of the enclosing frame. A constant scalar is copied into the
+    /// callback and needs no frame.
+    pub(super) fn output_captures(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<bool> {
+        let mut e = e.get_inner_expression();
+        if let Expression::StaticMemberExpression(m) = e
+            && m.property.name == "length"
+        {
+            e = m.object.get_inner_expression();
+        }
+        while let Expression::CallExpression(c) = e {
+            if !matches!(self.graph.operation(&f.file, c)?, Ty::Method(..)) {
+                break;
+            }
+            if let Ok((module, body)) = self.graph.resolved_callback(&f.file, c) {
+                let symbols = self.graph.callback_symbols(&module, body.body.span)?;
+                if symbols.iter().any(|key| {
+                    f.env.contains_key(key)
+                        && !self.graph.initializer(key).is_some_and(|init| {
+                            matches!(
+                                init,
+                                Expression::NumericLiteral(_)
+                                    | Expression::BigIntLiteral(_)
+                                    | Expression::BooleanLiteral(_)
+                                    | Expression::StringLiteral(_)
+                            )
+                        })
+                }) {
+                    return Ok(true);
+                }
+            }
+            let Some(m) = c.callee.as_member_expression() else {
+                break;
+            };
+            e = m.object().get_inner_expression();
+        }
+        Ok(false)
+    }
+
     pub(super) fn collection_output(
         &mut self,
         frame: &Frame,
@@ -149,8 +188,13 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
         }
-        let mut frame = frame.clone_with_budget(self.graph.budget)?;
+        // Each stage below sees only its row. The function evaluator gives a
+        // callback the bindings of the pattern body.
         let relation = slot.relation;
+        if self.output_captures(frame, expression)? {
+            return Ok(false);
+        }
+        let mut frame = frame.clone_with_budget(self.graph.budget)?;
         let rel = &self.plan.relations[&relation];
         let row_type = rel.row_type;
         let query = QueryId(id);

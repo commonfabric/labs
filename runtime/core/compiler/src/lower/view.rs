@@ -1936,7 +1936,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, false) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
@@ -1987,7 +1987,14 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty()
+        let mut captures = false;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)?;
+            }
+        }
+        if captures
+            || !self.lists.is_empty()
             || !self.sites.is_empty()
             || !collections.is_empty()
             || self
@@ -2027,6 +2034,7 @@ impl<'a> Lower<'a, '_> {
         let title = outputs.get("[TITLE]").copied();
         // A nested mount must keep the wrapper as the parent of its provider.
         // Give it a private member template, outside the public export set.
+        let exports = outputs.clone();
         let fallback = delegate.filter(|_| !outputs.contains_key("[UI]"));
         let projections = outputs
             .into_iter()
@@ -2137,6 +2145,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
+            let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2310,6 +2319,24 @@ impl<'a> Lower<'a, '_> {
                     (trace, false)
                 }
             };
+            // Each export evaluates from its own copy of the body's values.
+            let mut observed = false;
+            if f.wrote_capture(start, self.graph.budget)? {
+                for (_, other) in exports.iter().filter(|(other, _)| **other != name) {
+                    let symbols = self.graph.callback_symbols(file, other.span())?;
+                    observed |= symbols.iter().any(|key| f.changed_since(key, start.1));
+                }
+            }
+            if observed {
+                return Err(self.graph.error(
+                    file,
+                    e.span(),
+                    "LANG-116",
+                    "This export changes a value that the pattern's body made, and another \
+                     export cannot see the change. Change a copy in the called function, such \
+                     as `[...items]`, and return it.",
+                ));
+            }
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {

@@ -551,6 +551,86 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
 }
 
+/// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
+/// every declaration, and so the lock, as it is.
+fn edit_handler(server: &Server, copy: &str, body: &str) {
+    let dir = server.dir.path().join(copy);
+    fs::create_dir_all(&dir).unwrap();
+    let source = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace(
+            "push({title})",
+            &format!("push({{title:title+\"{body}\"}})"),
+        );
+    fs::write(dir.join("main.tsx"), source).unwrap();
+}
+
+#[test]
+fn a_save_is_refused_after_another_working_copy_saved_a_handler_body() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let mine = ["save", space, "mine/main.tsx", "--lock", "mine/lock"];
+    edit_handler(&s, "mine", " by me");
+    assert_eq!(s.ok(&mine)["revision"], 1);
+
+    edit_handler(&s, "theirs", " by them");
+    let lock = fs::read_to_string(s.dir.path().join("mine/lock")).unwrap();
+    fs::write(s.dir.path().join("theirs/lock"), &lock).unwrap();
+    let theirs = ["save", space, "theirs/main.tsx", "--lock", "theirs/lock"];
+    let other = s.ok(&[&theirs[..], &["--revision", "1"]].concat());
+    assert_eq!(other["revision"], 2);
+    assert_eq!(other["lock"], lock);
+
+    edit_handler(&s, "mine", " by me again");
+    let check = [&["check"], &mine[1..]].concat();
+    let watch = [&mine[..], &["--watch"]].concat();
+    for args in [&mine[..], &check, &watch] {
+        let refused = s.run(1, args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], 2);
+    }
+    let source = s.ok(&["source", space, other["plan_hash"].as_str().unwrap()]);
+    assert_eq!(
+        source["modules"]["main.tsx"],
+        fs::read_to_string(s.dir.path().join("theirs/main.tsx")).unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", space]), "3"), 2);
+
+    // Naming the revision read is enough once. Later saves follow from it.
+    assert_eq!(
+        s.ok(&[&mine[..], &["--revision", "2"]].concat())["revision"],
+        3
+    );
+    edit_handler(&s, "mine", " by me at last");
+    assert_eq!(s.ok(&mine)["revision"], 4);
+    assert_eq!(s.run(1, &theirs, 26)["revision"], 4);
+}
+
+#[test]
+fn a_lock_without_a_recorded_revision_saves_only_into_a_space_without_the_lineage() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    for command in ["check", "save"] {
+        let args = [command, &space, "main.tsx", "--lock", "lock"];
+        let (refused, stderr) = s.run_with_stderr(1, &args, 26);
+        assert_eq!(refused["class"], "guard", "{refused}");
+        assert_eq!(refused["revision"], Value::Null);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("--revision"), "{message}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 1);
+    let created = s.ok(&["create"]);
+    let other = created["address"].as_str().unwrap();
+    for revision in [1, 2] {
+        let saved = s.ok(&["save", other, "main.tsx", "--lock", "lock"]);
+        assert_eq!(saved["revision"], revision);
+    }
+    // The other space's record says nothing about this one.
+    s.run(1, &["save", &space, "main.tsx", "--lock", "lock"], 26);
+}
+
 #[test]
 fn check_and_save_identify_an_incompatible_upgrade_and_preserve_the_source() {
     let s = Server::start();
@@ -3610,6 +3690,10 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
     assert_eq!(third["revision"], 3);
     assert_ne!(second["lock"], lock());
     assert_eq!(third["lock"], lock());
+    drop(process);
+    let address = space["address"].as_str().unwrap();
+    let last = s.ok(&["save", address, "main.tsx", "--lock", "pattern.lock"]);
+    assert_eq!(last["revision"], 4);
 }
 
 #[test]
@@ -3963,7 +4047,10 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         let text = fs::read_to_string(directory.join(file)).unwrap();
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }
-    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    // The deployment installed the bundled source in its catalog at startup.
+    let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
+    assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
+    let next = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
     assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);
