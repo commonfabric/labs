@@ -43,6 +43,15 @@ export const milestoneAndReaderAccess = test(
         failed: 0,
         summary: "All 15 Story 1 steps passed on row runtime.",
       }),
+      // Latest run card stays on top while earlier runs expand/collapse per session (owner + reader).
+      owner.sees(app.expandedScorecardTrack, ""),
+      owner.sends(app.toggleScorecardHistory, { track: "s1" }),
+      owner.sees(app.expandedScorecardTrack, "s1"),
+      owner.sends(app.toggleScorecardHistory, { track: "s1" }),
+      owner.sees(app.expandedScorecardTrack, ""),
+      reader.sends(app.toggleScorecardHistory, { track: "s1" }),
+      reader.sees(app.expandedScorecardTrack, "s1"),
+      owner.sees(app.expandedScorecardTrack, ""),
       owner.sees(app.activity, [
         { body: "Loaded canonical M1 milestone catalog" },
         { body: "Updated milestone step s1-08 to passing-live" },

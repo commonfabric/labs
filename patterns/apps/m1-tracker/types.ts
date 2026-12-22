@@ -458,4 +458,5 @@ export interface M1TrackerState {
   draftId: PerSession<Default<string, "">>;
   draftStatus: PerSession<Default<string, "">>;
   draftNote: PerSession<Default<string, "">>;
+  expandedScorecardTrack: PerSession<Default<string, "">>;
 }
