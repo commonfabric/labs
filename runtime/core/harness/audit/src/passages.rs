@@ -121,6 +121,19 @@ impl Records {
                 matches!(source["result"]["kind"].as_str(), Some("text" | "dom")),
                 "BD34: missing source",
             )?;
+            // The fields after the text of a cut view are no part of the page.
+            let page = source["result"]["kind"]
+                .as_str()
+                .and_then(|kind| source["result"][kind].as_str())
+                .ok_or("BD34: missing source")?;
+            if view.cut.is_some()
+                && !view
+                    .text
+                    .get(..end.min(page.len()))
+                    .is_some_and(|s| contains(s, wanted))
+            {
+                continue;
+            }
             return Ok((
                 source,
                 returned.origin.as_ref().ok_or("BD34: missing origin")?,
