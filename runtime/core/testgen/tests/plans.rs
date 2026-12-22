@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use commonfabric_core_ir::plan::{Operation, ParameterId};
 use commonfabric_core_testgen::{
     builder::{LEFT_OUT, OPERATIONS},
     choices::Choices,
@@ -41,6 +42,32 @@ fn t_verify_3_verified_plans_cover_every_operation_and_exit() {
     let expected = &declared("Operation") - &left_out;
     assert_eq!(coverage.operations, expected);
     assert_eq!(coverage.exits, declared("Exit"));
+}
+
+/// The compiler declares a probe of a row parameter in both ways.
+#[test]
+fn a_probe_declares_the_parameter_it_reads_through() {
+    let mut probes = 0;
+    for seed in 0..20 {
+        let shape = Shape {
+            length: 0,
+            focus: Some("RowProbe"),
+        };
+        let schema = handler(&mut Choices::seeded(seed), shape);
+        for function in &schema.plan.functions {
+            for instruction in &function.body.instructions {
+                if let Operation::RowProbe { row, field, .. } = &instruction.operation
+                    && (row.0 as usize) < function.body.parameters.len()
+                {
+                    let uses = &function.effects.reads.through_parameters;
+                    let fields = uses.get(&ParameterId(row.0));
+                    assert!(fields.is_some_and(|f| f.contains(field)), "seed {seed}");
+                    probes += 1;
+                }
+            }
+        }
+    }
+    assert!(probes > 0);
 }
 
 #[test]

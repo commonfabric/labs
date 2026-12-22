@@ -54,6 +54,11 @@ pub fn case(case: &Case) -> String {
             format!("{right:?}"),
         );
     }
+    both(
+        "owner".into(),
+        format!("{:?}", left.owner),
+        format!("{:?}", right.owner),
+    );
     let keys: BTreeSet<_> = left.rows.keys().chain(right.rows.keys()).collect();
     for key in keys {
         both(

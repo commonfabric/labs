@@ -771,17 +771,24 @@ impl Builder<'_> {
         }
     }
 
+    /// Returns the origins of a row reference that are such references too.
+    fn row_parameters(&self, row: ValueId) -> u128 {
+        let slot = self.slot(row);
+        let mut origins = 0;
+        for (index, ty) in self.parameters.iter().enumerate() {
+            if *ty == slot.ty {
+                origins |= slot.origins & (1 << index);
+            }
+        }
+        origins
+    }
+
     /// Checks that a reference names a row and records the reads it implies.
     fn resolve(&mut self, row: ValueId) -> Option<ValueId> {
         let slot = self.slot(row);
         let relation = self.relation(slot.ty)?;
         self.effects.reads.relations.insert(relation);
-        let mut resolved = slot.origins & LOCAL;
-        for (index, ty) in self.parameters.iter().enumerate() {
-            if *ty == slot.ty {
-                resolved |= slot.origins & (1 << index);
-            }
-        }
+        let mut resolved = slot.origins & LOCAL | self.row_parameters(row);
         if slot.origins & UNBOUND != 0 || resolved == 0 {
             resolved |= LOCAL;
         }
@@ -1755,7 +1762,9 @@ impl Builder<'_> {
                     Some(UnavailableReason::Refused),
                     Some(UnavailableReason::Syncing),
                 ]);
-                self.access(LOCAL, schema::ITEMS, field, false);
+                // A probe names its relation, so it reads that one too.
+                let origins = self.row_parameters(row) | LOCAL;
+                self.access(origins, schema::ITEMS, field, false);
                 self.push(
                     RowProbe {
                         relation: schema::ITEMS,

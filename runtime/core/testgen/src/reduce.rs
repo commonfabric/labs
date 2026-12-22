@@ -1,5 +1,7 @@
 //! Reduces a failing case.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use commonfabric_core_ir::plan::*;
 
 use crate::{
@@ -156,7 +158,7 @@ fn states(case: &mut Case, fails: &mut impl FnMut(&mut Case) -> bool) -> bool {
             (case.pair.left, case.pair.right) = before;
         }
     };
-    let rows: Vec<_> = case
+    let rows: BTreeSet<_> = case
         .pair
         .left
         .rows
@@ -173,10 +175,10 @@ fn states(case: &mut Case, fails: &mut impl FnMut(&mut Case) -> bool) -> bool {
                 state.tombstones.remove(&key);
             }
         });
-        let fields: Vec<_> = match case.pair.left.rows.get(&key) {
-            Some(row) => row.fields.keys().copied().collect(),
-            None => continue,
-        };
+        attempt(case, &mut |left, right| {
+            copy(&left.rows, &mut right.rows, key);
+            copy(&left.tombstones, &mut right.tombstones, key);
+        });
         attempt(case, &mut |left, right| {
             for state in [left, right] {
                 if let Some(row) = state.rows.get_mut(&key) {
@@ -184,36 +186,39 @@ fn states(case: &mut Case, fails: &mut impl FnMut(&mut Case) -> bool) -> bool {
                 }
             }
         });
+        let fields: BTreeSet<_> = [&case.pair.left, &case.pair.right]
+            .into_iter()
+            .filter_map(|state| state.rows.get(&key))
+            .flat_map(|row| row.fields.keys().copied())
+            .collect();
         for field in fields {
             attempt(case, &mut |left, right| {
-                let row = &left.rows[&key];
-                if let Some(other) = right.rows.get_mut(&key)
-                    && let Some(cell) = row.fields.get(&field)
-                {
-                    other.fields.insert(field, cell.clone());
+                if let (Some(left), Some(right)) = (left.rows.get(&key), right.rows.get_mut(&key)) {
+                    copy(&left.fields, &mut right.fields, field);
                 }
             });
+            // Only a relation whose bound is hidden has a field in one state
+            // and not in the other. That bound also covers the field.
             attempt(case, &mut |left, right| {
-                if let (Some(left), Some(right)) =
-                    (left.rows.get_mut(&key), right.rows.get_mut(&key))
-                    && left.fields.get(&field) == right.fields.get(&field)
-                    && let (Some(left), Some(right)) =
-                        (left.fields.get_mut(&field), right.fields.get_mut(&field))
-                {
-                    publish(left);
-                    publish(right);
+                let cells: Vec<_> = [left, right]
+                    .into_iter()
+                    .filter_map(|state| state.rows.get_mut(&key)?.fields.get_mut(&field))
+                    .collect();
+                if cells.windows(2).all(|pair| pair[0] == pair[1]) {
+                    cells.into_iter().for_each(publish);
                 }
             });
         }
     }
-    for index in 0..case.pair.left.arguments.len() {
+    for index in 0..=case.pair.left.arguments.len() {
         attempt(case, &mut |left, right| {
-            right.arguments[index] = left.arguments[index].clone();
+            *input(right, index) = input(left, index).clone();
         });
         attempt(case, &mut |left, right| {
-            if left.arguments[index] == right.arguments[index] {
-                publish(&mut left.arguments[index]);
-                publish(&mut right.arguments[index]);
+            let (left, right) = (input(left, index), input(right, index));
+            if left == right {
+                publish(left);
+                publish(right);
             }
         });
     }
@@ -232,11 +237,16 @@ fn states(case: &mut Case, fails: &mut impl FnMut(&mut Case) -> bool) -> bool {
                 .catalog
                 .fields
                 .extend(label.map(|label| (field, label)));
+        } else {
+            changed = true;
         }
     }
     let targets: Vec<Target> = case.pair.catalog.ceilings.keys().copied().collect();
     for target in targets {
         let mut ceiling = case.pair.catalog.ceilings[&target].clone();
+        if ceiling.label == 1 && ceiling.integrity.is_none() {
+            continue;
+        }
         (ceiling.label, ceiling.integrity) = (1, None);
         let before = case.pair.catalog.ceilings.insert(target, ceiling);
         if !fails(case) {
@@ -244,9 +254,28 @@ fn states(case: &mut Case, fails: &mut impl FnMut(&mut Case) -> bool) -> bool {
                 .catalog
                 .ceilings
                 .extend(before.map(|ceiling| (target, ceiling)));
+        } else {
+            changed = true;
         }
     }
     changed
+}
+
+/// Makes an entry the same in `to` as in `from`, where it can be absent.
+fn copy<K: Ord, V: Clone>(from: &BTreeMap<K, V>, to: &mut BTreeMap<K, V>, key: K) {
+    match from.get(&key) {
+        Some(value) => {
+            to.insert(key, value.clone());
+        }
+        None => {
+            to.remove(&key);
+        }
+    }
+}
+
+/// Returns an argument, or the owner for the index after the last argument.
+fn input(state: &mut State, index: usize) -> &mut Cell {
+    state.arguments.get_mut(index).unwrap_or(&mut state.owner)
 }
 
 /// Labels a value and everything below it public.
@@ -257,5 +286,91 @@ fn publish(cell: &mut Cell) {
         Data::Record(cells) => cells.values_mut().for_each(publish),
         Data::Array(cells) => cells.iter_mut().for_each(publish),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use commonfabric_core_ir::identity::Id;
+
+    use super::*;
+    use crate::{
+        render,
+        schema::{COUNT, ITEMS},
+        state::{StoredRow, row_id},
+    };
+
+    /// A case with one stored row, which only the right state has.
+    fn one_row() -> (Case, (RelationId, Id)) {
+        let mut case = Case::seeded(0);
+        let key = (ITEMS, row_id(ITEMS, 0));
+        for state in [&mut case.pair.left, &mut case.pair.right] {
+            state.rows.clear();
+            state.tombstones.clear();
+        }
+        let number = Cell {
+            data: Data::Int(7),
+            label: 2,
+        };
+        let row = StoredRow {
+            existence: 0,
+            fields: [(COUNT, number)].into(),
+            order: Some((3, 2)),
+        };
+        case.pair.right.rows.insert(key, row);
+        (case, key)
+    }
+
+    #[test]
+    fn a_row_in_the_right_state_alone_is_reduced() {
+        let (mut case, key) = one_row();
+        reduce(&mut case, |case| {
+            !case.pair.left.rows.contains_key(&key) && case.pair.right.rows.contains_key(&key)
+        });
+        let row = &case.pair.right.rows[&key];
+        assert_eq!(row.order, None);
+        assert_eq!(row.fields[&COUNT].label, 0);
+    }
+
+    #[test]
+    fn a_public_field_label_lets_the_next_pass_remove_a_row() {
+        let (mut case, key) = one_row();
+        let field = (ITEMS, COUNT);
+        case.pair.catalog.fields.insert(field, 2);
+        let labeled = |case: &Case| case.pair.catalog.fields[&field] != 0;
+        let stored = |case: &Case| case.pair.right.rows.contains_key(&key);
+        // Nothing but the label and the row is left for the second reduction.
+        reduce(&mut case, |case| labeled(case) && stored(case));
+        reduce(&mut case, |case| !labeled(case) || stored(case));
+        assert!(!labeled(&case) && !stored(&case));
+    }
+
+    /// A case whose states differ in the owner.
+    fn two_owners() -> Case {
+        let (mut case, _) = one_row();
+        for (state, index) in [(&mut case.pair.left, 0), (&mut case.pair.right, 1)] {
+            state.owner = Cell {
+                data: Data::Row(ITEMS, row_id(ITEMS, index)),
+                label: 2,
+            };
+        }
+        case
+    }
+
+    #[test]
+    fn a_description_shows_an_owner_that_the_failure_needs() {
+        let mut case = two_owners();
+        reduce(&mut case, |case| {
+            case.pair.left.owner != case.pair.right.owner
+        });
+        assert!(render::case(&case).contains("\nowner:\n  left "));
+    }
+
+    #[test]
+    fn an_owner_that_the_failure_does_not_need_is_the_same_and_public() {
+        let mut case = two_owners();
+        reduce(&mut case, |_| true);
+        assert!(case.pair.left.owner == case.pair.right.owner);
+        assert_eq!(case.pair.left.owner.label, 0);
     }
 }
