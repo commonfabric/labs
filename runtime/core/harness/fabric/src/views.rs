@@ -304,7 +304,9 @@ pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<(
         }
         fields.get("binding").is_some_and(named)
     } else {
-        let mut literals = match fields.remove("bindings") {
+        let written = fields.remove("bindings");
+        let absent = written.is_none();
+        let mut literals = match written {
             Some(Value::Object(literals)) => literals,
             None => Map::new(),
             Some(_) => return Err(invalid().into()),
@@ -320,7 +322,9 @@ pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<(
                 }
             }
         }
-        fields.insert("bindings".into(), Value::Object(literals));
+        if !absent || !literals.is_empty() {
+            fields.insert("bindings".into(), Value::Object(literals));
+        }
         raw
     };
     if raw {
