@@ -10,6 +10,9 @@ T-CLIENT-33
 T-CLIENT-34
 T-CLIENT-35
 
+# Labels and policy: what a delegate writes for a principal (LABEL-112).
+T-LABEL-44
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2
