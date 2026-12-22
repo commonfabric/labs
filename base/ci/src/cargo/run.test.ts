@@ -588,8 +588,18 @@ describe("run", () => {
         machine.work,
         "cargo-run/unmeasured/%p-%m.profraw",
       );
-      expect(await Deno.readTextFile(wrapper)).toBe(
-        '#!/bin/sh\nexec "$@" -C instrument-coverage\n',
+      // It hands rustc every variable Cargo gave it, one whose name holds a
+      // hyphen included, and the flag that instruments the crate.
+      const printed = await new Deno.Command(wrapper, {
+        args: [
+          "python3",
+          "-c",
+          'import os, sys; print(os.environ["CARGO_BIN_EXE_a-b"], *sys.argv[1:])',
+        ],
+        env: { "CARGO_BIN_EXE_a-b": "/bin/a-b" },
+      }).output();
+      expect(new TextDecoder().decode(printed.stdout)).toBe(
+        "/bin/a-b -C instrument-coverage\n",
       );
       const tests = started.filter(({ args }) => args.includes("--exact"));
       expect(
@@ -680,17 +690,12 @@ describe("run", () => {
       const machine = await machineWith({ tests: { [LIB]: ["adds"] } });
       await withCoverageTools(machine);
       const wrapper = path.join(machine.work, "target/instrument-coverage");
-      await Deno.mkdir(path.dirname(wrapper), { recursive: true });
-      await Deno.writeTextFile(
-        wrapper,
-        '#!/bin/sh\nexec "$@" -C instrument-coverage\n',
-      );
-      const before = (await Deno.stat(wrapper)).ino;
-      const { deps } = scripted(machine);
       const plan = await planFile(machine, {
         coverage: [{ directory: path.join(machine.work, "c"), units: [LIB] }],
       });
-      expect(await main([plan], deps)).toBe(0);
+      expect(await main([plan], scripted(machine).deps)).toBe(0);
+      const before = (await Deno.stat(wrapper)).ino;
+      expect(await main([plan], scripted(machine).deps)).toBe(0);
       expect((await Deno.stat(wrapper)).ino).toBe(before);
       expect([...Deno.readDirSync(path.dirname(wrapper))].map((e) => e.name))
         .toEqual(["instrument-coverage"]);
