@@ -78,7 +78,15 @@ async fn instance(
             .collect(),
     );
     request.client_event_id = vec![n; 32];
-    let reply = invoke(owner, request).await;
+    // Another turn can hold a provider's space for a moment. The server says
+    // when to send the event again.
+    let reply = loop {
+        let reply = invoke(owner, request.clone()).await;
+        let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
+            break reply;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    };
     let Value::Bytes(id) = result(&reply) else {
         panic!("{reply:?}")
     };
