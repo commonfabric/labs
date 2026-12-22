@@ -1830,8 +1830,18 @@ impl Engine {
                             pending.deltas.append(&mut frame.deltas);
                             continue;
                         }
-                        if let Ok(ServerMessage::Frame(frame)) = &message {
-                            peer.log_refusals(&self.id, frame);
+                        match &message {
+                            Ok(ServerMessage::Frame(frame)) => peer.log_refusals(&self.id, frame),
+                            Ok(_) => {}
+                            // A frame that also ends subscriptions decodes
+                            // only as a batch.
+                            Err(_) => {
+                                if let Ok((frame, _)) =
+                                    crate::protocol::FrameMessage::decode_batch(&bytes)
+                                {
+                                    peer.log_refusals(&self.id, &frame);
+                                }
+                            }
                         }
                         if let Ok(message) = &mut message {
                             // A catch-up delta ends at the checked head. Its starting

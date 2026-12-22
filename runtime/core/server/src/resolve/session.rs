@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak, atomic::AtomicUsize},
 };
 
 use commonfabric_core_abi::{
@@ -18,7 +18,7 @@ use commonfabric_core_store::{binding::Store, events::PrincipalId};
 
 use super::{Identifier, Resolver, Target};
 use crate::{
-    interconnect::{EXTENSION_DELEGATION, SessionBinding, StreamOpenHeader},
+    interconnect::{ConnectedRouter, EXTENSION_DELEGATION, SessionBinding, StreamOpenHeader},
     protocol::{Dictionaries, EventMessage, ReasonClass},
 };
 
@@ -44,20 +44,22 @@ struct Delivered {
     order: VecDeque<(Identifier, Identifier)>,
     /// How many connections have joined.
     connections: u64,
+    /// How many refused events the session has logged.
+    refusals_logged: Arc<AtomicUsize>,
     /// Set on a routed session's table alone, for its drop.
     _registration: Option<Registration>,
 }
 
-/// The client session a router opened a stream for: the router's
-/// authenticated identity and everything its header states about the session,
-/// which the router repeats on each of the session's streams.
+/// The client session a router opened a stream for: the router's certificate
+/// and everything its header states about the session, which the router
+/// repeats on each of the session's streams.
 ///
 /// The session identifier alone would let two routers' sessions meet. The
 /// principal, the signed session's binding and the delegation keep streams
 /// with different authority apart, whatever identifier they carry.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct RoutedSession {
-    router: String,
+    router: [u8; 32],
     session_id: [u8; 16],
     principal: PrincipalId,
     binding: Option<SessionBinding>,
@@ -65,11 +67,11 @@ pub(crate) struct RoutedSession {
 }
 
 impl RoutedSession {
-    /// The session `header` names, or `None` if the router has no identity or
-    /// left the session identifier zero. Such a stream shares with no other.
-    pub(crate) fn new(router: Option<&str>, header: &StreamOpenHeader) -> Option<Self> {
+    /// The session `header` names, or `None` if the router left the session
+    /// identifier zero. Such a stream shares with no other.
+    pub(crate) fn new(router: &ConnectedRouter, header: &StreamOpenHeader) -> Option<Self> {
         (header.session_id != [0; 16]).then_some(Self {
-            router: router?.to_owned(),
+            router: router.certificate,
             session_id: header.session_id,
             principal: header.principal,
             binding: header.binding.clone(),
@@ -265,6 +267,12 @@ impl SessionIds {
             table.connections
         };
         Self { connection, table }
+    }
+
+    /// The session's count of logged refusals, for a caller to read and raise
+    /// without the table's lock.
+    pub(crate) fn refusals_logged(&self) -> Arc<AtomicUsize> {
+        self.table().refusals_logged.clone()
     }
 
     fn table(&self) -> MutexGuard<'_, Delivered> {
@@ -1292,8 +1300,15 @@ mod visibility_tests {
         }
     }
 
+    fn router(certificate: u8) -> ConnectedRouter {
+        ConnectedRouter {
+            name: "router".into(),
+            certificate: [certificate; 32],
+        }
+    }
+
     fn join(sessions: &RoutedSessions, header: &StreamOpenHeader) -> SessionIds {
-        sessions.join(RoutedSession::new(Some("router"), header).unwrap())
+        sessions.join(RoutedSession::new(&router(1), header).unwrap())
     }
 
     #[test]
@@ -1312,6 +1327,10 @@ mod visibility_tests {
         );
         first.sent(profile, instance);
         assert!(second.contains(profile, instance));
+        assert!(Arc::ptr_eq(
+            &first.refusals_logged(),
+            &second.refusals_logged()
+        ));
         assert!(!second.contains(home, instance));
 
         // Both streams number a subscription to the same space alike.
@@ -1395,16 +1414,15 @@ mod visibility_tests {
         ] {
             assert!(!join(&sessions, &other).contains(space, id));
         }
-        let other_router = RoutedSession::new(Some("other"), &base).unwrap();
+        // The other router's certificate has the same name.
+        let other_router = RoutedSession::new(&router(2), &base).unwrap();
         assert!(!sessions.join(other_router).contains(space, id));
 
-        // Neither a router without an identity nor a zero session identifier
-        // says which session a stream belongs to.
-        assert!(RoutedSession::new(None, &base).is_none());
+        // A zero session identifier does not say which session it means.
         let unnamed = StreamOpenHeader {
             session_id: [0; 16],
             ..base
         };
-        assert!(RoutedSession::new(Some("router"), &unnamed).is_none());
+        assert!(RoutedSession::new(&router(1), &unnamed).is_none());
     }
 }

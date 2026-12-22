@@ -4226,15 +4226,8 @@ fn assert_not_found(outcome: &Outcome, case: &str) {
 async fn a_reference_crosses_only_between_streams_of_one_routed_session() {
     let host = Host::start().await;
     let (_endpoint, router) = host.router().await;
-    let config = host.client(
-        vec![kx_group::SECP384R1MLKEM1024],
-        Some(
-            host.routers
-                .issue("other.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth),
-        ),
-    );
-    let (_other_endpoint, other_router) = host.connect(config).await;
-    let other_router = other_router.unwrap();
+    // The routers' certificates name them alike, as a fleet's may.
+    let (_other_endpoint, other_router) = host.router().await;
     let spaces = ProfileSpaces::install(host, &router).await;
 
     let client = ClientSession {

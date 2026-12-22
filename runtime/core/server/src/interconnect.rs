@@ -552,8 +552,8 @@ impl std::fmt::Debug for SessionBinding {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamOpenHeader {
     /// The router's client session. The host admits an identifier on a
-    /// stream if it sent that identifier on any open stream with the same
-    /// session, router, principal, binding and delegation. A router draws it
+    /// stream if it sent that identifier to the same session, router
+    /// certificate, principal, binding and delegation. A router draws it
     /// at random for each client session. Zero names none.
     pub session_id: [u8; 16],
     /// The principal the router verified, acting as itself: the digest its
@@ -1565,24 +1565,29 @@ impl Interconnect {
     }
 }
 
-/// Extracts an audit identity for a connecting router from its verified
-/// peer certificate chain: its leaf Subject Common Name (CN) when present,
-/// otherwise a `sha256:` fingerprint of the leaf certificate DER.
-pub(crate) fn router_identity(connection: &quinn::Connection) -> Option<String> {
+/// A router, as its connection's verified certificate identifies it.
+#[derive(Clone)]
+pub(crate) struct ConnectedRouter {
+    /// Its name in logs: the leaf certificate's Subject Common Name (CN) when
+    /// present, otherwise a `sha256:` fingerprint. Several routers can have
+    /// the same one.
+    pub(crate) name: String,
+    /// The SHA-256 of the leaf certificate, which tells routers apart.
+    pub(crate) certificate: [u8; 32],
+}
+
+/// The router at the other end of `connection`.
+pub(crate) fn connected_router(connection: &quinn::Connection) -> Option<ConnectedRouter> {
     let certs = connection
         .peer_identity()?
         .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
         .ok()?;
     let leaf = certs.first()?;
-    Some(
-        cert_common_name(leaf.as_ref())
-            .map(|cn| sanitize_audit_identity(&cn))
-            .unwrap_or_else(|| {
-                use sha2::{Digest, Sha256};
-                let digest = Sha256::digest(leaf.as_ref());
-                format!("sha256:{}", crate::auth::hex(&digest[..8]))
-            }),
-    )
+    let certificate = commonfabric_core_identity::sha256(leaf.as_ref());
+    let name = cert_common_name(leaf.as_ref())
+        .map(|cn| sanitize_audit_identity(&cn))
+        .unwrap_or_else(|| format!("sha256:{}", crate::auth::hex(&certificate[..8])));
+    Some(ConnectedRouter { name, certificate })
 }
 
 fn sanitize_audit_identity(raw: &str) -> String {

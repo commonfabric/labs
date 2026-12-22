@@ -1455,9 +1455,9 @@ async fn router_connection(
     let Ok(connection) = incoming.await else {
         return;
     };
-    let router_id = crate::interconnect::router_identity(&connection);
+    let router = crate::interconnect::connected_router(&connection);
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
+        let (state, gate, router) = (state.clone(), gate.clone(), router.clone());
         state.clone().connections.spawn(async move {
             let header = tokio::time::timeout(
                 ROUTED_HEADER_TIMEOUT,
@@ -1470,7 +1470,7 @@ async fn router_connection(
                         state,
                         gate,
                         require_session_binding,
-                        router_id,
+                        router,
                         header,
                         send,
                         recv,

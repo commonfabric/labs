@@ -156,8 +156,9 @@ pub(crate) struct Peer {
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
-    /// How many refused events this session has logged.
-    refusals_logged: AtomicUsize,
+    /// How many refused events the session has logged. The streams of a
+    /// routed session share one count.
+    refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
 }
 
 pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
@@ -244,7 +245,7 @@ impl Peer {
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
                 rooms: Mutex::default(),
-                refusals_logged: AtomicUsize::new(0),
+                refusals_logged: Default::default(),
             }),
             DeliveryQueue {
                 receiver,
@@ -418,6 +419,7 @@ impl Peer {
     /// Replaces this session's identifiers with those of the routed session
     /// it belongs to. Called before the session dispatches anything.
     pub(crate) fn share_ids(&self, ids: crate::resolve::SessionIds) {
+        let _ = self.refusals_logged.set(ids.refusals_logged());
         *self.ids.lock().unwrap() = ids;
     }
 
@@ -442,7 +444,10 @@ impl Peer {
     /// often this happens, so each session logs a bounded number.
     fn log_refusal(&self, space: &SpaceId, reason: crate::protocol::ReasonClass) {
         const MAX_LOGGED: usize = 32;
-        let logged = self.refusals_logged.fetch_add(1, Ordering::Relaxed);
+        let logged = self
+            .refusals_logged
+            .get_or_init(Default::default)
+            .fetch_add(1, Ordering::Relaxed);
         if logged >= MAX_LOGGED {
             return;
         }
