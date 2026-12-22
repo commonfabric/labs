@@ -10174,6 +10174,50 @@ export default pattern((s:PatternState<{board:Board}>)=>({[UI]:<div>
     accepted(&request(source));
 }
 
+// The engine binds a child's member inputs from the plan alone, so the plan
+// has to name an instance input and an export of its contract.
+#[test]
+fn a_childs_member_inputs_match_its_instance_contract() {
+    use commonfabric_core_ir::plan::{ExportFieldId, InputId, MemberInput};
+    let source = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[],title:string,note?:string};
+const Child = pattern((s:PatternState<{label:string,source:InstanceRef<Board>}>)=>({
+    [UI]: <div>{s.label}{s.source.title}{s.source.items.map(row=><p>{row.title}</p>)}</div>
+}));
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <div>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}<Child label="one" source={s.board}/></div>
+}));
+export default Page;
+"#;
+    let (app, parent) = linked(&request(source));
+    assert!(parent.interface.member_inputs.is_empty());
+    let (&interface, contract) = parent.interface.requires.iter().next().unwrap();
+    for &field in contract.outputs.keys() {
+        assert!(!parent.window_only(interface, field));
+    }
+    let child = child_plan(&app, "Child");
+    let instance = InputId(app.updated_lock.exports.active["input:entry#Child.source"]);
+    let label = InputId(app.updated_lock.exports.active["input:entry#Child.label"]);
+    let members = &child.interface.member_inputs;
+    assert_eq!(members.len(), 3);
+    assert!(members.values().all(|m| m.instance == instance));
+    let exports: Vec<_> = members.iter().map(|(&id, m)| (id, m.export)).collect();
+    let verify = |id: InputId, instance: InputId, export: ExportFieldId| {
+        let mut forged = child.clone();
+        let member = MemberInput { instance, export };
+        forged.interface.member_inputs.insert(id, member);
+        verify_plan(&forged).is_ok()
+    };
+    for (i, &(id, export)) in exports.iter().enumerate() {
+        assert!(verify(id, instance, export));
+        assert!(!verify(id, instance, exports[(i + 1) % 3].1));
+        assert!(!verify(id, instance, ExportFieldId(u32::MAX)));
+        assert!(!verify(id, label, export));
+        assert!(!verify(InputId(u32::MAX), instance, export));
+    }
+}
+
 #[test]
 fn a_plain_instance_window_has_a_provider_source() {
     let (_, consumer) = accepted(&request(
@@ -10222,49 +10266,5 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         };
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
-    }
-}
-
-// The engine binds a child's member inputs from the plan alone, so the plan
-// has to name an instance input and an export of its contract.
-#[test]
-fn a_childs_member_inputs_match_its_instance_contract() {
-    use commonfabric_core_ir::plan::{ExportFieldId, InputId, MemberInput};
-    let source = r#"
-import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
-type Board={items:{title:string}[],title:string,note?:string};
-const Child = pattern((s:PatternState<{label:string,source:InstanceRef<Board>}>)=>({
-    [UI]: <div>{s.label}{s.source.title}{s.source.items.map(row=><p>{row.title}</p>)}</div>
-}));
-export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
-    [UI]: <div>{s.board.items.slice(0,1).at(0)?.title ?? "empty"}<Child label="one" source={s.board}/></div>
-}));
-export default Page;
-"#;
-    let (app, parent) = linked(&request(source));
-    assert!(parent.interface.member_inputs.is_empty());
-    let (&interface, contract) = parent.interface.requires.iter().next().unwrap();
-    for &field in contract.outputs.keys() {
-        assert!(!parent.window_only(interface, field));
-    }
-    let child = child_plan(&app, "Child");
-    let instance = InputId(app.updated_lock.exports.active["input:entry#Child.source"]);
-    let label = InputId(app.updated_lock.exports.active["input:entry#Child.label"]);
-    let members = &child.interface.member_inputs;
-    assert_eq!(members.len(), 3);
-    assert!(members.values().all(|m| m.instance == instance));
-    let exports: Vec<_> = members.iter().map(|(&id, m)| (id, m.export)).collect();
-    let verify = |id: InputId, instance: InputId, export: ExportFieldId| {
-        let mut forged = child.clone();
-        let member = MemberInput { instance, export };
-        forged.interface.member_inputs.insert(id, member);
-        verify_plan(&forged).is_ok()
-    };
-    for (i, &(id, export)) in exports.iter().enumerate() {
-        assert!(verify(id, instance, export));
-        assert!(!verify(id, instance, exports[(i + 1) % 3].1));
-        assert!(!verify(id, instance, ExportFieldId(u32::MAX)));
-        assert!(!verify(id, label, export));
-        assert!(!verify(InputId(u32::MAX), instance, export));
     }
 }

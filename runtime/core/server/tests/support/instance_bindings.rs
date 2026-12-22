@@ -2262,75 +2262,6 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
     server.stop().await;
 }
 
-#[tokio::test]
-async fn query_results_follow_both_declarations_through_a_spread() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
-    let source = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({
-    detail:(q:{prefix:string})=>q.prefix+s.title
-}));
-"#;
-    let wrapper = r#"
-import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
-type Card={detail:(q:{prefix:string})=>string};
-export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
-    ...page,
-    local:(q:{prefix:string})=>q.prefix+" here"
-}));
-"#;
-    let consumer = r#"
-import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
-type Card = {detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
-export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
-    [UI]: <p>{s.card.detail({prefix:"first "})+s.card.local({prefix:" second"})}</p>
-}));
-"#;
-    let board = pattern(&mut owner, other, source, 1).await;
-    let leaf = instance(&mut owner, other, &board, 2, &[("title", text("A"))]).await;
-    let middle = pattern(&mut owner, other, wrapper, 3).await;
-    let page = instance(
-        &mut owner,
-        other,
-        &middle,
-        4,
-        &[("page", Value::Ref(leaf.1))],
-    )
-    .await;
-    let remote = pattern(&mut owner, target, consumer, 5).await;
-    let address = text(&format!(
-        "cf://{}/{}/cfrow1:{}",
-        server.addr,
-        did(&other.0),
-        hex::encode(page.1)
-    ));
-    let app = instance(&mut owner, target, &remote, 6, &[("card", address)]).await;
-    let local = pattern(&mut owner, other, consumer, 7).await;
-    let same = instance(
-        &mut owner,
-        other,
-        &local,
-        8,
-        &[("card", Value::Ref(page.1))],
-    )
-    .await;
-    let mut reader = watch(&server, 1, app, &remote, "first A second here").await;
-    let mut neighbor = watch(&server, 1, same, &local, "first A second here").await;
-    bind_title(&mut owner, other, leaf.1, &board, 9, text("B")).await;
-    assert_value(
-        &direct_delta(&mut reader).await,
-        text("first B second here"),
-    );
-    assert_value(
-        &direct_delta(&mut neighbor).await,
-        text("first B second here"),
-    );
-    server.stop().await;
-}
-
 /// A server with an owner and three spaces, all readable by viewer 2.
 async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     let dir = tempfile::tempdir().unwrap();
@@ -2967,5 +2898,74 @@ async fn an_oversized_list_is_unavailable_on_its_own() {
         let gone = contains_value(&table, text("gone"));
         assert_eq!(gone, std::ptr::eq(lock, &guarded));
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn query_results_follow_both_declarations_through_a_spread() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    detail:(q:{prefix:string})=>q.prefix+s.title
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card={detail:(q:{prefix:string})=>string};
+export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
+    ...page,
+    local:(q:{prefix:string})=>q.prefix+" here"
+}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card = {detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
+    [UI]: <p>{s.card.detail({prefix:"first "})+s.card.local({prefix:" second"})}</p>
+}));
+"#;
+    let board = pattern(&mut owner, other, source, 1).await;
+    let leaf = instance(&mut owner, other, &board, 2, &[("title", text("A"))]).await;
+    let middle = pattern(&mut owner, other, wrapper, 3).await;
+    let page = instance(
+        &mut owner,
+        other,
+        &middle,
+        4,
+        &[("page", Value::Ref(leaf.1))],
+    )
+    .await;
+    let remote = pattern(&mut owner, target, consumer, 5).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&other.0),
+        hex::encode(page.1)
+    ));
+    let app = instance(&mut owner, target, &remote, 6, &[("card", address)]).await;
+    let local = pattern(&mut owner, other, consumer, 7).await;
+    let same = instance(
+        &mut owner,
+        other,
+        &local,
+        8,
+        &[("card", Value::Ref(page.1))],
+    )
+    .await;
+    let mut reader = watch(&server, 1, app, &remote, "first A second here").await;
+    let mut neighbor = watch(&server, 1, same, &local, "first A second here").await;
+    bind_title(&mut owner, other, leaf.1, &board, 9, text("B")).await;
+    assert_value(
+        &direct_delta(&mut reader).await,
+        text("first B second here"),
+    );
+    assert_value(
+        &direct_delta(&mut neighbor).await,
+        text("first B second here"),
+    );
     server.stop().await;
 }
