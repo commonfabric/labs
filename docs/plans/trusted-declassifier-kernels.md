@@ -51,12 +51,9 @@ switch that endorses everything.
 ## What stays as it is
 
 - A kernel is one exported function of the module that declares the policy.
-  It has no effects and performs no stored reads of its own, and it takes
-  immutable arguments with no aliases. The executor requires all of this
-  before it mints a witness.
 - A kernel rewrites only its own policy's clause (CFC §5.3.2). Every other
-  clause on its inputs is on its output.
-- Outside a region, every stored read is checked against the session's
+  clause on what it read is on its output.
+- Outside a kernel's call, every stored read is checked against the session's
   clearance where it happens.
 - The rule form is the one that drops the policy's alternative. The form that
   adds the custody seal is not used here.
@@ -64,6 +61,49 @@ switch that endorses everything.
   the query evaluator, the client replica, or result sharing.
 
 ## The proposal
+
+### A kernel is a box that is checked when it returns
+
+A kernel computes whatever it needs to over sealed data, and nothing it does
+inside is checked. What it returns is checked once, against the label its
+rule leaves. For that to be safe, the return value has to be the only thing
+that leaves, so the constraints are all on the box's boundary: what goes in,
+what comes out, and what the outside can observe of its running.
+
+### A kernel reads for itself
+
+A kernel takes the instance's state and public values as arguments, and reads
+the sealed fields itself.
+
+```ts
+export function tally(s: PatternState<Pick<Index, "votes">>, entry: string) {
+  // reads s.votes, counts distinct senders for the entry
+}
+```
+
+Passing the state is not a read. No caller reads sealed data on the kernel's
+behalf, so a caller has nothing to filter, slice or replace: it cannot hand
+the kernel one person's row or a stand-in built from one victim's value. What
+a kernel reads is fixed by its own body. The plan records each function's
+reads, by relation and field
+([`ReadSummary`](../../runtime/core/ir/src/plan/function.rs)), so the set is
+static, visible to a reviewer, and covered by the measurement.
+
+The executor today mints a witness only for a function with no effects at
+all, reads included. This proposal admits a kernel whose only effects are
+reads. Writes, creates, removes, sends, external effects and context values
+such as the time stay excluded: each would leave the box before the check.
+
+The [plan verifier](../../runtime/core/verify/src/plan.rs) checks two things
+at each call of a kernel, in the way it classifies a speculative setter
+today.
+
+- The state it is given is the calling handler's own state, not a row the
+  caller chose.
+- The fields it reads are not scoped to a person or a session.
+
+Every other argument is an ordinary value, read by the caller under the
+caller's clearance.
 
 ### A kernel runs where its result is written
 
@@ -80,66 +120,42 @@ Calling a kernel from a view, so that each reader's session runs it, is not
 proposed. It would need the same exception in a second executor, a rule for
 per-session admission, and an answer for work a reader observes per view.
 
-### The region
+### The one exception: the check moves to the kernel's return
 
-Because a kernel performs no reads, the reads that matter are the caller's.
-The proposal attributes some of them to the kernel.
-
-**A region is one call of an endorsed kernel together with the reads that
-produce its sealed argument.** The
-[plan verifier](../../runtime/core/verify/src/plan.rs) decides which reads
-those are from the shape of the handler, as it classifies a speculative setter
-today. A read belongs to a region only when all of these hold.
-
-- It reads one whole stored collection, with no filter, order, limit or
-  projection of the caller's, and its only use is as that argument.
-- The collection belongs to the instance's own state, or to a row named by a
-  public value that the kernel also receives as an argument.
-- The field is not scoped to a person or a session.
-
-Anything else the caller reads, it reads under its own clearance, as today. A
-sealed value can therefore not reach a kernel through a value the caller
-computed, which is how a caller would otherwise feed it one person's row or a
-stand-in built from one victim's value.
-
-### The one exception: the check moves to the region's exit
-
-**Inside a region the clearance check is deferred.** The executor records the
-label of everything the region reads, including the declared label, row
-existence and order, exactly as it records an endorsed handler's inputs today.
-The region has its own control label and its own work label. When the call
+**Inside a kernel's call the clearance check is deferred.** The executor
+records the label of everything the kernel reads, including the declared
+label, row existence and order, as it records an endorsed handler's inputs
+today. The call has its own control label and its own work label. When it
 returns:
 
-1. the region's control label is joined onto the result;
+1. the call's control label is joined onto the result;
 2. the result is stamped with the kernel's `TransformedBy` over the recorded
-   inputs and exchanged, as an endorsed call's result is today;
+   reads and exchanged, as an endorsed call's result is today;
 3. the session's clearance is checked once, against that exchanged label;
-4. the handler's own control label, as it stood before the region, is joined
+4. the handler's own control label, as it stood before the call, is joined
    onto the result.
 
 If the check fails, the event is refused as a read above clearance is refused
-today. If it passes, nothing the region read remains on the handler's control
+today. If it passes, nothing the kernel read remains on the handler's control
 or work labels.
 
 This is an exception to "a later call cannot authorize that read or erase
-those dependencies", for these reads and these dependencies only. It is also
-a change to what the executor joins onto an endorsed result: today that is
-everything observed so far, the kernel's argument included. It is stated here
-as an exception because that is what it is.
+those dependencies", for a kernel's own reads and their dependencies only. It
+is stated as an exception because that is what it is.
 
 It has the same form as a row mode that drops withheld rows (LABEL-40): the
 evaluator saves and restores its observation around what it leaves out, and
-the mode is declared by a schema, permitted by policy, and audited. A region
+the mode is declared by a schema, permitted by policy, and audited. A kernel
 is declared by the policy's rule, permitted by the host's endorsement, and
-each use is recorded with the kernel, the fields read and the label released.
+each call is recorded with the kernel, the fields read and the label
+released.
 
 ### The rule names who wrote the data
 
-A release guarded only by the kernel's identity covers whatever the kernel is
-handed. The verifier's classification says the kernel saw a stored field. It
-does not say who wrote it.
+A release guarded only by the kernel's identity covers whatever is in the
+fields the kernel reads. It does not say who wrote them.
 
-So a rule that licenses a region names an input witness: the `TransformedBy`
+So a kernel's rule names an input witness: the `TransformedBy`
 of the one handler that writes the sealed field. The engine already stamps an
 endorsed handler's writes with that witness, and already refuses to release a
 result when a planted input lacks it. The handler that seals and the kernel
@@ -156,12 +172,12 @@ For a threshold the number of rows is the secret below the floor, and reading
 _n_ rows costs _n_. Fuel is not the only budget: allocation, call depth and
 element limits are shared with the caller, and a fault names the bound it hit.
 
-**A region runs on its own grant for every bound**, fixed by the kernel's
+**A kernel's call runs on its own grant for every bound**, fixed by the kernel's
 declaration and independent of what the handler has used. It is charged the
 whole grant whatever it does. A fault inside it, of any kind, becomes the
-kernel's declared void result. The region's work label is then public.
+kernel's declared void result. The call's work label is then public.
 
-This changes LABEL-34 for a region: fuel and work are not returned to a
+This changes LABEL-34 for a kernel's call: fuel and work are not returned to a
 caller who could not read everything the run read, and here the handler's
 session could not. The alternatives are to release the true work with the
 result, which reveals the row count, or to leave the work sealed, which
@@ -181,21 +197,31 @@ without reading it.
 - One row for each sender bounds what a single member can add. Without that,
   a member appends until the kernel's result or their own write fails at a
   limit, and reads the prior count from how many appends it took.
-- A row's existence and order carry the policy's clause, and are read only in
-  a region.
+- A row's existence and order carry the policy's clause, and are read only by
+  the kernel.
 - A separate relation keeps the sealed label off the change triggers of the
   row that readers subscribe to. A write that leaves the result unchanged
   must send a reader nothing.
 
-Two things in the executor do not fit this yet and are part of the work: a
-scan of a relation is passed as an alias, which disqualifies the transform,
-and an array value holds at most 4096 elements.
+How a kernel iterates a relation larger than an array value may hold, which
+is 4096 elements, is part of the engine work.
+
+### If a kernel may not read
+
+Should reads inside a kernel be unacceptable, the fallback keeps the kernel a
+pure function of its arguments and attributes to it the caller's reads that
+produce its sealed argument. The verifier then has to establish, at each call
+site, that the argument is one whole stored collection with no filter, order,
+limit or projection of the caller's and no other use. The deferred check and
+everything after it are unchanged. This is more for the verifier to prove and
+leaves the kernel's input in the caller's hands, which is why it is the
+fallback.
 
 ## What each case looks like
 
 **The threshold.** A relation holds one sealed row for each sender and entry,
 written only by the filing handler, which records the sender. That handler
-then runs the kernel over the entry's rows and writes the result to a public
+then calls the kernel with the entry and writes the result to a public
 field. The kernel returns the void value below three distinct senders and a
 bucket at or above it. Every reader of the space reads the public field;
 nobody reads a row.
@@ -238,8 +264,8 @@ kernel may release" has to mean for the rules above to be safe.
 5. It enforces its own floor, and counts distinct senders, not rows.
 6. The writer records the sender from the event and writes nothing else into
    the sealed row that the kernel trusts.
-7. Every field in the executable sealed under the policy is one the kernel is
-   meant to release.
+7. Every field the kernel reads, as the plan records them, is one it is meant
+   to release from, and every other field sealed under the policy is too.
 
 The review covers the kernel's call graph in that executable.
 
@@ -248,11 +274,11 @@ The review covers the kernel's call graph in that executable.
 | Item | Kind |
 | --- | --- |
 | Supplying endorsed operations from configuration; naming them in a test | Host arrangement |
-| The region and the deferred check | Ruling |
-| The verifier's classification of region reads | Ruling, then a verifier check |
-| A region's own grant, its void result on a fault, and public work | Ruling, changing LABEL-34 for a region |
-| A record of each region's use | Ruling |
-| A blind keyed upsert; a kernel over a relation scan | Engine work, after the rulings |
+| A kernel that reads, and the deferred check | Ruling |
+| The verifier's checks at a kernel's call | Ruling, then a verifier check |
+| A kernel's own grant, its void result on a fault, and public work | Ruling, changing LABEL-34 for a kernel's call |
+| A record of each kernel call | Ruling |
+| A blind keyed upsert; a kernel over a large relation | Engine work, after the rulings |
 
 ## Acceptance
 
@@ -265,8 +291,8 @@ test.
   nothing from whether a filing succeeds.
 - Audience: a session with the role sees the reduced value; one without is
   refused; neither reads the sealed data.
-- A handler that passes the kernel a filtered, mapped or sliced form of the
-  relation is refused.
+- A kernel given a state other than the calling handler's own is refused, and
+  a function that writes, sends or reads the time is not accepted as a kernel.
 - A row written by any other handler is not released.
 - A kernel that exhausts its grant yields its void value, and the event
   reports the same work as one that did not.
@@ -275,14 +301,14 @@ test.
 
 ## Questions
 
-1. Is deferring the clearance check to the exit of a region, for reads the
-   verifier attributes to an endorsed kernel, an acceptable exception to
-   clearance at a stored read?
-2. Is the region's own grant with a void result the right treatment of work
+1. May an endorsed kernel read stored fields itself, with the clearance check
+   for those reads deferred to its return and applied to the exchanged
+   result? Is that an acceptable exception to clearance at a stored read?
+2. Is the kernel's own grant with a void result the right treatment of work
    and faults, given LABEL-34?
 3. Should a kernel run only where its result is written, as proposed, or also
    in a reader's view?
-4. Is naming the writer's witness in the rule, with the verifier's
-   classification for "whole", the right input requirement?
+4. Is naming the writer's witness in the rule the right input requirement,
+   now that the kernel and not its caller chooses what is read?
 5. Is a relation with sealed existence and order, keyed by sender, the right
    storage for a threshold?
