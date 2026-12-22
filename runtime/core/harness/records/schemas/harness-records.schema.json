@@ -3379,6 +3379,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "authored_for": {
+              "additionalProperties": false,
+              "properties": {
+                "delegate": {
+                  "type": "string"
+                },
+                "principal": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "principal",
+                "delegate"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "authored_for"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "prompt_slot_influence": {
               "$ref": "#/$defs/PromptSlotInfluence"
             }

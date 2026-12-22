@@ -286,6 +286,7 @@ fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
                     sender: Some(subject),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
                 atom_kind::REPRESENTS_PRINCIPAL => {
                     IntegrityPattern::RepresentsPrincipal { subject }
                 }

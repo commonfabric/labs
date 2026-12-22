@@ -45,7 +45,12 @@ mod issues;
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Live(&'a CreationPolicy),
-    Replay(Option<[u8; 32]>),
+    /// A merge runs an event that a branch recorded. The recorded signer and
+    /// delegate describe it. The session that merges can be another one.
+    Replay {
+        signer: Option<[u8; 32]>,
+        delegate: Option<PrincipalId>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -836,6 +841,10 @@ impl Live {
             let labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
+                .chain(
+                    self.application
+                        .delegate_labels(actor, peer.provenance().as_ref()),
+                )
             {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
                     certificates.push(label);
@@ -1120,7 +1129,13 @@ impl Live {
                     }
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
-                        label: capture_class.unwrap_or(label),
+                        // A delegate's session wrote its own drafts, so they
+                        // carry no more evidence than its arguments do.
+                        label: if peer.session.acts_for {
+                            arguments[0].label
+                        } else {
+                            capture_class.unwrap_or(label)
+                        },
                     });
                 }
                 // Merge admits the branch input under a 32-byte retry key.
@@ -2284,7 +2299,7 @@ impl Execution<'_> {
             use commonfabric_core_exec::cfc::ReviewTarget;
             let (key, settings) = match origin {
                 Origin::Live(settings) => (Some(peer.session.session_signing_key), Some(settings)),
-                Origin::Replay(key) => (key, None),
+                Origin::Replay { signer, .. } => (signer, None),
             };
             if let Some(key) = key {
                 caller.bind_session_key(did(&key).as_str().into());
@@ -2597,9 +2612,25 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
-        if matches!(input, Input::Verb(..)) {
-            evaluator.origin = EventOrigin::Session;
-        }
+        let delegate = if let Input::Verb(peer, _, _, origin) = input {
+            let delegate = match origin {
+                Origin::Live(_) => peer.provenance().map(|p| p.delegate),
+                Origin::Replay { delegate, .. } => delegate,
+            };
+            evaluator.origin = if delegate.is_some() {
+                EventOrigin::Delegate
+            } else {
+                EventOrigin::Session
+            };
+            delegate
+        } else {
+            None
+        };
+        // A branch cannot install the claim's class. The merge records it.
+        let delegate = delegate
+            .filter(|_| self.application.record_delegate_authors && installed.branch.is_none())
+            .map(|id| did(&id.0));
+        evaluator.delegate = delegate.as_deref();
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
@@ -2716,9 +2747,20 @@ impl Execution<'_> {
             }
             Input::Verb(..) => {
                 let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
+                let author = match (evaluator.origin, &delegate) {
+                    (EventOrigin::Session, _) => authored(actor).integrity.pop(),
+                    // RULING-PENDING(LABEL-112)
+                    (EventOrigin::Delegate, Some(delegate)) => {
+                        Some(commonfabric_core_kernel::IntegrityAtom::AuthoredFor {
+                            principal: did(&actor.0),
+                            delegate: delegate.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 crate::directory::files::admit(
                     &mut argument,
-                    actor,
+                    (actor, author.as_ref()),
                     self.core.map(|c| c.store()),
                     &mut labels,
                 )
@@ -4594,6 +4636,19 @@ fn commit_batch(
 }
 
 impl super::Worker {
+    /// The label classes for what a delegate writes for `actor`. Empty where
+    /// the event has no delegate or the deployment records no claim for one.
+    fn delegate_labels(
+        &self,
+        actor: PrincipalId,
+        provenance: Option<&commonfabric_core_store::space::Provenance>,
+    ) -> Vec<commonfabric_core_kernel::Label> {
+        provenance
+            .filter(|_| self.record_delegate_authors)
+            .map(|p| crate::exec_core::delegate_labels(actor, p.delegate).to_vec())
+            .unwrap_or_default()
+    }
+
     /// Re-admits a branch gesture under a separate retry scope so an
     /// interrupted merge can resume without repeating a committed prefix.
     pub(in crate::directory) fn replay(
@@ -4627,6 +4682,12 @@ impl super::Worker {
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
+        let claims = self.delegate_labels(actor, event.provenance.as_ref());
+        if !claims.is_empty() {
+            LabelStore::open(store)
+                .and_then(|mut labels| labels.intern_labels(store, &claims))
+                .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
+        }
         let reader = std::cell::RefCell::new(store.reader()?);
         let mut installed = installation(&mut reader.borrow_mut(), id, actor, hash)
             .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
@@ -4722,7 +4783,15 @@ impl super::Worker {
         };
         let prepared = execution
             .run(
-                Input::Verb(peer, &message, required, Origin::Replay(signing_key)),
+                Input::Verb(
+                    peer,
+                    &message,
+                    required,
+                    Origin::Replay {
+                        signer: signing_key,
+                        delegate: event.provenance.as_ref().map(|p| p.delegate),
+                    },
+                ),
                 &installed,
                 instance,
                 handler,

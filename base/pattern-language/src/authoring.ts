@@ -330,10 +330,14 @@ export declare function onInsert(
   handler: Verb<ReturnType<typeof members>[number]>,
 ): void;
 
-/** Reads the one subject attested by the projected label. */
+/**
+ * Reads the one subject attested by the projected label. `"authored-by"` names
+ * the person who wrote the value. `"authored-for"` names that person too, and
+ * also the person for whom an agent wrote it.
+ */
 export function principalOf(
   value: unknown,
-  kind: "authored-by" | "represents-principal",
+  kind: "authored-by" | "authored-for" | "represents-principal",
 ): Principal | undefined {
   return readPlainPrincipal(value, kind);
 }

@@ -54,6 +54,7 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "Reclassified"
         | "ExactCopy"
         | "AuthoredByCurrentUser"
+        | "AuthoredForCurrentUser"
         | "RepresentsCurrentUser" => Wrapper::Policy,
         "Default" => Wrapper::Default,
         _ => return None,
@@ -822,6 +823,7 @@ impl<'a> Checker<'a, '_> {
                     for item in items {
                         let wrapper = match item.principal_claim() {
                             Some("authored-by") => "AuthoredByCurrentUser",
+                            Some("authored-for") => "AuthoredForCurrentUser",
                             Some("represents-principal") => "RepresentsCurrentUser",
                             _ => {
                                 tags.push(item.clone());
@@ -897,6 +899,7 @@ impl<'a> Checker<'a, '_> {
                     | "AllowListingSkip"
                     | "Kept"
                     | "AuthoredByCurrentUser"
+                    | "AuthoredForCurrentUser"
                     | "RepresentsCurrentUser",
                     [t],
                 )

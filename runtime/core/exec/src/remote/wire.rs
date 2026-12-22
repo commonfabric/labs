@@ -542,6 +542,14 @@ impl Wire for IntegrityAtom {
                 w.put(&[4])?;
                 subject.write(w)
             }
+            Self::AuthoredFor {
+                principal,
+                delegate,
+            } => {
+                w.put(&[5])?;
+                principal.write(w)?;
+                delegate.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -564,6 +572,10 @@ impl Wire for IntegrityAtom {
             },
             4 => Self::RepresentsPrincipal {
                 subject: Wire::read(r)?,
+            },
+            5 => Self::AuthoredFor {
+                principal: Wire::read(r)?,
+                delegate: Wire::read(r)?,
             },
             _ => return Err(Refusal),
         })

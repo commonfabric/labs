@@ -604,6 +604,9 @@ impl Machine<'_, '_, '_> {
                     atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                         subject: self.subject(atom)?,
                     },
+                    atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                        principal: self.subject(atom)?,
+                    },
                     _ => return Ok(None),
                 };
                 Ok(Some(integrity_satisfies_floor(
@@ -708,7 +711,10 @@ impl Machine<'_, '_, '_> {
         for (atom, kind) in policy
             .and_then(|p| p.authorship.as_ref())
             .into_iter()
-            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .map(|a| match a.kind {
+                atom_kind::AUTHORED_FOR => (a, atom_kind::AUTHORED_FOR),
+                _ => (a, atom_kind::AUTHORED_BY),
+            })
             .chain(
                 policy
                     .and_then(|p| p.represented_principal.as_ref())
@@ -747,10 +753,18 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            let claim = if kind == atom_kind::AUTHORED_BY {
-                IntegrityAtom::AuthoredBy {
-                    sender: subject,
-                    message_id: None,
+            let claim = if kind != atom_kind::REPRESENTS_PRINCIPAL {
+                match (self.environment.origin, self.environment.delegate) {
+                    (EventOrigin::Session, _) => Some(IntegrityAtom::AuthoredBy {
+                        sender: subject,
+                        message_id: None,
+                    }),
+                    // RULING-PENDING(LABEL-112)
+                    (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
+                        principal: subject,
+                        delegate: delegate.into(),
+                    }),
+                    _ => None,
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
@@ -760,7 +774,10 @@ impl Machine<'_, '_, '_> {
                         if self.represented_rows.get(row) == Some(&subject) => {}
                     _ => return Err(Failure::policy_unavailable()),
                 }
-                IntegrityAtom::RepresentsPrincipal { subject }
+                // A rule's firing composed the row, so nothing shows that the
+                // principal it runs as put these fields together.
+                (self.environment.origin != EventOrigin::Engine)
+                    .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
             if !creating
                 && column
@@ -778,9 +795,7 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
-                evidence.push(claim);
-            }
+            evidence.extend(claim);
         }
         // LABEL-108 binds existing authorship to the copied value, independent of its destination.
         if let Some(label) = self.passed_on.get(&(staged, field)) {
@@ -788,7 +803,7 @@ impl Machine<'_, '_, '_> {
                 Self::resolve(self.labels, label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .filter(|atom| atom.is_authorship())
                     .cloned(),
             );
         }
@@ -815,7 +830,7 @@ impl Machine<'_, '_, '_> {
                 .resolve(&value.label)?
                 .integrity()
                 .iter()
-                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                .any(IntegrityAtom::is_authorship)
         {
             return Ok(true);
         }

@@ -1352,6 +1352,7 @@ export const atomKinds = {
   Handler: 5,
   AuthoredBy: 6,
   RepresentsPrincipal: 7,
+  AuthoredFor: 13,
 } as const;
 
 /** Wire codec for policy atoms. */

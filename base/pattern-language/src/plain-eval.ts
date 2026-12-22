@@ -23,7 +23,7 @@ export type PlainEvalIntegrityGuard =
     role?: (ref?: object) => "sender" | "reader" | "writer" | "owner";
   };
 
-type Kind = "authored-by" | "represents-principal";
+type Kind = "authored-by" | "authored-for" | "represents-principal";
 
 /** A harness supplies only the atoms visible at this read. */
 export type PlainPrincipalReader = (

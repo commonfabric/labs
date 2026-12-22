@@ -5,6 +5,7 @@ import {
   agent,
   type AnyOf,
   type AuthoredByCurrentUser,
+  type AuthoredForCurrentUser,
   type Available,
   type CfcExpiresAtom,
   type CfcPromptSlotBoundAtom,
@@ -92,6 +93,7 @@ export type HasSeparateExpiry = Assert<Assignable<Confidentiality[1], Friday>>;
 export type ExpiryInOr = Assert<Assignable<Friday, Alternatives[number]>>;
 
 type Authored = AuthoredByCurrentUser<string>;
+type AuthoredFor = AuthoredForCurrentUser<string>;
 type Represented = RepresentsCurrentUser<string>;
 type Writer = WriteAuthorizedBy<string, CurrentPrincipal>;
 export type AuthorSubject = Assert<
@@ -100,6 +102,14 @@ export type AuthorSubject = Assert<
     readonly subject: CurrentPrincipal;
   }>
 >;
+export type AuthoredForSubject = Assert<
+  Assignable<Metadata<AuthoredFor>["addIntegrity"][0], {
+    readonly kind: "authored-for";
+    readonly subject: CurrentPrincipal;
+  }>
+>;
+// @ts-expect-error The weaker declaration cannot stand in for authorship.
+export type AuthoredForAsAuthorship = Assert<Assignable<AuthoredFor, Authored>>;
 export type RepresentedSubject = Assert<
   Assignable<Metadata<Represented>["addIntegrity"][0], {
     readonly kind: "represents-principal";

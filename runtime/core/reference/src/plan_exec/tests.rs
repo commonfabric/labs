@@ -416,6 +416,7 @@ impl Fixture {
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
         ]);
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world,
             clearance: &self.reader,
@@ -1110,6 +1111,7 @@ fn unknown_label_handles_fail_closed() {
         fixture.public(Value::Number(Number::new(0.0))),
     ];
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -1199,6 +1201,7 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
     ));
     let args = [false, true].map(|secret| fixture.hidden(Value::Bool(secret)));
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -2107,7 +2110,11 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
         ContextValue::Principal,
         fixture.public(Value::Principal(text("alice"))),
     );
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         plan.policies.insert(
             id,
             PolicyDef {
@@ -2139,6 +2146,13 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     },
                 ),
                 (
+                    atom_kind::AUTHORED_FOR,
+                    IntegrityAtom::AuthoredFor {
+                        principal: subject.into(),
+                        delegate: "agent".into(),
+                    },
+                ),
+                (
                     atom_kind::REPRESENTS_PRINCIPAL,
                     IntegrityAtom::RepresentsPrincipal {
                         subject: subject.into(),
@@ -2162,7 +2176,9 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     .unwrap()
                     .label = label;
                 let run = fixture.run(&plan, main, vec![fixture.link()], 256);
-                if claim == kind && subject == "alice" {
+                let met = claim == kind
+                    || (claim, kind) == (atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR);
+                if met && subject == "alice" {
                     assert_eq!(*run.result.unwrap().value, Value::Int(9));
                 } else {
                     assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);

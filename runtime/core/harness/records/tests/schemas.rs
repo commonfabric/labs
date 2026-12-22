@@ -355,6 +355,10 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
         IntegrityAtom::RepresentsPrincipal {
             subject: "did:key:ada".into(),
         },
+        IntegrityAtom::AuthoredFor {
+            principal: "did:key:ada".into(),
+            delegate: "did:key:agent".into(),
+        },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
     ]
 }
@@ -376,6 +380,7 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
         },
         IntegrityAtom::RuntimeImage { .. } => "runtime_image",
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
+        IntegrityAtom::AuthoredFor { .. } => "authored_for",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
     }
 }
@@ -418,6 +423,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "external_ingest: tool",
             "runtime_image",
             "represents_principal",
+            "authored_for",
             "prompt_slot_influence",
         ],
     );

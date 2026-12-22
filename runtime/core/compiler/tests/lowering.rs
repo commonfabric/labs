@@ -5102,6 +5102,48 @@ fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
 }
 
 #[test]
+fn a_field_can_accept_what_a_delegate_writes_for_its_principal() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Principal,principalOf,type WriteAuthorizedBy,type AuthoredForCurrentUser,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    const set=handler<{text:string},State>(({text},s)=>{s.text=text;});
+    type State={text:WriteAuthorizedBy<AuthoredForCurrentUser<string>,typeof set>;other:RequiresIntegrity<string,readonly [{kind:"authored-for";subject:CurrentPrincipal}]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s),by:principalOf(s.text,"authored-for")}));
+    "#;
+    let (_, plan) = accepted(&request(src));
+    verify_plan(&plan).unwrap();
+    let kinds = |atom: &PolicyAtom| atom.kind == atom_kind::AUTHORED_FOR;
+    assert!(
+        plan.policies
+            .values()
+            .any(|p| p.authorship.as_ref().is_some_and(kinds))
+    );
+    assert!(plan.policies.values().any(|p| {
+        p.authorship.is_none()
+            && matches!(&p.integrity, IntegrityExpr::Atom { atom } if kinds(atom))
+    }));
+    assert!(plan.functions.iter().any(|f| {
+        f.body.instructions.iter().any(|i| {
+            matches!(i.operation, Operation::PrincipalOf { kind, .. } if kind == atom_kind::AUTHORED_FOR)
+        })
+    }));
+    // A field declares one authorship claim.
+    let both = src
+        .replace(
+            "type AuthoredForCurrentUser",
+            "type AuthoredByCurrentUser,type AuthoredForCurrentUser",
+        )
+        .replace(
+            "<AuthoredForCurrentUser<string>",
+            "<AuthoredByCurrentUser<AuthoredForCurrentUser<string>>",
+        );
+    let CompileResponse::Rejected(ds) = parity(&request(&both)) else {
+        panic!("Two authorship claims were accepted")
+    };
+    assert!(!ds.is_empty());
+}
+
+#[test]
 fn conditional_events_pair_each_present_handler_with_its_own_disclosures() {
     use commonfabric_core_ir::plan::*;
     let source = r#"import {pattern, handler, UI, type PatternState, type TrustedActionWrite} from "@commonfabric/pattern-language";

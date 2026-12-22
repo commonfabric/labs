@@ -340,12 +340,12 @@ fn create_and_edit(
     origin: EventOrigin,
     authors: &[IntegrityAtom],
 ) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
-    create_and_edit_with(plan, origin, authors, |_, text, _| text)
+    create_and_edit_with(plan, (origin, None), authors, |_, text, _| text)
 }
 
 fn create_and_edit_with(
     plan: &ExecutablePlan,
-    origin: EventOrigin,
+    (origin, delegate): (EventOrigin, Option<&str>),
     authors: &[IntegrityAtom],
     event_field: impl Fn(HandlerId, Datum, &LabelDictionary) -> Datum,
 ) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
@@ -356,9 +356,16 @@ fn create_and_edit_with(
         bindings: [(POLICY, 0)].into(),
         floors: [(
             POLICY,
-            vec![IntegrityPattern::AuthoredBy {
-                sender: Some("requester".into()),
-                message_id: None,
+            vec![match &plan.policies[&POLICY].integrity {
+                IntegrityExpr::Atom { atom } if atom.kind == atom_kind::AUTHORED_FOR => {
+                    IntegrityPattern::AuthoredFor {
+                        principal: "requester".into(),
+                    }
+                }
+                _ => IntegrityPattern::AuthoredBy {
+                    sender: Some("requester".into()),
+                    message_id: None,
+                },
             }],
         )]
         .into(),
@@ -412,6 +419,7 @@ fn create_and_edit_with(
         let mut evaluator =
             Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
         evaluator.origin = origin;
+        evaluator.delegate = delegate;
         evaluator.trigger = Some(&trigger);
         let edits = evaluator.handler(handler, args, 1, &mut labels, 65536)?;
         if let Change::Create(key, _) = &edits[0].change {
@@ -450,6 +458,87 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
         create_and_edit(&plan, EventOrigin::Engine, &[]).unwrap(),
         [vec![], vec![]]
     );
+}
+
+fn written_for(principal: &str) -> IntegrityAtom {
+    IntegrityAtom::AuthoredFor {
+        principal: principal.into(),
+        delegate: "agent".into(),
+    }
+}
+
+/// Changes both the claim a field declares and the one it requires.
+fn accept_delegates(plan: &mut ExecutablePlan) {
+    let policy = plan.policies.get_mut(&POLICY).unwrap();
+    policy.authorship.as_mut().unwrap().kind = atom_kind::AUTHORED_FOR;
+    if let IntegrityExpr::Atom { atom } = &mut policy.integrity {
+        atom.kind = atom_kind::AUTHORED_FOR;
+    }
+}
+
+#[test]
+fn a_delegates_event_never_adds_its_principals_authorship() {
+    for accept in [false, true] {
+        let mut plan = attested_plan();
+        if accept {
+            accept_delegates(&mut plan);
+        }
+        let store = |delegate, authors: &[IntegrityAtom]| {
+            let origin = (EventOrigin::Delegate, delegate);
+            create_and_edit_with(&plan, origin, authors, |_, text, _| text).unwrap()
+        };
+        assert_eq!(store(None, &[]), [vec![], vec![]]);
+        // A delegate that sends the person's own words is still the writer.
+        for authors in [vec![], vec![author("requester")], vec![author("other")]] {
+            assert_eq!(
+                store(Some("agent"), &authors),
+                [
+                    vec![written_for("requester")],
+                    vec![written_for("requester")]
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_field_that_accepts_a_delegate_also_accepts_its_principal() {
+    let direct = authored_plan(&[POST, EDIT]);
+    let mut either = direct.clone();
+    accept_delegates(&mut either);
+    let write = |plan, origin, authors: &[IntegrityAtom]| {
+        create_and_edit_with(plan, origin, authors, |_, text, _| text)
+    };
+    let session = (EventOrigin::Session, None);
+    let delegate = (EventOrigin::Delegate, Some("agent"));
+    for plan in [&direct, &either] {
+        assert_eq!(
+            write(plan, session, &[]).unwrap(),
+            [vec![author("requester")], vec![author("requester")]]
+        );
+    }
+    assert_eq!(
+        write(&either, delegate, &[]).unwrap(),
+        [
+            vec![written_for("requester")],
+            vec![written_for("requester")]
+        ]
+    );
+    // Without the recorded claim, the delegate's write cannot show who made it.
+    assert_eq!(
+        write(&either, (EventOrigin::Delegate, None), &[]),
+        Err(Refusal::Refused)
+    );
+    assert_eq!(write(&direct, delegate, &[]), Err(Refusal::Refused));
+    // A rule passes on either claim and adds none.
+    let rule = (EventOrigin::Engine, None);
+    let written = [written_for("requester")];
+    assert_eq!(
+        write(&either, rule, &written).unwrap(),
+        [written.to_vec(), written.to_vec()]
+    );
+    assert_eq!(write(&direct, rule, &written), Err(Refusal::Refused));
+    assert_eq!(write(&either, rule, &[]), Err(Refusal::Refused));
 }
 
 /// The integrity a new row stores for its text and for the principal field,
@@ -520,12 +609,15 @@ fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
 }
 
 #[test]
-fn only_a_sessions_own_event_attests_that_a_row_represents_its_principal() {
+fn only_a_sessions_event_attests_that_a_row_represents_its_principal() {
     let represents = IntegrityAtom::RepresentsPrincipal {
         subject: "requester".into(),
     };
-    let [_, principal] = create_represented_row(EventOrigin::Session);
-    assert_eq!(principal, [represents]);
+    // A delegate acts for the principal, so its rows represent them too.
+    for origin in [EventOrigin::Session, EventOrigin::Delegate] {
+        let [_, principal] = create_represented_row(origin);
+        assert_eq!(principal, std::slice::from_ref(&represents), "{origin:?}");
+    }
 
     let [text, principal] = create_represented_row(EventOrigin::Engine);
     assert_eq!(text, [author("other")]);
@@ -717,7 +809,7 @@ fn a_nested_record_projection_keeps_the_leaf_author() {
     let authors = [author("other")];
     let stored = create_and_edit_with(
         &plan,
-        EventOrigin::Engine,
+        (EventOrigin::Engine, None),
         &authors,
         |handler, text, labels| {
             if handler == EDIT {
@@ -754,7 +846,7 @@ fn an_unchanged_stored_field_keeps_its_author() {
     let authors = [author("other")];
     let stored = create_and_edit_with(
         &plan,
-        EventOrigin::Engine,
+        (EventOrigin::Engine, None),
         &authors,
         |handler, text, labels| {
             if handler == EDIT {
@@ -1610,6 +1702,7 @@ fn check_intermediate(source: Source) {
         EDIT,
         inputs,
         &Environment {
+            delegate: None,
             origin: EventOrigin::Engine,
             world: &oracle,
             clearance: viewer.clearance(),
@@ -2231,9 +2324,16 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
     let mut plain = plan.clone();
     plain_text_destination(&mut plain);
     for plan in [&plan, &literal, &plain] {
-        for origin in [EventOrigin::Engine, EventOrigin::Session] {
-            for integrity in [vec![], vec![author("other")]] {
-                let expected = create_and_edit(plan, origin, &integrity).unwrap();
+        for (origin, delegate) in [
+            (EventOrigin::Engine, None),
+            (EventOrigin::Session, None),
+            (EventOrigin::Delegate, None),
+            (EventOrigin::Delegate, Some("agent")),
+        ] {
+            for integrity in [vec![], vec![author("other")], vec![written_for("other")]] {
+                let expected =
+                    create_and_edit_with(plan, (origin, delegate), &integrity, |_, text, _| text)
+                        .unwrap();
                 if origin == EventOrigin::Engine
                     && plan.relations[&RECORDS].fields[&KEY].floor.is_none()
                 {
@@ -2259,6 +2359,7 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
                         handler,
                         args.clone(),
                         &Environment {
+                            delegate,
                             origin,
                             world: &world,
                             clearance: viewer.clearance(),
@@ -2439,6 +2540,7 @@ fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linea
             function,
             vec![oracle_value(&event)],
             &Environment {
+                delegate: None,
                 origin: EventOrigin::Session,
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -2705,6 +2807,7 @@ fn freezing_selected_arrays_charges_the_same_fuel_for_shared_and_independent_val
     let (bindings, writers) = (Default::default(), Default::default());
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),

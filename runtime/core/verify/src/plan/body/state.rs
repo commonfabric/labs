@@ -585,7 +585,9 @@ impl InstructionCheck<'_, '_, '_> {
                 require(
                     matches!(
                         *kind,
-                        atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+                        atom_kind::AUTHORED_BY
+                            | atom_kind::AUTHORED_FOR
+                            | atom_kind::REPRESENTS_PRINCIPAL
                     ) && !values.is_empty(),
                     InvalidBinding,
                 )?;

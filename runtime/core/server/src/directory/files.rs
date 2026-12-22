@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::{did, hex},
+    auth::hex,
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
 };
@@ -145,14 +145,16 @@ fn verify(
 }
 
 /// Only this transition turns untrusted event data into a storable file.
+/// `author` is the claim for whoever uploaded it, which is not the principal
+/// when a delegate did.
 /// RULING-PENDING(LABEL-105) The name keeps its ordinary argument label.
 pub(crate) fn admit(
     datum: &mut Datum,
-    actor: PrincipalId,
+    (actor, author): (PrincipalId, Option<&IntegrityAtom>),
     store: Option<&Store>,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
-    let child = |d: &mut Datum| admit(d, actor, store, labels);
+    let child = |d: &mut Datum| admit(d, (actor, author), store, labels);
     match Rc::make_mut(&mut datum.value) {
         Value::Record(fields) => fields.values_mut().try_for_each(child),
         Value::Array(items) | Value::Set(items) => items.iter_mut().try_for_each(child),
@@ -160,7 +162,9 @@ pub(crate) fn admit(
             .iter_mut()
             .flat_map(|(k, v)| [k, v])
             .try_for_each(child),
-        Value::Some(d) | Value::Union { payload: d, .. } => admit(d, actor, store, labels),
+        Value::Some(d) | Value::Union { payload: d, .. } => {
+            admit(d, (actor, author), store, labels)
+        }
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
             file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
@@ -170,13 +174,11 @@ pub(crate) fn admit(
                     .ok()?
                     .confidentiality()
                     .to_vec(),
-                integrity: vec![
-                    IntegrityAtom::AuthoredBy {
-                        sender: did(&actor.0),
-                        message_id: None,
-                    },
-                    commonfabric_core_exec::runtime::file_evidence(&file)?,
-                ],
+                integrity: author
+                    .cloned()
+                    .into_iter()
+                    .chain([commonfabric_core_exec::runtime::file_evidence(&file)?])
+                    .collect(),
             };
             label.integrity.sort();
             *datum = Datum::new(Value::Blob(Box::new(file)), labels.intern(label).ok()?);

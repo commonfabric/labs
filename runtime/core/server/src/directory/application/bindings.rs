@@ -154,6 +154,7 @@ pub(super) fn integrity(
                     sender: Some(subject),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
                 _ => return None,
             });
         }

@@ -89,6 +89,11 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub require_plan_endorsement: bool,
 
+    /// RULING-PENDING(LABEL-112) Record an `AuthoredFor` claim on what a
+    /// delegate writes into a field that declares authorship.
+    #[serde(default)]
+    pub record_delegate_authors: bool,
+
     /// Plan hashes whose verified template bindings the deployment endorses.
     #[serde(default)]
     pub endorsed_plans: BTreeSet<String>,

@@ -39,6 +39,13 @@ pub enum IntegrityPattern {
     RepresentsPrincipal {
         subject: String,
     },
+    /// RULING-PENDING(LABEL-112) `principal` wrote the value, or a delegate
+    /// wrote it for them. Direct authorship is the stronger claim, so
+    /// `AuthoredBy` satisfies this pattern and `AuthoredFor` does not satisfy
+    /// a pattern for `AuthoredBy`.
+    AuthoredFor {
+        principal: String,
+    },
 }
 
 /// Field constraints on a pinned fetch source.
@@ -166,6 +173,14 @@ impl IntegrityPattern {
             ) => {
                 accepts(sender, Some(actual_sender)) && accepts(message_id, actual_message.as_ref())
             }
+            // RULING-PENDING(LABEL-112)
+            (
+                Self::AuthoredFor { principal },
+                IntegrityAtom::AuthoredBy { sender: actual, .. }
+                | IntegrityAtom::AuthoredFor {
+                    principal: actual, ..
+                },
+            ) => principal == actual,
             (
                 Self::RuntimeImage { image_hash },
                 IntegrityAtom::RuntimeImage { image_hash: actual },

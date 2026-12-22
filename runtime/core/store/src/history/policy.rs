@@ -79,6 +79,9 @@ fn resolve(key: PolicyKey, definition: &PolicyDef) -> Result<Declaration> {
                     sender: Some(principal(atom)?),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: principal(atom)?,
+                },
                 atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                     subject: principal(atom)?,
                 },

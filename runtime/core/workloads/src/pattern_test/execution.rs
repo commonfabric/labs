@@ -321,6 +321,9 @@ fn integrity_floor(
                     sender: Some(subject()?),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: subject()?,
+                },
                 atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                     subject: subject()?,
                 },
@@ -1876,6 +1879,7 @@ export const add = test("create a row", t => {
         handler,
         vec![input],
         &reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle,
             clearance: snap.session.clearance(),

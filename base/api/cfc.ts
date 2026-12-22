@@ -960,6 +960,7 @@ export const CFC_CANONICAL_ALIAS_NAMES = [
   "AddIntegrity",
   "RepresentsCurrentUser",
   "AuthoredByCurrentUser",
+  "AuthoredForCurrentUser",
   "RequiresIntegrity",
   "MaxConfidentiality",
   "AnyOf",
@@ -1044,6 +1045,22 @@ export type RepresentsCurrentUser<T> = Cfc<T, {
 export type AuthoredByCurrentUser<T> = Cfc<T, {
   addIntegrity: readonly [{
     readonly kind: "authored-by";
+    readonly subject: CurrentPrincipal;
+  }];
+}>;
+
+/**
+ * `T`, labeled with who wrote it for the principal each write acts for: that
+ * principal, or an agent whose session acts for them. Use it in place of
+ * `AuthoredByCurrentUser` where either is acceptable. A value the principal
+ * wrote carries `authored-by`, which also meets a requirement for
+ * `authored-for`. A value the agent wrote carries `authored-for`, which never
+ * meets a requirement for `authored-by`. The position must name its writer, as
+ * for `AuthoredByCurrentUser`.
+ */
+export type AuthoredForCurrentUser<T> = Cfc<T, {
+  addIntegrity: readonly [{
+    readonly kind: "authored-for";
     readonly subject: CurrentPrincipal;
   }];
 }>;

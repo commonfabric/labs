@@ -33,7 +33,9 @@ pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
-pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
+pub use dictionary::{
+    KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
+};
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
@@ -182,9 +184,23 @@ pub enum IntegrityAtom {
     RepresentsPrincipal {
         subject: String,
     },
+    /// RULING-PENDING(LABEL-112) `delegate` wrote the value in a session that
+    /// acts for `principal`. It never satisfies a requirement for `AuthoredBy`.
+    AuthoredFor {
+        principal: String,
+        delegate: String,
+    },
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
+}
+
+impl IntegrityAtom {
+    /// Whether the claim names who wrote exactly this value. Such a claim
+    /// belongs to one value: a computed or replaced value does not inherit it.
+    pub fn is_authorship(&self) -> bool {
+        matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+    }
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.
@@ -483,6 +499,53 @@ mod tests {
             &[],
             &check(&conflicting)
         ));
+    }
+
+    #[test]
+    fn direct_authorship_ranks_above_writing_for_a_principal() {
+        let by = |sender: &str| IntegrityAtom::AuthoredBy {
+            sender: sender.into(),
+            message_id: None,
+        };
+        let written_for = |principal: &str| IntegrityAtom::AuthoredFor {
+            principal: principal.into(),
+            delegate: "agent".into(),
+        };
+        let direct = IntegrityPattern::AuthoredBy {
+            sender: Some("alice".into()),
+            message_id: None,
+        };
+        let any_direct = IntegrityPattern::AuthoredBy {
+            sender: None,
+            message_id: None,
+        };
+        let either = IntegrityPattern::AuthoredFor {
+            principal: "alice".into(),
+        };
+        for (evidence, pattern, expected) in [
+            (by("alice"), &direct, true),
+            (by("alice"), &either, true),
+            (written_for("alice"), &either, true),
+            (written_for("alice"), &direct, false),
+            (written_for("alice"), &any_direct, false),
+            (by("bob"), &either, false),
+            (written_for("bob"), &either, false),
+            // The delegate's own name satisfies nothing.
+            (by("agent"), &either, false),
+        ] {
+            assert_eq!(
+                integrity_satisfies_floor(
+                    std::slice::from_ref(&evidence),
+                    std::slice::from_ref(pattern),
+                    &Default::default(),
+                ),
+                expected,
+                "{evidence:?} {pattern:?}"
+            );
+        }
+        // A value computed from the text is not what the delegate wrote.
+        let evidence = [written_for("alice")];
+        assert!(join_integrity(&evidence, &evidence).is_empty());
     }
 
     #[test]
