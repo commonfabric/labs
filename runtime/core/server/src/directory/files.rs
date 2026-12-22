@@ -426,6 +426,65 @@ mod tests {
     };
 
     #[test]
+    fn an_upload_names_whoever_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store.prepare_instances().unwrap();
+        let alice = PrincipalId([1; 32]);
+        store
+            .initialize_space(Genesis {
+                space_id: [3; 32],
+                first_owner: alice,
+                root_lineage: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let policy = CreationPolicy {
+            max_file_bytes: 3,
+            max_pending_file_bytes: 3,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let file = BlobRef {
+            space: [3; 32],
+            hash: content_hash(b"abc"),
+            size: 3,
+            media_type: "image/png".into(),
+            upload: None,
+        };
+        let code = store_file(&store, &policy, alice, &file, b"abc", now())
+            .unwrap()
+            .unwrap();
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let indirect = IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        };
+        for author in [Some(direct), Some(indirect), None] {
+            let mut labels = LabelDictionary::new();
+            let mut datum = Datum::new(
+                Value::Upload(Box::new((file.clone(), code.clone()))),
+                labels.public(),
+            );
+            admit(
+                &mut datum,
+                (alice, author.as_ref()),
+                Some(&store),
+                &mut labels,
+            )
+            .unwrap();
+            let integrity = labels.resolve(&datum.label).unwrap().integrity().to_vec();
+            let authors = integrity.iter().filter(|a| a.is_authorship());
+            assert!(authors.eq(author.iter()), "{integrity:?}");
+            // The host's own evidence for the bytes does not depend on the author.
+            assert_eq!(integrity.len(), 1 + usize::from(author.is_some()));
+        }
+    }
+
+    #[test]
     fn t_effect_20_receipts_pending_budget_and_collection() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();

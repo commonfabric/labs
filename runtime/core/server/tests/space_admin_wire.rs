@@ -2992,6 +2992,105 @@ async fn sender_and_delegated_exports_keep_their_callers_authority() {
     server.stop().await;
 }
 
+/// Sends one event as the principal and one through a session that acts for
+/// them, and compares the claims the stored values hold.
+#[tokio::test]
+async fn text_a_delegate_writes_never_holds_its_principals_authorship() {
+    let source = r#"
+import {pattern, handler, principalOf, type PatternState, type Default,
+    type AuthoredByCurrentUser, type AuthoredForCurrentUser,
+    type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type Text = Default<string, "">;
+type State = {
+    direct: AuthoredByCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+    either: AuthoredForCurrentUser<WriteAuthorizedBy<Text, typeof write>>;
+};
+const write = handler<{text:string},State>(({text},s)=>{
+    s.direct = text;
+    s.either = text;
+});
+export const Page = pattern((s: PatternState<State>, {viewer}) => ({
+    write: write(s),
+    claims: "claims"
+        + (principalOf(s.direct, "authored-by") === viewer ? " direct-by" : "")
+        + (principalOf(s.direct, "authored-for") === viewer ? " direct-for" : "")
+        + (principalOf(s.either, "authored-by") === viewer ? " either-by" : "")
+        + (principalOf(s.either, "authored-for") === viewer ? " either-for" : "")
+}));
+"#;
+    for (record, by_delegate) in [(false, "claims"), (true, "claims direct-for either-for")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("creation.json"),
+            serde_json::json!({
+                "creators": {key(1).did().as_str(): 2},
+                "record_delegate_authors": record,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let app: Space = (id(10), instance.as_slice().try_into().unwrap());
+        let start = now() / 1000 * 1000;
+        let link = Delegation::issue(
+            &key(1),
+            key(3).did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap();
+        let mut owner = server.connect(1).await;
+        let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
+        let describe = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 1,
+        }
+        .encode()
+        .unwrap();
+        let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+        let write = described
+            .exports
+            .iter()
+            .find(|e| e.name == "write")
+            .unwrap();
+        let Some(commonfabric_core_protocol::describe::Type::Record(fields)) = &write.event else {
+            panic!("{write:?}")
+        };
+        let text = fields[0].id;
+        let view = lock.views.active["entry#Page.claims"];
+        let by_person = "claims direct-by direct-for either-by either-for";
+        // The person can replace what a delegate wrote, and the reverse.
+        for (nonce, delegated, expected) in [
+            (20, false, by_person),
+            (21, true, by_delegate),
+            (22, false, by_person),
+        ] {
+            let socket = if delegated { &mut delegate } else { &mut owner };
+            let mut message = unit_event(socket, app, "write", nonce).await;
+            message.arguments = arguments(&[(text, Value::text(&"words".into()))].into()).unwrap();
+            let frame = invoke(socket, message).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            assert_value(
+                &rows(&mut owner, app, view, None).await,
+                Value::text(&expected.into()),
+            );
+        }
+        drop((owner, delegate));
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     let dir = tempfile::tempdir().unwrap();

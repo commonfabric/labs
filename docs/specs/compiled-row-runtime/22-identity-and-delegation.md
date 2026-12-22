@@ -297,11 +297,12 @@ enum Covered<T> { All, Only(Vec<T>) }
   chain's first issuer as its principal, as a session of `represents` links
   has. It is that principal in
   [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence): its
-  events run with the issuer as the acting principal, and its writes carry
-  the issuer's integrity. Three things set it apart from a session that
+  events run with the issuer as the acting principal, and a row it creates
+  can represent the issuer. Four things set it apart from a session that
   represents the issuer: its access is narrowed by each link (IDENT-14), it
-  carries no evidence of a gesture (IDENT-15), and each of its events
-  records the delegate (IDENT-16). An agent that is the acting principal of
+  carries no evidence of a gesture (IDENT-15), each of its events records
+  the delegate (IDENT-16), and what it writes does not carry the issuer's
+  authorship ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)). An agent that is the acting principal of
   its own events, with integrity of its own, is not provided, and is an open
   question of this module.
 - **IDENT-14.** The access of a session with a chain is the access of the
@@ -333,9 +334,10 @@ enum Covered<T> { All, Only(Vec<T>) }
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
   with the event, the delegate of the last such link and the identifier of
   each delegation in the chain. The record is readable where the event's
-  record is. It is what tells an event a delegate sent from one the issuer
-  sent: no label and no integrity carries the difference, and no policy of a
-  pattern reads it.
+  record is, and no policy of a pattern reads it. A label shows the
+  difference in one place: a value the delegate wrote lacks the issuer's
+  `AuthoredBy`, and holds `AuthoredFor` where the deployment records it
+  (LABEL-112).
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
@@ -488,10 +490,11 @@ social space, and a profile exists so that it does not.
   scope of one space and the `writer` role, opened with the agent's own key.
   It reads what the person may read in that space, reads the person's
   user-scope rows, and gets the refusal of a missing space for a second
-  space the person is a member of. Its write to a field that requires the
-  person's authorship commits and carries the person's integrity, and the
-  event's record holds the agent's principal and the delegation's
-  identifier. The same write from the person's device records neither. With
+  space the person is a member of. Its write to a field that declares the
+  person's authorship commits without that authorship, its write to a field
+  that requires that authorship is refused, and the event's record holds the
+  agent's principal and the delegation's identifier. The same writes from the
+  person's device commit with the person's authorship and record neither. With
   a bound on reads, a row above the bound is absent from its frames in two
   worlds that differ only in that row. A member entry for the agent's own
   principal changes none of these results.
@@ -604,7 +607,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
 | The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
-| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
+| Whose integrity an agent's write carries | LABEL-112: it can represent the issuer and never carries the issuer's authorship. `AuthoredFor` names both behind a setting | The agent's, with a record of the issuer. The issuer's, bounded by the scope |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
 | A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
@@ -619,12 +622,10 @@ them: the owner has ruled on it (D37), and it is a row of
   every member relation accepts in place of the old. The identity library
   decides the form. Until it does, a person's identifier is one key.
 - **An agent as its own acting principal.** IDENT-13 runs an agent's
-  events as the principal it acts for, and the event's record is all that
-  tells them from the person's. A session whose acting principal is the
-  agent, whose writes carry the agent's integrity, and which a pattern's
-  policy can tell from the person's is still needed, so that a field can
-  require that a person wrote it and not an agent. It needs a ruling on
-  an acting principal that reads with another principal's access.
+  events as the principal it acts for. A field can require that the person
+  wrote it (LABEL-112). A session whose acting principal is the agent, and
+  whose writes carry the agent's own integrity, is not provided. It needs a
+  ruling on an acting principal that reads with another principal's access.
 - **A finer scope for reading as a person.** The scope of a `reads-for`
   delegation has the parts of IDENT-6: spaces and a bound on reads. A
   person with several profiles may want one of them to read a part of

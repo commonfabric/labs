@@ -303,12 +303,33 @@ Checks run in four places:
   that principal for every decision: its role, what it reads, its user
   partition, and the integrity of what its handler writes (LABEL-46). It is
   not that person's gesture and it states nothing new in their name. It
-  carries no evidence (LABEL-25), and it adds no authorship to a value. A
-  value keeps the integrity it had: a field a person authored keeps that
-  authorship where a firing passes it on unchanged, and text that a handler
-  composes has the integrity of the handler's plan and no person's. A request
-  to an agent harness is judged by this
-  ([EFFECT-62](10-effects-and-agents.md)).
+  carries no evidence (LABEL-25), and it adds no authorship to a value. It
+  does not attest that a row represents that person, because the handler
+  chose which values the row holds. A value keeps the integrity it had: a
+  field a person authored keeps that authorship where a firing passes it on
+  unchanged, and text that a handler composes has the integrity of the
+  handler's plan and no person's. A connector's response and a tool call the
+  engine makes for a model follow the same rule. A request to an agent
+  harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
+- **LABEL-112.** An event from a session that acts for a principal
+  ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
+  `AuthoredBy` for that principal, to a field or to a file it uploads. It does attest that a row represents
+  the principal. The rest of this requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed). What the delegate writes to a field that
+  declares authorship carries `AuthoredFor { principal, delegate }`, minted
+  by the server from the authenticated delegation. The atom states that the
+  delegate wrote the value in a session that acts for the principal. It does
+  not state that the principal asked for the value or saw it. It belongs to
+  one value, as `AuthoredBy` does: a computed or replaced value does not
+  inherit it, and a firing that passes the value on unchanged keeps it. A
+  requirement for `authored-for` a principal is met by `AuthoredFor` that
+  principal and by `AuthoredBy` that principal, so direct authorship ranks
+  above writing for someone. A requirement for `authored-by` is never met by
+  `AuthoredFor`. A delegate that sends the principal's own words again is
+  still their writer. No sink's configured integrity may hold either atom. A
+  branch refuses a write to a relation that declares authorship, whoever sends
+  it. Every reader of the field can read the delegate's identifier in its
+  label.
 - **LABEL-26.** The context a boundary check receives carries what §8.10 of
   the specification gives it, including the purpose and the identifier of a
   consumed intent.
@@ -506,8 +527,8 @@ timing the engine reports, and an audit record.
 - **LABEL-105.** Bytes that a person uploads have no label of their own.
   Until a row holds their reference, the receipt admits only the
   principal that uploaded them (EFFECT-58). The reference in the event's
-  argument carries the integrity of a value the acting principal
-  supplied, and an `ExternalIngest` atom that the server mints at the
+  argument carries the authorship of whoever uploaded them, which for a
+  session that acts for a principal is the delegate's (LABEL-112), and an `ExternalIngest` atom that the server mints at the
   upload, bound to the hash, with the upload as its channel and the space
   as its audience, as the atom registry of the CFC specification defines
   that atom. Stored, the reference has the label of the field that holds
@@ -842,6 +863,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
 | A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
 | A space's member list is expanded into per-principal atoms in row labels, so label size grows with members and a membership change re-interns labels across the relation | LABEL-110 | T-LABEL-43 | |
+| Text that an agent wrote is stored as the person's own writing, and a later run takes it as the person's command | LABEL-112 | T-LABEL-44 | |
 | An unsealed micro-frame's keyed hash is accepted for a reviewed write, a grant, an outbox request, or a cross-space export before an ML-DSA-65 batch signature seals it | LABEL-79, LABEL-111 | T-LABEL-43 | |
 
 ## Tests
@@ -1112,6 +1134,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   LABEL-94, a `~space` membership verb, a handler that enqueues an outbox
   entry, or a handler whose flow fails a confidentiality or integrity check
   is refused before entering the live root.
+- **T-LABEL-44. What a delegate writes.** A person's session and a session
+  that acts for them each write the same words to a field that declares
+  `authored-by` and a field that declares `authored-for`, and each uploads a
+  file. With the setting off, only the person's writes hold a claim. With it
+  on, the delegate's writes to the two declaring fields and the file hold `AuthoredFor`, which meets a requirement
+  for `authored-for` and none for `authored-by`. Each can replace what the
+  other wrote.
 
 ## Interfaces to other modules
 
@@ -1175,12 +1204,13 @@ a setting this table does not list.
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
 | `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
 | `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After a recompilation or an upgrade, the new plan is trusted only by a new statement over its hash. A follow still installs releases, and a statement by hash holds for none of them. The owner ruled that this setting is removed when LABEL-97 is ruled. |
+| `record_delegate_authors` | LABEL-112, for the `AuthoredFor` atom | What a delegate writes carries no authorship. A field that requires `authored-for` accepts only what the principal wrote, and no label names a delegate. |
 | `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
 | `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
 Neither of the first two settings changes a handler that requires an
 integrity (LABEL-93), which is not run in either case, and none of the
-first three changes a rule on confidentiality. The last two admit a
+first four changes a rule on confidentiality. The last two admit a
 principal to a space, or admit its events, where the member relation
 without them would not. A test
 that depends on a setting runs with it off and with it on, and states
@@ -1292,12 +1322,13 @@ proposed.
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
-| A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
+| A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by`, an `authored-for` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
-| The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, give the agent's writes the issuer's integrity with a record of the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, let the agent's writes represent the issuer without the issuer's authorship, record the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| What a delegate writes for a principal | LABEL-112 adds the atom `AuthoredFor { principal, delegate }`, and a requirement that either it or `AuthoredBy` that principal meets. §3.1.6 binds `AuthoredBy` to the value and its author, §18.3 gives a model's output no positive atom, and §13.6.3 treats a person's own notes as context. No section names a claim for a value that an authenticated delegate wrote, or orders one below `AuthoredBy`. Behind `record_delegate_authors`. |
 | Comparing hidden atoms across sessions | [CLIENT-20 and CLIENT-89](09-client-and-rendering.md#the-protocol) scope a commitment to one issuer on one deployment. The question is which comparisons of hidden label metadata §4.6.4 permits. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
 | An agent writes after stating a read bound | [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal) proposes the stated bound as a confidentiality floor on every event argument. The specification leaves this floor open. |

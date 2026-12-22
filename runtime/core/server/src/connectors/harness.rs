@@ -210,10 +210,7 @@ impl Registry {
         if spec.repeatable
             || !spec.idempotent
             || spec.integrity.is_empty()
-            || spec
-                .integrity
-                .iter()
-                .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+            || spec.integrity.iter().any(IntegrityAtom::is_authorship)
             || target.workers.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()

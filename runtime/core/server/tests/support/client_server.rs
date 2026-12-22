@@ -24,6 +24,17 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
+        Self::recording(dir, addr, deployment, false).await
+    }
+
+    /// Starts a server that records who wrote a delegate's events when
+    /// `delegates` is set.
+    pub(super) async fn recording(
+        dir: &Path,
+        addr: Option<SocketAddr>,
+        deployment: u8,
+        delegates: bool,
+    ) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let listener = TcpListener::bind(addr.unwrap_or(([127, 0, 0, 1], 0).into()))
@@ -41,6 +52,7 @@ impl Server {
                 max_file_bytes: 300_000,
                 max_pending_file_bytes: 500_000,
                 upload_lifetime_ms: 60_000,
+                record_delegate_authors: delegates,
                 ..Default::default()
             },
             CompileConfig {

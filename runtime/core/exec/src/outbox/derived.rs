@@ -588,10 +588,7 @@ impl DerivedRequests {
         let sink = check.sinks.get(&binding.sink_id).filter(|s| {
             s.repeatable
                 && binding.allow_demand
-                && !s
-                    .integrity
-                    .iter()
-                    .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                && !s.integrity.iter().any(IntegrityAtom::is_authorship)
         });
         let dictionary = current_labels(outbox.store())?;
         let mut errors = BTreeMap::new();

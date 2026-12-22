@@ -534,6 +534,59 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
 }
 
 #[tokio::test]
+async fn a_branch_refuses_a_delegates_write_to_a_field_that_declares_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::recording(dir.path(), None, 99, true).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let source = r#"
+import { Default, PerSpace, handler, pattern, PatternState, type AuthoredForCurrentUser,
+    type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Item { title: AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof append>> }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), items:s.items.map(i=>i.title)
+}));
+"#;
+    let (app, _) = setup_source(&mut owner, source).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = owner
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    create_home(&server, dir.path(), 1).await;
+    create_home(&server, dir.path(), 2).await;
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        delegated_writer().0,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    for request in [5, 6] {
+        let reply = writer
+            .call(
+                &export(&app, "add"),
+                json!({"title":"delegated"}),
+                [request; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["class"], "policy", "{reply}");
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     use commonfabric_core_store::{binding::Store, log::read_batch};
 

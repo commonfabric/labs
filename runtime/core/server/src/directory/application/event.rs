@@ -20,13 +20,13 @@ use commonfabric_core_exec::{
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
-    space_instance::{PrincipalId, Role, SpaceInstance},
+    space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
-    history::BranchEvent,
+    history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
     schema::RelationKey,
@@ -1129,13 +1129,7 @@ impl Live {
                     }
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
-                        // A delegate's session wrote its own drafts, so they
-                        // carry no more evidence than its arguments do.
-                        label: if peer.session.acts_for {
-                            arguments[0].label
-                        } else {
-                            capture_class.unwrap_or(label)
-                        },
+                        label: capture_class.unwrap_or(label),
                     });
                 }
                 // Merge admits the branch input under a 32-byte retry key.
@@ -1298,16 +1292,23 @@ impl Live {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        self.core
-                            .branch_event_with_signer(
-                                peer.session,
-                                id,
-                                queued,
-                                overlay,
-                                signed,
-                                peer.provenance(),
-                            )
-                            .map_err(|_| "Branch commit failed")?;
+                        match self.core.branch_event_with_signer(
+                            peer.session,
+                            id,
+                            queued,
+                            overlay,
+                            signed,
+                            peer.provenance(),
+                        ) {
+                            Ok(()) => (),
+                            // A branch holds no row of a relation that declares
+                            // authorship or writers. The check precedes any write.
+                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                            }
+                            Err(_) => return Err("Branch commit failed".into()),
+                        }
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
                         let applied = applied(&receipt.disposition);
@@ -2626,7 +2627,7 @@ impl Execution<'_> {
         } else {
             None
         };
-        // A branch cannot install the claim's class. The merge records it.
+        // A branch stores no field that declares authorship (LABEL-112).
         let delegate = delegate
             .filter(|_| self.application.record_delegate_authors && installed.branch.is_none())
             .map(|id| did(&id.0));
@@ -4658,7 +4659,7 @@ impl super::Worker {
         event: &BranchEvent,
         branch: u64,
         generation: u64,
-    ) -> Result<EventOutcome, commonfabric_core_exec::space_instance::AdminError> {
+    ) -> Result<EventOutcome, AdminError> {
         use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
