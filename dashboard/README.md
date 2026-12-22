@@ -2502,7 +2502,8 @@ Notes:
   over the bench files that workflow lists, which time code in the collections
   and js-values packages. It then adds timings of the Topics page, which drive a
   browser end to end and so take up to seconds where the others take
-  microseconds. It uploads the report as a
+  microseconds. The page is the benchmark's own client, so its time to open the
+  board can differ from that of the web shell. It uploads the report as a
   `bench-results` artifact with 90-day retention. There is no committed
   history. Each CPU's index compares a run with the previous run on the same
   CPU. It multiplies the previous index by the **geometric mean of the

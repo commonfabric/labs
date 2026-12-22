@@ -93,11 +93,11 @@ hours and on manual dispatch. The two jobs keep their results for 90 days.
   The key tile tracks cache hits and deep equality of dense object arrays.
   The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds four of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
-  the board uses the demo client and takes longer than in the web shell.
+  and reloading the board use the demo client, not the web shell.
 - The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
   in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
   contains `topics-figures.jsonl`. Each run starts with metadata followed by

@@ -454,6 +454,7 @@ describe("bench-demos", () => {
         { ...full, quick: true },
         { ...full, layers: "server" },
         { ...full, rttMs: [0, 50] },
+        { ...full, mbps: 15 },
         { ...full, resources: undefined },
         prior,
       ]);

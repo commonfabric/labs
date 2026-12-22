@@ -24,9 +24,10 @@ const ORIGIN = new URL(
 
 // The group and the name identify a chart series. The group names the generated
 // board and the connection, so a change to either starts a new series. The first
-// action uses the benchmark's own client in place of the web shell.
+// two actions load the benchmark's own client in place of the web shell.
 const actions = {
   cold: "open the board in the demo client",
+  reload: "reload the board in the demo client",
   switchCold: "open the largest topic in the list",
   switchNext: "open the next largest topic",
   search: "search",
