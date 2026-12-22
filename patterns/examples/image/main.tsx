@@ -38,7 +38,7 @@ export const Image = pattern((s: PatternState<ImageInput>) => {
         />
         {hasCaption
           ? (
-            <div style="font-size:14px;text-align:center;padding:4px 0;color:var(--cf-colors-gray-500)">
+            <div style="font-size:14px;text-align:center;padding:4px 0;color:var(--cf-theme-color-text-muted)">
               {s.caption}
             </div>
           )

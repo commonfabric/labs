@@ -23,6 +23,7 @@
     "./base/identity",
     "./base/iframe-sandbox",
     "./base/static",
+    "./runtime/agent-browsing",
     "./runtime/client",
     "./runtime/deno-web-test",
     "./runtime/fuse",

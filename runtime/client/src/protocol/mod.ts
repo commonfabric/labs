@@ -81,7 +81,7 @@ export {
   readCoseRecord,
   readCoseSign1,
   readCoseSign1With,
-} from "./cose.ts";
+} from "@commonfabric/identity/cose";
 export { joseToBeSigned, type Jws, jws, readJws } from "./jose.ts";
 export {
   type Challenge,

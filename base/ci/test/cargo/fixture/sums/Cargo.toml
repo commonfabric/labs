@@ -1,0 +1,8 @@
+[package]
+name = "sums"
+version = "0.1.0"
+edition = "2024"
+
+[[test]]
+name = "whole"
+harness = false

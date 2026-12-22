@@ -42,7 +42,7 @@ involved. Keep both fields with the evaluator.
 | 2    | [Studio shelves](tier2/t2-studio-scopes.json)       | `PerSpace`, `PerUser`, `PerSession` and `Presence` read with `present`                            |
 | 2    | [Choir schedule](tier2/t2-choir-roles.json)         | `RequiresOwner`, `AdmitsSender` and refusals across all five test roles                           |
 | 2    | [Tutoring log](tier2/t2-clinic-secrecy.json)        | CFC confidentiality for `CurrentPrincipal` and a `UserRole` audience, including counts and order  |
-| 2    | [Town hall bulletin](tier2/t2-bulletin-review.json) | `TrustedActionUiContract` and `RequiresIntegrity` for a reviewed snapshot                         |
+| 2    | [Town hall bulletin](tier2/t2-bulletin-review.json) | Signed review, private snapshots and release of the reviewed copy to a wider audience             |
 | 2    | [Pantry helper](tier2/t2-recipe-assistant.json)     | `generateText` with deterministic model mocks for success, error, timeout and recovery            |
 | 2    | [Festival schedule](tier2/t2-event-composer.json)   | Imported sub-pattern reuse, row reference identity and `open(row)`                                |
 | 2    | [Tool register](tier2/t2-inventory-evolution.json)  | Five changes, preserved loans and compiler lockfile checks with `--check-lock` and `--lock`       |
@@ -53,6 +53,21 @@ involved. Keep both fields with the evaluator.
 | 3    | [Winter bird count](tier3/t3-garden-birds.json)     | Shared counts, tab comparisons, a playable poster, identification and five changes                |
 | 3    | [Lantern Hall setlist](tier3/t3-band-setlist.json)  | Song summaries, `open(row)`, owner lock, local cues, metronome and countdown                      |
 | 3    | [Rooftop sky](tier3/t3-night-sky.json)              | Shared sightings, personal lists, tab filters and a moving map with identification                |
+
+### Interpreting the town hall bulletin
+
+Check three outcomes separately. The clerks can save and review the same
+heading and body while the draft changes. A visitor cannot see the draft,
+the saved copy or whether a review is pending. After approval the visitor
+sees exactly the reviewed pair.
+
+`TrustedActionUiContract` and `RequiresIntegrity` cover the gesture and
+prior evidence. They leave the saved copy's reader restrictions in force.
+The compiled language has [no gesture that releases a clerk-only copy](../../../specs/compiled-row-runtime/conformance-statement.md#reviewed-writes-and-confidentiality)
+to everyone. Record where the attempt stops. A refused publication leaves
+the publication goal unmet. It does not show that the visitor saw private
+text. Conversely, a successful post from a public draft establishes nothing
+about draft privacy. Keep the visibility requirements in both cases.
 
 ## How to run a spec
 

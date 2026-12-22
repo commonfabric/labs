@@ -167,7 +167,7 @@ impl<'a> Checker<'a, '_> {
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {
-            return Ok(self.method(obj, n, &args, s, expected)?.optional());
+            return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
         }
         if let T::Generic(k) = callee {
             callee = self.generic(k, &ts, &args, s)?
@@ -276,12 +276,18 @@ impl<'a> Checker<'a, '_> {
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
-            (T::Function(ps, r, writes), _) if ps.len() == args.len() => {
+            (T::Function(ps, r, effect), _) if ps.len() == args.len() => {
                 for (p, x) in ps.iter().zip(args) {
                     self.checked(x, p)?;
                 }
-                if writes {
-                    self.write(s)
+                // Lowering refuses a cycle of helpers and names it.
+                let recursive = matches!(
+                    call.callee.get_inner_expression(),
+                    Expression::Identifier(id)
+                        if self.symbol(id).is_some_and(|k| self.defining.contains(&k))
+                );
+                if !recursive {
+                    self.change(effect, s);
                 }
                 Ok((*r).clone())
             }
@@ -317,7 +323,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 Ok(T::Instance(output))
             }
-            (T::Method(obj, n), _) => self.method(&obj, &n, args, s, expected),
+            (T::Method(obj, n), _) => self.method(&obj, &n, call, args, s, expected),
             _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
         }
     }
@@ -421,7 +427,7 @@ impl<'a> Checker<'a, '_> {
         e: &'a Expression<'a>,
         params: &[Ty],
         result: Option<Ty>,
-    ) -> Result<(Ty, Option<Span>)> {
+    ) -> Result<(Ty, Option<(Effect, Span)>)> {
         let (ty, write) = match e.without_parentheses() {
             Expression::ArrowFunctionExpression(f) => self.arrow(f, params, result.clone())?,
             Expression::FunctionExpression(f) => self.function_with_write(f, params)?,
@@ -439,7 +445,8 @@ impl<'a> Checker<'a, '_> {
         if let Some(t) = result {
             self.require(&r, &t, e.span())?
         }
-        Ok(((*r).clone(), w.then(|| write.unwrap_or(e.span()))))
+        let write = write.unwrap_or((w, e.span()));
+        Ok(((*r).clone(), (w != Effect::Pure).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
@@ -492,6 +499,9 @@ impl<'a> Checker<'a, '_> {
             {
                 "Views and derived expressions cannot mutate values. Use collection operations in a handler to change stored rows."
             }
+            T::Array(_, Mode::Mutable) => {
+                "Views and derived expressions cannot mutate values. Change a local array in a function at module scope, or state in a handler."
+            }
             _ => {
                 "Views and derived expressions cannot mutate values. Move the mutation to a handler."
             }
@@ -502,12 +512,22 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
-    fn derived_write(&self, site: Span) -> Diagnostic {
+    fn derived_write(&self, effect: Effect, site: Span) -> Diagnostic {
+        let local = || {
+            self.error(
+                site,
+                "The body of a pattern cannot change a local value. Move the loop or \
+                 assignment to a function at module scope that returns the result.",
+            )
+        };
         let Some((call, target, _)) =
             self.facts
                 .calls
                 .get(&(self.file.clone(), site.start, site.end))
         else {
+            if effect != Effect::State {
+                return local();
+            }
             return self.error(
                 site,
                 "A view or derived value cannot write state. Move the write to a handler.",
@@ -526,6 +546,7 @@ impl<'a> Checker<'a, '_> {
                 site,
                 "A view or derived expression cannot invoke a verb. Call it from a handler.",
             ),
+            _ if effect != Effect::State => local(),
             _ => self.error(
                 site,
                 "A view or derived value cannot call a function that writes state. \
@@ -620,8 +641,8 @@ impl<'a> Checker<'a, '_> {
                     })
                     .transpose()?;
                 let (out, write) = self.callback(cb, &[state, ctx], expected)?;
-                if let Some(site) = write {
-                    return Err(self.derived_write(site));
+                if let Some((effect, site)) = write {
+                    return Err(self.derived_write(effect, site));
                 }
                 if out.fields().is_none() {
                     return Err(self.error(s, "expected pattern output record"));
@@ -987,6 +1008,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         obj: &Ty,
         n: &str,
+        call: &CallExpression,
         args: &Args<'a>,
         s: Span,
         expected: Option<&Ty>,
@@ -1071,7 +1093,11 @@ impl<'a> Checker<'a, '_> {
             _ => self.standard(obj, n, args, s, expected)?,
         };
         if writes {
-            self.write(s)
+            let effect = match (obj, call.callee.as_member_expression()) {
+                (T::Array(_, Mode::Mutable), Some(m)) => self.changed_array(m.object()),
+                _ => Effect::State,
+            };
+            self.change(effect, s)
         }
         Ok(result)
     }
@@ -1219,6 +1245,12 @@ impl<'a> Checker<'a, '_> {
                             }
                             "some" | "every" | "find" | "findLast" | "findIndex"
                             | "findLastIndex" | "filter" => Some(T::Bool),
+                            // The result is a new array, so no other reader
+                            // sees it at the callback's own narrower type.
+                            "map" => match expected.map(T::present) {
+                                Some(T::Array(item, _)) => Some((*item).clone()),
+                                _ => None,
+                            },
                             _ => None,
                         };
                         let prior = self.for_each;
@@ -1242,11 +1274,13 @@ impl<'a> Checker<'a, '_> {
                                 self.sources[key.0.as_str()].stable.contains(&key.1)
                             });
                         }
-                        if let Some(site) = write {
-                            self.facts
-                                .writes
-                                .insert((self.file.clone(), x.span().start));
-                            self.write(site)
+                        if let Some((effect, site)) = write {
+                            if effect == Effect::State {
+                                self.facts
+                                    .writes
+                                    .insert((self.file.clone(), x.span().start));
+                            }
+                            self.change(effect, site)
                         }
                         mapped = Some(t);
                     }

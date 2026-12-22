@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use harness_browsing::Browsing;
@@ -133,6 +133,15 @@ impl Providers for ConfiguredProviders {
 /// again.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
+/// Process-wide monotonic origin for active runtime tracking.
+/// `std::time::Instant` pauses during system sleep (`CLOCK_UPTIME_RAW` on
+/// macOS, `CLOCK_MONOTONIC` on Linux), keeping run `elapsed_ms` budgets immune
+/// to laptop sleep/wake jumps.
+fn active_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
 /// The machine's clock.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SystemClock;
@@ -160,5 +169,39 @@ impl Clock for SystemClock {
                 tokio::time::sleep(Duration::from_millis(left).min(LOOK_AGAIN)).await;
             }
         })
+    }
+
+    fn active_ms(&self) -> u64 {
+        active_origin().elapsed().as_millis() as u64
+    }
+
+    fn at_active(&self, at_ms: u64) -> BoxFuture<'static, ()> {
+        let target = active_origin()
+            .checked_add(Duration::from_millis(at_ms))
+            .map(tokio::time::Instant::from_std);
+        Box::pin(async move {
+            match target {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn system_clock_active_time_is_monotonic_and_wakes() {
+        let clock = SystemClock;
+        let start = clock.active_ms();
+        clock.at_active(start.saturating_add(15)).await;
+        let end = clock.active_ms();
+        assert!(
+            end >= start + 15,
+            "expected active_ms >= {}, got {end}",
+            start + 15
+        );
     }
 }

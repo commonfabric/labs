@@ -301,6 +301,14 @@ The browsing and web providers live in `runtime/core/harness/browsing/` and
 §13.13.19 and §13.14 respectively, including the label of each result
 released to the model. Changes to prompt authority also require §14.2.2.
 
+For Weaver sessions, check the [session companion](../../runtime/agent-browsing/README.md)
+against §13.13.19. The Rust harness enforces the owner boundary of the
+isolated session. The companion enforces the narrower task, role and site
+conditions before returning a view. Trace those labels through
+`runtime/agent-browsing/src/roles.ts`, `runs.ts` and `job.ts`. The companion's
+payment card restrictions count against the shared marker budget while
+[specs#126](https://github.com/commonfabric/specs/pull/126) awaits a ruling.
+
 For passages, [specs#130](https://github.com/commonfabric/specs/pull/130)
 governs the private observation record, the address clause and the conditions
 for later use (BD34 and BD35). Check the read in `browsing/src/host.rs`, the

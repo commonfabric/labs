@@ -445,6 +445,9 @@ struct SignedLookup {
     verified: crate::lifecycle::interaction::VerifiedEvent,
     recorded: bool,
     ready: bool,
+    /// The delay in milliseconds before a fenced space can answer. Until
+    /// then nothing shows whether the event committed.
+    fenced: Option<u32>,
 }
 
 async fn signed_lookup(
@@ -457,19 +460,36 @@ async fn signed_lookup(
     let options = &verified.options;
     let pool = &state.lookups;
     let actor = peer.session.principal;
+    let space = match &verified.message {
+        Invocation::Save(SourceMessage::SavePattern { space, .. }) => space,
+        Invocation::Save(_) => return Err(End::Protocol),
+        Invocation::Event(event, _) => &event.space,
+    };
+    let space = space.as_slice().try_into().map_err(|_| End::Protocol)?;
+    let fenced = || {
+        let wait = directory.shared.fenced_for_ms(space)?;
+        peer.verified.covers(&space).then_some(wait)
+    };
+    if let Some(wait) = fenced() {
+        return Ok(SignedLookup {
+            verified,
+            recorded: false,
+            ready: false,
+            fenced: Some(wait),
+        });
+    }
     let recorded = match &verified.message {
-        Invocation::Save(SourceMessage::SavePattern { space, .. }) => {
+        Invocation::Save(_) => {
             directory
                 .save_recorded(
                     pool,
                     peer,
                     options.branch,
-                    space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                    space,
                     options.client_event_id.as_deref().ok_or(End::Protocol)?,
                 )
                 .await
         }
-        Invocation::Save(_) => return Err(End::Protocol),
         Invocation::Event(event, _) => match options.branch {
             Some(branch) => directory.branch_recorded(pool, peer, branch, event).await,
             None => {
@@ -492,6 +512,8 @@ async fn signed_lookup(
         verified,
         recorded,
         ready,
+        // The space can also be fenced during these lookups.
+        fenced: fenced().filter(|_| !recorded),
     })
 }
 
@@ -531,6 +553,25 @@ impl Routing {
         Ok(())
     }
 
+    /// Sends a reply to a signed request that did not reach its space.
+    async fn answer(
+        number: u32,
+        seq: &mut u64,
+        outgoing: &mpsc::Sender<Packet>,
+        mut bytes: Vec<u8>,
+    ) -> Result<(), End> {
+        *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
+        bytes[10..18].copy_from_slice(&seq.to_le_bytes());
+        outgoing
+            .send(Packet {
+                number,
+                bytes,
+                end: None,
+            })
+            .await
+            .map_err(|_| Closing::Restart.into())
+    }
+
     /// Check retry identity before spending a sequence number. An unsettled
     /// predecessor or an expired render leaves the sequence available.
     async fn signed_request(
@@ -547,7 +588,27 @@ impl Routing {
             verified,
             recorded,
             ready,
+            fenced,
         } = lookup;
+        if let Some(retry_after_ms) = fenced {
+            let reply = match verified.message {
+                Invocation::Event(event, _) => {
+                    event_reply(&event.client_event_id, Outcome::Busy { retry_after_ms })
+                        .encode()
+                        .ok()
+                }
+                Invocation::Save(_) => SourceMessage::SavePatternResult {
+                    seq: 1,
+                    request_id: verified.request_id,
+                    result: SaveResult::Busy { retry_after_ms },
+                    outcome: None,
+                }
+                .encode(),
+            };
+            let bytes = reply.ok_or(End::Protocol)?;
+            Self::answer(number, seq, outgoing, bytes).await?;
+            return Ok(None);
+        }
         let options = verified.options;
         Ok(match verified.message {
             Invocation::Save(save) => {
@@ -627,19 +688,10 @@ impl Routing {
                     } else {
                         crate::queue::rejected(ReasonClass::Invalid)
                     };
-                    *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
-                    let mut bytes = event_reply(&event.client_event_id, kind)
+                    let bytes = event_reply(&event.client_event_id, kind)
                         .encode()
                         .map_err(|_| End::Protocol)?;
-                    bytes[10..18].copy_from_slice(&seq.to_le_bytes());
-                    outgoing
-                        .send(Packet {
-                            number,
-                            bytes,
-                            end: None,
-                        })
-                        .await
-                        .map_err(|_| Closing::Restart)?;
+                    Self::answer(number, seq, outgoing, bytes).await?;
                     return Ok(None);
                 }
                 if !recorded && !sequences.reserve(verified.ticket, Some(&event.client_event_id), 0)

@@ -8,7 +8,7 @@ import type {
   Replacement,
   TextEdit,
 } from "../protocol/collaborative.ts";
-import { didFromDigest } from "../identity/principal.ts";
+import { didFromDigest } from "@commonfabric/identity/peer";
 import type { EventOutcome } from "../protocol/messages.ts";
 import type { DomElement } from "../render/mod.ts";
 import type { CoreBridge } from "../worker/mod.ts";

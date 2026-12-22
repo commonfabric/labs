@@ -109,11 +109,6 @@ export class JsonCodecEngine extends BaseCodecEngine<JsonCodecValue, string> {
   // Static members
   //
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   /**
    * Registry for the throwaway checks in the testing helpers below: this
    * format's primitive determination, plus the two classes the format uses to
@@ -148,6 +143,11 @@ export class JsonCodecEngine extends BaseCodecEngine<JsonCodecValue, string> {
       "no live environment (validity check in a test-only helper).",
     ),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /**
    * Indicates if the given text has a "first-blush" appearance as valid JSON

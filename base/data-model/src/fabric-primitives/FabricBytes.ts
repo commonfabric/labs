@@ -59,6 +59,8 @@ export class FabricBytes extends BaseFabricPrimitive implements ApiFabricBytes {
   constructor(bytes: Uint8Array | ArrayBufferLike, transfer: boolean = false) {
     super(BLESSING_TOKEN, FabricBytes);
     this.#bytes = toOwnedUint8Array(bytes, transfer);
+
+    Object.freeze(this);
   }
 
   //
@@ -139,11 +141,6 @@ export class FabricBytes extends BaseFabricPrimitive implements ApiFabricBytes {
   //
   // Static members
   //
-
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
 
   static #jsonCodec = Object.freeze(
     new (class BytesCodec extends BaseTerminalCodec<JsonCodecValue, string> {
@@ -248,6 +245,11 @@ export class FabricBytes extends BaseFabricPrimitive implements ApiFabricBytes {
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [JSON_CODEC](): TerminalCodec<JsonCodecValue> {

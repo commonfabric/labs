@@ -535,6 +535,12 @@ what the topology declares and ship its records. A suite whose runner is
 `deno test` declares, in each invocation its `command()` returns, the kind and
 scope its tests' results are recorded as (`Invocation.results`).
 
+A suite of Rust tests is one `cargoSuite()` builds, from
+`@commonfabric/ci/cargo`, over the targets `cargoTargets()` reads from the
+workspace's manifests.
+Its driver records each test as the test module records a Deno test, and
+`base/ci/README.md` describes it.
+
 A test file registers its tests through `@commonfabric/test-support/test`, which
 does what recording needs of a test process. It reads the skip list, it writes
 each test's result into the spool as the test finishes, and it names each test's
@@ -675,7 +681,7 @@ directories. The record parser every reader shares drops a record whose
 The parser cannot tell every fixture's record from a real one: a run given
 the fixture's own directory as its root names its files inside that root.
 Neither check reaches a fixture kept inside
-the repository, such as those under `runtime/core/cf/tests/fixtures`. For those,
+the repository, such as those under `runtime/deno-web-test/test/bundle-project`. For those,
 the caller's decision not to record is the only thing that keeps them out of
 the store.
 

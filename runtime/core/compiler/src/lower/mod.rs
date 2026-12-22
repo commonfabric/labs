@@ -23,6 +23,7 @@ mod interface;
 mod issue;
 mod iteration;
 mod query;
+mod removal;
 mod schema;
 mod view;
 use crate::LinkedPlan;

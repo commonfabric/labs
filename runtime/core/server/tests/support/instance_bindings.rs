@@ -99,14 +99,26 @@ fn items(lock: &PlanLock, title: &str) -> Value {
     Value::Array(vec![Some(Value::Record([(field, text(title))].into()))])
 }
 
+/// Subscribes to a view. Another turn can hold a space that the view reads, and
+/// the server then says when to ask again.
+async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
+    loop {
+        let reply = ServerMessage::decode(&exchange(tab, request.clone()).await).unwrap();
+        let ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) = reply
+        else {
+            return reply;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    }
+}
+
 async fn open(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> ServerMessage {
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
-    let bytes = exchange(
-        &mut tab,
-        subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]),
-    )
-    .await;
-    ServerMessage::decode(&bytes).unwrap()
+    let view = lock.views.active["entry#Page.[UI]"];
+    open_view(&mut tab, subscription(app.0, app.1, view)).await
 }
 
 #[track_caller]
@@ -2751,7 +2763,7 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
     for (name, app, lock) in pages {
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
         let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
-        match ServerMessage::decode(&exchange(&mut tab, request).await).unwrap() {
+        match open_view(&mut tab, request).await {
             ServerMessage::First(first)
                 if child_shows(&first.dictionaries.identifiers, false, "one") =>
             {

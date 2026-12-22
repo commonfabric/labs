@@ -63,7 +63,10 @@ can start a shared collection with public literals such as
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Never reassign the collection field.
+`rows.remove(row)`. Read any field you still need into a `const` before you
+remove its row. A loop collects the rows to remove in an array and removes them
+afterwards, unless each step removes only the row it visits. Never reassign the
+collection field.
 
 ## Read another instance's rows
 
@@ -276,14 +279,24 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-For a write requiring a person's gesture, pair the write policy with its
-control. A field declared as
+## Review a saved copy
+
+Decide who can read the draft, the saved copy and the result. For example,
+two bakers might review a catering order while one keeps editing. Save the
+date and item list together. Show the saved fields beside the review button
+and read those same fields in its handler. Editing the draft then leaves
+the decision unchanged.
+
+Pair the write policy with its control. A field declared as
 `TrustedActionWrite<T, typeof commit, "Reserve", "Bakery">` requires
 `commit` and the named gesture. Declare `data-ui-pattern="Bakery"`
 and `data-ui-event-integrity="Bakery"` on the control or a parent in the
 same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
-on the button. Use `discloses={[state.order]}` when the order shown is
-part of the decision. Show each disclosed value in the same template.
+on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
+the date and item list are the two strings under review. Show each disclosed
+value in the same template.
+`TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
+independently of any restriction on which handler writes the field.
 
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
@@ -296,6 +309,26 @@ activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+Check the audience separately. The
+[Staged Publish example](../../../patterns/examples/cfc-staged-publish/main.tsx)
+uses public fields at every stage. Its `RequiresIntegrity` fields check for
+evidence of the preceding step. `discloses` binds the gesture to the values
+shown to the reviewer. Neither authorizes new readers.
+
+If only the bakers may read the saved copy, keep that restriction on the
+reviewed copy too. With `UserRole<"bakers">` as the sole reader clause,
+the compiled language has no rule that releases the copy to everyone on
+a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
+can satisfy its own clause. It cannot remove the bakers' clause.
+Making the draft public and hiding it in the view leaves it unprotected.
+
+The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
+by default. If the compiler can establish that a write fails on every path
+to it, it reports a `D18` error. A refusal on some paths can produce a
+notice. If a decision depends on a roster, the pattern can compile
+without a notice and the write can still be refused. Test the signed action,
+an unsigned call and what a reader outside the roster can see after each.
 
 ## Show a pending action
 
@@ -342,6 +375,13 @@ confirmed result separate.
   check what the person sees after the destination mounts.
 - Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
+- Take colors, radii, fonts and spacing for a native element from the theme,
+  such as `style="color: var(--cf-theme-color-text)"`. An inline `style` accepts
+  the variables `cf-theme` publishes, without a fallback, and custom properties
+  set inline on the element or around it in the same view. One refused
+  declaration removes the whole attribute. See
+  [theme variables in inline styles](style.md#theme-variables-in-inline-styles)
+  for the limits and where a refusal is reported.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
@@ -477,7 +517,9 @@ app=$(cf instantiate "$space" "$lineage" | jq -er .instance)
 cf read "$app/count"
 ```
 
-Keep `root.lock` with the entry. An upgrade changes every instance of that
+Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
+which lets the next save from this directory refuse to overwrite someone
+else's. Leave that file out of version control. An upgrade changes every instance of that
 lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.

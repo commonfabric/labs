@@ -199,8 +199,7 @@ export function assertTaskTestsIncluded(members: string[]): void {
 // A leaf that runs a script of its own cannot show what the script does
 // with the flags it is handed. `tasks/run-test-batches.ts` is the script
 // known to forward them: it hands them to each of its `deno test` runs. A
-// leaf running any other script is kept out: `identity` drives a browser harness that records through the
-// deno-web-test reporter instead.
+// leaf running any other script is kept out.
 const FLAG_FORWARDING_RUNNER = "run-test-batches.ts";
 
 /** Whether a leaf task runs the script that forwards its flags. */
