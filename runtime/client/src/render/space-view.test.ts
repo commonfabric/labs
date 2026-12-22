@@ -35,8 +35,8 @@ const property = (name: string) =>
 /** Records each call the renderer makes on behalf of a template. */
 function recorder() {
   const calls: unknown[] = [];
-  const onSpaceView: RendererOptions["onSpaceView"] = (element, plan) => {
-    calls.push([element.localName, plan]);
+  const onSpaceView: RendererOptions["onSpaceView"] = (element) => {
+    calls.push(element.localName);
     return {
       write: (value) => calls.push(value),
       dispose: () => calls.push("disposed"),
@@ -59,7 +59,7 @@ describe("space views", () => {
       setHole(1, 0, "cf://a.example/two"),
     ])).toEqual([]);
     expect(calls).toEqual([
-      ["cf-space-view", "plan"],
+      "cf-space-view",
       "cf://a.example/one",
       "cf://a.example/two",
     ]);

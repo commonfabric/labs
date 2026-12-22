@@ -2674,51 +2674,86 @@ async function showInHome(
   }
 }
 
-it("T-CLIENT-36 draws another space only in the person's own Home, and one level deep", () =>
+it("T-CLIENT-36 lets any pattern embed instances, which embed others in turn", () =>
   withPatterns(async ({ page, cli, install, open }) => {
-    const counter = await install("patterns/examples/counter/main.tsx", "root");
-    const file = await Deno.makeTempFile({ suffix: ".tsx" });
-    try {
+    const dir = await Deno.makeTempDir();
+    /** Writes a pattern that embeds the given addresses. */
+    const embedding = async (name: string, ...addresses: string[]) => {
+      const file = join(dir, `${name}.tsx`);
       await Deno.writeTextFile(
         file,
         `
           import { pattern, UI, type PatternState } from "@commonfabric/pattern-language";
           export default pattern((_: PatternState<{}>) => ({
             [UI]: <div>
-              <p>Embedding pattern</p>
-              <div className="cf-inline-space" aria-label="${counter}"/>
-              <cf-space-view address="${counter}"/>
+              <p>${name}</p>
+              ${
+          addresses.map((address) => `<cf-space-view address="${address}"/>`)
+            .join("")
+        }
+              <div className="cf-inline-space" aria-label="${addresses[0]}"/>
             </div>
           }));
         `,
       );
-      const elsewhere = await install(file, "root");
-      const home = await showInHome(cli, counter, elsewhere);
-      const saved = await cli("save", home.address, file, "--first");
-      const beside = await cli("instantiate", home.address, saved.lineage);
+      return file;
+    };
+    try {
+      const counter = await install(
+        "patterns/examples/counter/main.tsx",
+        "root",
+      );
+      const guest = await install(
+        "patterns/examples/guest-counter/main.tsx",
+        "root",
+      );
+      const inner = await install(await embedding("Inner", counter), "root");
+      const outer = await install(
+        await embedding("Outer", inner, guest),
+        "root",
+      );
+      // A second instance in the same space embeds the first, which the
+      // first cannot do to itself.
+      const file = await embedding("Beside", outer);
+      const space = outer.slice(0, -"/~root".length);
+      const saved = await cli("save", space, file, "--first");
+      const beside = await cli("instantiate", space, saved.lineage);
 
-      const embedding = page.getByText("Embedding pattern");
-      const increment = page.getByRole("button", { name: "+ Increment" });
-      for (const address of [elsewhere, beside.instance]) {
-        await open(address);
-        await embedding.waitFor();
-        await settled(page);
-        expect(await page.locator("cf-space-view").count()).toBe(1);
-        expect(await page.locator(".row-inline-space").count()).toBe(0);
-        expect(await increment.count()).toBe(0);
+      await open(beside.instance);
+      for (const name of ["Beside", "Outer", "Inner"]) {
+        await page.getByText(name, { exact: true }).waitFor();
       }
-
-      // Home draws the counter and the embedding pattern. The pattern's own
-      // request inside that view draws nothing.
-      await open(home.instance);
+      const increment = page.getByRole("button", { name: "+ Increment" });
       await increment.waitFor();
-      await embedding.waitFor();
       await settled(page);
-      expect(await increment.count()).toBe(1);
+      // Beside, Outer, Inner and the guest counter each embed what they name,
+      // and the class name draws nothing.
+      expect(await page.locator("cf-space-view").count()).toBe(4);
+      expect(await page.locator(".row-inline-space").count()).toBe(4);
       await increment.click();
       await page.getByText("Counter is the 1st number").waitFor();
+
+      const count = page.getByRole("status", { name: "Count" });
+      const step = page.frameLocator("cf-iframe iframe").locator("#step");
+      await step.click();
+      await count.getByText("1", { exact: true }).waitFor();
+
+      // The outermost pattern hides everything it embeds.
+      await page.getByText("Beside", { exact: true }).evaluate((line) => {
+        line.parentElement!.style.opacity = "0.01";
+      });
+      await page.waitForFunction(() =>
+        (document.querySelector("cf-iframe") as HTMLElement).inert
+      );
+      for (const control of [increment, step]) {
+        const box = (await control.boundingBox())!;
+        await page.mouse.click(box.x + 4, box.y + 4);
+      }
+      await settled(page);
+      await page.getByText("Counter is the 1st number").waitFor();
+      expect(await count.innerText()).toBe("1");
     } finally {
-      await Deno.remove(file);
+      await Deno.remove(dir, { recursive: true });
     }
   }));
 

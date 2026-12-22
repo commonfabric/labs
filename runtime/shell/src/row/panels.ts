@@ -479,14 +479,8 @@ export async function displayPanels(
         }
       };
       const views = !history && mountInline
-        ? SpaceViews.for(
-          {
-            space: did,
-            principal,
-            instance,
-            description,
-            homeRoot: connection.homeRoot,
-          },
+        ? new SpaceViews(
+          { space: result.space, instance },
           connect,
           mountInline,
         )

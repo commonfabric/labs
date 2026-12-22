@@ -279,12 +279,11 @@ export interface RendererOptions {
   ) => Promise<void>;
 
   /**
-   * Claims an element in which a template asks for another space's view. The
+   * Claims an element in which a template asks for another instance's view. The
    * binding receives each address. Without it the element stays empty.
    */
   readonly onSpaceView?: (
     element: DomElement,
-    plan: string,
   ) => ComponentBinding | undefined;
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
@@ -680,7 +679,7 @@ export class Renderer {
     const spaceViews = new Map<DomNode, ComponentBinding | undefined>();
     for (const path of blueprint.spaceViews) {
       const element = atPath(fragment, path) as DomElement;
-      const view = this.#options.onSpaceView?.(element, templateKey.planHash);
+      const view = this.#options.onSpaceView?.(element);
       spaceViews.set(element, view);
       if (view?.dispose) cleanups.push(view.dispose.bind(view));
     }

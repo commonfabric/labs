@@ -1449,7 +1449,7 @@ impl Schema<'_> {
                     )?;
                 }
                 if tag.index_key() == b"cf-space-view" {
-                    // The shell mounts another space's view in this element.
+                    // The shell mounts another instance's view in this element.
                     // Its address is the pattern's only contribution.
                     require(
                         !native

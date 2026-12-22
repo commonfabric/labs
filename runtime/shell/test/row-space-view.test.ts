@@ -1,4 +1,4 @@
-/** Exercises the views Home embeds, and the gestures on them, in Chrome. */
+/** Exercises the views a pattern embeds, and the gestures on them, in Chrome. */
 
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
@@ -6,22 +6,19 @@ import { expect } from "@std/expect";
 import { chrome, run, serve } from "../../client/integration/browser.ts";
 import type * as Module from "../src/row/space-view.ts";
 
-const home = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
 const other = "did:peer:3zQmT4JxRtWPPM2TusnCTeLHX1oTXbt9y9LB3RzuGoYxvnQm";
-const homeRoot = "ab".repeat(32);
 
 type Page = Parameters<Parameters<typeof chrome>[0]>[0];
-
-/** The plan now installed for the embedding instance. */
-interface Installed {
-  readonly lineage: string;
-  readonly planHash: string;
-}
 
 /** What the page exposes to a test. */
 interface Fixture {
   readonly calls: string[];
-  show(count: number, plan?: string): Promise<void>;
+  /** Embeds this many instances, in the view last drawn when `nested`. */
+  show(count: number, nested?: boolean): Promise<void>;
+
+  /** Embeds the instance of the given name and waits for a result. */
+  showInstance(name: string, nested?: boolean): Promise<void>;
+
   removeFirst(): Promise<void>;
 }
 
@@ -41,12 +38,8 @@ function shellModule() {
   ]);
 }
 
-/** Opens a page whose shell module embeds a button from another space. */
-async function withHome(
-  test: (page: Page) => Promise<void>,
-  page: { space?: string; lineage?: string; homeRoot?: string } = {},
-  upgraded?: Installed,
-) {
+/** Opens a page whose shell module embeds instances that hold a button. */
+async function withPage(test: (page: Page) => Promise<void>) {
   const script = await shellModule();
   await serve(
     (request) =>
@@ -61,64 +54,43 @@ async function withHome(
     (origin) =>
       chrome(async (tab) => {
         await tab.goto(origin);
-        await tab.evaluate(setup, {
-          other,
-          upgraded,
-          page: {
-            space: home,
-            principal: home,
-            instance: "11".repeat(32),
-            description: {
-              lineage: page.lineage ?? homeRoot,
-              planHash: "original",
-            },
-            homeRoot: "homeRoot" in page ? page.homeRoot : homeRoot,
-            ...(page.space && { space: page.space }),
-          },
-        });
+        await tab.evaluate(setup, other);
         await test(tab);
       }),
   );
 }
 
 /** Runs in the page. The driver answers from constants. */
-async function setup(options: {
-  other: string;
-  upgraded?: Installed;
-  page: Parameters<typeof Module.SpaceViews.for>[0];
-}) {
+async function setup(other: string) {
   const url = new URL("/shell.js", location.href).href;
   const { SpaceViews }: typeof Module = await import(url);
   const calls: string[] = [];
-  const mounted: Promise<unknown>[] = [];
   const ui = {
     kind: "view",
     id: 1,
     name: "[UI]",
     parameters: [],
   };
-  const connect = (space: string) =>
+  const connect = () =>
     Promise.resolve({
       driver: {
-        resolve: () =>
+        // The last segment of an address names its instance.
+        resolve: (address: string) =>
           Promise.resolve({
             kind: "found",
             space: "22".repeat(32),
-            entity: "33".repeat(32),
-            target: { kind: "row", instance: "33".repeat(32) },
+            entity: address.split("/").at(-1),
+            target: { kind: "instance" },
           }),
-        describe: () =>
-          Promise.resolve(
-            space === options.page.space
-              ? options.upgraded ?? options.page.description
-              : { exports: [ui] },
-          ),
+        describe: () => Promise.resolve({ exports: [ui] }),
       },
     });
-  const views = SpaceViews.for(
-    options.page,
-    connect as unknown as Parameters<typeof SpaceViews.for>[1],
-    (root, _sub, address) => {
+  type Bind = InstanceType<typeof SpaceViews>["bind"];
+  let innermost: { root: HTMLElement; bind: Bind } | undefined;
+  const views = new SpaceViews(
+    { space: "22".repeat(32), instance: "page" },
+    connect as unknown as ConstructorParameters<typeof SpaceViews>[1],
+    (root, _sub, _address, onSpaceView) => {
       calls.push("mount");
       const button = document.createElement("button");
       button.textContent = "Commit";
@@ -129,7 +101,7 @@ async function setup(options: {
       const field = document.createElement("input");
       field.addEventListener("input", () => calls.push("input"));
       root.append(button, field);
-      root.dataset.address = address;
+      innermost = { root, bind: onSpaceView };
       return Promise.resolve(() => {
         calls.push("close");
         return Promise.resolve();
@@ -138,29 +110,35 @@ async function setup(options: {
   );
   const bindings: { dispose?(): void }[] = [];
   const main = document.querySelector("main")!;
+  let shown = 0;
+  async function showInstance(name: string, nested = false) {
+    const section = document.createElement("section");
+    const host = document.createElement("cf-space-view");
+    host.style.display = "block";
+    section.append(host);
+    const parent = nested ? innermost! : { root: main, bind: views.bind };
+    parent.root.append(section);
+    const binding = parent.bind(
+      host as unknown as Parameters<Bind>[0],
+    )!;
+    bindings.push(binding);
+    const drawn = new Promise((resolve) =>
+      new MutationObserver((_, observer) => {
+        if (!host.querySelector("button")) return;
+        observer.disconnect();
+        resolve(undefined);
+      }).observe(host, { childList: true, subtree: true })
+    );
+    binding.write(`cf://${location.host}/${other}/${name}`);
+    await drawn;
+  }
   (globalThis as Fixtured).fixture = {
     calls,
-    async show(count, plan = "original") {
+    showInstance,
+    async show(count, nested) {
       for (let at = 0; at < count; at++) {
-        const section = document.createElement("section");
-        const host = document.createElement("cf-space-view");
-        host.style.display = "block";
-        section.append(host);
-        main.append(section);
-        const binding = views?.bind(host, plan);
-        if (!binding) continue;
-        bindings.push(binding);
-        const drawn = new Promise((resolve) =>
-          new MutationObserver((_, observer) => {
-            if (!host.querySelector("button")) return;
-            observer.disconnect();
-            resolve(undefined);
-          }).observe(host, { childList: true, subtree: true })
-        );
-        binding.write(`cf://${location.host}/${options.other}/~root`);
-        mounted.push(drawn);
+        await showInstance(`instance${++shown}`, nested);
       }
-      await Promise.all(mounted);
     },
     removeFirst() {
       bindings.shift()?.dispose?.();
@@ -171,15 +149,23 @@ async function setup(options: {
 
 const calls = (page: Page) =>
   page.evaluate(() => (globalThis as Fixtured).fixture!.calls);
-const show = (page: Page, count = 1, plan?: string) =>
+const show = (page: Page, count = 1, nested = false) =>
   page.evaluate(
-    ([count, plan]) => (globalThis as Fixtured).fixture!.show(count, plan),
-    [count, plan] as const,
+    ([count, nested]) => (globalThis as Fixtured).fixture!.show(count, nested),
+    [count, nested] as const,
   );
+const showInstance = (page: Page, name: string, nested = false) =>
+  page.evaluate(
+    ([name, nested]) =>
+      (globalThis as Fixtured).fixture!.showInstance(name, nested),
+    [name, nested] as const,
+  );
+const mounts = async (page: Page) =>
+  (await calls(page)).filter((call) => call === "mount").length;
 
 describe("T-CLIENT-36 space views", () => {
-  it("draws the other space's view in the person's own Home and commits a visible click", () =>
-    withHome(async (page) => {
+  it("draws another instance's view and commits a visible click", () =>
+    withPage(async (page) => {
       await show(page);
       await page.getByRole("button", { name: "Commit" }).click();
       await page.getByRole("textbox").pressSequentially("ab");
@@ -192,57 +178,151 @@ describe("T-CLIENT-36 space views", () => {
       ]);
     }));
 
-  for (
-    const [name, options] of [
-      ["another person's space under Home's lineage", { space: other }],
-      ["another pattern in the person's own space", {
-        lineage: "cd".repeat(32),
-      }],
-      ["a deployment that names no Home", { homeRoot: undefined }],
-    ] as const
-  ) {
-    it(`draws nothing for ${name}`, () =>
-      withHome(async (page) => {
-        await show(page);
-        expect(await calls(page)).toEqual([]);
-        expect(await page.locator("main").innerText()).toBe("");
-      }, options));
-  }
+  it("draws a view inside an embedded view and commits a click there", () =>
+    withPage(async (page) => {
+      await show(page);
+      await show(page, 1, true);
+      await page.getByRole("button", { name: "Commit" }).nth(1).click();
+      expect(await calls(page)).toEqual([
+        "mount",
+        "mount",
+        "pointerdown",
+        "click",
+      ]);
+    }));
 
-  it("refuses a template of another plan and accepts an upgraded Home", async () => {
-    await withHome(async (page) => {
-      await show(page, 1, "borrowed");
-      expect(await calls(page)).toEqual([]);
-      expect(await page.locator("main").innerText()).toContain("unavailable");
-    });
-    await withHome(
-      async (page) => {
-        await show(page, 1, "next");
-        expect(await calls(page)).toEqual(["mount"]);
-      },
-      {},
-      { lineage: homeRoot, planHash: "next" },
-    );
-  });
+  it("refuses a view that would contain itself and draws it beside itself", () =>
+    withPage(async (page) => {
+      await showInstance(page, "page");
+      expect(await mounts(page)).toBe(0);
+      await showInstance(page, "one");
+      await showInstance(page, "one", true);
+      expect(await mounts(page)).toBe(1);
+      expect(await page.getByText("already open around it").count()).toBe(2);
+      await showInstance(page, "one");
+      expect(await mounts(page)).toBe(2);
+    }));
 
-  it("holds four views at a time", () =>
-    withHome(async (page) => {
-      await show(page, 5);
-      expect((await calls(page)).filter((call) => call === "mount").length)
-        .toBe(4);
-      const retry = page.getByRole("button", { name: "Retry" });
-      expect(await retry.count()).toBe(1);
+  it("bounds the depth of views and their number on a page", () =>
+    withPage(async (page) => {
+      await show(page);
+      for (let depth = 2; depth <= 5; depth++) await show(page, 1, true);
+      expect(await mounts(page)).toBe(4);
+      await show(page, 29);
+      expect(await mounts(page)).toBe(32);
+      const retry = page.getByRole("button", { name: "Retry" }).last();
       await page.evaluate(() =>
         (globalThis as Fixtured).fixture!.removeFirst()
       );
       await retry.click();
-      await retry.waitFor({ state: "detached" });
-      expect((await calls(page)).filter((call) => call === "mount").length)
-        .toBe(5);
+      await page.waitForFunction(() =>
+        (globalThis as Fixtured).fixture!.calls
+          .filter((call) => call === "mount").length === 33
+      );
+    }));
+
+  it("refuses use of an inner view that the view around it hides", () =>
+    withPage(async (page) => {
+      await show(page);
+      await show(page, 1, true);
+      await page.evaluate(() => {
+        const inner = document.querySelector("section section");
+        (inner as HTMLElement).style.opacity = "0.01";
+      });
+      const button = page.getByRole("button", { name: "Commit" });
+      await button.nth(1).click();
+      expect(await calls(page)).toEqual(["mount", "mount"]);
+      await button.first().click();
+      expect(await calls(page)).toEqual([
+        "mount",
+        "mount",
+        "pointerdown",
+        "click",
+      ]);
+    }));
+
+  it("takes a guest frame out of use while its surroundings hide it", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        const guest = document.createElement("cf-iframe");
+        guest.style.cssText = "display:block;width:300px;height:100px";
+        const frame = document.createElement("iframe");
+        frame.srcdoc = "<input>";
+        guest.attachShadow({ mode: "open" }).append(frame);
+        document.querySelector(".row-inline-space")!.append(guest);
+      });
+      const inert = (expected: boolean) =>
+        page.waitForFunction(
+          (expected) =>
+            (document.querySelector("cf-iframe") as HTMLElement).inert ===
+              expected,
+          expected,
+        );
+      const style = (css: string) =>
+        page.evaluate((css) => {
+          document.querySelector("section")!.style.cssText = css;
+        }, css);
+      await inert(false);
+      await style("opacity:0.01");
+      await inert(true);
+      await style("");
+      await inert(false);
+      await style("overflow:hidden;height:30px");
+      await inert(true);
+      await style("");
+      await inert(false);
+
+      const field = page.frameLocator("cf-iframe iframe").getByRole("textbox");
+      const left = () =>
+        page.waitForFunction(() =>
+          document.activeElement?.localName !== "cf-iframe"
+        );
+      await field.focus();
+      await page.keyboard.type("a");
+      await style("opacity:0.01");
+      await left();
+      await page.keyboard.type("b");
+      await style("");
+      await inert(false);
+
+      // Scrolling past a frame leaves it available to a screen reader, and
+      // only ends typing in it.
+      await page.evaluate(() => {
+        document.querySelector("main")!.style.marginBottom = "4000px";
+      });
+      await field.focus();
+      await page.keyboard.type("c");
+      await page.evaluate(() => scrollTo(0, 3000));
+      await left();
+      await inert(false);
+      await page.keyboard.type("d");
+      expect((await field.inputValue()).split("").sort().join("")).toBe("ac");
+    }));
+
+  it("accepts use of a narrow view and refuses one too narrow to read", () =>
+    withPage(async (page) => {
+      await show(page);
+      await page.evaluate(() => {
+        for (const control of document.querySelectorAll("button,input")) {
+          (control as HTMLElement).style.width = "100%";
+        }
+      });
+      const click = async (width: string) => {
+        await page.evaluate((width) => {
+          document.querySelector("section")!.style.width = width;
+        }, width);
+        const box = (await page.locator("button").boundingBox())!;
+        await page.mouse.click(box.x + 4, box.y + 8);
+      };
+      await click("8px");
+      expect(await calls(page)).toEqual(["mount"]);
+      await click("100px");
+      expect(await calls(page)).toEqual(["mount", "pointerdown", "click"]);
     }));
 
   it("refuses pointer and keyboard use of a view its surroundings hide", () =>
-    withHome(async (page) => {
+    withPage(async (page) => {
       await show(page);
       for (
         const css of [
@@ -282,7 +362,7 @@ describe("T-CLIENT-36 space views", () => {
     ]
   ) {
     it(`refuses use of a view covered by ${name}`, () =>
-      withHome(async (page) => {
+      withPage(async (page) => {
         await show(page);
         await page.evaluate((css) => {
           const section = document.querySelector("section")!;
@@ -300,7 +380,7 @@ describe("T-CLIENT-36 space views", () => {
   }
 
   it("accepts use of a view beside an element with an ordinary shadow", () =>
-    withHome(async (page) => {
+    withPage(async (page) => {
       await show(page);
       await page.evaluate(() => {
         const card = document.createElement("div");
@@ -312,7 +392,7 @@ describe("T-CLIENT-36 space views", () => {
     }));
 
   it("accepts use of a view whose own components pass clicks through", () =>
-    withHome(async (page) => {
+    withPage(async (page) => {
       await show(page);
       await page.evaluate(() => {
         const component = document.createElement("div");
@@ -327,7 +407,7 @@ describe("T-CLIENT-36 space views", () => {
     }));
 
   it("accepts use of a view the person has scrolled partly out of sight", () =>
-    withHome(async (page) => {
+    withPage(async (page) => {
       await show(page);
       await page.evaluate(() => {
         const section = document.querySelector("section")!;

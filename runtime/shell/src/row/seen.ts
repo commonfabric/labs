@@ -1,7 +1,13 @@
 /** Decides whether a person can see the embedded control they are using. */
 
-/** Smallest part of a view a surrounding box may leave showing, in pixels. */
-const least = { width: 160, height: 80 };
+/** Narrowest view a person can read, in pixels. */
+const narrowest = 80;
+
+/** Smallest opening a scrolling box may show a larger view through, in pixels. */
+const opening = { width: 160, height: 80 };
+
+/** Milliseconds between checks of the guest frames in a view. */
+const frameInterval = 250;
 
 /** Events through which a person acts on a view or prepares to. */
 const gestures = [
@@ -57,7 +63,7 @@ function fits(
  */
 function unobscured(view: Element): boolean {
   let box: Box = view.getBoundingClientRect();
-  if (box.right - box.left < least.width || box.bottom <= box.top) return false;
+  if (box.right - box.left < narrowest || box.bottom <= box.top) return false;
   for (let at: Element | null = view; at; at = parentOf(at)) {
     const style = getComputedStyle(at);
     if (Number(style.opacity) !== 1 || style.visibility !== "visible") {
@@ -74,13 +80,13 @@ function unobscured(view: Element): boolean {
         overflowX,
         [box.left, box.right],
         [clip.left, clip.right],
-        least.width,
+        opening.width,
       ) ||
       !fits(
         overflowY,
         [box.top, box.bottom],
         [clip.top, clip.bottom],
-        least.height,
+        opening.height,
       )
     ) return false;
     box = clip;
@@ -182,27 +188,65 @@ function controlOf(view: Element, event: Event): Element {
   ) ?? inside[0] ?? view;
 }
 
-/** Whether a gesture on this view reached something the person could see. */
-export function seen(view: Element, event: Event): boolean {
-  if (!unobscured(view)) return false;
-  const box = view.getBoundingClientRect();
+/** The part of an element's box that lies on the screen, if any does. */
+function onScreen(element: Element): Box | undefined {
+  const box = element.getBoundingClientRect();
   const shown = {
     left: Math.max(box.left, 0),
     top: Math.max(box.top, 0),
     right: Math.min(box.right, innerWidth),
     bottom: Math.min(box.bottom, innerHeight),
   };
-  if (shown.right <= shown.left || shown.bottom <= shown.top) return false;
+  if (shown.right > shown.left && shown.bottom > shown.top) return shown;
+}
+
+/** Whether a gesture on this view reached something the person could see. */
+export function seen(view: Element, event: Event): boolean {
+  if (!unobscured(view)) return false;
+  const shown = onScreen(view);
+  if (!shown) return false;
   const covers = untouchable(view);
   return onTop(view, shown, covers) &&
     onTop(view, controlOf(view, event).getBoundingClientRect(), covers);
 }
 
 /**
- * Stops each gesture on a view whose surroundings hide it. The listener runs
- * before any listener inside the view.
+ * Takes each guest frame of a view out of use while the view's surroundings
+ * hide it. A gesture inside a frame never reaches this document, so the check
+ * comes before the gesture.
  */
-export function requireSeen(view: Element) {
+function guardFrames(view: Element) {
+  // A frame of a view embedded further in belongs to that view's own check.
+  const frames = Array.from(view.querySelectorAll<HTMLElement>("cf-iframe"))
+    .filter((frame) => frame.closest("cf-space-view") === view.parentElement);
+  if (!frames.length || document.hidden) return;
+  // An inert element does not answer the hit test.
+  for (const frame of frames) frame.inert = false;
+  const clear = unobscured(view);
+  const covers = clear ? untouchable(view) : [];
+  const around = onScreen(view);
+  for (const frame of frames) {
+    const shown = onScreen(frame);
+    const away = !around || !shown;
+    if (
+      !away && clear && onTop(view, around, covers) &&
+      onTop(view, shown, covers)
+    ) continue;
+    // A screen reader can still find a frame the person has scrolled past.
+    // Only typing into it has to stop.
+    frame.inert = !away;
+    // Chrome keeps the focus in a frame that becomes inert.
+    const focused = frame.shadowRoot?.activeElement;
+    if (focused instanceof HTMLElement) focused.blur();
+  }
+}
+
+/**
+ * Stops each gesture on a view whose surroundings hide it, until the returned
+ * function is called. The listener runs before any listener inside the view.
+ */
+export function requireSeen(view: Element): () => void {
+  let warned = false;
   const check = (event: Event) => {
     // Focus can always leave a view, and a dialog in it can close.
     if (
@@ -211,8 +255,21 @@ export function requireSeen(view: Element) {
     if (seen(view, event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (warned) return;
+    warned = true;
+    console.warn(
+      "An embedded view ignored a gesture because the page around it " +
+        "narrows, clips, fades, or covers it.",
+    );
   };
   for (const type of gestures) {
     view.addEventListener(type, check, { capture: true });
   }
+  const timer = setInterval(() => guardFrames(view), frameInterval);
+  return () => {
+    clearInterval(timer);
+    for (const type of gestures) {
+      view.removeEventListener(type, check, { capture: true });
+    }
+  };
 }
