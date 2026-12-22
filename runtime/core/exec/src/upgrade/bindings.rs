@@ -157,6 +157,9 @@ fn check_bindings<'a>(
     let fits = store.read(|home| {
         let accepts = |edge: RetainedBinding| {
             consumer = edge.child.lineage;
+            let external = edge.consumer_moves && !edge.provider_moves
+                && matches!(edge.binding.source,Source::Instance(_))
+                && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
             if let View::Branch {
                 space,
                 base,
@@ -164,6 +167,7 @@ fn check_bindings<'a>(
             } = view
             {
                 for id in [edge.child.id, edge.provider] {
+                    if external && id == edge.provider { continue; }
                     if removed.contains(id.as_bytes()) {
                         return Ok(true);
                     }
@@ -178,6 +182,13 @@ fn check_bindings<'a>(
             }
             if edge.consumer_moves && !input_fits(old, new, &edge) {
                 return Ok(false);
+            }
+            // The remote plan is checked at use. Do not look up its address
+            // digest as a local endpoint or permit a stronger minimum.
+            if external {
+                return Ok(edge.child.plan == old.hash() && handle_identity_fits(old,&edge)
+                    && edge.binding.fields.is_empty() && !edge.binding.allow_skip
+                    && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty));
             }
             let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
             let peer = if edge.consumer_moves && edge.provider_moves {
@@ -514,7 +525,11 @@ fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool
     let Some(slot) = stored.inputs.get(&edge.input) else {
         return false;
     };
-    let TypeDef::Reference { kind } = &stored.types[slot.ty.0 as usize] else {
+    let ty = match stored.types[slot.ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => slot.ty,
+    };
+    let TypeDef::Reference { kind } = &stored.types[ty.0 as usize] else {
         return false;
     };
     match (&edge.binding.source, kind) {
@@ -535,7 +550,11 @@ fn handle_fits(
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
     };
-    let TypeDef::Reference { kind } = &reader.types[slot.ty.0 as usize] else {
+    let ty = match reader.types[slot.ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => slot.ty,
+    };
+    let TypeDef::Reference { kind } = &reader.types[ty.0 as usize] else {
         return false;
     };
     let id = match (&edge.binding.source, kind) {

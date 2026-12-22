@@ -399,7 +399,12 @@ and this section is built on its proposal.
   appears in a record. A model service's response that repeats the credential it
   was sent fails its attempt, is not sent again, and is neither stored nor
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
-  for in a response.
+  for in a response. `config init` writes the first configuration and the first
+  profile of a home that has neither. The gateway's address and the model's name
+  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  stated, and it has no mount, no network and no provider other than a Fabric
+  entry the caller names. The command writes no secret, changes no file that
+  exists, and prints the commands that lead to a first run.
 
 ### The console
 
@@ -534,6 +539,10 @@ Each test runs through
   limits, and the return schema of each, and the model's native tools, each
   apart from the others. A method the description does not list is refused with
   the class `unsupported`.
+- **T-RUN-16. A first run.** For each gateway adapter, an empty home, `config
+  init`, a stored credential and `run` complete a turn at the scripted gateway,
+  and `config check` accepts the files. With either file present, `config init`
+  writes nothing and the file is unchanged.
 
 ## Interfaces to other modules
 
