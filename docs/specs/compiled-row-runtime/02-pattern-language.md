@@ -382,7 +382,9 @@ or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
 `MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
-`AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
+`AnyOf`, and the atom constructors. The compiled field declarations
+support a subset of the authoring types. For example, the compiler rejects
+`ExactCopy` and `Reclassified` on stored fields. This module adds no policy
 semantics. What a declaration decides is the CFC specification's, and how it
 is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation). The
@@ -449,7 +451,9 @@ states that the verb admits a principal whose role is `sender`, and
   alternative. Even when two controls bind the same handler, evidence
   for one action cannot satisfy the other. An ordinary export call,
   delegated session, guest event, rule, effect response or event that
-  another handler sends supplies no template gesture.
+  another handler sends supplies no template gesture. The gesture
+  establishes event integrity. The [confidentiality check](conformance-statement.md#reviewed-writes-and-confidentiality)
+  still applies to the values the handler writes.
 - **LANG-122.** The view independently declares the surface with
   `data-ui-pattern` and `data-ui-event-integrity` on the same element.
   The latter lists the required certification names in order, separated

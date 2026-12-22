@@ -592,6 +592,11 @@ The [temporary default](EXPERIMENTAL_OPTIONS.md#trusted-action-endorsement)
 allows any pattern to declare these controls in its own verified templates,
 even if `endorsed_plans` has entries. It grants no space permissions or authority to release private data.
 
+For example, a reviewer can approve a private order for the same team.
+Copying it to a public field also requires authority to widen its audience.
+See [Review a saved copy](../common/patterns/compiled.md#review-a-saved-copy)
+for the authoring limits and the checks to run.
+
 For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
