@@ -1,4 +1,5 @@
 {
+  "source": "Delegations that name a server, by key 1 to key 9, each with a seed of 32 equal bytes of its number. `keys` lists their identifiers from key 1, and `server` in a case indexes it. Every chain in `cases` verifies at time 200; `accepted` says whether a session on that server takes it. `unbound` expires and names no server. `refused` names a server and has no expiry, and does not decode. Each of `releases` is a release by key 1 that key 2 signed under the link of that name, and verifies at 200 for a reader of any server.",
   "cases": [
     {
       "accepted": true,
