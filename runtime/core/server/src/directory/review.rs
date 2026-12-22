@@ -12,8 +12,8 @@ pub(super) fn issue(
     let Some(verb) = reviewed_verb(m.verb_id) else {
         return Ok(None);
     };
-    // RULING-PENDING(SPACE-25) Q22. The surface is signed at confirmation,
-    // so a native control requests the same owner challenge as a terminal.
+    // The surface is signed at confirmation, so a native control (D55)
+    // requests the same owner challenge as a terminal.
     match core.reviews().issue_nonce(
         m.space_id,
         verb,

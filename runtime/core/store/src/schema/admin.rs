@@ -47,7 +47,7 @@ pub use super::Role;
 pub enum Surface {
     Shell = 1,
     Terminal = 2,
-    /// A host-owned control outside pattern content (Q22).
+    /// A host-owned control outside pattern content (D55).
     Native = 3,
 }
 

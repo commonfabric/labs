@@ -22,7 +22,7 @@ These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
-| A native control can attest to a gesture | D55, CLIENT-132, SPACE-25 | The application names the UI it implements and vouches for what it showed. The host and server retain the checks on the rendered state, action and write. |
+| A native control can attest to a gesture | The owner. D55, CLIENT-132, SPACE-25 | The application names the UI it implements and vouches for what it showed. The host and server retain the checks on the rendered state, action and write. |
 | The system mints every identity | D5, DATA-17 | An address holds an identifier the engine minted. No address holds a key an author built |
 | A reference designates and carries no rights | D6, DATA-10, DATA-60 | An address grants nothing, and a string becomes a reference only at a declared reference position |
 | The server host is its own process, and services that are not about spaces are reached as connectors | D15 | Nothing about blobs, webhooks, or model services is added to the engine |
