@@ -1650,9 +1650,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   (LANG-106).
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`. The type
-  is built from booleans, numbers, strings, literals of these, arrays,
-  tuples, records, unions of scalars, and unions of records that a field with
-  a string literal type tells apart.
+  is built from booleans, numbers, strings, `null`, literals of these,
+  arrays, tuples, records, unions of scalars, and unions of records that a
+  field with a string literal type tells apart.
   - A value that does not match ends the event as `throw` does. In a derived
     value it is a fault, so the view that reads the value is unavailable. The
     message gives the place in the value, the declared kind and the kind
@@ -1668,7 +1668,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     and an absent element of an array or tuple is written as `null`.
     A value of a row type is refused, because it can be a reference to a
     stored row. The author copies the fields into a record.
-  - A declared type that contains `null` is refused at compilation.
+  - A JSON `null` is read where the declared type has `null`, and only there
+    (LANG-97). `null` for a field declared `note?: string` does not match.
   - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
     array or object, 32 levels of nesting, and 32 MiB of values. The message
     for a larger one names these limits. The work follows the length of the

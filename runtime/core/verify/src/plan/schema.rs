@@ -533,6 +533,25 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
+            (
+                TypeDef::FunctionLocal {
+                    ty: FunctionType::Null,
+                },
+                JsonShape::Scalar,
+            ) => Ok(()),
+            (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
+                numbered(types, 2)?;
+                require(
+                    matches!(
+                        self.ty(types[&0])?,
+                        TypeDef::FunctionLocal {
+                            ty: FunctionType::Null
+                        }
+                    ),
+                    InvalidConstant,
+                )?;
+                child(*value, types[&1])
+            }
             (TypeDef::Bool | TypeDef::Number | TypeDef::String, JsonShape::Literals { values }) => {
                 require(!values.is_empty(), InvalidConstant)?;
                 values.iter().try_for_each(|value| self.literal(ty, value))

@@ -71,6 +71,11 @@ impl<'a> Lower<'a, '_> {
                 let ty = self.ty(TypeDef::Array { element: ty });
                 (ty, JsonShape::Array { element })
             }
+            Ty::Null => (self.null_type(), JsonShape::Scalar),
+            Ty::Nullable(t) => {
+                let (value, ty) = self.json_shape(f, t)?;
+                (self.nullable(ty), JsonShape::Nullable { value })
+            }
             Ty::Optional(t) => {
                 let (value, ty) = self.json_shape(f, t)?;
                 (self.optional(ty), JsonShape::Optional { value })

@@ -102,9 +102,9 @@ kept. If a declared field is missing or has another type, the event is refused
 and changes nothing. The message names the place, for example
 `JSON.parse at [2].loaves: expected a number, found a string`.
 
-`JSON.parse` takes no `null`: the compiler refuses a declared type that contains
-it. If a service sends `null` in a field that you do not use, leave the field
-out of the type.
+If a service sends `null` for a field, declare `note: string | null`. If it can
+also leave the field out, declare `note?: string | null`. A `null` in a field
+declared `note?: string` does not match.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
 more than 1,048,576 characters. The work of an event is limited too. Reading 1,000

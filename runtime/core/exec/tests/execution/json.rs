@@ -244,6 +244,14 @@ fn json_that_does_not_match_its_declared_type_names_the_place() {
 /// Writes text with a handler whose body is `body`, for one event text.
 #[track_caller]
 fn stringified(body: &str, source: &str) -> Value {
+    let (app, run) = handled(body, source);
+    assert!(run.result.is_ok(), "{body}: {:?}", run.result);
+    app.written(&run, "out")
+}
+
+/// Runs a handler whose body is `body` for one event text.
+#[track_caller]
+fn handled(body: &str, source: &str) -> (App, Run) {
     let pattern = r#"
         import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
         type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
@@ -253,8 +261,7 @@ fn stringified(body: &str, source: &str) -> Value {
     "#;
     let mut app = App::new(&pattern.replace("BODY", body));
     let run = app.load(source);
-    assert!(run.result.is_ok(), "{body}: {:?}", run.result);
-    app.written(&run, "out")
+    (app, run)
 }
 
 #[test]
@@ -274,6 +281,86 @@ fn json_text_leaves_out_an_absent_field_and_keeps_the_place_of_an_element() {
         ),
     ] {
         assert_eq!(stringified(body, ""), text(written), "{body}");
+    }
+}
+
+#[test]
+fn json_keeps_null_apart_from_a_missing_field() {
+    let body = r#"
+        type Order = { closed: string | null; note?: string | null; tag?: string };
+        const order: Order = JSON.parse(text);
+        const show = (x: string | null | undefined): string =>
+            x === undefined ? "absent " : x === null ? "null " : "<" + x + "> ";
+        s.out = show(order.closed) + show(order.note) + show(order.tag) + JSON.stringify(order);
+    "#;
+    for (source, written) in [
+        (
+            r#"{"closed":null,"note":null}"#,
+            r#"null null absent {"closed":null,"note":null}"#,
+        ),
+        (
+            r#"{"closed":null}"#,
+            r#"null absent absent {"closed":null}"#,
+        ),
+        (
+            r#"{"closed":"","note":"n","tag":"t"}"#,
+            r#"<> <n> <t> {"closed":"","note":"n","tag":"t"}"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+    let copy = |ty| format!("const x: {ty} = JSON.parse(text); s.out = JSON.stringify(x);");
+    for (ty, source, message) in [
+        (
+            "{ closed: string | null }",
+            "{}",
+            " at closed: expected a string or null, found nothing",
+        ),
+        (
+            "{ closed: string | null }",
+            r#"{"closed":1}"#,
+            " at closed: expected a string or null, found a number",
+        ),
+        (
+            "{ note?: string }",
+            r#"{"note":null}"#,
+            " at note: expected a string, found null",
+        ),
+        (
+            "null[]",
+            "[null,0]",
+            " at [1]: expected null, found a number",
+        ),
+        (
+            "('a' | 'b' | null)[]",
+            r#"["c"]"#,
+            r#" at [0]: expected "a" or "b" or null, found a string"#,
+        ),
+        (
+            "{ kind: 'a' } | { kind: 'b' } | null",
+            r#"{"kind":"c"}"#,
+            r#": expected an object with "kind" set to "a" or "b" or null, found an object"#,
+        ),
+    ] {
+        let (_, run) = handled(&copy(ty), source);
+        assert_eq!(
+            run.result.unwrap_err().fault,
+            RunFault::FailedAssertion(format!("JSON.parse{message}").as_str().into()),
+            "{ty}"
+        );
+    }
+    for (ty, source) in [
+        ("null", "null"),
+        ("(number | null)[]", "[1,null]"),
+        ("[string | null, number]", "[null,2]"),
+        ("('a' | 'b' | null)[]", r#"["b",null]"#),
+        (
+            "({ kind: 'a' } | { kind: 'b' } | null)[]",
+            r#"[null,{"kind":"b"}]"#,
+        ),
+        ("(string | number | null)[]", r#"["x",null,3]"#),
+    ] {
+        assert_eq!(stringified(&copy(ty), source), text(source), "{ty}");
     }
 }
 

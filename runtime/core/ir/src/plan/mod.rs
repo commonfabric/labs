@@ -570,7 +570,7 @@ tagged! {
     /// that the type table omits. Another shape is named by its constant,
     /// which precedes this one.
     JsonShape {
-        // Every value of a scalar or enum type.
+        // Every value of a scalar or enum type, or of the type of `null`.
         0 => Scalar,
         // Only the listed values of a scalar type.
         1 => Literals { values: Vec<Literal> },
@@ -584,6 +584,8 @@ tagged! {
         6 => Union { cases: Vec<ConstantId> },
         // Records that a required string field tells apart.
         7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+        // Case 0 of the type is `null`, and case 1 has this shape.
+        8 => Nullable { value: ConstantId },
     }
 }
 
@@ -660,6 +662,7 @@ tagged! {
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
         // Tag 18 is reserved.
+        19 => Null,
     } validate validate_record_fields
 }
 

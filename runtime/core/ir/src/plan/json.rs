@@ -162,6 +162,15 @@ impl ExecutablePlan {
                 let case = cases.get(tag as usize).ok_or(Error::InvalidOperands)?;
                 self.json_data(*case, *payload, fuel)?
             }
+            (JsonShape::Nullable { value: shape }, Literal::Union { tag: 1, payload }) => {
+                self.json_data(*shape, *payload, fuel)?
+            }
+            (JsonShape::Nullable { .. }, Literal::Union { tag: 0, payload })
+                if *payload == Literal::Null =>
+            {
+                Data::Null
+            }
+            (JsonShape::Scalar, Literal::Null) if is_null(ty) => Data::Null,
             (JsonShape::Scalar | JsonShape::Literals { .. }, value) => {
                 Data::Scalar(match (ty, value) {
                     (TypeDef::Bool, Literal::Bool { value }) => ScalarValue::Bool(value),
@@ -200,13 +209,28 @@ struct Reader<'a, 'f> {
 
 impl<'a> Reader<'a, '_> {
     fn read(&mut self, id: ConstantId, data: Data) -> Result<Literal> {
+        self.read_as(id, id, data)
+    }
+
+    /// Reads a value. A refusal names what fits the shape `whole`, which also
+    /// admits `null` or absence.
+    fn read_as(&mut self, whole: ConstantId, id: ConstantId, data: Data) -> Result<Literal> {
         self.fuel.charge(1)?;
         let plan = self.plan;
         let (ty, shape) = plan.json(id)?;
         Ok(match (shape, data) {
             (JsonShape::Optional { value }, data) => Literal::Some {
-                value: Box::new(self.read(*value, data)?),
+                value: Box::new(self.read_as(whole, *value, data)?),
             },
+            (JsonShape::Nullable { .. }, Data::Null) => Literal::Union {
+                tag: 0,
+                payload: Box::new(Literal::Null),
+            },
+            (JsonShape::Nullable { value }, data) => Literal::Union {
+                tag: 1,
+                payload: Box::new(self.read_as(whole, *value, data)?),
+            },
+            (JsonShape::Scalar, Data::Null) if is_null(ty) => Literal::Null,
             (JsonShape::Array { element }, Data::Array(items)) => Literal::Array {
                 elements: items
                     .into_iter()
@@ -259,7 +283,7 @@ impl<'a> Reader<'a, '_> {
                 }
                 let data = Data::Record(entries);
                 let Some((tag, case)) = matching else {
-                    return Err(self.mismatch(id, Some(&data)));
+                    return Err(self.mismatch(whole, Some(&data)));
                 };
                 Literal::Union {
                     tag,
@@ -293,9 +317,9 @@ impl<'a> Reader<'a, '_> {
                 } else if let Some(choice) = self.admits(ty, shape, &found)? {
                     return Ok(choice.unwrap_or(found));
                 }
-                return Err(self.mismatch(id, Some(&Data::Scalar(value))));
+                return Err(self.mismatch(whole, Some(&Data::Scalar(value))));
             }
-            (_, data) => return Err(self.mismatch(id, Some(&data))),
+            (_, data) => return Err(self.mismatch(whole, Some(&data))),
         })
     }
 
@@ -471,6 +495,10 @@ impl<'a> Reader<'a, '_> {
         let (ty, shape) = plan.json(id)?;
         match shape {
             JsonShape::Optional { value } => return self.expected(*value, expected),
+            JsonShape::Nullable { value } => {
+                self.expected(*value, expected)?;
+                expected.add("null", 1, [Name::Kind("null")]);
+            }
             JsonShape::Array { .. } => expected.add("array", 1, [Name::Kind("an array")]),
             JsonShape::Tuple { elements } => {
                 expected.add("array", 1, [Name::Tuple(elements.len())])
@@ -536,6 +564,7 @@ impl<'a> Expected<'a> {
         let (kind, article) = match ty {
             TypeDef::Bool => ("boolean", "a boolean"),
             TypeDef::Number => ("number", "a number"),
+            ty if is_null(ty) => ("null", "null"),
             _ => ("string", "a string"),
         };
         match (shape, ty) {
@@ -588,6 +617,15 @@ impl Message {
         self.push("\"");
         Ok(())
     }
+}
+
+fn is_null(ty: &TypeDef) -> bool {
+    matches!(
+        ty,
+        TypeDef::FunctionLocal {
+            ty: FunctionType::Null
+        }
+    )
 }
 
 /// Reports whether a path can name the field without quotes.
