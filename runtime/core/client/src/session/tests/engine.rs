@@ -27,6 +27,8 @@ async fn baseline(
         assert!(!opts.rows);
         assert!(!request.include_changes);
         assert_eq!(request.view, 19);
+        // A host that names no window shows every row the session allows.
+        assert_eq!(request.window.count, 100);
         let mut w = Writer::payload();
         w.len(32).unwrap();
         w.bytes(&[8; 32]).unwrap();
@@ -274,6 +276,8 @@ async fn a_mismatched_plan_does_not_activate_the_mount() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut client, mut peer) = signed_session(Journal(dir.path().to_owned()), true).await?;
     let (_stream, mount) = baseline(&client, &mut peer, 7).await?;
+    assert_eq!(mount.plan(), [5; 32]);
+    assert!(mount.refusal().is_some());
     let event = gesture(&client, mount.id())?;
     assert!(client.submit_fixture(&mount, &event).await.is_err());
     Ok(())

@@ -55,6 +55,7 @@ impl ClientError {
             let class = reply["class"]
                 .as_str()
                 .or_else(|| reply["reason"].as_str())
+                .or_else(|| reply["status"].as_str().filter(|s| *s == "plan-changed"))
                 .map(str::to_owned);
             let message = reply["message"]
                 .as_str()
@@ -166,6 +167,14 @@ mod tests {
                 matches!(error, ClientError::Refused { class: Some(class), .. } if class == reason)
             );
         }
+    }
+
+    #[test]
+    fn an_answer_from_another_plan_says_so() {
+        let error = ClientError::classify(Failure(json!({"status":"plan-changed"})).into());
+        assert!(
+            matches!(error, ClientError::Refused { class: Some(class), .. } if class == "plan-changed")
+        );
     }
 
     #[test]

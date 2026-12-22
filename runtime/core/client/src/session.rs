@@ -207,6 +207,8 @@ where
         let message = format!("Server returned {}", response.status());
         return Err(if response.status() == hyper::StatusCode::NOT_FOUND {
             ClientError::NotFound(message)
+        } else if response.status().is_server_error() {
+            ClientError::Unreachable(message)
         } else {
             ClientError::Refused {
                 class: Some(response.status().to_string()),

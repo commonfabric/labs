@@ -176,6 +176,14 @@ private fun composer(
                         pending = null
                         "Refused"
                     }
+                    "fault" -> {
+                        pending = null
+                        "Failed"
+                    }
+                    "plan-changed" -> {
+                        pending = null
+                        "The app was updated. Nothing was saved."
+                    }
                     "offline" -> {
                         pending = event
                         if (event == null) "Offline. Nothing was sent."

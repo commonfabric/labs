@@ -43,6 +43,28 @@ and explicitly prepared ordinary calls across a restart. Both the deployment and
 device must enable output retention. A stored window confers no authority
 to submit a gesture.
 
+The store keeps an output window only when each label in it, including the
+labels of existence, has no confidentiality or only clauses of a single
+expiry (LABEL-4). It keeps no window with a redacted enforcer or a field
+without a label. The earliest expiry and the lifetime of CONN-5 limit how
+long it keeps a window. A delivery that makes a window ineligible removes the
+copy.
+
+Only the contents of records are encrypted, and not the pages that REPLICA-42
+names. Query identifiers, plan hashes, sizes, generations, positions and
+deadlines can be read from the file. Over the budget, the store removes
+windows that no running client shows: first those too large to fit, then the
+least recently used. When live windows alone fill the budget, it does not
+keep a new or growing window.
+
+The server uses `replica` only to permit output retention. It serves no kind
+of hold, extent, flag `held` or message `released`, and its `welcome` states
+no bounds on holding or on the queue. The client applies bounds of its own to
+the queue: 32 calls, including failures that the person has not dismissed,
+and 1 MiB or the replica's budget, whichever is smaller. It puts no bound on
+the age of a queued call. The permission to queue a verb while disconnected
+lasts as long as the retention lifetime.
+
 A reader can keep the public server description even when the deployment
 offers no output retention. The client checks the signature, deployment,
 origin and original lifetime on each offline lookup. The writer can skip
@@ -72,8 +94,11 @@ Named data windows and on-disk holds use separate storage.
 For retained outputs the session registers each subscription before sending
 its request. The writer applies a delivery to its own confirmed windows.
 It commits the eligible images, their positions and withdrawals in one
-SQLite transaction. A hidden view or a full host inbox does not delay a
-withdrawal. A one-shot preload has no live subscription.
+SQLite transaction. Deliveries wait for the writer in memory, up to 16 MiB.
+A delivery over that limit removes the stored copies of the windows that it
+updates, and those windows stay online until their next subscription. A
+hidden view or a full host inbox does not delay a withdrawal. A one-shot
+preload has no live subscription.
 
 Native clients sharing a reader's database register live output windows.
 An offline read registers its window in the read transaction. The writer
@@ -550,7 +575,7 @@ client hold anything.
   | Committed | Applies it. Predicted identifiers are replaced by the server's (CLIENT-46) |
   | Refused | Removes the event and each event that depends on it (CLIENT-48), returns session-scope writes (CLIENT-54), and adds each to the list of REPLICA-37 |
   | `plan-changed` | The handler is gone or no longer accepts the arguments (LIFE-14). As for a refusal, after loading the new plan (CLIENT-26) |
-  | `busy` | Waits and sends again in order (CLIENT-24). The rate of SERVER-24 paces a long queue |
+  | `busy` | Keeps the event as uncertain, because it may have committed (CALL-7). Waits and sends again in order (CLIENT-24). The rate of SERVER-24 paces a long queue |
   | `fault` | As for a refusal |
 
   An edit of a text field stated against a version older than the store
@@ -592,11 +617,15 @@ client hold anything.
   | A delta removes a row the reader may no longer read (REPLICA-22) | The row |
   | A `refusal` for a hold other than for a bound (SPACE-15, LABEL-33) | The hold and its rows |
   | `closing` with the reason `authority` (IDENT-20) | The whole replica of that reader, apart from its unsettled events |
+  | The server refuses the reader's session for its authentication, its authority or its features (CONN-7), or a new session offers no retention that covers the kept rows (CONN-5) | The whole replica of that reader, apart from its unsettled events |
   | The principal is removed from the device, or the person signs out | The whole replica and its key |
   | No session has confirmed a hold for longer than the lifetime `welcome` last stated | The hold and its rows |
   | The space's generation changed (REPLICA-20) | Every hold of the space |
 
-  The fifth row bounds how long a device that is never connected again
+  No other failure to connect removes a row. A server that is unreachable,
+  busy or unavailable has said nothing about the reader's access.
+
+  The sixth row bounds how long a device that is never connected again
   shows rows after a revocation it could not be told of. The lifetime is
   measured by the device's clock.
 - **REPLICA-41.** The replica protects against two things: another reader,

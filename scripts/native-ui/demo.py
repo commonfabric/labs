@@ -186,15 +186,20 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
                 def fixture(*args):
                     return json.loads(sp.check_output([bin / "cf", *args], env=env, timeout=60))
 
-                def install(name):
-                    entry = base / "render-host" / name / "main.tsx"
+                def install(name, entry):
                     fixture("check", space, entry, "--first")
                     saved = fixture("save", space, entry, "--lock", fresh / f"{name}.lock")
                     return fixture("instantiate", space, saved["lineage"], "--bindings", "{}")["instance"]
 
                 bulletin = json.loads((fresh / "catalog.json").read_text())["sources"]["bulletin"]
                 sp.run([bin / "examples/passive", fresh, bulletin], timeout=60, check=True)
-                guest = install("read-only")
+                (fresh / "counter").mkdir()
+                counter = fresh / "counter/main.tsx"
+                shutil.copy(root / "patterns/examples/counter/main.tsx", counter)
+                sp.run(["deno", "run", "-A", "--frozen", "render-host/update.ts",
+                        "--disposable", fresh, space, install("counter", counter)],
+                       cwd=base, timeout=100, check=True)
+                guest = install("read-only", base / "render-host/read-only/main.tsx")
                 sp.run(["deno", "run", "-A", "--frozen", "render-host/guest-live.ts",
                         "--disposable", fresh, guest], cwd=base, timeout=100, check=True)
             elif options.serve:

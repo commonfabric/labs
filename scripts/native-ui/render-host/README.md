@@ -85,9 +85,35 @@ traffic uses the same messages in both directions.
 4. On lease loss send `{kind:"reset"}` and close any native prompt. The page
    retires the renderer, guest ports, pending service calls and frame
    acknowledgment. It announces `ready` again with the current pane visibility.
-   Send a fresh configuration and restart sequence numbering at one.
-5. The page clears the renderer on `{kind:"close"}`. On invalid delivery it
+   Send a fresh configuration and restart sequence numbering at one. The host
+   also resets the page when it mounts the view again on the same connection.
+5. The host sends `{kind:"notice",text}` to say what happened to the person's
+   last action. The page shows the text above the pattern, outside the element
+   that the pattern draws. A null `text` removes it.
+6. The page clears the renderer on `{kind:"close"}`. On invalid delivery it
    clears the renderer and sends `{kind:"error",reason}`. Retire that mount.
+
+## Outcomes and pattern updates
+
+The host keeps the event ID of each action until it knows the outcome. A refused
+or failed action, and one whose result the person may not see, leaves the page
+mounted with a notice. The host answers every other outcome with a new mount,
+because the mounted core still shows a prediction for that action.
+
+After a `busy` answer, a lost connection or a new mount, the host asks the
+server for the outcome of each open action, in the order that the person took
+them. Until it has the answers, the page refuses further actions and says that
+it is checking. An ordinary action that never reached the server is not sent
+again. Its gesture belongs to the retired mount, so the notice says that it did
+not run.
+
+A save that changes a pattern ends the session of every open view of it. The
+host connects again and mounts the new plan. When the server ends only the view,
+or sends it from another plan, the host resolves the address again. If the
+instance runs a new plan, the host mounts it. If the plan is the same, the
+refusal is final and the page closes. A `busy` refusal is retried after the
+delay that the server states. The [update test](update.ts) in `--verify-native`
+saves a new version while a page and a data feed are open.
 
 ## Pending display values
 
@@ -97,8 +123,9 @@ The host pairs that number with the event returned by its mounted core. Only an
 ordinary event accepted by the mounted core can start a preview. The host paints
 before waiting for submission capacity. A receipt can reach the writer before
 the engine applies its frame, so the host checks which events are still pending
-in the engine. A busy outcome leaves the event pending. A lost session clears
-every preview. Reviewed controls use the confirmation path.
+in the engine. A busy outcome leaves the event pending until its outcome is
+known. A new mount clears every preview. Reviewed controls use the confirmation
+path.
 
 A change batch may include `start` for one display and `ended` for a list of
 displays. A skipped preview also appears in `ended` to release its capture. The

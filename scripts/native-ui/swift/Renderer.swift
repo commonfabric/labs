@@ -306,7 +306,7 @@ struct Reader: View {
             if problem { Text("Subscription ended. Reopen this window.") }
             else if let screen {
                 if screen.status == "stored" { Text("Stored snapshot") }
-                if let error = screen.actionError { Text(error).foregroundStyle(.red) }
+                if let notice = screen.actionError { Text(notice).foregroundStyle(.secondary) }
                 if let key=mode.expanded, let scene=screen.root.scene(key) {
                     ScenePanel(node:scene,snapshot:screen.status == "stored",send:send,expanded:true)
                 } else {

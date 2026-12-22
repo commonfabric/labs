@@ -11,7 +11,7 @@ impl Replica {
             && let Some((hash, bytes)) = core.native_archive(mount.id())
             && client.check_guest_mount(mount, hash).is_ok()
         {
-            let _ = self.writer.try_send(Work::Archive(hash, bytes, permit));
+            self.writer.send(Work::Archive(hash, bytes, permit));
         }
     }
 

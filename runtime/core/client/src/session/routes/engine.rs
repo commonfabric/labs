@@ -35,6 +35,7 @@ pub struct EngineStream {
 pub struct EngineMount {
     id: u32,
     space: Id,
+    plan: Id,
     #[cfg(any(feature = "engine", test))]
     address: Address,
     // One gesture at a time may occupy the signing slot. Acquire in
@@ -55,6 +56,19 @@ impl EngineMount {
         self.space
     }
 
+    /// The plan that the instance ran when this view was requested.
+    pub fn plan(&self) -> Id {
+        self.plan
+    }
+
+    /// Why the server ended this view, if it did. A view that arrives from
+    /// another plan counts as refused. Mount it again to see the new plan.
+    pub fn refusal(&self) -> Option<Refusal> {
+        let state = self.inbox.routes.state.lock().unwrap();
+        let mounts = &state.engine.as_ref()?.mounts;
+        mounts.get(&self.id)?.refusal
+    }
+
     /// Waits until the unsubscribe has left the host.
     pub async fn unmount(mut self) -> ClientResult<()> {
         self.inbox
@@ -73,6 +87,7 @@ pub(super) struct Mount {
     view: u32,
     session: Option<Id>,
     signing: Option<Id>,
+    refusal: Option<Refusal>,
 }
 
 pub(super) struct Queue {
@@ -143,8 +158,10 @@ impl Queue {
                     && reader.text_bytes().ok() == Some(self.principal.as_slice())
                 {
                     pin.session = Some(session);
+                    pin.refusal = None;
                     ServerMessage::First(m)
                 } else {
+                    pin.refusal = Some(Refusal::Refused);
                     ServerMessage::Refusal(RefusalMessage {
                         seq: m.seq,
                         sub_id: id,
@@ -159,6 +176,7 @@ impl Queue {
                 if matches!(m.reason, Refusal::Limit { .. }) {
                     m.reason = Refusal::Refused;
                 }
+                pin.refusal = Some(m.reason);
                 ServerMessage::Refusal(m)
             }
             other => other,
@@ -399,7 +417,9 @@ impl Client {
         if t.export.name != "[UI]" {
             return Err(usage("Expected the UI export").into());
         }
-        let count = read.count.unwrap_or(50.min(self.limits.window));
+        // A host that names no window shows the whole view, up to the
+        // number of rows that the session allows.
+        let count = read.count.unwrap_or(self.limits.window);
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
         }
@@ -434,6 +454,7 @@ impl Client {
             view: t.export.id,
             session: None,
             signing: None,
+            refusal: None,
         };
         let inbox = self
             .start_routed(Key::Request(id), bytes, true, super::Route::Mount(pin))
@@ -441,6 +462,7 @@ impl Client {
         Ok(EngineMount {
             id,
             space,
+            plan: t.description.plan_hash.0,
             #[cfg(any(feature = "engine", test))]
             address: t.address,
             #[cfg(any(feature = "engine", test))]

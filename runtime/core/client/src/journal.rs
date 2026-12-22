@@ -70,6 +70,8 @@ pub struct Journal(pub PathBuf);
 mod queued;
 #[cfg(feature = "replica")]
 pub use queued::QueueWatch;
+#[cfg(feature = "replica")]
+pub(crate) use queued::lost_calls;
 
 // Allow one full request frame and as much space for arguments and metadata.
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
@@ -700,10 +702,13 @@ impl Client {
     }
 
     // CALL-10. A missing receipt only licenses replay within retained history.
+    // A gesture made on a rendered view is signed for that mount only, so it
+    // needs the person again, as a reviewed one does.
     async fn recover_call(&mut self, entry: &Entry) -> Result<Option<LabeledOutcome>> {
-        let (created, reviewed) = match ClientMessage::decode_scoped(&entry.request) {
+        let (created, gesture) = match ClientMessage::decode_scoped(&entry.request) {
             Ok((ClientMessage::Event(event), _, _)) => {
-                (event.created_at_ms, event.evidence.is_some())
+                let mounted = event.client_event_id.len() == 40;
+                (event.created_at_ms, mounted || event.evidence.is_some())
             }
             _ if entry.verb == "save" => (entry.timestamp as f64, false),
             _ => return Ok(None),
@@ -712,7 +717,7 @@ impl Client {
         if result.json["status"] == "not-recorded" {
             if uncertain_miss(&result.json, entry.sent_generation, created)? {
                 result.json["status"] = json!("unknowable");
-            } else if reviewed {
+            } else if gesture {
                 result.json["status"] = json!("fresh-gesture-required");
             } else {
                 return Ok(None);

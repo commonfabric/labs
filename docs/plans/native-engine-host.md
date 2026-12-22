@@ -215,6 +215,10 @@ baseline. A changed view gets a new baseline. Bounded one-shot preloads
 allow local slicing within the retained extent. The queue preserves retry
 deadlines and dependency IDs. The sender checks prerequisite receipts in
 the confirmed generation before replay.
+A queued call states the plan it was prepared under, and the server decides
+whether a later plan still accepts it. Time offline does not end a call.
+A damaged file is replaced, with the calls that can still be read.
+
 On Android, retained Topics and detail screens opened cold with no port
 forwarding. Restoring the connection re-enabled the composer and delivered
 a new reply. A verified single-row public notice reopened as text with a

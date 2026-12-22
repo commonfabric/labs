@@ -9,6 +9,7 @@ mod guest;
 mod refusals;
 #[cfg(test)]
 mod repeated_taps;
+mod setback;
 mod web;
 mod widget;
 pub use frames::Frames;
@@ -21,6 +22,7 @@ use commonfabric_core_client::{
 use commonfabric_core_identity::SigningKey;
 use frame::{Action, Frame, fill};
 use serde_json::{Value as J, json};
+use setback::Setback;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -433,6 +435,7 @@ async fn maintain(
     let journal = base.join(env["CF_JOURNAL"].as_str().ok_or("Missing journal")?);
     let mut delay = 1;
     loop {
+        let mut wait = Duration::ZERO;
         match open_lease(
             server,
             creds.clone(),
@@ -471,18 +474,19 @@ async fn maintain(
                     return Err(e);
                 }
             }
-            Err(error) => match ClientError::classify(error) {
-                ClientError::Unreachable(_) | ClientError::Timeout => (),
-                error => {
+            Err(error) => match Setback::of(error) {
+                (Setback::Wait(stated), _) => wait = stated,
+                (Setback::Refused, error) => {
                     if let Some(replica) = &storage {
                         let store = replica.store.clone();
                         tokio::task::spawn_blocking(move || store.withdraw()).await??;
                     }
                     return Err(error.into());
                 }
+                (Setback::Ended, error) => return Err(error.into()),
             },
         }
-        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        tokio::time::sleep(wait.max(Duration::from_secs(delay))).await;
         delay = (delay * 2).min(15);
     }
 }
@@ -701,23 +705,57 @@ const CHECKING: &str = "Checking whether the action ran.";
 const NOT_RUN: &str = "The action did not run. Check it and try again.";
 const UNKNOWN: &str = "Cannot tell whether the action ran. Check the view before trying again.";
 const EXPIRED: &str = "Review expired. Check the new details before trying again.";
+const REFUSED: &str = "Action refused";
+const FAILED: &str = "The action failed.";
+const RECEIVED: &str = "The action was received. Its result is not available to you.";
+const NOT_APPLIED: &str =
+    "The action was not applied because the view changed. Check it and try again.";
 
-#[derive(Debug, PartialEq)]
+/// Ordered by how much the person needs to know about the action.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Decision {
     Committed,
-    /// The action may have run. Ask again after this many milliseconds.
-    Busy(u32),
+    /// The action settled. The server does not say whether it took effect.
+    Received,
     Refused,
+    Failed,
+    PlanChanged,
     StaleRender,
     NotRun,
     Unknown,
+    /// The action may have run. Ask again after this many milliseconds.
+    Busy(u32),
+}
+
+impl Decision {
+    fn notice(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Committed => return None,
+            Self::Received => RECEIVED,
+            Self::Refused => REFUSED,
+            Self::Failed => FAILED,
+            Self::PlanChanged => NOT_APPLIED,
+            Self::StaleRender => EXPIRED,
+            Self::NotRun => NOT_RUN,
+            Self::Unknown => UNKNOWN,
+            Self::Busy(_) => CHECKING,
+        })
+    }
+}
+
+/// Reports an answer from another version of the pattern.
+fn plan_changed(error: &ClientError) -> bool {
+    matches!(error, ClientError::Refused { class: Some(class), .. } if class == "plan-changed")
 }
 
 fn decision(reply: Result<J>) -> Result<Decision> {
     match reply.map_err(ClientError::classify) {
         Ok(reply) => match reply["status"].as_str() {
             Some("committed" | "withheld") => Ok(Decision::Committed),
+            Some("undisclosed") => Ok(Decision::Received),
             Some("rejected" | "refused") => Ok(Decision::Refused),
+            Some("fault") => Ok(Decision::Failed),
+            Some("plan-changed") => Ok(Decision::PlanChanged),
             Some("busy" | "admitted") => {
                 let after = reply["retry_after_ms"].as_u64().unwrap_or(0);
                 Ok(Decision::Busy(u32::try_from(after).unwrap_or(u32::MAX)))
@@ -730,6 +768,7 @@ fn decision(reply: Result<J>) -> Result<Decision> {
         // The journal records an event before it is sent, so this one was not.
         Err(ClientError::JournalUnknown(_)) => Ok(Decision::NotRun),
         Err(error) if error.is_busy() => Ok(Decision::Busy(error.retry_after_ms().unwrap_or(0))),
+        Err(error) if plan_changed(&error) => Ok(Decision::PlanChanged),
         Err(error) if error.is_refused() => Ok(Decision::Refused),
         Err(error) => Err(error.into()),
     }
@@ -996,28 +1035,22 @@ impl Mount {
                     continue;
                 }
                 self.unsettled = None;
-                opening = match (outcome, tapped) {
+                match (outcome, tapped) {
                     (Decision::Committed, Some(token)) => {
                         frame.controls.remove(&token);
                         trace("committed", generation);
                         continue;
                     }
-                    (Decision::Refused, _) => {
-                        frames.publish(notice(&snapshot, "Action refused"))?;
+                    (Decision::Refused | Decision::Failed | Decision::NotRun, _) => {
+                        let text = outcome.notice().unwrap_or(REFUSED);
+                        frames.publish(notice(&snapshot, text))?;
                         continue;
                     }
-                    (Decision::NotRun, _) => {
-                        frames.publish(notice(&snapshot, NOT_RUN))?;
-                        continue;
-                    }
-                    // Refresh the view only. A new control and receipt require
-                    // another activation by the person reviewing the action.
-                    (Decision::StaleRender, _) => Some(json!(EXPIRED)),
-                    (Decision::Unknown, _) => Some(json!(UNKNOWN)),
-                    // This frame can show the state before a late outcome. The
-                    // next tap needs the state after it, without the notice.
-                    _ => Some(J::Null),
-                };
+                    // This frame can predate the outcome, an update of the
+                    // pattern or the terms of a review. Another tap needs a
+                    // new control. A null notice drops an earlier one.
+                    _ => opening = Some(outcome.notice().map_or(J::Null, |text| json!(text))),
+                }
                 client.unfollow(stream).await?;
                 break;
             }

@@ -4,8 +4,8 @@
 
 use super::*;
 use std::{
+    ffi::OsStr,
     fs::{File, OpenOptions},
-    path::PathBuf,
 };
 
 pub(super) struct Instance {
@@ -14,9 +14,7 @@ pub(super) struct Instance {
     _lock: File,
 }
 
-fn lock(path: &Path, slot: i64) -> Result<Option<File>> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".instance-{slot}"));
+fn open_lock(name: &OsStr) -> Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -29,8 +27,44 @@ fn lock(path: &Path, slot: i64) -> Result<Option<File>> {
     }
     let file = options.open(name)?;
     if !file.metadata()?.is_file() {
-        return Err("Expected an instance lock file".into());
+        return Err("Expected a lock file".into());
     }
+    Ok(file)
+}
+
+pub(super) enum Hold {
+    Shared,
+    Exclusive,
+}
+
+/// Waits for a lock that other processes hold only while they open a file.
+pub(super) fn lock_file(name: &OsStr, hold: Hold) -> Result<File> {
+    let file = open_lock(name)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation::{LockExclusive, LockShared};
+        let operation = match hold {
+            Hold::Shared => LockShared,
+            Hold::Exclusive => LockExclusive,
+        };
+        while let Err(error) = rustix::fs::flock(&file, operation) {
+            if error != rustix::io::Errno::INTR {
+                return Err(error.into());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    match hold {
+        Hold::Shared => file.lock_shared()?,
+        Hold::Exclusive => file.lock()?,
+    }
+    Ok(file)
+}
+
+fn lock(path: &Path, slot: i64) -> Result<Option<File>> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".instance-{slot}"));
+    let file = open_lock(&name)?;
     #[cfg(unix)]
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(file)),

@@ -123,6 +123,8 @@ async function exercise(page: Page) {
     );
     expect(await receive()).toEqual({ kind: "ready", visible: true });
     await send({ kind: "configure", features: ["review"] });
+    const outcome = "<b>Action refused</b>";
+    await send({ kind: "notice", text: outcome });
     const frame = { kind: "changes", seq: 1, data: button(mode === "webkit") };
     if (mode === "webkit") {
       await page.evaluate((json) => {
@@ -134,6 +136,9 @@ async function exercise(page: Page) {
     }
     expect(await receive()).toEqual({ kind: "applied", seq: 1 });
     expect(await page.locator("cf-button").textContent()).toBe("Choose");
+    expect(await page.locator("body > aside").textContent()).toBe(outcome);
+    expect(await page.locator("main aside, aside b").count()).toBe(0);
+    await send({ kind: "notice", text: null });
     expect(await page.evaluate(() => !!customElements.get("cf-button"))).toBe(
       true,
     );
@@ -159,6 +164,7 @@ async function exercise(page: Page) {
     }
     await send({ kind: "visibility", visible: false });
     expect(await receive()).toEqual({ kind: "visibility", visible: false });
+    expect(await page.locator("aside").count()).toBe(0);
     await page.locator("cf-button").click();
     await send({ kind: "visibility", visible: true });
     expect(await receive()).toEqual({ kind: "visibility", visible: true });

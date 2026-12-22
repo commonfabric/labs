@@ -46,7 +46,7 @@ impl Replica {
             if discovery.observed > current.observed {
                 *pending = Some(discovery);
             }
-        } else if self.writer.try_send(Work::Description).is_ok() {
+        } else if self.writer.send(Work::Description) {
             *pending = Some(discovery);
         }
     }

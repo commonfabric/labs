@@ -413,7 +413,10 @@ private fun RequestForm(files: File, data: FabricData, items: List<QueuedCall>) 
         items.isEmpty() -> BasicText("No outstanding requests")
         else -> items.forEach { item ->
             key(item.event) {
-                BasicText("${item.address.substringAfterLast('/')} · ${item.event.take(8)} · ${item.status}")
+                val name = item.address.substringAfterLast('/').ifEmpty { "Request" }
+                val status = if (item.status == "possibly-lost") "Some queued requests may have been lost."
+                else item.status
+                BasicText("$name · ${item.event.take(8)} · $status")
                 item.dependency?.let { BasicText("Depends on ${it.take(8)}") }
                 if (item.dismissible) button("Dismiss", ready) {
                     perform {

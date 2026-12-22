@@ -1,5 +1,6 @@
-//! A person can tap again before the outcome of the first tap is known.
-//! These tests count the events that a scripted server receives.
+//! A person can tap again before the outcome of the first tap is known, and
+//! not every outcome says that the action took effect. These tests script the
+//! answers of a server and count the events that it receives.
 use super::*;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 use tokio::sync::Semaphore;
@@ -212,5 +213,33 @@ async fn a_new_connection_settles_the_action_that_the_last_one_sent() -> Result<
     driven?;
     assert!(after.sent().is_empty());
     assert_eq!(*after.0.asked.borrow(), before.sent());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_view_stays_open_and_says_what_happened_to_each_action() -> Result<()> {
+    let told = [
+        (json!({"status":"undisclosed"}), RECEIVED),
+        (json!({"status":"fault"}), FAILED),
+        (json!({"status":"plan-changed"}), NOT_APPLIED),
+    ];
+    let server = Server::new(told.iter().map(|(reply, _)| Ok(reply.clone())));
+    let (mut mount, output, person) = Person::mount()?;
+    let drive = mount.drive(server.clone(), &output, None);
+    let tapping = async {
+        let mut frame = person.look().await?;
+        for (count, (reply, text)) in told.iter().enumerate() {
+            frame = person.tap(&frame).await?;
+            assert_eq!(frame["actionError"], *text, "{reply}");
+            assert_eq!(frame["status"], "current");
+            assert_eq!(server.sent().len(), count + 1);
+        }
+        drop(person);
+        Result::Ok(())
+    };
+    let (driven, tapped) = tokio::join!(drive, tapping);
+    tapped?;
+    driven?;
+    assert!(server.0.asked.borrow().is_empty());
     Ok(())
 }

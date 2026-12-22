@@ -3,6 +3,7 @@
 
 use super::*;
 use commonfabric_core_client::{OutputWindow, StoredLease};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
@@ -13,6 +14,8 @@ type Packet = (Option<std::sync::Weak<()>>, J, Option<StoredLease>);
 struct Publisher {
     channel: channel::Sender<Packet>,
     lease: Option<Arc<()>>,
+    /// The server ended a follow, and has delivered nothing since.
+    refused: Cell<bool>,
 }
 
 impl Publisher {
@@ -20,6 +23,13 @@ impl Publisher {
         self.channel
             .try_send((self.lease.as_ref().map(Arc::downgrade), value, None))?;
         Ok(())
+    }
+
+    /// Whether to ask once more for an export that the server refused. It ends
+    /// a follow in the same way for an update of the pattern and for lost
+    /// access, and only the next answer tells which it was.
+    fn asks_again(&self, error: &ClientError) -> bool {
+        matches!(error, ClientError::NotFound(_)) && !self.refused.replace(true)
     }
 
     async fn reconnect(&mut self) -> Result<()> {
@@ -199,6 +209,7 @@ impl Session {
         let output = Publisher {
             channel: output,
             lease: (input["op"] == "follow").then(|| Arc::new(())),
+            refused: Cell::new(false),
         };
         self.data
             .try_send(Request {
@@ -354,12 +365,15 @@ async fn dispatch(
         }
         let Err(error) = result else { return Ok(()) };
         let error = ClientError::classify(error);
-        if !matches!(error, ClientError::Unreachable(_) | ClientError::Timeout) {
+        let lost = matches!(error, ClientError::Unreachable(_) | ClientError::Timeout);
+        if !lost && !out.asks_again(&error) {
             return Err(error.into());
         }
         // A retry never extends a live observation across leases.
         out.reconnect().await?;
-        wait_for_rebind(&mut source).await?;
+        if lost {
+            wait_for_rebind(&mut source).await?;
+        }
     }
 }
 
@@ -546,6 +560,7 @@ async fn execute(
             let mut follow = client.read_export(&address, &args, options, once).await?;
             loop {
                 out.try_send(image.next(&mut follow).await?)?;
+                out.refused.set(false);
                 if let Some(tx) = live.take() {
                     let _ = tx.send(());
                 }
@@ -592,6 +607,19 @@ mod tests {
         request.output.try_send(current.clone()).unwrap();
         assert_eq!(feed.receive(), Some(json!({"status":"reconnecting"})));
         assert_eq!(feed.receive(), Some(current));
+    }
+
+    #[test]
+    fn only_a_second_refusal_in_a_row_ends_a_feed() {
+        let (_feed, request) = request("follow");
+        let refused = ClientError::NotFound("not-found".into());
+        assert!(request.output.asks_again(&refused));
+        assert!(!request.output.asks_again(&refused));
+        request.output.refused.set(false);
+        assert!(request.output.asks_again(&refused));
+        let other = ClientError::Protocol("Unexpected export binding".into());
+        request.output.refused.set(false);
+        assert!(!request.output.asks_again(&other));
     }
 
     #[test]

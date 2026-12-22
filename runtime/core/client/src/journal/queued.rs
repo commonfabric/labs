@@ -4,6 +4,7 @@
 use super::*;
 use crate::{Replica, read::Target};
 use commonfabric_core_identity::sha256;
+use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_protocol::describe::{Callable, Type};
 use commonfabric_core_store::replica::{Call, Database, Output};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ struct Prepared {
     target: String,
     plan: Id,
     verb: u32,
+    /// The last moment at which another call can be queued.
     expires: u64,
 }
 
@@ -37,11 +39,6 @@ struct Report {
 
 impl Report {
     fn from_call(call: &Call) -> Result<Self> {
-        let mut next = u64::MAX;
-        Self::pending(call, now(), &mut next)
-    }
-
-    fn pending(call: &Call, time: u64, next: &mut u64) -> Result<Self> {
         if call.uncertain {
             let entry = Entry::decode(&call.bytes).map_err(|_| "Malformed queued call")?;
             let (ClientMessage::Event(event), _, None) =
@@ -58,17 +55,8 @@ impl Report {
             });
         }
         let waiting: Waiting = serde_json::from_slice(&call.bytes)?;
-        let status = if time < call.created {
-            *next = (*next).min(call.created);
-            "expired"
-        } else if time >= waiting.prepared.expires {
-            "expired"
-        } else {
-            *next = (*next).min(waiting.prepared.expires);
-            "waiting"
-        };
         Ok(Self {
-            status: status.into(),
+            status: "waiting".into(),
             address: waiting.prepared.address,
             target: None,
             dependency: None,
@@ -99,6 +87,18 @@ impl Report {
     }
 }
 
+/// The entry for calls that a damaged file may have held (REPLICA-45).
+pub(crate) fn lost_calls() -> Result<Vec<u8>> {
+    let report = Report {
+        status: "possibly-lost".into(),
+        address: String::new(),
+        target: None,
+        dependency: None,
+        generation: None,
+    };
+    Ok(serde_json::to_vec(&report)?)
+}
+
 fn committed(status: &str) -> bool {
     // A withheld result still acknowledges the commit. Undisclosed
     // disposition does not establish whether the operation succeeded.
@@ -107,7 +107,7 @@ fn committed(status: &str) -> bool {
 
 // Each prerequisite precedes its dependents. Keep the identifiers even
 // after a commit, since a later lease can see a restored deployment.
-fn settle(db: &mut Database, call: &Call, reply: &Json, expires: u64, dismiss: bool) -> Result<()> {
+fn settle(db: &mut Database, call: &Call, reply: &Json, expires: u64) -> Result<()> {
     let mut report = Report::from_call(call)?;
     let status = reply["status"].as_str().ok_or("Missing outcome status")?;
     report.status = status.into();
@@ -116,11 +116,7 @@ fn settle(db: &mut Database, call: &Call, reply: &Json, expires: u64, dismiss: b
         report.dependency = Some(hex::decode(id)?.as_slice().try_into()?);
     }
     let success = committed(status);
-    let summary = if dismiss {
-        None
-    } else {
-        Some((!success, serde_json::to_vec(&report)?))
-    };
+    let summary = (!success, serde_json::to_vec(&report)?);
     let mut affected = BTreeSet::from([call.event]);
     db.settle(call, expires, summary, |child| {
         if success || !child.after.iter().any(|id| affected.contains(id)) {
@@ -207,32 +203,22 @@ fn allowed(t: &Target) -> bool {
 pub struct QueueWatch {
     replica: Replica,
     version: Option<i64>,
-    checked: u64,
-    deadline: u64,
     previous: Option<Vec<Json>>,
 }
 
 impl QueueWatch {
-    /// Check on a blocking worker at the host's notice interval. A clock
-    /// rollback or a deadline can change status without a SQLite write.
+    /// Check on a blocking worker at the host's notice interval.
     pub fn poll(&mut self) -> Result<Option<Vec<Json>>> {
-        self.poll_with(now)
-    }
-
-    fn poll_with(&mut self, mut clock: impl FnMut() -> u64) -> Result<Option<Vec<Json>>> {
         if self.replica.locally_retired() {
             return Err("Replica retired".into());
         }
         // Read the counter first. If settlement races the read transaction,
         // its commit will cause another lookup on the next poll.
         let version = self.replica.login_revision()?.ok_or("Login ended")?;
-        let time = clock();
-        if self.version == Some(version) && time >= self.checked && time < self.deadline {
+        if self.version == Some(version) {
             return Ok(None);
         }
-        let (calls, deadline, time) = self.replica.queue_snapshot(clock)?;
-        self.checked = time;
-        self.deadline = deadline;
+        let calls = self.replica.queued_calls()?;
         self.version = Some(version);
         if self.previous.as_ref() == Some(&calls) {
             return Ok(None);
@@ -289,9 +275,6 @@ impl Replica {
                     continue;
                 }
                 let report = Report::from_call(&call)?;
-                if report.status == "expired" {
-                    return Err(usage("An offline dependency expired").into());
-                }
                 if space(&parse_lenient(&report.address, None)?)? != owner {
                     return Err(usage("Expected a dependency in the same space").into());
                 }
@@ -323,27 +306,10 @@ impl Replica {
     /// Show pending calls and undismissed failures without releasing
     /// arguments, results or refusal details.
     pub fn queued_calls(&self) -> Result<Vec<Json>> {
-        self.queue_snapshot(now).map(|(items, _, _)| items)
-    }
-
-    pub fn watch_calls(&self) -> QueueWatch {
-        QueueWatch {
-            replica: self.clone(),
-            version: None,
-            checked: 0,
-            deadline: 0,
-            previous: None,
-        }
-    }
-
-    fn queue_snapshot(&self, mut clock: impl FnMut() -> u64) -> Result<(Vec<Json>, u64, u64)> {
-        let queue = self.database()?.queue(None, clock())?;
-        // A concurrent enqueue may have committed while we waited for the snapshot.
-        let time = clock();
-        let mut deadline = u64::MAX;
+        let queue = self.database()?.queue(None, now())?;
         let mut items = Vec::new();
         for call in queue.pending {
-            items.push(Report::pending(&call, time, &mut deadline)?.summary(call.event));
+            items.push(Report::from_call(&call)?.summary(call.event));
         }
         for (event, bytes) in queue.reports {
             items.push(serde_json::from_slice::<Report>(&bytes)?.summary(event));
@@ -351,18 +317,20 @@ impl Replica {
         if self.locally_retired() {
             return Err("Replica retired".into());
         }
-        Ok((items, deadline, time))
+        Ok(items)
+    }
+
+    pub fn watch_calls(&self) -> QueueWatch {
+        QueueWatch {
+            replica: self.clone(),
+            version: None,
+            previous: None,
+        }
     }
 
     /// A dismissal acknowledges only a terminal failure.
     pub fn dismiss_call(&self, event: Id) -> Result<()> {
-        let mut db = self.database()?;
-        if let Some(call) = db.calls()?.into_iter().find(|c| c.event == event)
-            && Report::from_call(&call)?.status == "expired"
-        {
-            return settle(&mut db, &call, &json!({"status":"expired"}), now(), true);
-        }
-        db.dismiss(event)
+        self.database()?.dismiss(event)
     }
 
     fn sender(&self) -> Result<Option<File>> {
@@ -387,8 +355,9 @@ fn outcome(status: &str) -> LabeledOutcome {
 }
 
 impl Client {
-    /// Pins an ordinary verb after a live description. Permission expires
-    /// with the deployment's retention grant or the reader's authority.
+    /// Pins an ordinary verb after a live description. Permission to queue
+    /// ends with the deployment's retention grant or the reader's authority.
+    /// A call queued before then waits until a session sends it.
     pub async fn prepare_offline_call(&mut self, address: &Address) -> Result<()> {
         let (replica, lifetime) = self
             .output_replica()
@@ -586,7 +555,6 @@ impl Client {
                 &current,
                 &result.json,
                 now().saturating_add(self.retry_window_ms),
-                false,
             )?;
         }
         Ok(Some(result))
@@ -670,11 +638,9 @@ impl Client {
                 Ok(target) => target,
                 Err(error) => return revalidation_error(error),
             };
-            if t.address != address
-                || !allowed(&t)
-                || event.plan != Some(t.description.plan_hash.0)
-                || event.handler != t.export.id
-            {
+            // The server compares the verb under the plan that the event
+            // states with the current one (CALL-8).
+            if t.address != address || !allowed(&t) || event.handler != t.export.id {
                 return Ok(outcome("plan-changed"));
             }
             if let Some(blocked) = self
@@ -697,35 +663,40 @@ impl Client {
         if self.journaled(event_id)?.is_some() {
             return Ok(outcome("refused"));
         }
-        if now() < call.created || now() >= prepared.expires {
-            return Ok(outcome("expired"));
-        }
         self.clear_cache();
         let t = match self.target(&address, true).await {
             Ok(target) => target,
             Err(error) => return revalidation_error(error),
         };
-        if t.address.to_string() != prepared.target
-            || t.description.plan_hash.0 != prepared.plan
-            || t.export.id != prepared.verb
-        {
+        if t.address.to_string() != prepared.target || t.export.id != prepared.verb {
             return Ok(outcome("plan-changed"));
         }
+        // Under another plan, a verb that no longer takes these arguments
+        // changed after the person queued the call.
+        let invalid = || {
+            Ok(outcome(if t.description.plan_hash.0 == prepared.plan {
+                "refused"
+            } else {
+                "plan-changed"
+            }))
+        };
         if !allowed(&t) {
-            return Ok(outcome("refused"));
+            return invalid();
         }
         let Ok((event, instances)) = values::event(
             self,
             &t.address,
             t.instance,
-            t.description.plan_hash,
+            // The server compares the verb under this plan with the current
+            // one (CALL-8).
+            PlanHash(prepared.plan),
             &t.export,
             event_id,
             &args,
         )
         .await
         else {
-            return Ok(outcome("refused"));
+            return invalid();
         };
         if let Some(blocked) = self
             .blocked_dependency(replica, call, space(&address)?)
@@ -733,8 +704,8 @@ impl Client {
         {
             return Ok(blocked);
         }
-        if !instances.is_empty() || now() >= prepared.expires {
-            return Ok(outcome("expired"));
+        if !instances.is_empty() {
+            return Ok(outcome("refused"));
         }
         let entry = Entry {
             sent_generation: self
@@ -815,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_queue_watchers_see_peer_changes_and_deadlines_without_receipts() -> Result<()> {
+    fn independent_queue_watchers_see_peer_changes_without_receipts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let reader = open_queue(&dir)?;
         let writer = open_queue(&dir)?;
@@ -832,24 +803,11 @@ mod tests {
         writer.enqueue_call(&address, &json!({"title":"local draft"}), event)?;
         let expected =
             json!({"status":"waiting","event":hex::encode(event),"address":address.to_string()});
-        let mut times = [0, 0, now()].into_iter();
-        assert_eq!(
-            first.poll_with(|| times.next().unwrap())?,
-            Some(vec![expected.clone()])
-        );
+        assert_eq!(first.poll()?, Some(vec![expected.clone()]));
         assert!(reader.login_present()?);
-        assert_eq!(second.poll()?, Some(vec![expected.clone()]));
+        assert_eq!(second.poll()?, Some(vec![expected]));
         assert!(first.poll()?.is_none());
         assert!(unrelated.poll()?.is_none());
-
-        let deadline = first.deadline;
-        assert_ne!(deadline, u64::MAX);
-        assert!(first.poll_with(|| deadline - 1)?.is_none());
-        assert_eq!(
-            first.poll_with(|| deadline)?.unwrap()[0]["status"],
-            "expired"
-        );
-        assert_eq!(first.poll()?, Some(vec![expected]));
 
         let dependent = [2; 32];
         writer.enqueue_call_after(&address, &json!({}), dependent, &[event])?;
@@ -859,8 +817,7 @@ mod tests {
             &mut db,
             &call,
             &json!({"status":"refused","detail":"private reason"}),
-            deadline,
-            false,
+            now() + 60000,
         )?;
         drop(db);
         let failures = first.poll()?.unwrap();
@@ -935,7 +892,6 @@ mod tests {
             &current,
             &json!({"status":"committed","generation":1}),
             limit,
-            false,
         )?;
         let waiting = db.calls()?.remove(0);
         db.sending(&waiting, b"exact request".to_vec())?;
@@ -1009,7 +965,6 @@ mod tests {
                 &head,
                 &json!({"status":status}),
                 now() + 60000,
-                false,
             )?;
             drop(first);
             drop(r);
@@ -1057,7 +1012,7 @@ mod tests {
         let head = db.calls()?.remove(0);
         // A failure while reconciling cannot commit just the parent.
         assert!(
-            db.settle(&head, now() + 60000, Some((false, vec![])), |_| Err(
+            db.settle(&head, now() + 60000, (false, vec![]), |_| Err(
                 "interrupted".into()
             ))
             .is_err()
@@ -1068,7 +1023,6 @@ mod tests {
             &head,
             &json!({"status":"committed","generation":1}),
             now() + 60000,
-            false,
         )?;
         let calls = db.calls()?;
         assert_eq!(calls[0].event, b);
@@ -1082,7 +1036,6 @@ mod tests {
             &head,
             &json!({"status":"withheld","generation":1}),
             now() + 60000,
-            false,
         )?;
         r.enqueue_call_after(&address, &args, d, &[a, b])?;
         let calls = r.database()?.calls()?;
@@ -1094,49 +1047,20 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_an_expired_call_preserves_failures_for_its_dependents() -> Result<()> {
+    fn ended_permission_stops_new_calls_and_keeps_those_already_queued() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let r = open_queue(&dir)?;
         let address = prepare(&r, 9)?;
-        let mut request = Waiting {
-            args: json!({}),
-            prepared: Prepared {
-                address: address.to_string(),
-                target: address.to_string(),
-                plan: [1; 32],
-                verb: 1,
-                expires: now(),
-            },
-        };
-        let parent = [1; 32];
-        r.database()?
-            .enqueue(parent, now(), serde_json::to_vec(&request)?)?;
-        request.prepared.expires += 60000;
-        r.database()?
-            .enqueue_checked([2; 32], now(), &[parent], |_| {
-                Ok(serde_json::to_vec(&request)?)
-            })?;
-        let error = r
-            .enqueue_call_after(&address, &json!({}), [3; 32], &[parent])
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<crate::Failure>().unwrap().0["message"],
-            "An offline dependency expired"
-        );
-        let independent = [4; 32];
-        r.enqueue_call(&address, &json!({}), independent)?;
-        r.dismiss_call(parent)?;
-        let pending = r.database()?.calls()?;
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].event, independent);
-        let calls = r.queued_calls()?;
-        assert_eq!(calls.len(), 2);
-        let child = calls
-            .iter()
-            .find(|item| item["event"] == hex::encode([2; 32]))
-            .unwrap();
-        assert_eq!(child["status"], "dependency-expired");
-        assert_eq!(child["dependency"], hex::encode(parent));
+        let earlier = [1; 32];
+        r.enqueue_call(&address, &json!({}), earlier)?;
+        r.database()?.remove(permission(&address), None)?;
+        assert!(r.enqueue_call(&address, &json!({}), [2; 32]).is_err());
+        let waiting = &r.queued_calls()?[0];
+        assert_eq!(waiting["event"], hex::encode(earlier));
+        assert_eq!(waiting["status"], "waiting");
+        // Dismissal acknowledges a failure. It cannot withdraw a call.
+        assert!(r.dismiss_call(earlier).is_err());
+        assert_eq!(r.queued_calls()?.len(), 1);
         Ok(())
     }
 
@@ -1202,8 +1126,34 @@ mod tests {
     }
 
     #[test]
-    fn expired_and_refused_calls_remain_visible_without_their_arguments_until_dismissed()
-    -> Result<()> {
+    fn a_damaged_file_opens_empty_and_says_that_calls_may_be_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let r = open_queue(&dir)?;
+        let address = prepare(&r, 9)?;
+        r.enqueue_call(&address, &json!({}), [1; 32])?;
+        let file = r.root.join("outputs.sqlite3");
+        drop(r);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+        }
+        std::fs::write(&file, [7; 8192])?;
+        let r = open_queue(&dir)?;
+        let notice = r.queued_calls()?;
+        assert_eq!(notice.len(), 1);
+        assert_eq!(notice[0]["status"], "possibly-lost");
+        let address = prepare(&r, 9)?;
+        r.enqueue_call(&address, &json!({}), [2; 32])?;
+        let event = hex::decode(notice[0]["event"].as_str().unwrap())?;
+        r.dismiss_call(event.as_slice().try_into()?)?;
+        drop(r);
+        let calls = open_queue(&dir)?.queued_calls()?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["status"], "waiting");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_calls_remain_visible_without_their_arguments_until_dismissed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let credentials = crate::Credentials {
             signer: SigningKey::from_seed(&[4; 32]),
@@ -1224,13 +1174,13 @@ mod tests {
             },
             args: json!({"title":"offline argument"}),
         })?;
-        for (i, status) in ["expired", "refused", "plan-changed", "unknowable"]
+        for (i, status) in ["fault", "refused", "plan-changed", "unknowable"]
             .into_iter()
             .enumerate()
         {
             let event = [i as u8; 32];
             r.database()?.enqueue(event, now(), bytes.clone())?;
-            assert_eq!(r.queued_calls()?[0]["status"], "expired");
+            assert_eq!(r.queued_calls()?[0]["status"], "waiting");
             let report = Report {
                 status: status.into(),
                 address: address.clone(),
@@ -1241,14 +1191,11 @@ mod tests {
             r.database()?
                 .finish(event, now(), true, serde_json::to_vec(&report)?)?;
         }
-        r.database()?.enqueue([9; 32], now(), bytes.clone())?;
-        r.dismiss_call([9; 32])?;
-        assert!(r.database()?.calls()?.is_empty());
         drop(r);
         let r = open()?;
         let calls = r.queued_calls()?;
         assert_eq!(calls.len(), 4);
-        for (i, status) in ["expired", "refused", "plan-changed", "unknowable"]
+        for (i, status) in ["fault", "refused", "plan-changed", "unknowable"]
             .into_iter()
             .enumerate()
         {

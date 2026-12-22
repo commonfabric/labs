@@ -9,12 +9,13 @@ use ring::{
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod archives;
 mod calls;
 mod description;
 mod instances;
+mod recovery;
 pub use calls::{Call, Queue};
 pub use instances::LoginObserver;
 
@@ -184,25 +185,49 @@ fn advance(tx: &Transaction<'_>, space: Id, generation: u64) -> Result<bool> {
     Ok(true)
 }
 
+fn aead(key: Id) -> Result<LessSafeKey> {
+    Ok(LessSafeKey::new(
+        UnboundKey::new(&CHACHA20_POLY1305, &key).map_err(|_| "Invalid replica key")?,
+    ))
+}
+
+/// SQLite checks every path component with NOFOLLOW. Resolve an OS alias
+/// such as macOS's /var before arriving at the private directory.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let directory = path
+        .parent()
+        .ok_or("Missing replica directory")?
+        .canonicalize()?;
+    Ok(directory.join(path.file_name().ok_or("Missing replica file")?))
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
 impl Database {
     /// The caller creates the parent directory in private application storage.
     pub fn open(path: &Path, owner: Id, key: Id, budget: u64) -> Result<Self> {
-        let key = LessSafeKey::new(
-            UnboundKey::new(&CHACHA20_POLY1305, &key).map_err(|_| "Invalid replica key")?,
-        );
-        // SQLite checks every path component with NOFOLLOW. Resolve an OS
-        // alias such as macOS's /var before arriving at the private directory.
-        let directory = path
-            .parent()
-            .ok_or("Missing replica directory")?
-            .canonicalize()?;
-        let path = directory.join(path.file_name().ok_or("Missing replica file")?);
-        let mut db = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        Self::create(path, owner, key, budget, (None, None))
+    }
+
+    /// Opens the file with what was kept of the one it replaces and a notice
+    /// of what was lost.
+    fn create(
+        path: &Path,
+        owner: Id,
+        key: Id,
+        budget: u64,
+        (kept, notice): (Option<recovery::Kept>, Option<&[u8]>),
+    ) -> Result<Self> {
+        let key = aead(key)?;
+        let path = resolve(path)?;
+        let mut db = connect(&path)?;
         db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;
             PRAGMA journal_mode=WAL;
             PRAGMA trusted_schema=OFF;
@@ -235,6 +260,17 @@ impl Database {
                 hold BLOB PRIMARY KEY,space BLOB NOT NULL,position INTEGER NOT NULL,
                 user_position INTEGER,confirmed INTEGER NOT NULL,expires INTEGER NOT NULL,
                 touched INTEGER NOT NULL,record BLOB NOT NULL);")?;
+        let check: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(recovery::Unreadable("Damaged replica").into());
+        }
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE format<>1)",
+            [],
+            |r| r.get(0),
+        )? {
+            return Err(recovery::Unreadable("Unknown replica format").into());
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: Option<(Id, Id, Vec<u8>, bool)> = tx
             .query_row(
@@ -249,7 +285,7 @@ impl Database {
             open(&key, &[owner, login, epoch].concat(), &mut proof)?;
             (login, (!retired).then_some(epoch))
         } else {
-            (random()?, None)
+            (kept.as_ref().map_or_else(random, |k| Ok(k.login()))?, None)
         };
         let epoch = if let Some(epoch) = active {
             epoch
@@ -262,6 +298,21 @@ impl Database {
             )?;
             epoch
         };
+        if let Some(kept) = kept {
+            kept.store(&tx)?;
+        }
+        if let Some(notice) = notice {
+            let event = random()?;
+            let record = seal(
+                &key,
+                &calls::summary_binding(login, event, 0),
+                notice.to_vec(),
+            )?;
+            tx.execute(
+                "INSERT INTO finished VALUES(?,0,1,?)",
+                params![event, record],
+            )?;
+        }
         let instance = instances::Instance::claim(&tx, path)?;
         tx.commit()?;
         Ok(Self {

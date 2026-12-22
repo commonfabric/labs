@@ -1,6 +1,8 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
 mod engine;
+#[cfg(all(feature = "engine", feature = "replica"))]
+mod queued;
 
 use super::*;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
@@ -955,6 +957,18 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
 
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    describe_version(peer, 1, space, [5; 32], None).await
+}
+
+/// Describes the instance under `plan`, with the label of its existence.
+/// Sends the messages numbered `seq` and `seq + 1`.
+async fn describe_version(
+    peer: &mut Socket,
+    seq: u64,
+    space: Id,
+    plan: Id,
+    existence: Option<commonfabric_core_protocol::outcome::ObservationLabel>,
+) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
         describe::{Callable, Describe, Described, Export, ExportKind, Type},
@@ -962,9 +976,9 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     };
     let target = Resolve::decode(&binary(peer).await?).unwrap();
     let lineage = LineageId([4; 32]);
-    let plan = PlanHash([5; 32]);
+    let plan = PlanHash(plan);
     let resolved = ResolvedMessage {
-        seq: 1,
+        seq,
         request_id: target.request_id,
         result: Resolved::Found {
             kind: Kind::Instance { lineage, plan },
@@ -994,12 +1008,12 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     };
     let description = Described {
         origins: None,
-        seq: 2,
+        seq: seq + 1,
         request_id: request.request_id,
         lineage,
         plan_hash: plan,
         exports: vec![query, verb, view],
-        existence: None,
+        existence,
         indexes: vec![],
     };
     send(peer, 0, description.encode().unwrap()).await

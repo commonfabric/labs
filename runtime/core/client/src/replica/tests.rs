@@ -558,6 +558,49 @@ fn window_lifetimes_do_not_wait_for_the_sqlite_writer() -> Result<()> {
 }
 
 #[test]
+fn a_slow_disk_costs_only_the_window_that_exceeds_the_backlog() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let r = Replica::open(dir.path(), &credentials(1, 2), None, [3; 32], 64 << 20)?;
+    let title = hold(&r, &address()?)?;
+    let report = Hold {
+        id: [1; 32],
+        ..title.clone()
+    };
+    let record = |hold: &Hold, position: u64, text: String| {
+        let mut snapshot = image();
+        snapshot["position"] = json!(position);
+        snapshot["rows"][0]["fields"]["1"] = json!(text);
+        hold.record(&snapshot);
+    };
+    let stored = |hold: &Hold| -> Result<Option<Json>> {
+        let output = r.load_id(hold.id, None)?;
+        Ok(output.map(|o| o.snapshot["rows"][0]["fields"]["1"].clone()))
+    };
+    // The writer waits for the lock as it would for the disk.
+    let disk = r.db.lock().unwrap();
+    record(&report, 1, "short".into());
+    for n in 1..=100 {
+        record(&title, n, n.to_string());
+    }
+    drop(disk);
+    r.flush()?;
+    assert_eq!(stored(&title)?, Some(json!("100")));
+    assert_eq!(stored(&report)?, Some(json!("short")));
+
+    let disk = r.db.lock().unwrap();
+    for n in 2..=5 {
+        record(&report, n, "x".repeat(6 << 20));
+    }
+    record(&title, 101, "after".into());
+    drop(disk);
+    r.flush()?;
+    assert_eq!(stored(&title)?, Some(json!("after")));
+    assert_eq!(stored(&report)?, None);
+    assert!(!r.is_invalid());
+    Ok(())
+}
+
+#[test]
 fn offline_discovery_requires_the_signed_origin_pin_and_original_deadline() -> Result<()> {
     use commonfabric_core_protocol::lifecycle::sign_description;
     let dir = tempfile::tempdir()?;

@@ -7,10 +7,7 @@ use commonfabric_core_kernel::Atom;
 use commonfabric_core_store::replica::{Database, Output, OutputChange, Withdrawal};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, SyncSender},
-    },
+    sync::{Arc, Mutex, mpsc},
 };
 
 #[cfg(feature = "engine")]
@@ -26,6 +23,8 @@ mod windows;
 pub(crate) use frame::{Subscription, Tracking};
 pub(crate) use windows::LiveOutput;
 use windows::Windows;
+mod writer;
+use writer::Writer;
 
 /// The host withdraws the stored screen by this absolute time even offline.
 pub struct StoredOutput {
@@ -79,7 +78,7 @@ pub struct Replica {
     db: Arc<Mutex<Database>>,
     login: Arc<Mutex<commonfabric_core_store::replica::LoginObserver>>,
     invalid: tokio::sync::watch::Sender<bool>,
-    writer: SyncSender<Work>,
+    writer: Writer,
     ahead: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "engine")]
     archive: Arc<tokio::sync::Semaphore>,
@@ -117,7 +116,6 @@ enum Work {
     End(Id, Retirement),
     Frame(frame::Frame),
     Confirm(HoldKey, Json),
-    #[cfg(feature = "engine")]
     Remove(Id, Option<Withdrawal>),
     Flush(mpsc::Sender<()>),
     Retire,
@@ -330,13 +328,13 @@ impl Replica {
                 return Err("Expected private replica directory".into());
             }
         }
-        let db = Database::open(&root.join("outputs.sqlite3"), reader, key, budget)?;
+        let file = root.join("outputs.sqlite3");
+        let notice = crate::journal::lost_calls()?;
+        let db = Database::open_or_replace(&file, reader, key, budget, &notice)?;
         let login = Arc::new(Mutex::new(db.observe_login()?));
         let db = Arc::new(Mutex::new(db));
         let invalid = tokio::sync::watch::Sender::new(false);
-        // Reserve room for a preload, a coalesced window update, discovery
-        // and one bounded plan archive.
-        let (writer, rx) = mpsc::sync_channel(8 + 4);
+        let (writer, mut backlog) = writer::channel();
         let description = Arc::new(Mutex::new(None::<Arc<Discovery>>));
         let pending = description.clone();
         let windows = Arc::new(Mutex::new(Windows::default()));
@@ -346,7 +344,7 @@ impl Replica {
         std::thread::Builder::new()
             .name("fabric-output".into())
             .spawn(move || {
-                while let Ok(work) = rx.recv() {
+                while let Some(work) = backlog.next() {
                     let lock = || store.lock().map_err(|_| "Replica unavailable");
                     let result: Result<()> = (|| {
                         if *retired.borrow() {
@@ -385,7 +383,6 @@ impl Replica {
                                 }
                                 Ok(())
                             }
-                            #[cfg(feature = "engine")]
                             Work::Remove(id, version) => lock()?.withdraw(id, version),
                             Work::Flush(ack) => {
                                 let _ = ack.send(());
@@ -555,9 +552,9 @@ impl Replica {
     /// Waits for all preceding writes. Intended for orderly shutdown or tests.
     pub fn flush(&self) -> Result<()> {
         let (ack, rx) = mpsc::channel();
-        self.writer
-            .send(Work::Flush(ack))
-            .map_err(|_| "Replica unavailable")?;
+        if !self.writer.send(Work::Flush(ack)) {
+            return Err("Replica unavailable".into());
+        }
         rx.recv().map_err(|_| "Replica unavailable".into())
     }
 
@@ -566,7 +563,7 @@ impl Replica {
     pub fn erase(&self) -> Result<()> {
         self.invalid.send_replace(true);
         let result = self.db.lock().map_err(|_| "Replica unavailable")?.clear();
-        let _ = self.writer.try_send(Work::Retire);
+        self.writer.send(Work::Retire);
         result
     }
 
@@ -574,18 +571,18 @@ impl Replica {
     pub fn withdraw(&self) -> Result<()> {
         self.invalid.send_replace(true);
         let result = self.db.lock().map_err(|_| "Replica unavailable")?.retire();
-        let _ = self.writer.try_send(Work::Retire);
+        self.writer.send(Work::Retire);
         result
     }
 
     pub(crate) fn revoke(&self) {
         self.invalid.send_replace(true);
-        let _ = self.writer.try_send(Work::Retire);
+        self.writer.send(Work::Retire);
     }
 
     fn queue(&self, work: Work) {
-        if !*self.invalid.borrow() && self.writer.try_send(work).is_err() {
-            // A dropped withdrawal could leave an old page visible.
+        if !*self.invalid.borrow() && !self.writer.send(work) {
+            // Without a writer, a withdrawn page would stay visible.
             self.revoke();
         }
     }

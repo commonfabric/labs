@@ -187,7 +187,9 @@ private struct NativeThread: View {
                 case "withheld":
                     draft = ""
                     message = "Reply saved. Result withheld."
-                case "refused", "plan-changed", "fault": message = "Reply declined"
+                case "refused": message = "Reply declined"
+                case "fault": message = "Reply failed"
+                case "plan-changed": message = "Topics was updated. Reply not sent."
                 case "undisclosed":
                     message = "Reply outcome withheld"
                     blocked = true

@@ -371,7 +371,7 @@ states what a committed outcome and a refusal carry:
 | Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
-| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the space failed during the turn. In the last case the event may have committed ([SERVER-65](11-server-host.md#faults)). The response says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
@@ -871,10 +871,17 @@ and report a person's activation. The server checks both declarations and
 the signed render record at commit.
 
 A deployment and an application can opt into retaining eligible output
-windows. Stored windows have no activation authority. Reconnecting requests
-a fresh baseline. Position-based catch-up (REPLICA-16), stored web mounts
+windows. Stored windows have no activation authority. After a reconnection
+the server can confirm that a retained full export is unchanged (READ-12).
+A rendered mount, a projection and a surface with parameters start from a
+fresh baseline. Position-based catch-up (REPLICA-16), stored web mounts
 and offline input evaluation remain pending. READ-12 still prevents a row
 client from requesting a browser template.
+
+A gesture on a native web mount is signed for that mount. The host does not
+sign it again for a later mount as CLIENT-17 allows. It asks for the outcome
+of each action that was open when the mount ended. If an action never
+reached the server, it tells the person that the action did not run.
 
 **Selection.** A pattern can supply its own target outputs or announce a
 separate presentation pattern. A host can also install a presentation for an
@@ -887,9 +894,10 @@ binding, incompatible interface or change of plan requires a new binding.
 The host selects a supported output by name and schema. The prototype
 binds the authored keys `[UI.terminal]`, `[UI.swiftUI]`, `[UI.android]`,
 `[UI.widget]` and `[UI.gpu]` to data queries at installation. For example,
-the terminal follows `native_terminal`. Review evidence uses the authored
-key and the identity of the installed query. Named JSX views use the
-render protocol in LANG-52.
+the terminal follows `native_terminal`. It binds the export `webPanel`,
+which the native web panel draws, under its own name. Review evidence uses
+the authored key and the identity of the installed query. Named JSX views
+use the render protocol in LANG-52.
 A presentation that forwards its provider preserves the provider's `[UI]`
 and other exports. Each target has its own vocabulary. A common semantic
 output, such as a card, can be offered separately. An unsupported control
@@ -935,10 +943,14 @@ app to authorize a fresh read.
 protected write in pattern code (LANG-121). A presentation binds a control
 directly to that exported verb. Each template independently declares
 `data-ui-pattern`, `data-ui-action` and `data-ui-event-integrity` and
-supplies target-specific disclosure text. The native profile supports
-one integrity name and compares all three names with the provider's
-write contract before releasing a reviewed binding (§8.15.9). For example, the light's terminal button and phone button can use
-different wording while both show the provider's current level. A host
+supplies target-specific disclosure text. The prototype supports one form of
+reviewed native control: a verb without arguments, with a disclosure of one
+public number and one boolean guard, both from one space-scoped row. It
+refuses any other form. The native profile supports one integrity name and
+compares all three names with the provider's write contract before releasing
+a reviewed binding (§8.15.9). For example, the light's terminal button and
+phone button can use different wording while both show the provider's
+current level. A host
 reserves the review surface and signs only a fresh activation of the
 displayed control. Admission binds the presenter and provider plans,
 instance edge, output, target template, provider handler and row, current
@@ -1092,7 +1104,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-80.** The server verifies that the signed handles for the
   instance and the owning row belong to the identifiers delivered to this
   session (CLIENT-18) and equal the event's target, and takes the instance
-  and the owning row from those verified signed fields alone. Two items of
+  and the owning row from those verified signed fields alone. Where the
+  person acted on an installed presentation
+  ([Native presentations](#native-presentations-proposal)), the signed
+  instance is the presenter, and the signed owning row is the provider's
+  instance, which equals the event's target. The server also checks that the
+  presenter is installed for that provider and that verb. Two items of
   a list that show the same values share a plan, a template, and an action
   node, and evidence of a gesture on one does not authorize the action on
   the other.

@@ -268,7 +268,9 @@ private struct OfflineRequests: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("\(item.address.split(separator: "/").last ?? "Request") · \(item.event.prefix(8))")
                                     .font(.headline)
-                                Text(item.status.replacingOccurrences(of: "-", with: " ").capitalized)
+                                Text(item.status == "possibly-lost"
+                                    ? "Some queued requests may have been lost."
+                                    : item.status.replacingOccurrences(of: "-", with: " ").capitalized)
                                 if let parent = item.dependency { Text("Depends on \(parent.prefix(8))") }
                                 if item.dismissible {
                                     Button("Dismiss") {

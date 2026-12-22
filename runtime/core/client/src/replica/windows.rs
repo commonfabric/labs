@@ -12,12 +12,12 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    fn changed(&mut self, writer: &SyncSender<Work>) {
+    // The writer publishes the whole set at once, so one hint can wait at
+    // a time.
+    fn changed(&mut self, writer: &Writer) {
         self.dirty = true;
-        // A full queue already wakes the writer. Never wait for it in
-        // subscription setup or Drop, or discard a delivery for this hint.
         if !self.queued {
-            self.queued = writer.try_send(Work::Windows).is_ok();
+            self.queued = writer.send(Work::Windows);
         }
     }
 
@@ -46,7 +46,7 @@ impl Windows {
 
 pub(crate) struct LiveOutput {
     windows: Arc<Mutex<Windows>>,
-    writer: SyncSender<Work>,
+    writer: Writer,
     id: Id,
 }
 

@@ -27,6 +27,7 @@ type Input =
   | { kind: "configure"; features: Feature[]; guests?: GuestOptions }
   | Result
   | { kind: "cancelled"; seq: number; id: number }
+  | { kind: "notice"; text: string | null }
   | { kind: "visibility"; visible: boolean }
   | { kind: "reset" }
   | { kind: "close" };
@@ -39,6 +40,10 @@ declare global {
 }
 
 const root = document.querySelector("main")!;
+// What the host says about the person's last action. It stays outside the
+// element that a pattern draws.
+const notice = document.createElement("aside");
+notice.setAttribute("role", "status");
 interface Pane {
   visible: boolean;
   next: number;
@@ -73,6 +78,7 @@ function connect(post: Post, pane: Pane, restart: () => void) {
     service.close();
     renderer.dispose();
     root.replaceChildren();
+    notice.remove();
     if (reason) post(JSON.stringify({ kind: "error", reason }));
   }
 
@@ -236,6 +242,12 @@ function connect(post: Post, pane: Pane, restart: () => void) {
           return;
         case "cancelled":
           if (input.seq === last && input.id === review) review = undefined;
+          return;
+        case "notice":
+          if (input.text === null) return notice.remove();
+          if (typeof input.text !== "string") return finish("notice");
+          notice.textContent = input.text;
+          root.before(notice);
           return;
         case "display":
           if (!last || input.seq !== last) return finish("sequence");

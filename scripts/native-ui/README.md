@@ -243,10 +243,15 @@ carries that SHA-256 digest. CSS belongs to the browser host.
   queries under the caller and transfers labeled data into the presenter. A
   provider change recomputes each subscribed root. The shared Rust library in
   `host/` shares one signed session across surfaces. Each surface owns its
-  subscription, control handles and latest frame. Refusals appear as
-  `actionError` on the frame. An action can run before the server answers `busy`
-  or the connection ends. The library then asks for the outcome of that event,
-  also after a reconnect, and accepts no other action from the surface until it
+  subscription, control handles and latest frame. The frame's `actionError` says
+  what happened to the last action unless it committed: the server refused it,
+  it failed, or it ran with a result that the reader may not see. The last of
+  these is not an error. An installed presentation belongs to one version of the
+  presenter and of its provider. When either is updated, the server ends the
+  view. It can be opened again once the operator has reinstalled the
+  presentation. An action can run before the server answers `busy` or the
+  connection ends. The library then asks for the outcome of that event, also
+  after a reconnect, and accepts no other action from the surface until it
   knows. A withdrawn view ends its stream. Ratatui uses the Rust API. SwiftUI
   uses the C interface and Android calls the same functions through JNI. The
   library decodes deliveries and resolves opaque control handles against the
@@ -294,7 +299,10 @@ Android, `FabricData.follow(query)` returns a Flow and `observe(query)` adapts
 it for Compose. The Rust [headless example](host/examples/headless.rs) follows
 two views while writing through a third export. The ABI keeps labels, row
 references and positions with each observation. A disconnected feed must clear
-live content before rebinding. Withdrawal terminates the observation.
+live content before rebinding. An update of the pattern also reports
+`reconnecting`, and the feed continues with the new version. The server ends a
+feed in the same way when the reader loses access. The library therefore asks
+once more before it reports `withdrawn`, which terminates the observation.
 
 Run `bash scripts/native-ui/Demo.command --verify-native` after the debug build.
 This creates a disposable, fictional space and tests headless reads and writes,
@@ -381,6 +389,21 @@ same retention lifetime only needs a read. The host checks the reader and allows
 publishes an online lease without storage. The worker cannot attach storage
 later. Queued calls remain encrypted for a future authorized session.
 
+Deliveries wait for the disk in memory, up to 16 MiB. A delivery over that limit
+removes the stored copies of the windows it updates. Those windows stay on
+screen and are stored again after their next subscription.
+
+A server that is unreachable, busy or unavailable leaves stored views in place
+until their deadlines, and the host keeps trying to connect. A server that
+refuses the reader's authentication, authority or features ends them.
+
+If the database is damaged or has an unknown format, opening the replica
+replaces the file. Stored views are lost and the server delivers them again.
+Queued calls and failures that can still be read move to the new file. If any
+cannot, the list of queued calls gets an entry with the status `possibly-lost`
+and no address, which the person can dismiss. A file written under another
+device key is left unchanged, and opening it fails.
+
 If live windows fill the budget, a new or growing window may stay online only.
 The store drops any obsolete copy and rejects deliveries older than the missed
 update. A new confirmation at the same positions can fit again. After more than
@@ -397,6 +420,13 @@ their receipts in the confirmed generation before sending. Retry deadlines
 survive restart. A restore that changes the generation leaves prerequisites
 unconfirmed. Refusal also stops dependent calls. A failed call remains visible
 until dismissed. See the [offline example](host/examples/offline.rs).
+
+The permission to queue a verb ends with the server's retention lifetime. A call
+queued before then keeps its place however long the device stays offline. The
+call states the plan that was current when the application prepared the verb.
+The server compares the verb's arguments in that plan with the current one. If
+they are equal, the call runs. If they differ, its status becomes
+`plan-changed`.
 
 Enable local storage, then open **Offline requests** from the SwiftUI reader
 menu or the Android storage screen. Choose **Prepare offline additions** while

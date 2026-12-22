@@ -125,7 +125,13 @@ named features.
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
-  client still keeps and catches up what CONN-22 lists.
+  client still keeps and catches up what CONN-22 lists. A deployment permits
+  a client to keep rows at rest (REPLICA-38) with a second feature beside
+  `replica`, named `retain-output-v1:<milliseconds>`. The number is the
+  lifetime of a hold that no session confirms (REPLICA-40), in decimal
+  without a leading zero, from 1 to 86,400,000. The server offers one such
+  name, and only to a session that listed `replica`. A client that finds
+  none, more than one, or a number out of range keeps no rows.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -243,9 +249,11 @@ reads them only after it has sent `welcome`.
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
   presence of [SERVER-59](11-server-host.md#presence) and on unsealed
   micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md),
-  and, to a session that listed `replica`, the bounds on holding, on the
-  queue of unsent events, and the lifetime of an unconfirmed hold of
-  [REPLICA-26, REPLICA-34, and REPLICA-40](30-client-replica.md)),
+  and, to a session that listed `replica`, the bounds on holding and on the
+  queue of unsent events of
+  [REPLICA-26 and REPLICA-34](30-client-replica.md)), the features the
+  session may use, one of which names the lifetime of an unconfirmed hold
+  (CONN-5),
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the

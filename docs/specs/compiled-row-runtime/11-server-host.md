@@ -148,10 +148,10 @@ no second way to write.
   SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
   as an atomic two-event pair (CLIENT-115, CALL-2).
 - **SERVER-23.** When a space's queue is full, the server answers a new
-  event with a `busy` outcome that says when to retry. It never drops an
-  event without an outcome. A later event of the same session that depends
-  on one answered `busy` is also answered `busy` and not refused, so the
-  client can send both again in order
+  event with `busy`, which says when to retry, and records nothing about the
+  event (CALL-7). It never drops an event without an answer. A later event
+  of the same session that depends on one answered `busy` is also answered
+  `busy` and not refused, so the client can send both again in order
   ([CLIENT-24](09-client-and-rendering.md#the-protocol)).
 - **SERVER-24.** The server bounds how many events one principal sends to one
   pattern instance per second, at a rate a person can reach

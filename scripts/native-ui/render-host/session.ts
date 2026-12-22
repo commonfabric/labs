@@ -23,6 +23,17 @@ export function openRenderer(
     ui_release: { parameters: ["pointer"], result: "void" },
     ui_stop: { parameters: ["pointer"], result: "void" },
     ui_surface_close: { parameters: ["pointer"], result: "void" },
+    ui_request_open: {
+      parameters: ["pointer", "buffer", "usize"],
+      result: "pointer",
+    },
+    ui_receive: {
+      parameters: ["pointer"],
+      result: "pointer",
+      nonblocking: true,
+    },
+    ui_cancel: { parameters: ["pointer"], result: "void" },
+    ui_feed_close: { parameters: ["pointer"], result: "void" },
   });
   const ffi = library.symbols;
   const encode = (s: string) => new TextEncoder().encode(s + "\0");

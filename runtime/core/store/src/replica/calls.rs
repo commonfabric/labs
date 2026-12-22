@@ -55,7 +55,7 @@ fn unpack(bytes: &mut Vec<u8>) -> Result<(Vec<Id>, u64)> {
     Ok((after, retry_at))
 }
 
-fn binding(owner: Id, event: Id, created: u64, uncertain: bool) -> Vec<u8> {
+pub(super) fn binding(owner: Id, event: Id, created: u64, uncertain: bool) -> Vec<u8> {
     [
         b"offline-call-v1".as_slice(),
         &owner,
@@ -229,17 +229,17 @@ impl Database {
             .next()
             .filter(|c| c.event == event)
             .ok_or("Missing queued call")?;
-        self.settle(&head, expires, Some((failure, summary)), |_| Ok(None))
+        self.settle(&head, expires, (failure, summary), |_| Ok(None))
     }
 
-    /// Settle the head or dismiss an unsent call. Reconcile the remaining
-    /// queue in order in the same transaction. A returned summary replaces
-    /// that call with a failure. Other calls stay in their original order.
+    /// Settle the head. Reconcile the remaining queue in order in the same
+    /// transaction. A returned summary replaces that call with a failure.
+    /// Other calls stay in their original order.
     pub fn settle(
         &mut self,
         current: &Call,
         expires: u64,
-        summary: Option<(bool, Vec<u8>)>,
+        summary: (bool, Vec<u8>),
         mut reconcile: impl FnMut(&Call) -> Result<Option<Vec<u8>>>,
     ) -> Result<()> {
         let tx = self
@@ -256,19 +256,12 @@ impl Database {
             Ok(())
         };
         let calls = Self::read_calls(&tx, &self.key, self.login)?;
-        let event = current.event;
-        let index = calls
-            .iter()
-            .position(|call| call == current)
-            .ok_or("Missing queued call")?;
-        match summary {
-            Some((failure, bytes)) if index == 0 => report(event, failure, bytes)?,
-            None if !calls[index].uncertain => {
-                tx.execute("DELETE FROM calls WHERE event=?", [event])?;
-            }
-            _ => return Err("Offline call is no longer current".into()),
-        }
-        for call in &calls[index + 1..] {
+        let Some((_, rest)) = calls.split_first().filter(|(head, _)| *head == current) else {
+            return Err("Offline call is no longer current".into());
+        };
+        let (failure, bytes) = summary;
+        report(current.event, failure, bytes)?;
+        for call in rest {
             if call.uncertain {
                 return Err("Unexpected sent dependent".into());
             }
@@ -332,7 +325,7 @@ impl Database {
     }
 }
 
-fn summary_binding(login: Id, event: Id, expires: u64) -> Vec<u8> {
+pub(super) fn summary_binding(login: Id, event: Id, expires: u64) -> Vec<u8> {
     [
         b"offline-report-v1".as_slice(),
         &login,

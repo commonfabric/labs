@@ -3,14 +3,17 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use commonfabric_core_abi::{Core, MountedEvent};
-use commonfabric_core_client::{EngineMount, EngineStream};
+use commonfabric_core_client::{EngineMount, EngineStream, Refusal};
 use commonfabric_core_client::{RenderReceipts, StoredLease};
+use commonfabric_core_identity::sha256;
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, MissedTickBehavior};
 
 // A queued packet belongs to exactly one live lease. Dropping the page
@@ -267,7 +270,7 @@ impl Mount {
         }))
     }
 
-    fn approve(&mut self, prompt: Prompt, activated: u64) -> Result<Option<Submission>> {
+    fn approve(&mut self, prompt: Prompt, activated: u64) -> Result<Option<Gesture>> {
         if prompt.opened.elapsed() >= Duration::from_secs(60)
             || self.engine.receipts.borrow().receipt(&prompt.preview) != Some(prompt.receipt)
         {
@@ -296,35 +299,124 @@ impl Mount {
         }
         self.publish(batch)?;
         self.engine.dirty.send_replace(());
-        Ok(Some(Submission {
+        Ok(Some(Gesture {
             event: proof,
             approved: Some((prompt.preview, prompt.receipt)),
         }))
     }
+
+    /// Replaces the notice on the page.
+    fn tell(&mut self, notice: Option<&'static str>) {
+        let mut actions = self.actions.borrow_mut();
+        if actions.notice != notice {
+            actions.notice = notice;
+            self.untold = true;
+        }
+    }
+
+    // A notice waits while the queue holds other messages. A full queue
+    // would end the page.
+    fn send_notice(&mut self) {
+        if self.untold && self.output.channel.capacity() > 1 {
+            let notice = json!({"kind":"notice","text":self.actions.borrow().notice});
+            self.untold = self.output.try_send(notice).is_err();
+        }
+    }
 }
 
-// A mount has one bounded writer. Submissions leave in the same order the
-// core predicted them, even when the page closes before settlement.
-struct Submission {
+struct Gesture {
     event: MountedEvent,
     approved: Option<(MountedEvent, u64)>,
 }
 
-async fn submit(
-    mut client: Client,
-    mount: Rc<MountedLease>,
-    mut inputs: channel::Receiver<Submission>,
+/// What a page knows about the person's actions. It outlives the connection
+/// and the mount that sent them.
+#[derive(Default)]
+struct Actions {
+    /// The actions without a known outcome, in the order they were taken.
+    open: VecDeque<Id>,
+    /// The outcome that matters most among those settled since the page last
+    /// said what happened.
+    settled: Option<Decision>,
+    /// What the page says until the person's next action.
+    notice: Option<&'static str>,
+}
+
+type Ledger = Rc<RefCell<Actions>>;
+
+impl Actions {
+    fn settle(&mut self, id: Id, outcome: Decision) {
+        self.open.retain(|open| *open != id);
+        self.settled = self.settled.max(Some(outcome));
+    }
+}
+
+/// Asks for the outcome of every open action. Returns the outcome that the
+/// person most needs to know about, if any action settled.
+async fn settle(client: impl Backend, actions: Ledger) -> Result<Option<Decision>> {
+    loop {
+        let next = actions.borrow().open.front().copied();
+        let Some(id) = next else {
+            return Ok(actions.borrow_mut().settled.take());
+        };
+        let outcome = check(client.clone(), id, 0).await?;
+        actions.borrow_mut().settle(id, outcome);
+    }
+}
+
+// A mount has one bounded writer. Gestures leave in the same order the core
+// predicted them, even when the page closes before settlement. The core
+// applies the outcomes that arrive with its deliveries. The writer ends after
+// any other outcome, because the core still holds a prediction for it.
+async fn submit<T>(
+    client: impl Backend,
+    mut send: impl AsyncFnMut(T) -> Result<J>,
+    mut inputs: channel::Receiver<(Id, T)>,
+    actions: Ledger,
+    reports: channel::UnboundedSender<Decision>,
 ) -> Result<()> {
-    while let Some(Submission { event, approved }) = inputs.recv().await {
-        if let Some((preview, receipt)) = approved {
-            client
-                .submit_confirmed(&mount, &preview, &event, receipt)
-                .await?;
-        } else {
-            client.submit_gesture(&mount, &event).await?;
+    while let Some((id, input)) = inputs.recv().await {
+        let mut outcome = decision(send(input).await)?;
+        let mut applied = matches!(
+            outcome,
+            Decision::Committed | Decision::Received | Decision::Refused | Decision::Failed
+        );
+        if let Decision::Busy(after) = outcome {
+            applied = false;
+            // A closed page reads no reports.
+            let _ = reports.send(outcome);
+            outcome = check(client.clone(), id, after).await?;
+        }
+        if !applied {
+            actions.borrow_mut().settle(id, outcome);
+            return Ok(());
+        }
+        actions.borrow_mut().open.retain(|open| *open != id);
+        if outcome != Decision::Committed {
+            let _ = reports.send(outcome);
         }
     }
     Ok(())
+}
+
+type Writer = Option<JoinHandle<Result<()>>>;
+
+async fn joined(writer: &mut Writer) -> std::result::Result<Result<()>, JoinError> {
+    match writer {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Why a mount ended while its page stays open.
+enum Ended {
+    Closed,
+    /// The server refused the view or serves it from another plan.
+    Refused(Refusal),
+    /// The mounted core cannot apply the outcome of an action.
+    Settled,
+    /// An outcome did not arrive.
+    Interrupted,
 }
 
 struct Mount {
@@ -337,6 +429,9 @@ struct Mount {
     // Pair a page-local display number with the event that the core chose.
     displays: Vec<(u64, Vec<u8>)>,
     output: Publisher,
+    actions: Ledger,
+    // The page does not show the current notice yet.
+    untold: bool,
 }
 
 // A submission may outlive the view that issued it. Its delivery must
@@ -445,6 +540,11 @@ impl Page {
             exit,
         } = self;
         let run = async {
+            let actions = Ledger::default();
+            let mut writer: Writer = None;
+            // The plan of the last mount, if the server refused it.
+            let mut refused = None;
+            let mut waits = 0;
             loop {
                 if let Some(store) = &replica
                     && lease.borrow_and_update().is_none()
@@ -465,7 +565,13 @@ impl Page {
                             )
                             .await?,
                     });
-                    Mount {
+                    let plan = mount.plan();
+                    // A refusal of the plan that still runs is final.
+                    if refused.take() == Some(plan) {
+                        return Err("View refused".into());
+                    }
+                    let untold = actions.borrow().notice.is_some();
+                    let ended = Mount {
                         engine,
                         mount,
                         seq: 0,
@@ -474,28 +580,75 @@ impl Page {
                         awaiting: false,
                         displays: Vec::new(),
                         output: output.clone(),
+                        actions: actions.clone(),
+                        untold,
                     }
-                    .run(client, &mut input, &address, replica.as_ref())
-                    .await
+                    .run(
+                        client.clone(),
+                        &mut writer,
+                        &mut input,
+                        &address,
+                        replica.as_ref(),
+                    )
+                    .await?;
+                    Ok((ended, plan))
                 };
-                tokio::select! {
+                let ended: Option<Result<(Ended, Id)>> = tokio::select! {
                     biased;
-                    _=lease.changed()=>(),
-                    result=show=>{
-                        if let Some(store)=&replica && let Err(error)=&result
-                            && !Replica::transient_read(error.as_ref()) {
-                            store.remove_passive(&address);
+                    _=lease.changed()=>None,
+                    result=show=>Some(result),
+                };
+                let mut pause = None;
+                match ended {
+                    // A new connection needs a new mount.
+                    None | Some(Ok((Ended::Settled, _))) => (),
+                    Some(Ok((Ended::Closed, _))) => return Result::<()>::Ok(()),
+                    Some(Ok((Ended::Refused(Refusal::Busy { retry_after_ms }), _))) => {
+                        pause = Some(retry_after_ms);
+                    }
+                    Some(Ok((Ended::Refused(_), plan))) => {
+                        refused = Some(plan);
+                        client.clear_cache();
+                    }
+                    Some(Ok((Ended::Interrupted, _))) => wait_for_rebind(&mut lease).await?,
+                    Some(Err(error)) => match ClientError::classify(error) {
+                        ClientError::Unreachable(_) | ClientError::Timeout => {
+                            wait_for_rebind(&mut lease).await?;
                         }
-                        // A stale receipt needs a new mount and a new gesture.
-                        // Drop the old prompt and queued input before handshaking.
-                        if !matches!(&result, Err(error) if matches!(
-                            error.downcast_ref::<ClientError>(),
-                            Some(ClientError::Protocol(reason)) if reason == "StaleRender"
-                        )) {
-                            return result;
+                        ClientError::Busy { retry_after_ms, .. } => {
+                            pause = Some(retry_after_ms.unwrap_or(0));
+                        }
+                        error => {
+                            if let Some(store) = &replica
+                                && !Replica::transient_read(&error)
+                            {
+                                store.remove_passive(&address);
+                            }
+                            return Err(error.into());
                         }
                     },
                 }
+                if let Some(after) = pause {
+                    let roll = u64::from_le_bytes(random()?);
+                    let policy = BusyRetry::default();
+                    let wait = policy
+                        .delay_for_attempt(after, waits, Duration::ZERO, roll)
+                        .unwrap_or(policy.max_delay);
+                    tokio::select! {
+                        _=lease.changed()=>(),
+                        _=tokio::time::sleep(wait)=>(),
+                    }
+                    waits += 1;
+                } else {
+                    waits = 0;
+                }
+                // The next mount asks for the outcomes of these actions, so
+                // no earlier writer may still send one.
+                if let Some(task) = writer.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                // Drop the old prompt and queued input before handshaking.
                 while input.try_recv().is_ok() {}
                 output.reset()?;
             }
@@ -544,6 +697,17 @@ fn update_displays(
 }
 
 impl Mount {
+    /// Records an accepted action. Returns its journal ID and its event ID.
+    fn opened(&mut self, client: &Client, event: &MountedEvent) -> Result<(Id, Vec<u8>)> {
+        let event = client
+            .check_mounted_event(&self.mount, event)?
+            .client_event_id;
+        let id = sha256(&event);
+        self.actions.borrow_mut().open.push_back(id);
+        self.tell(None);
+        Ok((id, event))
+    }
+
     fn publish(&mut self, bytes: Option<Vec<u8>>) -> Result<()> {
         self.paint(bytes, None, None)
     }
@@ -593,10 +757,11 @@ impl Mount {
     async fn run(
         mut self,
         client: Client,
+        writer: &mut Writer,
         input: &mut channel::Receiver<J>,
         address: &Address,
         replica: Option<&Replica>,
-    ) -> Result<()> {
+    ) -> Result<Ended> {
         let mut retention = tokio::task::JoinSet::new();
         let mut assets = tokio::task::JoinSet::new();
         let mut dirty = self.engine.dirty.subscribe();
@@ -608,10 +773,40 @@ impl Mount {
         let mut clock = tokio::time::interval(Duration::from_secs(1));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut frame = Instant::now();
-        let (send, events) = channel::channel(32);
-        let mut writer =
-            tokio::task::spawn_local(submit(client.clone(), self.mount.clone(), events));
+        let (send, gestures) = channel::channel(32);
+        let (report, mut reports) = channel::unbounded_channel();
+        let (mount, mut sender) = (self.mount.clone(), client.clone());
+        *writer = Some(tokio::task::spawn_local(submit(
+            Remote(client.clone()),
+            async move |Gesture { event, approved }| {
+                let reply = match approved {
+                    Some((preview, receipt)) => {
+                        sender
+                            .submit_confirmed(&mount, &preview, &event, receipt)
+                            .await?
+                    }
+                    None => sender.submit_gesture(&mount, &event).await?,
+                };
+                Ok(reply.json)
+            },
+            gestures,
+            self.actions.clone(),
+            report,
+        )));
+        if !self.actions.borrow().open.is_empty() {
+            self.tell(Some(CHECKING));
+        }
+        let mut checking = Some(Box::pin(settle(
+            Remote(client.clone()),
+            self.actions.clone(),
+        )));
+        // An action that the server answered `busy` can still run.
+        let mut held = false;
         loop {
+            if let Some(refusal) = self.mount.refusal() {
+                return Ok(Ended::Refused(refusal));
+            }
+            self.send_notice();
             tokio::select! {
                 Some(result)=assets.join_next(), if !assets.is_empty()=>{
                     let (id,seq,revision,reply)=result?;
@@ -619,7 +814,20 @@ impl Mount {
                     let valid=self.visible && seq==self.seq && current.is_some() && current==revision;
                     self.output.try_send(if valid {reply} else {json!({"kind":"result","id":id})})?;
                 }
-                outcome=&mut writer=>return outcome?,
+                result=joined(writer)=>{
+                    writer.take();
+                    return Ok(if result?.is_ok() {Ended::Settled} else {Ended::Interrupted});
+                }
+                result=async {checking.as_mut().unwrap().await}, if checking.is_some()=>{
+                    checking=None;
+                    let Ok(settled)=result else{return Ok(Ended::Interrupted)};
+                    if let Some(outcome)=settled {self.tell(outcome.notice());}
+                }
+                Some(outcome)=reports.recv()=>{
+                    held=matches!(outcome,Decision::Busy(_));
+                    if held && let Some(p)=prompt.take(){self.cancel(p.id)?;}
+                    self.tell(outcome.notice());
+                }
                 _=clock.tick()=>paint=true,
                 _=dirty.changed()=>paint=true,
                 _=tokio::time::sleep_until(frame),if paint && self.visible && !self.awaiting=>{
@@ -650,7 +858,7 @@ impl Mount {
                     frame=Instant::now()+Duration::from_millis(16);
                 }
                 event=input.recv()=>{
-                    let Some(event)=event else{return Ok(())};
+                    let Some(event)=event else{return Ok(Ended::Closed)};
                     let current=self.seq!=0 && event["seq"].as_u64()==Some(self.seq);
                     match event["kind"].as_str(){
                         Some("visibility")=>{
@@ -678,6 +886,14 @@ impl Mount {
                             });
                         }
                         Some("applied") if self.awaiting && current=>self.awaiting=false,
+                        Some("gesture"|"review") if current && (held || checking.is_some())=>{
+                            if event["kind"]=="review" {
+                                self.cancel(event["id"].as_u64().ok_or("Missing review identifier")?)?;
+                            } else {
+                                self.paint(None,event["display"].as_u64(),None)?;
+                            }
+                            self.tell(Some(CHECKING));
+                        }
                         Some("review") if current && self.visible && !self.awaiting && prompt.is_none()=>{
                             prompt=self.prompt(&client,&event)?;
                         }
@@ -685,8 +901,11 @@ impl Mount {
                             if let Some(p)=prompt.take_if(|p|event["id"]==p.id){
                                 self.cancel(p.id)?;
                                 if event["confirmed"]==true
-                                    && let Some(submission)=self.approve(p, client.gesture_time_ms())? {
-                                    send.send(submission).await?;
+                                    && let Some(gesture)=self.approve(p, client.gesture_time_ms())? {
+                                    let id=self.opened(&client,&gesture.event)?.0;
+                                    // The next mount reports a gesture that the
+                                    // writer no longer takes.
+                                    let _=send.send((id,gesture)).await;
                                 }
                             }
                         }
@@ -699,15 +918,13 @@ impl Mount {
                                 return Err("Reviewed action requires native confirmation".into());
                             }
                             self.engine.dirty.send_replace(());
-                            let id=match (display, &event) {
-                                (Some(_),Some(proof))=>Some(client.check_mounted_event(&self.mount,proof)?.client_event_id),
-                                _=>None,
-                            };
+                            let sent=event.as_ref().map(|event|self.opened(&client,event)).transpose()?;
+                            let id=display.and(sent.as_ref().map(|(_,event)|event.clone()));
                             // The mounted core accepted this input. Publish its
                             // prediction before waiting for a writer slot.
                             let painted=self.paint(batch,display,id);
-                            if let Some(event)=event {
-                                send.send(Submission { event, approved: None }).await?;
+                            if let Some(event)=event && let Some((id,_))=sent {
+                                let _=send.send((id,Gesture { event, approved: None })).await;
                             }
                             // A full page inbox cannot cancel an accepted event.
                             painted?;
@@ -780,4 +997,157 @@ fn closing_a_page_retires_every_queued_message() {
     output.try_send(json!({"kind":"confirm"})).unwrap();
     drop(output);
     assert_eq!(page.blocking_recv(), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Script {
+        asked: Vec<Id>,
+        answers: VecDeque<Result<J>>,
+    }
+
+    /// A server that answers each question about an event from a script.
+    #[derive(Clone)]
+    struct Server(Rc<RefCell<Script>>);
+
+    impl Server {
+        fn new(answers: impl IntoIterator<Item = Result<J>>) -> Self {
+            Self(Rc::new(RefCell::new(Script {
+                asked: vec![],
+                answers: answers.into_iter().collect(),
+            })))
+        }
+
+        fn asked(&self) -> Vec<Id> {
+            self.0.borrow().asked.clone()
+        }
+    }
+
+    impl Backend for Server {
+        type Feed = ();
+
+        async fn follow(&mut self, _: &Address, _: u64, _: &J) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn next(&mut self, _: &mut ()) -> Result<(J, Status)> {
+            unreachable!()
+        }
+
+        async fn unfollow(&mut self, _: ()) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn call(&mut self, _: &Address, _: J, _: Id) -> Result<J> {
+            unreachable!()
+        }
+
+        async fn mounted_gesture(&mut self, _: &Address, _: Id, _: &J, _: &J) -> Result<J> {
+            unreachable!()
+        }
+
+        async fn replay(&mut self, id: Id) -> Result<J> {
+            let mut script = self.0.borrow_mut();
+            script.asked.push(id);
+            script.answers.pop_front().unwrap()
+        }
+    }
+
+    fn status(status: &str) -> Result<J> {
+        Ok(json!({"status":status}))
+    }
+
+    /// Sends one gesture for each reply. Returns what the writer reported,
+    /// how many gestures left the page and whether the writer kept running.
+    async fn write(
+        server: &Server,
+        actions: &Ledger,
+        replies: impl IntoIterator<Item = Result<J>>,
+    ) -> (Vec<Decision>, usize, Result<()>) {
+        let mut replies = replies.into_iter().collect::<VecDeque<_>>();
+        let (send, inputs) = channel::channel(32);
+        for n in 0..replies.len() as u8 {
+            actions.borrow_mut().open.push_back([n; 32]);
+            send.try_send(([n; 32], ())).unwrap();
+        }
+        drop(send);
+        let (report, mut reports) = channel::unbounded_channel();
+        let mut sent = 0;
+        let send = async |()| {
+            sent += 1;
+            replies.pop_front().unwrap()
+        };
+        let result = submit(server.clone(), send, inputs, actions.clone(), report).await;
+        let mut told = vec![];
+        while let Ok(outcome) = reports.try_recv() {
+            told.push(outcome);
+        }
+        (told, sent, result)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_page_hears_of_every_action_that_did_not_commit() {
+        let actions = Ledger::default();
+        let replies = ["committed", "refused", "fault", "undisclosed", "withheld"].map(status);
+        let (told, sent, result) = write(&Server::new([]), &actions, replies).await;
+        assert!(result.is_ok());
+        assert_eq!(sent, 5);
+        assert_eq!(
+            told,
+            [Decision::Refused, Decision::Failed, Decision::Received]
+        );
+        assert!(actions.borrow().open.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_action_cut_off_by_a_lost_connection_is_settled_by_the_next_one() {
+        let lost = io::Error::from(io::ErrorKind::ConnectionReset);
+        let actions = Ledger::default();
+        let replies = [status("committed"), Err(lost.into()), status("committed")];
+        let (told, sent, result) = write(&Server::new([]), &actions, replies).await;
+        assert!(ClientError::classify(result.unwrap_err()).is_unreachable());
+        assert_eq!((told.len(), sent), (0, 2));
+        assert_eq!(actions.borrow().open, [[1; 32], [2; 32]]);
+
+        // The server ran the first of the two. The second never left.
+        let unknown = ClientError::JournalUnknown("event".into());
+        let next = Server::new([status("committed"), Err(unknown.into())]);
+        let outcome = settle(next.clone(), actions.clone()).await.unwrap();
+        assert_eq!(outcome, Some(Decision::NotRun));
+        assert_eq!(next.asked(), [[1; 32], [2; 32]]);
+        assert!(actions.borrow().open.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_busy_action_holds_later_ones_until_its_outcome_is_known() {
+        let busy = || Ok(json!({"status":"busy","retry_after_ms":1}));
+        let actions = Ledger::default();
+        let server = Server::new([busy(), status("committed")]);
+        let (told, sent, result) = write(&server, &actions, [busy(), status("committed")]).await;
+        assert!(result.is_ok());
+        assert_eq!((told, sent), (vec![Decision::Busy(1)], 1));
+        assert_eq!(server.asked(), [[0; 32], [0; 32]]);
+        assert_eq!(actions.borrow().open, [[1; 32]]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_action_drawn_by_an_earlier_plan_is_reported_after_the_page_mounts_again() {
+        let actions = Ledger::default();
+        let (told, sent, result) = write(
+            &Server::new([]),
+            &actions,
+            [status("plan-changed"), status("committed")],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!((told.len(), sent), (0, 1));
+        // The later action was drawn by the same plan and never left.
+        actions.borrow_mut().open.clear();
+        let outcome = settle(Server::new([]), actions.clone()).await.unwrap();
+        assert_eq!(outcome, Some(Decision::PlanChanged));
+        let again = settle(Server::new([]), actions).await.unwrap();
+        assert_eq!(again, None);
+    }
 }

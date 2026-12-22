@@ -9,6 +9,7 @@ use crate::{
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_protocol::protocol::ServerMessage;
 use hyper::body::Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Binding {
     address: Address,
@@ -71,6 +72,7 @@ impl Tracking {
         Subscription {
             id: self.id,
             ended: hold.ended.clone(),
+            lost: Default::default(),
             reader: Arc::new(Mutex::new(Some(Reader {
                 tracking: self.clone(),
                 initial: true,
@@ -94,6 +96,8 @@ struct Reader {
 pub(crate) struct Subscription {
     id: Id,
     ended: Retirement,
+    /// The backlog dropped an update. A later delta has no base.
+    lost: Arc<AtomicBool>,
     reader: Arc<Mutex<Option<Reader>>>,
 }
 
@@ -115,9 +119,13 @@ impl Replica {
     pub(crate) fn frame(
         &self,
         bytes: Bytes,
-        updates: Vec<(u32, Subscription)>,
+        mut updates: Vec<(u32, Subscription)>,
         removed: Vec<Subscription>,
     ) {
+        updates.retain(|(_, sub)| !sub.lost.load(Ordering::Relaxed));
+        if updates.is_empty() && removed.is_empty() {
+            return;
+        }
         self.queue(Work::Frame(Frame {
             bytes,
             confirmed: now(),
@@ -128,15 +136,42 @@ impl Replica {
 }
 
 impl Frame {
+    /// The memory that the frame holds until the writer applies it. A frame
+    /// that only withdraws windows is always kept.
+    pub(super) fn bytes(&self) -> usize {
+        if self.updates.is_empty() {
+            return 0;
+        }
+        self.bytes.len() + self.updates.len() * size_of::<(u32, Subscription)>()
+    }
+
+    /// Withdraws the windows that the frame would have updated.
+    pub(super) fn dropped(mut self) -> Self {
+        for (_, sub) in self.updates.drain(..) {
+            sub.lost.store(true, Ordering::Relaxed);
+            self.removed.push(sub);
+        }
+        self.bytes = Bytes::new();
+        self
+    }
+
     pub(super) fn changes(self) -> Result<Vec<OutputChange>> {
-        let (mut message, generation) = ServerMessage::decode_positioned(&self.bytes)?;
         let mut changes = Vec::with_capacity(self.updates.len() + self.removed.len());
-        for (id, sub) in self.updates {
+        if !self.updates.is_empty() {
+            self.apply(&mut changes)?;
+        }
+        changes.extend(self.removed.iter().map(Subscription::withdraw));
+        Ok(changes)
+    }
+
+    fn apply(&self, changes: &mut Vec<OutputChange>) -> Result<()> {
+        let (mut message, generation) = ServerMessage::decode_positioned(&self.bytes)?;
+        for (id, sub) in &self.updates {
             let mut state = sub.reader.lock().map_err(|_| "Output unavailable")?;
             let Some(reader) = state.as_mut() else {
                 continue;
             };
-            let change = match reader.apply(id, &mut message, generation, self.confirmed) {
+            let change = match reader.apply(*id, &mut message, generation, self.confirmed) {
                 Ok(change) => change,
                 Err(_) => {
                     // A malformed delta cannot be a base for the next one.
@@ -146,8 +181,7 @@ impl Frame {
             };
             changes.push(change);
         }
-        changes.extend(self.removed.iter().map(Subscription::withdraw));
-        Ok(changes)
+        Ok(())
     }
 }
 
