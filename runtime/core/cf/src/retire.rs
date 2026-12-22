@@ -86,7 +86,7 @@ async fn listed(client: &Client, home: &Address) -> Result<Vec<Address>> {
     }
     let mut unique = Vec::new();
     for space in spaces {
-        if space.space() != home.space() && !unique.contains(&space) {
+        if space != *home && !unique.contains(&space) {
             unique.push(space);
         }
     }
