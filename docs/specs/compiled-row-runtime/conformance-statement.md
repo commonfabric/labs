@@ -37,6 +37,23 @@ function digests against the committed specification snapshot. A successful
 check establishes the references. The host still has to supply all consumed
 labels, current facts and the correct operation identity.
 
+## Reviewed writes and confidentiality
+
+A UI contract checks the event that modifies a field (§8.15.9). A write
+can also require integrity carried from a saved value. The server stores the
+executor's combined label with the row and consumes the gesture in that
+transaction. Neither check widens the audience. Reauthorizing writers at
+an update leaves read restrictions in force.
+
+The [label dictionary](../../../runtime/core/kernel/src/dictionary.rs)
+uses the viewer's facts for access. For a write, it evaluates exchange
+without those facts and checks the result against the destination's
+ceiling (§8.12.5). A space reader rule alone cannot authorize a copy into
+a public field. The [module rule forms](../../../runtime/core/compiler/README.md#module-exchange-declarations)
+do not express a release of a roster-restricted value by a reviewed
+gesture. A new copy for a wider audience (§8.12.7, route 3) needs release
+authority for each restriction that would block the copy (§5.3.3).
+
 ## Trusted rendering (§18.4.4)
 
 - **Predicate and evidence.**
