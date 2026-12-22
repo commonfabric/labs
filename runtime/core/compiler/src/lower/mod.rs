@@ -46,6 +46,7 @@ type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
+    positions: Vec<usize>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -336,6 +337,7 @@ pub(crate) fn build(
         let mut l = Lower {
             graph,
             applications,
+            positions: Vec::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),

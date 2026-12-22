@@ -13,6 +13,66 @@ pub(super) struct Application {
     pub has_view: bool,
 }
 
+impl<'a> Graph<'a, '_> {
+    /// Declaration and emission must agree on which maps expand in place.
+    pub(super) fn static_length(
+        &self,
+        file: &str,
+        source: &'a Expression<'a>,
+    ) -> Result<Option<usize>> {
+        let mut literal = source.get_inner_expression();
+        for _ in 0..64 {
+            literal = match literal {
+                Expression::Identifier(id) => {
+                    let Some(init) = self.symbol(file, id).and_then(|key| self.initializer(&key))
+                    else {
+                        break;
+                    };
+                    init.get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(receiver, name) if matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name=="from") => {
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| self.error(file, call.span, "PLAN-4", "expected an array"))?
+                        .get_inner_expression()
+                }
+                Expression::CallExpression(call) if matches!(self.operation(file,call)?,Ty::Method(_,name) if matches!(name.as_str(),"toReversed"|"values"|"entries"|"keys"|"map")) => {
+                    call.callee
+                        .as_member_expression()
+                        .ok_or_else(|| {
+                            self.error(file, call.span, "PLAN-4", "expected array method")
+                        })?
+                        .object()
+                        .get_inner_expression()
+                }
+                _ => break,
+            };
+        }
+        if let Expression::ArrayExpression(a) = literal
+            && !a
+                .elements
+                .iter()
+                .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)))
+        {
+            return Ok(Some(a.elements.len()));
+        }
+        Ok(None)
+    }
+}
+
+// Preserve an existing single child's lock ID. The other positions depend
+// only on their enclosing indices, even if a nested list grows.
+pub(super) fn positioned_site(site: &str, positions: &[usize]) -> String {
+    if positions.iter().all(|&i| i == 0) {
+        return site.to_owned();
+    }
+    let mut key = format!("{site}/item");
+    for i in positions {
+        key.push_str(&format!("/{i}"));
+    }
+    key
+}
+
 type Handler<'a> = ((String, u32), String, Body<'a>, Vec<Ty>);
 
 impl Field {
@@ -485,6 +545,7 @@ pub(super) fn declarations<'a>(
             // Different named projections of one relation own distinct slots.
             // Moving one list must leave the other application's identity alone.
             let mut owner = String::new();
+            let mut dimensions = vec![];
             for ((module, begin, end), (call, _, _)) in graph
                 .facts
                 .calls
@@ -494,6 +555,11 @@ pub(super) fn declarations<'a>(
                     && lists.contains_key(&(module.clone(), *begin))
                     && let Some(member) = call.callee.as_member_expression()
                 {
+                    if *start >= member.object().span().end
+                        && let Some(count) = graph.static_length(module, member.object())?
+                    {
+                        dimensions.push(count);
+                    }
                     let name = match member.object().get_inner_expression() {
                         Expression::Identifier(id) => Some(id.name.as_str()),
                         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
@@ -526,6 +592,27 @@ pub(super) fn declarations<'a>(
                     "PLAN-12",
                     "indistinguishable applications, use separate declarations",
                 ));
+            }
+            if dimensions.contains(&0) {
+                continue;
+            }
+            let count = dimensions.iter().fold(1usize, |n, &d| n.saturating_mul(d));
+            if count > 1 {
+                graph.budget.charge(
+                    &body_file,
+                    count.saturating_mul(64 + site.len() + dimensions.len() * 12),
+                )?;
+                let mut positions = vec![0; dimensions.len()];
+                for _ in 1..count {
+                    for (index, length) in positions.iter_mut().zip(&dimensions).rev() {
+                        *index += 1;
+                        if *index < *length {
+                            break;
+                        }
+                        *index = 0;
+                    }
+                    decl.derived_sites.push(positioned_site(&site, &positions));
+                }
             }
             decl.derived_sites.push(site.clone());
             applications.insert(

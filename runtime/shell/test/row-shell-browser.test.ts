@@ -333,6 +333,25 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps a separate session count for repeated static tabs", async () => {
+    await exerciseInstance(
+      new URL("./static-tabs.fixture.tsx", import.meta.url),
+      async (page) => {
+        const tabs = page.getByRole("button", { name: /^Steps [0-2]$/ });
+        await tabs.nth(1).click();
+        const changed = page.getByRole("button", {
+          name: "Steps 1",
+          exact: true,
+        });
+        await changed.waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 1"]);
+        await changed.click();
+        await page.getByRole("button", { name: "Steps 2", exact: true })
+          .waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 2"]);
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),
