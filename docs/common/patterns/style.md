@@ -101,6 +101,46 @@ This changes the filled primary button's background, text color, hover family,
 and radius for that subtree. Use the same pattern around a larger section when
 several controls should share the treatment.
 
+## Theme Variables in Inline Styles
+
+A native element takes the theme's values through `var(--cf-theme-*)` in its
+inline `style`:
+
+```tsx
+<p style="color: var(--cf-theme-color-text-muted); border-radius: var(--cf-theme-border-radius)">
+  Nothing here yet
+</p>;
+```
+
+Each value comes from the nearest `cf-theme`, so it follows the light or dark
+scheme.
+
+Use only the names `cf-theme` publishes. The
+[theme system reference](../../../skills/lit-component/references/theme-system.md#using-theme-css-variables)
+lists them. A `var()` with any other name must refer to a custom property set in
+the same inline `style` or in the inline `style` of an element around it, such as
+`--accent: var(--cf-theme-color-primary)`. Component variables such as
+`--cf-colors-*` and `--cf-spacing-*` are refused.
+
+The checks that keep a style from loading a resource or leaving its view set
+these limits:
+
+- Write `var(--name)` without a fallback. The host puts a theme around every
+  pattern, so each published variable has a value.
+- `background`, `position`, `z-index`, `cursor` and `transition` accept literal
+  values only. For a themed fill use `background-color`.
+- A value given to `cf-theme` must be self-contained. An entry that holds a
+  function such as `url(...)`, a `;` or an escape is ignored, and the entry from
+  the enclosing theme applies.
+
+The compiler reports a literal declaration that breaks one of the first two
+limits at its place in the source. It does not check the names of variables or
+values computed at run time. The browser checks those. It applies a `style` as a
+whole, so one refused declaration removes every declaration in the attribute.
+The console reports it under "Pattern rendering issues", with the refused
+`declaration`. For a computed style the report names the property and leaves out
+the value.
+
 ## Theme-First Workflow
 
 See [form controls](../../../patterns/examples/form-demo/main.tsx)

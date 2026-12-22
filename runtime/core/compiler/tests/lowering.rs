@@ -7682,6 +7682,54 @@ export const App = pattern((s: PatternState<{items: Item[]}>) => ({
 }
 
 #[test]
+fn diagnostic_locates_a_refused_style_declaration() {
+    let app = |attribute: &str| {
+        format!(
+            r#"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{{wide: Default<string, "1px">}}>) => ({{
+  [UI]: <p
+    {attribute}
+  >text</p>
+}}));"#
+        )
+    };
+    for (attribute, column, declaration) in [
+        (
+            r##"style="padding: 8px; color: var(--cf-theme-color-text, #333)""##,
+            11,
+            "color: var(--cf-theme-color-text, #333)",
+        ),
+        (
+            r#"style="background:var(--cf-theme-color-surface)""#,
+            11,
+            "background:var(--cf-theme-color-surface)",
+        ),
+        (
+            r##"style={{color: "var(--cf-theme-color-text, #333)"}}"##,
+            20,
+            "color:var(--cf-theme-color-text, #333)",
+        ),
+        (
+            r#"style={{width: s.wide, zIndex: "var(--cf-theme-spacing-unit)"}}"#,
+            36,
+            "z-index:var(--cf-theme-spacing-unit)",
+        ),
+    ] {
+        let d = refused(&request(&app(attribute)), "PLAN-61");
+        assert_eq!((d.line, d.column), (4, column), "{d:?}");
+        assert!(d.message.contains(&format!("`{declaration}`")), "{d:?}");
+        assert!(d.message.contains("without a fallback"), "{d:?}");
+    }
+    let d = refused(&request(&app(r#"style="float: left""#)), "PLAN-61");
+    assert_eq!((d.line, d.column), (4, 11), "{d:?}");
+    assert!(d.message.contains("`float: left`"), "{d:?}");
+    assert!(!d.message.contains("fallback"), "{d:?}");
+    accepted(&request(&app(
+        r#"style={{width: s.wide, color: "var(--cf-theme-color-text)"}}"#,
+    )));
+}
+
+#[test]
 fn diagnostic_names_a_mutating_fetch_in_a_derived_value() {
     let src = r#"import {pattern, type PatternState, fetch} from '@commonfabric/pattern-language';
 export const App = pattern((s: PatternState<{}>) => {

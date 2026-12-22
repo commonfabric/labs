@@ -372,16 +372,21 @@ fn safe_value(name: &str, value: &str) -> bool {
 
 /// Checks literal declarations and the syntax of custom property references.
 pub fn safe_style(text: &str) -> bool {
+    refused_declaration(text).is_none()
+}
+
+/// Returns the first declaration that `safe_style()` does not accept.
+pub fn refused_declaration(text: &str) -> Option<&str> {
     text.split(';')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .all(|part| {
+        .find(|part| {
             let Some((name, value)) = part.split_once(':') else {
-                return false;
+                return true;
             };
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim();
-            match name.as_str() {
+            !match name.as_str() {
                 "background" => literal_color(value),
                 "font-variant-numeric" => {
                     matches!(value, "normal" | "tabular-nums" | "proportional-nums")

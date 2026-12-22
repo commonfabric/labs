@@ -393,7 +393,36 @@ export const defaultTheme: CFTheme = {
 };
 
 /**
- * Merge a partial theme with the default theme, supporting pattern-style partial objects
+ * Whether `value` can be written to a theme property without reaching outside
+ * it. It must hold no declaration break, escape, comment or control character,
+ * and no function that loads a resource or reads an attribute.
+ */
+export function selfContainedValue(value: string): boolean {
+  return !!value.trim() &&
+    // deno-lint-ignore no-control-regex -- Guest CSS excludes ASCII controls.
+    !/[\u0000-\u001f\u007f;{}<>@\\!]|\/\*|\b(?:url|src|image|image-set|attr)\s*\(/iu
+      .test(value);
+}
+
+/** Whether every string in a theme entry, at any depth, is self-contained. */
+function selfContainedEntry(entry: unknown): boolean {
+  if (typeof entry === "string") return selfContainedValue(entry);
+  return typeof entry !== "object" || entry === null ||
+    Object.values(entry).every(selfContainedEntry);
+}
+
+/** Copies `theme` without the entries that are not self-contained. */
+function selfContainedEntries(theme: object): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(theme).filter(([, entry]) => selfContainedEntry(entry)),
+  );
+}
+
+/**
+ * Merge a partial theme with the default theme, supporting pattern-style partial objects.
+ * A pattern can compute any part of `partialTheme`, and both component styles
+ * and a pattern's inline styles use the result, so an entry that is not
+ * self-contained is treated as absent.
  * @param partialTheme - Partial theme object that may contain pattern-style properties
  * @param baseTheme - Base theme to merge with (defaults to defaultTheme)
  * @returns Full CFTheme with merged properties
@@ -405,6 +434,10 @@ export function mergeWithDefaultTheme(
   if (!partialTheme || typeof partialTheme !== "object") {
     return baseTheme;
   }
+
+  const { colors, ...rest } = partialTheme;
+  partialTheme = selfContainedEntries(rest);
+  if (colors) partialTheme.colors = selfContainedEntries(colors);
 
   // Handle pattern-style theme objects with specific properties
   const mergedTheme = { ...baseTheme };

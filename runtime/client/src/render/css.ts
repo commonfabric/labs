@@ -1,6 +1,7 @@
 /** Checks the CSS subset shared by static templates and live updates. */
 
-import type { DomElement, DomHost } from "./dom.ts";
+import { themePropertyNames } from "../../../ui/src/v2/components/theme-context.ts";
+import type { DomElement, DomHost, DomNode } from "./dom.ts";
 
 const properties = new Set([
   "align-items",
@@ -319,6 +320,81 @@ function syncSized(element: DomElement, sized: boolean) {
   else element.removeAttribute("data-cf-sized");
 }
 
+/**
+ * Whether `name` is a variable that `cf-theme` publishes. The renderer cannot
+ * see the value a stylesheet or a later theme gives it, so the reference is
+ * accepted by name and every writer checks its own values: `writeStyle()` those
+ * in a pattern's styles, and `cf-theme` those in the themes it is given.
+ */
+function themeVariable(name: string): boolean {
+  return themePropertyNames().includes(name);
+}
+
+/**
+ * Returns whether a reference from `element` to a custom property resolves to
+ * a checked value. The search starts at `from` and stops at the nearest inline
+ * definition. Apart from the theme's variables, ambient CSS is never trusted.
+ */
+function definedAround(from: DomNode | null, name: string): boolean {
+  if (themeVariable(name)) return true;
+  for (let node = from; node; node = node.parentNode) {
+    if (node.nodeType !== 1) continue;
+    const current = (node as DomElement).style.getPropertyValue?.(name);
+    if (current) return safeValue(name, current.trim(), themeVariable);
+  }
+  return false;
+}
+
+/** Splits a whole `style` and checks each declaration beside the others. */
+function checkDeclarations(element: DomElement, style: string) {
+  const declared = new Set<string>();
+  const parts = style.split(";").map((part) => part.trim()).filter(Boolean)
+    .map((source) => {
+      const colon = source.indexOf(":");
+      const key = colon > 0 ? propertyName(source.slice(0, colon).trim()) : "";
+      if (custom.test(key)) declared.add(key);
+      return { source, key, text: source.slice(colon + 1).trim() };
+    });
+  // The parent is where the search starts, since this style is being replaced.
+  const defined = (name: string) =>
+    declared.has(name) || definedAround(element.parentNode, name);
+  return parts.map((part) => ({
+    ...part,
+    allowed: (styleProperty(part.key) || custom.test(part.key)) &&
+      safeValue(part.key, part.text, defined),
+  }));
+}
+
+/** Checks one property written on its own, which can use the element's own. */
+function checkProperty(element: DomElement, property: string, value: string) {
+  return (styleProperty(property) || custom.test(property)) &&
+    safeValue(property, value, (name) => definedAround(element, name));
+}
+
+/**
+ * Returns the first declaration `writeStyle()` refuses in `value`, to name in
+ * a diagnostic, or `undefined` when there is none to name. A `constant` is
+ * pattern source, so its declaration is quoted whole. Any other value can carry
+ * row data, so only the name of a supported property is returned.
+ */
+export function refusedDeclaration(
+  element: DomElement,
+  name: string,
+  value: unknown,
+  constant: boolean,
+): string | undefined {
+  if (typeof value !== "string") return;
+  const property = propertyName(name);
+  const refused = property === "style"
+    ? checkDeclarations(element, value).find((part) => !part.allowed)
+    : checkProperty(element, property, value)
+    ? undefined
+    : { key: property, source: `${property}: ${value}` };
+  if (!refused) return;
+  if (constant) return refused.source;
+  return styleProperty(refused.key) ? refused.key : undefined;
+}
+
 /** Checks all declarations before committing the style attribute atomically. */
 export function writeStyle(
   element: DomElement,
@@ -326,38 +402,10 @@ export function writeStyle(
   value: unknown,
 ): boolean {
   const property = propertyName(name);
-  const whole = property === "style";
-  const declarations = new Set<string>();
-  const defined = (key: string) => {
-    if (declarations.has(key)) return true;
-    // Never take a reference from the style being replaced or ambient CSS.
-    for (
-      let node = whole ? element.parentNode : element;
-      node;
-      node = node.parentNode
-    ) {
-      if (node.nodeType !== 1) continue;
-      const current = (node as DomElement).style.getPropertyValue?.(key);
-      if (current) return safeValue(key, current.trim(), () => false);
-    }
-    return false;
-  };
-  const allowed = (key: string, text: string) =>
-    (styleProperty(key) || custom.test(key)) && safeValue(key, text, defined);
-  if (whole) {
+  if (property === "style") {
     if (typeof value === "string") {
-      const parts = value.split(";").map((s) => s.trim()).filter(Boolean).map(
-        (part) => {
-          const colon = part.indexOf(":");
-          const key = propertyName(part.slice(0, colon).trim());
-          const text = part.slice(colon + 1).trim();
-          if (custom.test(key)) declarations.add(key);
-          return { key, text, colon };
-        },
-      );
-      if (
-        parts.every(({ key, text, colon }) => colon > 0 && allowed(key, text))
-      ) {
+      const parts = checkDeclarations(element, value);
+      if (parts.every((part) => part.allowed)) {
         element.setAttribute("style", value);
         const appliedHeight = element.style.getPropertyValue?.("height") ?? "";
         const appliedAspect =
@@ -383,7 +431,8 @@ export function writeStyle(
     syncSized(element, false);
   } else {
     if (!styleProperty(property) && !custom.test(property)) return false;
-    const ok = typeof value === "string" && safeValue(property, value, defined);
+    const ok = typeof value === "string" &&
+      checkProperty(element, property, value);
     if (ok) {
       element.style.setProperty(property, value);
     } else {

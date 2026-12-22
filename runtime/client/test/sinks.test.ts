@@ -335,7 +335,13 @@ describe("sinks", () => {
       setHole(1, 1, "var(--external)"),
     ])).toEqual([
       { kind: "sink-violation", changeIndex: 0, templateKey: key(1), hole: 0 },
-      { kind: "sink-violation", changeIndex: 1, templateKey: key(1), hole: 1 },
+      {
+        kind: "sink-violation",
+        changeIndex: 1,
+        templateKey: key(1),
+        hole: 1,
+        declaration: "color",
+      },
     ]);
     expect(paragraph.attributes.has("style")).toBe(false);
     expect(paragraph.properties.has("color")).toBe(false);
@@ -457,12 +463,12 @@ describe("sinks", () => {
         setHole(1, 0, "width: 20%"),
         setHole(1, 0, "width: 25%; " + bad),
       ]);
-      expect(errors).toEqual([{
+      expect(errors).toEqual([expect.objectContaining({
         kind: "sink-violation",
         templateKey: key(1),
         changeIndex: 1,
         hole: 0,
-      }]);
+      })]);
       expect(root.elements("div")[0].getAttribute("style")).toBeNull();
     }
   });

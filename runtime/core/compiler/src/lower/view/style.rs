@@ -2,6 +2,7 @@
 //! value on the renderer's style channel.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+use commonfabric_core_verify::refused_declaration;
 
 fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
     if key.is_empty()
@@ -24,6 +25,22 @@ fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Reports the first literal declaration in `text` that the renderer refuses.
+    /// The names in `var()` are not checked here. The renderer knows which
+    /// variables the theme and the surrounding elements define.
+    pub(super) fn check_style(&self, f: &Frame, span: Span, text: &str) -> Result<()> {
+        let Some(declaration) = refused_declaration(text) else {
+            return Ok(());
+        };
+        let mut message = format!("the renderer refuses the style declaration `{declaration}`");
+        if declaration.contains("var(") {
+            message.push_str(
+                "; write `var(--name)` without a fallback, in a property that accepts variables",
+            );
+        }
+        Err(self.plan_error(&f.file, span, message))
+    }
+
     pub(super) fn style(
         &mut self,
         f: &mut Frame,
@@ -42,13 +59,20 @@ impl<'a> Lower<'a, '_> {
                     .static_name()
                     .filter(|_| !prop.computed)
                     .ok_or_else(|| f.fail("name each CSS property"))?;
+                let start = text.len();
                 property(f, &mut text, &key)?;
                 match prop.value.get_inner_expression() {
-                    Expression::StringLiteral(s) => text.push_str(
-                        &String::from_utf16(&crate::frontend::literal(s).to_utf16())
-                            .map_err(|_| f.fail("invalid CSS text"))?,
-                    ),
-                    Expression::NumericLiteral(n) => text.push_str(&n.value.to_string()),
+                    Expression::StringLiteral(s) => {
+                        text.push_str(
+                            &String::from_utf16(&crate::frontend::literal(s).to_utf16())
+                                .map_err(|_| f.fail("invalid CSS text"))?,
+                        );
+                        self.check_style(f, s.span, &text[start..])?;
+                    }
+                    Expression::NumericLiteral(n) => {
+                        text.push_str(&n.value.to_string());
+                        self.check_style(f, n.span, &text[start..])?;
+                    }
                     value => {
                         parts.push(self.literal(
                             f,

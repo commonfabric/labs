@@ -184,6 +184,53 @@ describe("theme-context", () => {
       });
     });
 
+    it("returns the base for an entry that is not self-contained, and keeps the rest", () => {
+      const base = { ...defaultTheme, fontSize: "2rem" };
+      for (
+        const unsafe of [
+          "url(https://example.test/x)",
+          "URL (x)",
+          "image-set('x' 1x)",
+          "attr(data-x)",
+          "red; color: blue",
+          "u\\72l(x)",
+          "u/**/rl(x)",
+          "red !important",
+        ]
+      ) {
+        expect(mergeWithDefaultTheme({
+          accentColor: unsafe,
+          fontSize: [unsafe],
+          borderRadius: "2px",
+          scale: unsafe,
+          colors: {
+            text: unsafe,
+            surface: { light: "white", dark: unsafe },
+            border: { light: "gray", dark: "silver" },
+          },
+        }, base)).toEqual({
+          ...base,
+          borderRadius: "2px",
+          colors: {
+            ...base.colors,
+            border: { light: "gray", dark: "silver" },
+          },
+        });
+      }
+    });
+
+    it("keeps values that compute or refer to other variables", () => {
+      const colors = {
+        primary: "color-mix(in srgb, red 20%, transparent)",
+        text: "light-dark(black, white)",
+        border: "var(--accent, rgb(1 2 3 / 50%))",
+      };
+      const fontFamily = "'Iowan Old Style', Georgia, serif";
+      const merged = mergeWithDefaultTheme({ fontFamily, colors });
+      expect(merged.colors).toEqual({ ...defaultTheme.colors, ...colors });
+      expect(merged.fontFamily).toBe(fontFamily);
+    });
+
     it("merges over the theme it is given in place of the defaults", () => {
       const base = mergeWithDefaultTheme({ fontFamily: "Courier" });
       const merged = mergeWithDefaultTheme({ accentColor: "teal" }, base);
