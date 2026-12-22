@@ -23,7 +23,10 @@ declare global {
   }
 }
 
-/** Applies one-way delays to actual socket messages, which CDP leaves unthrottled. */
+/**
+ * Applies one-way delays to actual socket messages. CDP limits their download
+ * rate and leaves their latency alone.
+ */
 function transport(rtt: number) {
   document.rowBench ??= { received: [], paint: Promise.resolve(0), start: 0 };
   const { received } = document.rowBench;
@@ -62,21 +65,29 @@ function transport(rtt: number) {
   };
 }
 
-/** Sets HTTP latency on the actual Chrome target. */
-async function network(page: Page, rtt: number) {
-  if (!rtt) return;
+/** Sets HTTP latency and download rate on the actual Chrome target. */
+async function network(page: Page, rtt: number, mbps: number) {
+  if (!rtt && !mbps) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
-    downloadThroughput: -1,
+    downloadThroughput: mbps ? mbps * 125000 : -1,
     uploadThroughput: -1,
   });
 }
 
-/** Checks both unmodified and shaped empty WebSocket exchanges before recording a run. */
-export async function calibrate(browser: Browser, port: number, rtt: number) {
+/**
+ * Checks unmodified and shaped WebSocket exchanges before recording a run. An
+ * empty message measures latency and a large one the download rate.
+ */
+export async function calibrate(
+  browser: Browser,
+  port: number,
+  rtt: number,
+  mbps = 0,
+) {
   const server = Deno.serve(
     { hostname: "127.0.0.1", port, onListen() {} },
     (request) => {
@@ -93,24 +104,23 @@ export async function calibrate(browser: Browser, port: number, rtt: number) {
   try {
     const page = await browser.newPage();
     try {
-      await network(page, rtt);
+      await network(page, rtt, mbps);
       await page.goto("http://127.0.0.1:" + port);
-      const echo = () =>
-        page.evaluate(() =>
+      const echo = (bytes = 0) =>
+        page.evaluate((bytes) =>
           new Promise<number>((resolve, reject) => {
             const socket = new WebSocket("ws://" + location.host);
             let start = 0;
             socket.onopen = () => {
               start = performance.now();
-              socket.send("");
+              socket.send(new Uint8Array(bytes));
             };
             socket.onmessage = () => {
               socket.close();
               resolve(performance.now() - start);
             };
             socket.onerror = () => reject(new Error("Echo failed"));
-          })
-        );
+          }), bytes);
       const nativeMs = await echo();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
       await page.evaluate(transport, delay);
@@ -118,7 +128,12 @@ export async function calibrate(browser: Browser, port: number, rtt: number) {
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      return { rtt, delay, nativeMs, measuredMs };
+      const size = 1_000_000;
+      const transferMs = mbps && await echo(size) - measuredMs;
+      if (mbps && transferMs < size * 8 / (mbps * 1000) * 0.95) {
+        throw new Error("WebSocket transfer above the configured rate");
+      }
+      return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
       await page.close();
     }
@@ -305,7 +320,7 @@ async function viewer(
       fail(new Error(msg.text()));
     }
   });
-  await network(page, net.rtt);
+  await network(page, net.rtt, net.mbps);
   await page.addInitScript(transport, net.delay);
   await bindFixture(page, url, await demo.credentials(viewer));
   const ready: Record<string, Parameters<typeof arm>[0]> = {

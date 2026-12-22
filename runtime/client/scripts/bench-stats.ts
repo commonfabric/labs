@@ -193,7 +193,9 @@ export function previous(
 ): Timing | undefined {
   const fixture = key.includes(".chat.scale.10000.")
     ? "chat.scale.10000"
-    : key.match(/^(?:server|browser\.\d+ms)\.(topics(?:\.scale\.\d+)?)\./)?.[1];
+    : key.match(
+      /^(?:server|browser\.\d+ms(?:-\d+mbps)?)\.(topics(?:\.scale\.\d+)?)\./,
+    )?.[1];
   for (const row of history) {
     if (!matchesFixture(row, fixture, quick, snapshot, layout)) continue;
     const layer = key.startsWith("server.") ? "server" : "browser";

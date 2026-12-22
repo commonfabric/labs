@@ -870,6 +870,16 @@ describe("bench-demos", () => {
       }
     });
 
+    it("keeps timings at a limited download rate apart from the others", () => {
+      const key = "browser.50ms-15mbps.topics.search";
+      const row = { ...full, browser: { "50ms-15mbps.topics.search": timing } };
+      expect(previous([row], key, false, snapshot)).toEqual(timing);
+      expect(previous([row], "browser.50ms.topics.search", false, snapshot))
+        .toBeUndefined();
+      expect(previous([row], key, false, { ...snapshot, digest: "other" }))
+        .toBeUndefined();
+    });
+
     it("returns `undefined` for a generated Topics board of another shape", () => {
       const key = "server.topics.scale.100.search";
       const row = { ...full, server: { "topics.scale.100.search": timing } };
