@@ -1655,6 +1655,47 @@ fn handler_creates_a_linked_child_with_its_inputs() {
 }
 
 #[test]
+fn a_failed_export_of_a_child_leaves_its_other_exports() {
+    let dir = scenario(
+        r#"import {
+            handler, isUnavailable, pattern, UI, type JSX, type Default, type InstanceRef,
+            type PatternState
+        } from "@commonfabric/pattern-language";
+        interface Order {name: string; price: number}
+        type OrderState = {name: string; loaves: number};
+        const priced = (loaves: number): number => {
+            if (loaves < 0) throw new Error("negative");
+            return loaves * 3;
+        };
+        export const Bread = pattern((s: PatternState<OrderState>): {
+            name: string; price: number; [UI]: JSX.Element;
+        } => ({name: s.name, price: priced(s.loaves), [UI]: <p>{s.name}</p>}));
+        type State = {orders: Default<{item: InstanceRef<Order>}[], []>};
+        const add = handler<OrderState, State>(({name, loaves}, s) => {
+            const item: InstanceRef<Order> = Bread({name, loaves});
+            s.orders.push({item});
+        });
+        export default pattern((s: PatternState<State>) => ({
+            add: add(s), names: s.orders.map(o => o.item.name),
+            prices: s.orders.map(o => isUnavailable(o.item.price) ? "?" : `${o.item.price}`)
+        }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import Board from "./main.tsx";
+        export const failed = test("failed", t => {
+            const ada = t.owner("Ada");
+            const board = Board({});
+            return [
+                ada.sends(board.add, {name: "Rye", loaves: 2}),
+                ada.sends(board.add, {name: "Oat", loaves: -1}),
+                ada.sees(board.names, ["Rye", "Oat"]),
+                ada.sees(board.prices, ["6", "?"])
+            ];
+        });"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
 fn loom_reads_applied_note_and_profile_instances_as_the_caller() {
     let dir = scenario(
         include_str!("../../../../patterns/system/loom/main.tsx"),

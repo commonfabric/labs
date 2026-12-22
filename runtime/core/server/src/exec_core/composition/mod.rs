@@ -657,12 +657,12 @@ impl Frame {
         checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
     }
 
-    pub fn query(
+    pub fn read_view(
         &self,
         decl: &Declaration,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        query: QueryId,
+        view: ViewId,
         counters: &mut EvalCounters,
     ) -> HostResult<QueryOutput> {
         if self.hash != decl.plan.hash() {
@@ -677,7 +677,7 @@ impl Frame {
                 &Default::default(),
                 &Default::default(),
             )
-            .query(query, &[], labels, 16_777_216, counters),
+            .read_view(view, &[], None, labels, 16_777_216, counters),
         )
     }
 }

@@ -313,7 +313,13 @@ fn projection(
                             }
                         }
                     }
-                    let row = |data| json!({(kind):null,"fields":data});
+                    let row = |data| {
+                        let mut row = json!({(kind):null,"fields":data});
+                        if let Some(reasons) = item.get("unavailable") {
+                            row["unavailable"] = reasons.clone();
+                        }
+                        row
+                    };
                     let size = |row: &Value, named: usize| {
                         row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
                     };

@@ -647,7 +647,16 @@ computation never receives an unavailable value as if it were data.
   holds a value or one of these reasons. A reason is not a value of the
   expression's type: it is not stored in a field, compared, or passed to a
   function. A source's refusal and its being unavailable stay distinct
-  from zero rows through every operator (LABEL-43, XSPACE-1).
+  from zero rows through every operator (LABEL-43, XSPACE-1). Where one
+  function computes several expressions of a view, a failed computation
+  ends only the expression it is part of. That expression has the reason
+  error, with the label of the fault (CORE-58), and so has each variable
+  and collection it could have changed. The other expressions keep their
+  values. A statement that gives no value and changes nothing, such as a
+  call that only checks its argument, is part of no expression: its
+  failure makes the view unavailable. So does a fault that no value of
+  the view decides alone, such as exhausted fuel. A handler, an effect,
+  and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
@@ -981,7 +990,11 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   run and writes nothing. A row-set read over a refused field is refused
   when strict and drops the row under `skip`, and over a pending field is
   pending. A pending result writes nothing to the store. A reason whose
-  label the viewer may not read arrives as refused with no message.
+  label the viewer may not read arrives as refused with no message. In a
+  view, a value whose computation throws shows nothing, a guard on it sees
+  the error, and the other values, including those of other rows, are shown.
+  A viewer who may not read what the computation read is told the same
+  whether it throws or not. A press that sends the failed value is refused.
 - **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
   once for each row of a list, and the verb writes a field of the user scope.
   Two people each add a row, with no subscription open: each event has its

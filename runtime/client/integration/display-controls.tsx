@@ -6,6 +6,7 @@
 import {
   type Default,
   handler,
+  isUnavailable,
   pattern,
   type PatternState,
   UI,
@@ -49,6 +50,12 @@ const fold = handler<Tap, State>((_, state) => {
   state.folds = state.folds + 1;
 });
 
+/** Fails once a key is pressed, to show what a view does with the failure. */
+const untouched = (keys: number): string => {
+  if (keys > 0) throw new Error("A key was pressed");
+  return "none";
+};
+
 /** Shows display, keyboard and layout controls with a text for each event. */
 export const Controls = pattern((state: PatternState<State>) => ({
   [UI]: (
@@ -84,6 +91,10 @@ export const Controls = pattern((state: PatternState<State>) => ({
       <cf-text>Open: {state.open ? "yes" : "no"}</cf-text>
       <cf-keybind code="KeyK" ctrl preventDefault oncf-keybind={press(state)} />
       <cf-text>Keys: {state.keys}</cf-text>
+      <p id="untouched">{untouched(state.keys)}</p>
+      <p id="guarded">
+        {isUnavailable(untouched(state.keys)) ? "failed" : "fine"}
+      </p>
       <cf-collapsible oncf-toggle={fold(state)}>
         <cf-text slot="trigger">More</cf-text>
         <p>Folded detail</p>

@@ -422,6 +422,134 @@ export const roles = test("roles", t => {
     }
 }
 
+const FAILURES: &str = r#"import {type Default, handler, isUnavailable, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = {
+  orders: Default<Order[], []>;
+  tags: Default<string[], []>;
+  strict: Default<boolean, false>;
+  picked: Default<string, "none">;
+};
+const price = (order: Order): number => {
+  if (order.loaves < 0) throw new Error("negative");
+  return order.loaves * 3;
+};
+const first = (tag: string): string => {
+  if (tag === "") throw new Error("empty");
+  return tag.slice(0, 1);
+};
+const longest = (tags: string[]): string => {
+  let best = "";
+  for (const tag of tags) if (first(tag) !== "" && tag.length > best.length) best = tag;
+  return best;
+};
+const check = (strict: boolean, tags: string[]): void => {
+  if (strict && tags.length > 1) throw new Error("too many");
+};
+const add = handler<Order, State>((order, s) => { s.orders.push(order); });
+const tag = handler<{ text: string }, State>(({ text }, s) => { s.tags = [...s.tags, text]; });
+const limit = handler<{ strict: boolean }, State>(({ strict }, s) => { s.strict = strict; });
+const pick = handler<{ first: string }, State>(({ first }, s) => { s.picked = first; });
+export default pattern((s: PatternState<State>) => {
+  check(s.strict, s.tags);
+  const latest = first(s.tags.at(-1) ?? "none");
+  const choose = pick(s);
+  return { add: add(s), tag: tag(s), limit: limit(s), latest, count: s.tags.length, [UI]: <main>
+    <p role="status" aria-label="Count">{s.tags.length}</p>
+    <p role="status" aria-label="Latest">{latest}</p>
+    <p role="status" aria-label="Text">{`latest: ${latest}`}</p>
+    <p role="status" aria-label="Guarded">{isUnavailable(latest) ? "unreadable" : latest}</p>
+    <p role="status" aria-label="Choice">{latest === "n" ? "none" : "some"}</p>
+    <p role="status" aria-label="Unread">{s.tags.length > 9 && latest === "n" ? "many" : "few"}</p>
+    {latest !== "n" && <p role="status" aria-label="Region">shown</p>}
+    <p role="status" aria-label="Firsts">{s.tags.map(tag => first(tag)).join(",")}</p>
+    <p role="status" aria-label="Each">{s.tags.map(tag => { const one = first(tag); return isUnavailable(one) ? "?" : one; }).join(",")}</p>
+    <p role="status" aria-label="Longest">{longest(s.tags)}</p>
+    <p role="status" aria-label="Total">{s.orders.reduce((sum, order) => sum + price(order), 0)}</p>
+    <p role="status" aria-label="Dear">{s.orders.filter(order => price(order) > 5).length}</p>
+    <ul>{s.orders.map(order => <li>
+      <b role="status" aria-label={`Name ${order.name}`}>{order.name}</b>
+      <i role="status" aria-label={`Price ${order.name}`}>{price(order)}</i>
+    </li>)}</ul>
+    <p role="status" aria-label="Picked">{s.picked}</p>
+    <ul>{s.tags.map(tag => <button aria-label={`Pick ${tag}`} onClick={() => choose({ first: first(tag) })}>Pick</button>)}</ul>
+  </main> };
+});"#;
+
+/// Runs one test over the pattern above, whose values fail for an empty tag
+/// or a negative number of loaves.
+fn failures(steps: &str) -> commonfabric_core_workloads::pattern_test::Report {
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+const shows = (name: string) => control("status", name).textContent;
+export const run = test("run", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [STEPS];
+});"#;
+    list_test(FAILURES, &tests.replace("STEPS", steps))
+}
+
+#[test]
+fn a_failed_value_shows_nothing_and_leaves_the_rest_of_its_view() {
+    let report = failures(
+        r#"ada.sees(shows("Latest"), "n"), ada.lacks(control("status", "Region")),
+    ada.sends(app.tag, { text: "fig" }),
+    ada.sees(shows("Latest"), "f"), ada.sees(shows("Text"), "latest: f"),
+    ada.sees(shows("Guarded"), "f"), ada.sees(shows("Choice"), "some"),
+    ada.sees(shows("Region"), "shown"), ada.sees(shows("Firsts"), "f"),
+    ada.sees(shows("Longest"), "fig"),
+    ada.sends(app.tag, { text: "" }),
+    ada.sees(shows("Count"), "2"), ada.sees(app.count, 2),
+    ada.sees(shows("Latest"), ""), ada.sees(shows("Text"), ""),
+    ada.sees(shows("Guarded"), "unreadable"), ada.sees(shows("Choice"), ""),
+    ada.sees(shows("Unread"), "few"), ada.lacks(control("status", "Region")),
+    ada.sees(shows("Firsts"), ""), ada.sees(shows("Each"), "f,?"),
+    ada.sees(shows("Longest"), ""),
+    ada.sends(app.tag, { text: "pear" }),
+    ada.sees(shows("Latest"), "p"), ada.sees(shows("Region"), "shown")"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_value_of_one_row_leaves_the_other_rows() {
+    let report = failures(
+        r#"ada.sends(app.add, { name: "Ada", loaves: 2 }),
+    ada.sees(shows("Total"), "6"), ada.sees(shows("Dear"), "1"),
+    ada.sends(app.add, { name: "Bo", loaves: -1 }),
+    ada.sends(app.add, { name: "Cy", loaves: 1 }),
+    ada.sees(shows("Price Ada"), "6"), ada.sees(shows("Price Cy"), "3"),
+    ada.sees(shows("Name Bo"), "Bo"), ada.sees(shows("Price Bo"), ""),
+    ada.sees(shows("Total"), ""), ada.sees(shows("Dear"), "")"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_failed_check_refuses_the_view() {
+    let report = failures(
+        r#"ada.sends(app.limit, { strict: true }), ada.sends(app.tag, { text: "fig" }),
+    ada.sees(shows("Count"), "1"),
+    ada.sends(app.tag, { text: "pear" }), ada.sees(shows("Count"), "2")"#,
+    );
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert!(failure.step.contains(r#""2""#), "{report}");
+    assert_eq!(failure.detail, "projection refused: Refused", "{report}");
+}
+
+#[test]
+fn a_press_that_sends_a_failed_value_is_refused() {
+    let report = failures(
+        r#"ada.sends(app.tag, { text: "fig" }), ada.sends(app.tag, { text: "" }),
+    ada.presses(button("Pick fig")), ada.sees(shows("Picked"), "f"),
+    ada.presses(button("Pick"))"#,
+    );
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, r#"ada.presses(button("Pick"))"#, "{report}");
+    assert_eq!(failure.detail, "refused: invalid", "{report}");
+}
+
 #[test]
 fn dependent_array_input_supplies_the_root_count_before_the_list_renders() {
     use commonfabric_core_ir::plan::*;

@@ -173,7 +173,11 @@ impl Machine<'_, '_, '_> {
         let shape = self.operands.clone();
         for entry in entries {
             let value = self.datum(frame.slot(entry.value)?)?;
-            let value = if self.row { value } else { self.available(value)? };
+            let value = if self.row {
+                value
+            } else {
+                self.available(value)?
+            };
             fields.push((entry.field, value));
         }
         self.operands = shape;

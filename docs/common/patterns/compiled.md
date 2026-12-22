@@ -47,6 +47,13 @@ Sorting stored rows requires a comparator.
 Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
+If a function that computes a displayed value throws, that value shows nothing
+and the rest of the view stays. Use `isUnavailable` to show something in its
+place, as in `{isUnavailable(total) ? "Check the amounts" : total}`. A control
+that would send the failed value is refused. A list whose filter, order or
+number of rows cannot be computed makes the whole view unavailable. So does a
+statement that only checks something, such as `check(state.total)`.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.

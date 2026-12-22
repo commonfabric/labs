@@ -293,10 +293,12 @@ impl Frame {
         }
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
         for (slot, value) in projected {
-            let readable = value.as_ref().is_some_and(|v| {
+            let value = value.filter(|v| {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
             });
-            world.member_unavailable.insert(slot, flag(!readable));
+            let status = unavailable(value.as_ref(), &label, labels)?;
+            let readable = *status.value == Value::Bool(false);
+            world.member_unavailable.insert(slot, status);
             if readable && let Some(value) = value {
                 world.member_values.insert(slot, value);
             } else {
@@ -342,13 +344,7 @@ impl Frame {
         counters: &mut EvalCounters,
     ) -> HostResult<Projection> {
         let view = decl.output(name)?;
-        let output = self.query(
-            decl,
-            identity,
-            labels,
-            decl.plan.views[&view].query,
-            counters,
-        )?;
+        let output = self.read_view(decl, identity, labels, view, counters)?;
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
         };
@@ -497,9 +493,10 @@ impl Frame {
         )?;
         let slot = (projected.occurrence, interface, Some(field));
         let availability = labels.join_ids(&row.existence, &source.label)?;
-        self.world
-            .member_unavailable
-            .insert(slot, Datum::new(Value::Bool(!readable), availability));
+        let value = Some(&projected.datum).filter(|_| readable);
+        let status = unavailable(value, &availability, labels)?;
+        let readable = *status.value == Value::Bool(false);
+        self.world.member_unavailable.insert(slot, status);
         if readable {
             self.world
                 .member_values
@@ -619,6 +616,25 @@ impl Frame {
         }
         Ok(run.changes.pop().unwrap())
     }
+}
+
+/// Whether a reader finds an export unavailable. `value` is absent if the
+/// reader may not read it. A reader who may learn that its computation failed
+/// learns something about the values it read, so the answer has their label.
+fn unavailable(
+    value: Option<&Datum>,
+    label: &TimedLabel,
+    labels: &mut LabelDictionary,
+) -> HostResult<Datum> {
+    let mut label = label.clone();
+    let failed = value.filter(|v| v.reason().is_some());
+    let mut read: Vec<_> = failed.into_iter().collect();
+    while let Some(part) = read.pop() {
+        label = labels.join_ids(&label, &part.label)?;
+        read.extend(part.children());
+    }
+    let available = value.is_some() && failed.is_none();
+    Ok(Datum::new(Value::Bool(!available), label))
 }
 
 pub type Audit<'a> = dyn FnMut(QueryId, &RowKey, (PlanHash, ViewId)) -> HostResult<()> + 'a;
@@ -1032,5 +1048,34 @@ impl Frame {
             .insert((source.instance, interface, field), link);
         self.world.borrowed_text.insert(address, (value, history));
         Ok(version)
+    }
+}
+
+#[test]
+fn a_reader_who_learns_of_a_failure_gets_the_label_of_what_it_read() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_kernel::Atom;
+    let mut labels = LabelDictionary::new();
+    let mut label = |name: &str| {
+        let confidential = Label {
+            confidentiality: vec![vec![Atom::User(name.into())]],
+            integrity: vec![],
+        };
+        labels.intern(confidential).unwrap()
+    };
+    let (handle, secret) = (label("handle"), label("secret"));
+    let failed = Datum::new(Value::Reason(UnavailableReason::Error), secret.clone());
+    let read = Datum::new(Value::Bool(true), secret.clone());
+    let both = labels.join_ids(&handle, &secret).unwrap();
+    let cases = [
+        (Some(&failed), true, &both),
+        (Some(&read), false, &handle),
+        // A reader who may not read the value gets one answer for both.
+        (None, true, &handle),
+    ];
+    for (value, expected, label) in cases {
+        let status = unavailable(value, &handle, &mut labels).unwrap();
+        assert_eq!(*status.value, Value::Bool(expected));
+        assert_eq!(&status.label, label);
     }
 }

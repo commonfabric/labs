@@ -1222,6 +1222,10 @@ impl Runner<'_> {
         if !space::admit_sender_verb(role, declared, true) {
             return Ok(refused(ReasonClass::Policy));
         }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if arg.reason().is_some() {
+            return Ok(refused(ReasonClass::Invalid));
+        }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let mut edges = vec![];
@@ -1979,6 +1983,79 @@ export const check = test("guard a projection", t => {
         runner.step(&test.steps[1].action).unwrap_err(),
         "query refused: Refused"
     );
+}
+
+#[test]
+fn a_failed_value_carries_the_label_of_what_it_read() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    let plan = compile_scenario(
+        r#"import { type Confidential, isUnavailable, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  open: string;
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const first = (code: string): string => {
+  if (code === "") throw new Error("empty");
+  return code.slice(0, 1);
+};
+export default pattern((s: PatternState<State>) => ({
+  open: s.open.slice(0, 1),
+  code: first(s.code),
+  state: isUnavailable(first(s.code)) ? "failed" : "fine",
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("read a code", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const failed = App({ staff: [sam], open: "xy", code: "" });
+  const fine = App({ staff: [sam], open: "xy", code: "ab" });
+  return [
+    sam.sees(failed.open, "x"),
+    sam.sees(failed.state, "failed"),
+    sam.sees(fine.code, "a"),
+    lin.sees(failed.code, "a"),
+    lin.sees(fine.code, "a"),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps[..3] {
+        runner.step(&step.action).unwrap();
+    }
+    // A viewer who may not read the code is told the same in both cases
+    // (VIEW-83).
+    let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
+    assert_eq!(refused, ["query refused: Refused"; 2]);
+    let mut read = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("code").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("code"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        output.rows[0].field(field).unwrap().clone()
+    };
+    let [failed, fine] = [read(0), read(1)];
+    assert_eq!(*failed.value, Value::Reason(UnavailableReason::Error));
+    assert_eq!(*fine.value, Value::Text("a".into()));
+    let shown = |label| {
+        runner
+            .labels
+            .resolve(label)
+            .unwrap()
+            .confidentiality()
+            .to_vec()
+    };
+    assert_eq!(shown(&failed.label), shown(&fine.label));
+    assert!(!shown(&failed.label).is_empty());
 }
 
 #[test]

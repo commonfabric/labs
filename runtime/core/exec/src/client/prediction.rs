@@ -180,6 +180,10 @@ pub(super) fn arguments(
         ) {
             field_payload(plan, input, &mut value, labels)?;
         }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if value.reason().is_some() {
+            return Err(Refusal::Refused);
+        }
         fields.insert(field.0, value);
     }
     Ok(fields)
@@ -226,8 +230,9 @@ pub(super) fn captured(
         Binding::Input { input } => evaluator.input(*input, labels)?,
         _ => return Err(Refusal::Refused),
     };
-    if !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
-        .map_err(|_| Refusal::Refused)?
+    if value.reason().is_some()
+        || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
+            .map_err(|_| Refusal::Refused)?
     {
         return Err(Refusal::Refused);
     }

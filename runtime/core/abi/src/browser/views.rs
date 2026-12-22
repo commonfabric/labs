@@ -126,6 +126,48 @@ fn view_edits_reject_duplicate_classes_and_unordered_references() {
 }
 
 #[test]
+fn a_field_carries_a_reason_and_one_label_instead_of_a_value() {
+    use commonfabric_core_kernel::Atom;
+    let secret = Label {
+        confidentiality: vec![vec![Atom::User("ada".into())]],
+        ..Default::default()
+    };
+    for reason in [
+        UnavailableReason::Pending,
+        UnavailableReason::Syncing,
+        UnavailableReason::Refused,
+        UnavailableReason::Error,
+        UnavailableReason::Obsolete,
+    ] {
+        let changes = |labels| {
+            let field = commonfabric_core_exec::client::views::Field {
+                wrapped: false,
+                reason: Some(reason),
+                value: None,
+                labels,
+                references: Default::default(),
+            };
+            let edit = Edit::Update {
+                support: None,
+                id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+                label: Some(Label::default()),
+                fields: [(4, Some(field))].into(),
+            };
+            Changes::from([((ViewId(1), 0), vec![edit])])
+        };
+        let sent = changes(vec![secret.clone()]);
+        let mut out = Writer::payload();
+        write(&mut out, &sent, &Label::clone).unwrap();
+        assert_eq!(read(&mut Reader::payload(&out.finish())).unwrap(), sent);
+        for labels in [vec![], vec![secret.clone(), Label::default()]] {
+            let mut out = Writer::payload();
+            write(&mut out, &changes(labels), &Label::clone).unwrap();
+            assert!(read(&mut Reader::payload(&out.finish())).is_err());
+        }
+    }
+}
+
+#[test]
 fn view_edits_limit_classes_across_view_boundaries() {
     use commonfabric_core_kernel::Atom;
     let mut out = Writer::payload();

@@ -824,7 +824,10 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
                     for (key, field) in fields {
                         if let Some(field) = field {
                             if let Some(reason) = field.reason {
-                                unavailable.insert(key.to_string(), json!(format!("{reason:?}").to_lowercase()));
+                                unavailable.insert(
+                                    key.to_string(),
+                                    json!(format!("{reason:?}").to_lowercase()),
+                                );
                             }
                             let value = field
                                 .value
