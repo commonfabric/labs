@@ -113,8 +113,10 @@ or named session access in this mode.
 ## Callbacks to the runner
 
 - `receipt` carries one labeled receipt. Durably apply it and return `true`. A
-  started receipt sets the job's browses flag. Preserve the record's label on
-  status, events and replay.
+  started receipt sets the job's `browses` flag when the runner accepts the
+  start. The flag can be true even if a message interrupts the run or a grant
+  ends before the first model call. Preserve the record's label on status,
+  events and replay.
 - `browser` carries a contract B request without its transport ID. Relay it to
   the job's Weaver under that ID and return its result object. Keep per-session
   ordering and honor withdrawals. The host owns WebKit isolation, site identity,
