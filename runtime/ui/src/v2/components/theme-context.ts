@@ -1,6 +1,8 @@
 import { ContextConsumer, createContext } from "@lit/context";
 import type { ReactiveController, ReactiveControllerHost } from "lit";
 
+import { isPlainObject } from "@commonfabric/js-values/types";
+
 /**
  * Color scheme for dynamic theming (SwiftUI-style)
  */
@@ -393,7 +395,47 @@ export const defaultTheme: CFTheme = {
 };
 
 /**
- * Merge a partial theme with the default theme, supporting pattern-style partial objects
+ * Whether `value` can be written to a theme property without reaching outside
+ * it. It must hold no declaration break, escape, comment or control character,
+ * and no function that loads a resource or reads an attribute.
+ */
+export function selfContainedValue(value: string): boolean {
+  return !!value.trim() &&
+    // deno-lint-ignore no-control-regex -- Guest CSS excludes ASCII controls.
+    !/[\u0000-\u001f\u007f;{}<>@\\!]|\/\*|\b(?:url|src|image|image-set|attr)\s*\(/iu
+      .test(value);
+}
+
+/** Whether `value` is a string that is self-contained. */
+function selfContainedText(value: unknown): boolean {
+  return typeof value === "string" && selfContainedValue(value);
+}
+
+/**
+ * Whether `value` is such a string, or a plain token with one for each color
+ * scheme. The two are read by name, as `resolveColor()` reads them.
+ */
+function selfContainedColor(value: unknown): boolean {
+  return isPlainObject(value)
+    ? selfContainedText(value.light) && selfContainedText(value.dark)
+    : selfContainedText(value);
+}
+
+/** Copies the entries of `theme` whose value passes `check`. */
+function checkedEntries(
+  theme: object,
+  check: (value: unknown, name: string) => boolean,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(theme).filter(([name, value]) => check(value, name)),
+  );
+}
+
+/**
+ * Merge a partial theme with the default theme, supporting pattern-style partial objects.
+ * A pattern can compute any part of `partialTheme`, and both component styles
+ * and a pattern's inline styles use the result, so an entry that is not
+ * self-contained is treated as absent.
  * @param partialTheme - Partial theme object that may contain pattern-style properties
  * @param baseTheme - Base theme to merge with (defaults to defaultTheme)
  * @returns Full CFTheme with merged properties
@@ -405,6 +447,16 @@ export function mergeWithDefaultTheme(
   if (!partialTheme || typeof partialTheme !== "object") {
     return baseTheme;
   }
+
+  const { colors, ...rest } = partialTheme;
+  partialTheme = checkedEntries(
+    rest,
+    (value, name) =>
+      name === "accentColor"
+        ? selfContainedColor(value)
+        : typeof value === "number" || selfContainedText(value),
+  );
+  if (colors) partialTheme.colors = checkedEntries(colors, selfContainedColor);
 
   // Handle pattern-style theme objects with specific properties
   const mergedTheme = { ...baseTheme };

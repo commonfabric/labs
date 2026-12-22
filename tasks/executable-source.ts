@@ -37,10 +37,15 @@ const TRANSPILE_OPTIONS: ts.CompilerOptions = {
  * emits, which is swc's work, so the two agreeing is a property held by test
  * rather than one this function can enforce.
  *
+ * A Rust file has code that can run where it declares a function, since
+ * LLVM's coverage instruments functions alone: a file of `mod` and `use`
+ * lines, types and constants has none.
+ *
  * `docs/development/COVERAGE.md` describes what the coverage gate does with the
  * answer.
  */
 export function hasExecutableCode(content: string, filePath: string): boolean {
+  if (filePath.endsWith(".rs")) return /\bfn\b/.test(content);
   const emitted = ts.transpileModule(content, {
     fileName: filePath,
     compilerOptions: TRANSPILE_OPTIONS,

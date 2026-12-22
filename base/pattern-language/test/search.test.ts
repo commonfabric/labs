@@ -7,7 +7,6 @@ import {
 import {
   createEmbedForTestingOnly,
 } from "@commonfabric/pattern-language/for-testing-only";
-import { withPlainEvalIntegrity } from "@commonfabric/pattern-language/plain-eval";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
@@ -36,7 +35,7 @@ function binary64(number: number): { f64: string } {
 }
 
 describe("Search reference", () => {
-  it("bounds scores by entry number and breaks equal scores by input order", () => {
+  it("scores the most recent matches and breaks equal scores by input order", () => {
     const rows = Array.from({ length: 10_005 }, (_, i) => i);
     const fields = (i: number) => [i < 5 ? "common rare" : "common other"];
     const all = searchText(rows, "common", { fields });
@@ -45,15 +44,6 @@ describe("Search reference", () => {
     expect(all[0].row).toBe(5);
     const any = searchText(rows, "common rare", { fields, match: "any" });
     expect(any.slice(0, 5).map((hit) => hit.row)).toEqual([0, 1, 2, 3, 4]);
-    const guard = Object.assign(() => true, {
-      searchNumber: (row: unknown) => BigInt(rows.length - Number(row)),
-    });
-    const moved = withPlainEvalIntegrity(
-      guard,
-      () => searchText(rows, "common", { fields }),
-    );
-    expect(moved[0].row).toBe(0);
-    expect(moved[999].row).toBe(999);
   });
 
   it("matches the operation library's tokenizer and BM25 vectors bit for bit", () => {

@@ -44,11 +44,8 @@ export const setSearchQueryHandler = handler<
 });
 
 export const toggleEditorHandler = handler<
-  { id: string; status: string; note: string },
-  Pick<
-    M1TrackerState,
-    "activeView" | "draftId" | "draftStatus" | "draftNote" | "prAnnotations"
-  >
+  AdmitsSender<{ id: string; status: string; note: string }>,
+  Pick<M1TrackerState, "draftId" | "draftStatus" | "draftNote">
 >(({ id, status, note }, s) => {
   s.draftId = id;
   if (id === "") {
@@ -56,39 +53,26 @@ export const toggleEditorHandler = handler<
     s.draftNote = "";
     return;
   }
-  if (s.activeView === "prs" && status === "" && note === "") {
-    let foundStatus = "normal";
-    let foundNote = "";
-    for (const a of s.prAnnotations) {
-      if (a.key === id) {
-        foundStatus = `${a.priority}`;
-        foundNote = a.note;
-      }
-    }
-    s.draftStatus = foundStatus;
-    s.draftNote = foundNote;
-    return;
-  }
   s.draftStatus = status;
   s.draftNote = note;
 });
 
 export const setDraftIdHandler = handler<
-  CfInputEvent,
+  AdmitsSender<CfInputEvent>,
   Pick<M1TrackerState, "draftId">
 >(({ detail }, s) => {
   s.draftId = detail.value;
 });
 
 export const setDraftStatusHandler = handler<
-  CfInputEvent,
+  AdmitsSender<CfInputEvent>,
   Pick<M1TrackerState, "draftStatus">
 >(({ detail }, s) => {
   s.draftStatus = detail.value;
 });
 
 export const setDraftNoteHandler = handler<
-  CfInputEvent,
+  AdmitsSender<CfInputEvent>,
   Pick<M1TrackerState, "draftNote">
 >(({ detail }, s) => {
   s.draftNote = detail.value;

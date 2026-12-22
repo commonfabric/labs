@@ -13,7 +13,7 @@ import { searchText } from "@commonfabric/pattern-language";
 
 import { bindFixture } from "../integration/browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
-import { generateTopics } from "./bench-fixtures.ts";
+import { generateTopics } from "../bench/bench-generated-topics.ts";
 import {
   importTopics,
   readTopics,
