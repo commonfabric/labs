@@ -32,6 +32,8 @@ mod releases;
 #[cfg(not(target_arch = "wasm32"))]
 mod retire;
 #[cfg(not(target_arch = "wasm32"))]
+mod revisions;
+#[cfg(not(target_arch = "wasm32"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod space;
