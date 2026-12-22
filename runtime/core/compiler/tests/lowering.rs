@@ -5747,6 +5747,61 @@ fn component_properties_carry_at_most_32_levels_of_names() {
     );
 }
 
+#[test]
+fn only_handlers_replacing_an_instance_need_its_writable_input() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+
+    let source = r#"
+        import {pattern, handler, type PatternState, type InstanceRef, type PerSpace, type Default} from "@commonfabric/pattern-language";
+        type Board = InstanceRef<{revision:number}>;
+        type State = {board:PerSpace<Board>, count:PerSpace<Default<number,0>>};
+        function change(s:State, next:Board) { s.count++; }
+        const update=handler<{next:Board},State>(({next}, s)=>{
+            const alias=s;
+            change(alias, next);
+            s.count=s.board.revision;
+        });
+        export const App=pattern((s:PatternState<State>)=>({update:update(s)}));
+    "#;
+    for (action, direct) in [("s.count++;", true), ("s.board=next;", false)] {
+        let (_, plan) = accepted(&request(&source.replace("s.count++;", action)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(
+            handler.state.values().any(|id| matches!(
+                plan.types[plan.inputs[id].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )),
+            direct
+        );
+    }
+}
+
+#[test]
+fn viewer_queries_require_a_guard_on_an_optional_board() {
+    let source = r#"
+        import {pattern, myRole, members, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        type State = {board?:InstanceRef<{revision:number}>};
+        export default pattern((s:PatternState<State>)=>{
+            const board=s.board;
+            return {
+                role:s.board !== undefined ? myRole(s.board) : "reader",
+                count:board !== undefined ? members(board).length : 0,
+            };
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    refused(
+        &request(&source.replace(
+            "s.board !== undefined ? myRole(s.board) : \"reader\"",
+            "myRole(s.board)",
+        )),
+        "Type error",
+    );
+}
+
 // T-LANG-26
 #[test]
 fn viewer_role_is_private_to_view_evaluation() {
