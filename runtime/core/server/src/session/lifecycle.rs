@@ -364,6 +364,7 @@ impl Deployment {
             home,
             keys,
             &open_bytes(nonce, self.key.did().as_str(), authority),
+            Some(self.key.did()),
             self.config.delegations.as_ref(),
             now(),
             *self.key.redaction_key(),
@@ -537,6 +538,10 @@ impl Deployment {
     /// the lease has no expiry of its own beyond any delegation expiry; it
     /// ends when dropped, when a delegation expires, or when the operator
     /// revokes it as any other.
+    ///
+    /// `server` is the identity that the router's `challenge` named, which the
+    /// client signed: a delegation has to name it (IDENT-27). Without one a
+    /// delegation has to name this host.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_routed(
         &self,
@@ -547,6 +552,7 @@ impl Deployment {
         client_kind: &ClientKind,
         authority: &str,
         router_identity: Option<String>,
+        server: Option<&commonfabric_core_identity::MlDsa65Did>,
         require_binding: bool,
     ) -> Result<Lease, Closing> {
         if (require_binding || delegation.is_some())
@@ -573,6 +579,7 @@ impl Deployment {
                     del.reads_for.as_deref(),
                     None,
                     None,
+                    Some(server.unwrap_or(self.key.did())),
                     self.config.delegations.as_ref(),
                     time,
                     *self.key.redaction_key(),

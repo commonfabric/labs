@@ -36,6 +36,7 @@ import {
   encodeRevocation,
   encodeScope,
   fullScope,
+  holdsOn,
   issueDelegation,
   parseDid,
   proveOpen,
@@ -138,6 +139,7 @@ function hostStatement(
   principal: string,
   scope: Scope,
   time: bigint,
+  server?: string,
 ) {
   const link = decodeDelegation(statement);
   const { expires } = link;
@@ -147,6 +149,10 @@ function hostStatement(
     ? "names another device key"
     : link.issuer !== principal || principal === key.did
     ? "is not from the expected principal"
+    : link.server === undefined
+    ? "names no server"
+    : server !== undefined && link.server !== server
+    ? "is for another server"
     : encodeScope(link.scope).toHex() !== encodeScope(scope).toHex()
     ? "has another scope"
     : time < link.notBefore
@@ -168,6 +174,9 @@ export interface AcceptOptions {
   /** The scope the host was asked for. It defaults to the full scope. */
   scope?: Scope;
 
+  /** The identity of the deployment the page connects to, where it knows it. */
+  server?: string;
+
   /** The clock that tests the statement's times. */
   now?: () => bigint;
 }
@@ -188,8 +197,8 @@ export interface DeviceRequest {
    * difference between its clock and the page's.
    *
    * @throws Error when the statement is not a current `represents`
-   * delegation from `principal` to this key with the expected scope, or when
-   * this request has already accepted one.
+   * delegation from `principal` to this key with the expected scope, when it
+   * names no server or another than the page connects to, or when this request has already accepted one.
    */
   accept(
     statement: Bytes,
@@ -214,6 +223,7 @@ export interface PersonaSession {
 export class DeviceIdentity {
   readonly #key: SigningKey;
   readonly #principal: string;
+  readonly #server: string;
   readonly #persona?: PersonaSession;
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
@@ -235,7 +245,8 @@ export class DeviceIdentity {
     const link = decodeDelegation(statement);
     if (
       link.kind !== "represents" || link.expires === undefined ||
-      link.issuer !== principal || principal === key.did
+      link.server === undefined || link.issuer !== principal ||
+      principal === key.did
     ) throw new Error("Invalid device identity");
     let expires = link.expires;
     let readsForExpires: bigint | undefined;
@@ -256,6 +267,9 @@ export class DeviceIdentity {
       );
       if (persona.readsFor) {
         const grant = decodeDelegation(persona.readsFor);
+        if (!holdsOn(grant, link.server)) {
+          throw new Error("The persona's read grant is for another server");
+        }
         verifyReadsFor(
           authority,
           grant,
@@ -277,6 +291,7 @@ export class DeviceIdentity {
     this.#key = key;
     this.#statement = statement;
     this.#principal = principal;
+    this.#server = link.server;
     this.#persona = persona
       ? {
         principal: persona.principal,
@@ -302,6 +317,11 @@ export class DeviceIdentity {
     return this.#key.did;
   }
 
+  /** Identity of the one deployment that takes the device's statement. */
+  get server() {
+    return this.#server;
+  }
+
   /** When the current statement stops holding, in Unix milliseconds. */
   get expires() {
     return this.#expires;
@@ -315,7 +335,7 @@ export class DeviceIdentity {
   /**
    * Replaces the statement with a newer one before the current one expires.
    * The newer one must hold now, come from the same principal for this key
-   * with the same scope, and expire later. A session open under the old
+   * and server with the same scope, and expire later. A session open under the old
    * statement keeps it, and the server ends that session when the old
    * statement expires, so every listener `onRenewed` registered is told to
    * open its sessions again under the new one.
@@ -333,6 +353,7 @@ export class DeviceIdentity {
       this.#principal,
       this.#scope,
       time,
+      this.#server,
     );
     if (expires <= this.#expires) {
       throw new Error("The device delegation does not expire later");
@@ -414,6 +435,7 @@ export class DeviceIdentity {
       return encodeDelegation(issueDelegation(key, {
         kind: "reads-for",
         delegate,
+        server: this.#server,
         notBefore,
         expires: notBefore + lifetimeMs,
         scope: {
@@ -454,6 +476,9 @@ export class DeviceIdentity {
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
+    }
+    if (identity !== this.#server) {
+      throw new Error("The device delegation is for another server");
     }
     const started = performance.now();
     const serverTime = challenge.time;
@@ -601,6 +626,7 @@ export class DeviceIdentity {
       return encodeDelegation(issueDelegation(key, {
         kind: "acts-for",
         delegate,
+        server: this.#server,
         notBefore,
         expires: notBefore + lifetimeMs,
         scope: { spaces: [space], role: "reader", verbs: [], further: false },
@@ -694,7 +720,7 @@ export class DeviceIdentity {
       async accept(
         statement,
         principal,
-        { scope = fullScope, now = () => BigInt(Date.now()) } = {},
+        { scope = fullScope, server, now = () => BigInt(Date.now()) } = {},
       ) {
         if (accepted) {
           throw new Error(
@@ -702,7 +728,7 @@ export class DeviceIdentity {
           );
         }
         const copy = statement.slice();
-        hostStatement(copy, key, principal, scope, now());
+        hostStatement(copy, key, principal, scope, now(), server);
         accepted = true;
         try {
           const device = new DeviceIdentity(
@@ -728,11 +754,13 @@ export class DeviceIdentity {
 
   /**
    * Stores the device seed and signed link after optional server enrollment.
+   * The link names `server`, the identity of the deployment it is made for.
    * Only the enrollment handshake carries the issuer's signed personal genesis.
    */
   static async link(
     storage: StoragePort,
     prompt: RootPrompt,
+    server: string,
     expiration: bigint | { lifetimeMs: bigint },
     record: RecordStatement,
     now = () => BigInt(Date.now()),
@@ -747,6 +775,7 @@ export class DeviceIdentity {
       const notBefore = now();
       const link = issueDelegation(root, {
         delegate: key.did,
+        server,
         kind: "represents",
         scope: fullScope,
         notBefore,
@@ -799,11 +828,18 @@ export class DeviceIdentity {
   /**
    * Verifies the signed link before migrating a local storage record.
    *
+   * @param server The identity of the deployment the page connects to, where
+   *   it knows it.
    * @returns The device, or `undefined` where no link is saved, the saved
-   *   link has expired, or its statement is not one this build reads. The
-   *   last is forgotten, so the host starts again with a new key.
+   *   link has expired or is for another server than `server`, or its
+   *   statement is not one a server takes. The last is forgotten, so the host
+   *   starts again with a new key.
    */
-  static async restore(storage: StoragePort, now = () => BigInt(Date.now())) {
+  static async restore(
+    storage: StoragePort,
+    now = () => BigInt(Date.now()),
+    server?: string,
+  ) {
     const records = binaryRecords(storage);
     const saved = await records.read(storageKey);
     const text = storage.getItem(storageKey);
@@ -826,19 +862,20 @@ export class DeviceIdentity {
       !recordBytes(statement)
     ) throw new Error("Invalid stored device");
     try {
-      let expires;
+      let link;
       try {
-        ({ expires } = decodeDelegation(statement));
-      } catch {
-        // A build with another statement format saved this link. No server
-        // accepts it, and it never reads as expired.
+        link = decodeDelegation(statement);
+      } catch { /* A build with another statement format saved this link. */ }
+      if (!link || link.server === undefined) {
+        // No server accepts it, and it may not read as expired.
         await DeviceIdentity.unlink(storage);
         return;
       }
-      if (expires !== undefined && expires <= now()) {
+      if (link.expires !== undefined && link.expires <= now()) {
         if (text !== null) storage.removeItem(storageKey);
         return;
       }
+      if (server !== undefined && link.server !== server) return;
       const device = new DeviceIdentity(
         new SigningKey(seed),
         statement,

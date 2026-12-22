@@ -112,6 +112,11 @@ pub struct SignedDelegation<K> {
     pub id: DelegationId,
     pub issuer: MlDsa65Did,
     pub delegate: MlDsa65Did,
+    /// The one server that takes the delegation in a session. A control
+    /// statement names none. A record under the purpose
+    /// `cf-row/delegation-v2` names none either: it is read where a release
+    /// statement or a store carries it, and opens no session.
+    pub server: Option<MlDsa65Did>,
     pub kind: K,
     pub scope: Scope,
     pub not_before: u64,
@@ -130,6 +135,14 @@ impl<K: wire::WireKind> SignedDelegation<K> {
         self.kind.tag() == Kind::Represents as u8
             && self.scope == Scope::ALL
             && self.expires.is_none()
+            && self.server.is_none()
+    }
+
+    /// RULING-PENDING(IDENT-27) Whether a session on `server` may present the
+    /// delegation. A reader of a signature made under the delegation does not
+    /// ask: what was signed stays valid on every server.
+    pub fn holds_on(&self, server: &MlDsa65Did) -> bool {
+        self.is_control() || self.server.as_ref() == Some(server)
     }
 
     /// Checks the expected profile as well as the signed statement.
@@ -149,10 +162,12 @@ impl<K: wire::WireKind> SignedDelegation<K> {
     }
 
     /// Issues a fresh random identifier and signs the resulting statement.
+    /// `server` is absent for a control statement and for nothing else.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn issue(
         key: &SigningKey,
         delegate: MlDsa65Did,
+        server: Option<MlDsa65Did>,
         kind: K,
         scope: Scope,
         not_before: u64,
@@ -164,6 +179,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             id,
             issuer: key.did().clone(),
             delegate,
+            server,
             kind,
             scope,
             not_before,
@@ -172,6 +188,9 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             signature: vec![],
             form: crate::Form::Current,
         };
+        if link.server.is_none() && !link.is_control() {
+            return Err(Invalid);
+        }
         link.signature = key.try_sign(&link.to_be_signed()?)?.to_vec();
         Ok(link)
     }

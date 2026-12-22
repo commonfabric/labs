@@ -110,6 +110,7 @@ pub(crate) async fn delegate(
             let link = Link::issue(
                 &root,
                 delegate,
+                (!no_expiry).then(|| client.deployment().clone()),
                 kind,
                 scope,
                 issued.saturating_sub(60_000) / 1000 * 1000,

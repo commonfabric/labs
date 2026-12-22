@@ -5,6 +5,12 @@ use commonfabric_core_identity::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+/// The server that the delegations of these tests name.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+fn server() -> MlDsa65Did {
+    SigningKey::from_seed(&[99; 32]).did().clone()
+}
+
 #[derive(Deserialize)]
 struct Vectors {
     keys: Vec<String>,
@@ -209,6 +215,7 @@ fn issued_ids_are_fresh_and_revocations_are_issuer_local() {
         Delegation::issue(
             &key,
             delegate.did().clone(),
+            Some(server()),
             Kind::Represents,
             Scope::ALL,
             0,
@@ -243,7 +250,16 @@ fn only_the_live_representative_can_sign_a_delegated_revocation() {
     let device = SigningKey::from_seed(&[2; 32]);
     let stranger = SigningKey::from_seed(&[3; 32]);
     let issue = |kind| {
-        Delegation::issue(&root, device.did().clone(), kind, Scope::ALL, 1, Some(10)).unwrap()
+        Delegation::issue(
+            &root,
+            device.did().clone(),
+            Some(server()),
+            kind,
+            Scope::ALL,
+            1,
+            Some(10),
+        )
+        .unwrap()
     };
     let chain = [issue(Kind::Represents)];
     let agent = [issue(Kind::ActsFor)];
@@ -272,12 +288,51 @@ fn only_the_live_representative_can_sign_a_delegated_revocation() {
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 #[test]
+fn a_delegation_names_one_server_and_a_control_statement_names_none() {
+    let issuer = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let issue = |on, end| {
+        Delegation::issue(
+            &issuer,
+            device.did().clone(),
+            on,
+            Kind::Represents,
+            Scope::ALL,
+            0,
+            end,
+        )
+    };
+    assert!(issue(None, Some(500)).is_err());
+    assert!(issue(Some(server()), None).is_err());
+
+    let link = issue(Some(server()), Some(500)).unwrap();
+    assert!(link.holds_on(&server()));
+    assert!(!link.holds_on(issuer.did()));
+    let read = Delegation::decode(&link.encode().unwrap()).unwrap();
+    assert_eq!(read.server, Some(server()));
+    read.verify(200).unwrap();
+
+    // The signature covers the server's name.
+    let mut renamed = link;
+    renamed.server = Some(device.did().clone());
+    assert_eq!(renamed.verify(200), Err(IdentityError::InvalidSignature));
+    renamed.server = None;
+    assert_eq!(renamed.verify(200), Err(IdentityError::InvalidSignature));
+
+    let control = issue(None, None).unwrap();
+    assert!(control.is_control());
+    assert!(control.holds_on(&server()) && control.holds_on(issuer.did()));
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
 fn a_delegation_names_the_issuer_whose_key_signs_it() {
     let issuer = SigningKey::from_seed(&[1; 32]);
     let device = SigningKey::from_seed(&[2; 32]);
     let link = Delegation::issue(
         &issuer,
         device.did().clone(),
+        Some(server()),
         Kind::Represents,
         Scope::ALL,
         0,
@@ -347,6 +402,59 @@ fn rejects_noncanonical_sets_and_flags() {
     assert!(Scope::decode(&bytes).is_err());
 }
 
+/// T-IDENT-1, T-IDENT-16. Which server takes a chain, and a release statement
+/// that a delegate signed, which verifies on every server.
+#[test]
+fn shared_server_vectors() {
+    use commonfabric_core_identity::releases::{SignedStatement, verify_statement};
+    #[derive(Deserialize)]
+    struct ServerCase {
+        name: String,
+        chain: Vec<String>,
+        server: usize,
+        accepted: bool,
+    }
+    #[derive(Deserialize)]
+    struct ServerVectors {
+        keys: Vec<String>,
+        links: BTreeMap<String, String>,
+        refused: String,
+        releases: BTreeMap<String, String>,
+        cases: Vec<ServerCase>,
+    }
+    let v: ServerVectors =
+        serde_json::from_str(include_str!("vectors/server-delegations.json")).unwrap();
+    let did = |n: usize| v.keys[n].parse::<MlDsa65Did>().unwrap();
+    let read = |hex: &str| {
+        let bytes = hex::decode(hex).unwrap();
+        let link = Delegation::decode(&bytes).unwrap();
+        assert_eq!(link.encode().unwrap(), bytes);
+        link
+    };
+    for case in &v.cases {
+        let chain: Vec<_> = case.chain.iter().map(|name| read(&v.links[name])).collect();
+        // The chain itself verifies for any reader.
+        let signer = &chain.last().unwrap().delegate;
+        verify_chain(&chain, signer, None, 200, |_| false).unwrap();
+        assert_eq!(
+            chain.iter().all(|link| link.holds_on(&did(case.server))),
+            case.accepted,
+            "{}",
+            case.name
+        );
+    }
+    assert!(Delegation::decode(&hex::decode(&v.refused).unwrap()).is_err());
+    for (name, hex) in &v.releases {
+        let signed = SignedStatement::decode(&hex::decode(hex).unwrap()).unwrap();
+        verify_statement(&signed, None, &did(0), 200).unwrap();
+        // The delegation had expired at the time the source recorded.
+        assert!(
+            verify_statement(&signed, None, &did(0), 500).is_err(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn shared_read_and_chain_vectors() {
     let mut v: Vectors = serde_json::from_str(include_str!("vectors/delegations.json")).unwrap();
@@ -403,6 +511,7 @@ fn reads_for_requires_a_reader_scope_and_expiry() {
         ReadDelegation::issue(
             &key,
             profile.did().clone(),
+            Some(server()),
             ReadsFor,
             Scope { role, ..Scope::ALL },
             0,
@@ -421,7 +530,7 @@ fn reads_for_requires_a_reader_scope_and_expiry() {
     let mut bytes = grant.encode().unwrap();
     let payload = cose::SignedRecord::read(&bytes).unwrap().statement;
     let start = cose::sign1_with_len(payload.len()) - 3 - SIGNATURE_LEN - payload.len();
-    let kind = start + b"cf-row/delegation-v2\0".len() + grant.id.len() + 2 * DID_LEN;
+    let kind = start + b"cf-row/delegation-v3\0".len() + grant.id.len() + 3 * DID_LEN;
     assert_eq!(bytes[kind], 2);
     bytes[kind] = 3;
     assert!(ReadDelegation::decode(&bytes).is_err());

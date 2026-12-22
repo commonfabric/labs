@@ -669,6 +669,11 @@ impl Client {
         &self.principal
     }
 
+    /// The identity of the server the session is on.
+    pub fn deployment(&self) -> &MlDsa65Did {
+        &self.deployment
+    }
+
     /// Bearer credential for this lease's same-deployment HTTP headers.
     pub fn token(&self) -> &Id {
         &self.token
@@ -752,6 +757,15 @@ impl Opening {
         let started = Instant::now();
         let credentials = &self.credentials;
         let key = &credentials.signer;
+        let server = identity.parse()?;
+        if !credentials.chain.iter().all(|link| link.holds_on(&server))
+            || self
+                .reads_for
+                .as_ref()
+                .is_some_and(|g| !g.holds_on(&server))
+        {
+            return Err("The delegation is not for this server. Issue one on it.".into());
+        }
         let actor = verify_chain(
             &credentials.chain,
             key.did(),

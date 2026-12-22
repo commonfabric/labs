@@ -234,6 +234,7 @@ pub fn verify_routed_open(open: &Open, challenge: &[u8]) -> Result<PrincipalId, 
         &mut Keys::default(),
         challenge,
         None,
+        None,
         super::now(),
         [0; 32],
     )?;
@@ -288,6 +289,7 @@ pub fn verify_further_open(
         None,
         keys,
         challenge,
+        Some(host.did()),
         policy,
         time,
         *host.redaction_key(),
@@ -303,6 +305,7 @@ pub(super) fn verify_session(
     home: Option<&Genesis>,
     keys: &mut Keys,
     challenge: &[u8],
+    server: Option<&MlDsa65Did>,
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
@@ -327,6 +330,7 @@ pub(super) fn verify_session(
         reads_for,
         home,
         Some(&key_of),
+        server,
         policy,
         time,
         redaction,
@@ -340,6 +344,12 @@ pub(super) fn verify_session(
 /// grant come without their issuer's key, as an `open` carries them, and
 /// `key_of` gives the key. Without it, each carries its own key, as the
 /// interconnect forwards them.
+///
+/// `server` is the server that the client opened its session on, or none where
+/// no delegation is taken. A delegation that names another is refused (IDENT-27), and so is one that names none,
+/// except a control statement. The check comes before `home` can establish a
+/// home, so a saved genesis cannot make one for a delegation that this server
+/// refuses.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_delegated(
     signer: MlDsa65Did,
@@ -349,6 +359,7 @@ pub(crate) fn verify_delegated(
     reads_for: Option<&[u8]>,
     home: Option<&Genesis>,
     key_of: Option<KeyOf<'_>>,
+    server: Option<&MlDsa65Did>,
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
@@ -367,7 +378,7 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.accepts(&link))
+                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -410,11 +421,12 @@ pub(crate) fn verify_delegated(
                 None => ReadDelegation::decode(bytes),
             }
             .map_err(|_| invalid)?;
-            if grant
-                .expires
-                .ok_or(invalid)?
-                .saturating_sub(grant.not_before)
-                > p.reads_for_ms
+            if !server.is_some_and(|s| grant.holds_on(s))
+                || grant
+                    .expires
+                    .ok_or(invalid)?
+                    .saturating_sub(grant.not_before)
+                    > p.reads_for_ms
             {
                 return Err(invalid);
             }

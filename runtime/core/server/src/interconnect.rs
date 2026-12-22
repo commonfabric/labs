@@ -310,8 +310,9 @@ fn decode_client_kind_extension(bytes: &[u8]) -> Result<ClientKind, WireError> {
 
 /// Structural, cryptographic, and time-validity verification of
 /// [`EXTENSION_DELEGATION`] material against `signer_did` and
-/// `header_principal`. Revocation policy and deployment duration caps are not
-/// checked here; those are enforced during session admission in
+/// `header_principal`. Revocation policy, deployment duration caps, and the
+/// server each delegation names are not checked here; those are enforced
+/// during session admission in
 /// `Deployment::admit_routed` via `chain::verify_delegated`.
 fn verify_delegation_material(
     header_principal: PrincipalId,
@@ -735,6 +736,14 @@ impl StreamOpenHeader {
             }
             Ok(None) => binding.verify_proof(self.principal, proof),
         }
+    }
+
+    /// The server that the client signed its `open` to, where the binding
+    /// proof is an `OPN1` proof. It is the identity the router's `challenge`
+    /// named. The caller has checked the proof.
+    pub(crate) fn opened_on(&self) -> Option<MlDsa65Did> {
+        let proof = self.extensions.get(&EXTENSION_BINDING_PROOF)?;
+        parse_open_proof(proof)?.router_did.parse().ok()
     }
 
     /// Verifies the header's binding proof, any [`EXTENSION_DELEGATION`] chain
@@ -2047,6 +2056,7 @@ mod authority_tests {
         let rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2058,6 +2068,7 @@ mod authority_tests {
         let reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2125,6 +2136,7 @@ mod authority_tests {
             Delegation::issue(
                 &persona_key,
                 hop1.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2136,6 +2148,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop1,
                 hop2.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2147,6 +2160,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop2,
                 hop3.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2158,6 +2172,7 @@ mod authority_tests {
             Delegation::issue(
                 &hop3,
                 hop4.did().clone(),
+                Some(SigningKey::from_seed(&[98; 32]).did().clone()),
                 Kind::Represents,
                 Scope::ALL,
                 now_ms.saturating_sub(1_000),
@@ -2212,6 +2227,7 @@ mod authority_tests {
         let valid_rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2249,6 +2265,7 @@ mod authority_tests {
         let expired_rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(10_000),
@@ -2340,6 +2357,7 @@ mod authority_tests {
         let expired_reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2463,6 +2481,7 @@ mod authority_tests {
         let rep = Delegation::issue(
             &persona_key,
             device_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::Represents,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2472,6 +2491,7 @@ mod authority_tests {
         let reads_for = ReadDelegation::issue(
             &person_key,
             persona_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![person_key.did().clone()]),
@@ -2514,6 +2534,7 @@ mod authority_tests {
                 &engine,
                 "router.example.com",
                 Some("router.test".to_owned()),
+                header.opened_on().as_ref(),
                 true,
             )
             .expect("valid delegated Engine session must be admitted");
@@ -2533,6 +2554,27 @@ mod authority_tests {
         );
         drop(lease);
 
+        // The client opened its session on another server, or on none that the
+        // proof names.
+        for server in [Some(person_key.did()), None] {
+            assert_eq!(
+                deployment
+                    .admit_routed(
+                        header.principal,
+                        header.binding.as_ref(),
+                        true,
+                        Some(&delegation),
+                        &engine,
+                        "router.example.com",
+                        None,
+                        server,
+                        true,
+                    )
+                    .err(),
+                Some(Closing::Authority)
+            );
+        }
+
         // Delegated sessions require a verified binding even when require_binding is false.
         assert_eq!(
             deployment
@@ -2544,6 +2586,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     false,
                 )
                 .err(),
@@ -2559,6 +2602,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     false,
                 )
                 .err(),
@@ -2586,6 +2630,7 @@ mod authority_tests {
                         &unsupported_engine,
                         "router.example.com",
                         None,
+                        header.opened_on().as_ref(),
                         true,
                     )
                     .err(),
@@ -2604,6 +2649,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     true,
                 )
                 .err(),
@@ -2614,6 +2660,7 @@ mod authority_tests {
         let acts_for = Delegation::issue(
             &person_key,
             agent_key.did().clone(),
+            Some(SigningKey::from_seed(&[98; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now_ms.saturating_sub(1_000),
@@ -2641,6 +2688,7 @@ mod authority_tests {
                 &ClientKind::Row,
                 "router.example.com",
                 None,
+                acts_for_header.opened_on().as_ref(),
                 true,
             )
             .expect("valid ActsFor session must be admitted");
@@ -2673,6 +2721,7 @@ mod authority_tests {
                     &engine,
                     "router.example.com",
                     None,
+                    header.opened_on().as_ref(),
                     true,
                 )
                 .err(),

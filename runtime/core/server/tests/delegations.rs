@@ -89,7 +89,16 @@ fn id(n: u8) -> PrincipalId {
 }
 
 fn issue(a: u8, b: u8, kind: Kind, scope: Scope, start: u64, end: Option<u64>) -> Delegation {
-    Delegation::issue(&key(a), did(b), kind, scope, start, end).unwrap()
+    Delegation::issue(
+        &key(a),
+        did(b),
+        end.is_some().then(|| did(99)),
+        kind,
+        scope,
+        start,
+        end,
+    )
+    .unwrap()
 }
 
 fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]) -> Open {
@@ -169,6 +178,61 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     }
 }
 
+/// T-IDENT-16. Every delegation that `open` presents names the server it is
+/// presented to. A control statement names none.
+#[test]
+fn t_ident_16_a_session_takes_only_delegations_for_its_server() {
+    let policy = policy();
+    let on = |server: Option<u8>, a: u8, b: u8, end| {
+        Delegation::issue(
+            &key(a),
+            did(b),
+            server.map(did),
+            Kind::Represents,
+            Scope::ALL,
+            10,
+            end,
+        )
+        .unwrap()
+    };
+    let accepts = |server: u8, links: &[Delegation]| {
+        let signer = [2, 3, 4]
+            .into_iter()
+            .find(|n| links.last().unwrap().delegate == did(*n))
+            .unwrap();
+        let request = open(signer, links, None, b"nonce");
+        verify_open(&key(server), &request, b"nonce", Some(&policy), 20).is_ok()
+    };
+    let end = Some(1000);
+    let first = on(Some(99), 1, 2, end);
+    assert!(accepts(99, std::slice::from_ref(&first)));
+    assert!(!accepts(98, std::slice::from_ref(&first)));
+
+    // The delegate issues a delegation of its own that names another server.
+    let onward = on(Some(98), 2, 3, end);
+    for server in [98, 99] {
+        assert!(!accepts(server, &[first.clone(), onward.clone()]));
+    }
+    assert!(accepts(99, &[first.clone(), on(Some(99), 2, 3, end)]));
+
+    // A control statement holds on both. The link after it holds on one.
+    let control = on(None, 1, 2, None);
+    let device = on(Some(99), 2, 3, end);
+    assert!(accepts(98, std::slice::from_ref(&control)));
+    assert!(accepts(99, &[control.clone(), device.clone()]));
+    assert!(!accepts(98, &[control, device]));
+
+    // The issuer signed a statement that expires and names no server.
+    let mut unbound = first;
+    unbound.server = None;
+    unbound.signature = key(1)
+        .try_sign_cose(&unbound.signing_bytes().unwrap())
+        .unwrap()
+        .to_vec();
+    unbound.verify(20).unwrap();
+    assert!(!accepts(99, &[unbound]));
+}
+
 /// Reads the fixture that the row client's session test reads.
 #[test]
 fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
@@ -228,13 +292,17 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let mut uneven = delegated.clone();
     uneven.keys = vec![vec![0; 1951], vec![1; 1953]];
     assert!(Control::Open(uneven).encode().is_none());
-    let session = verify_open(&key(99), &delegated, &challenge, Some(&policy), time).unwrap();
+    // The delegation names the server that sent the challenge.
+    let host = key(3);
+    assert_eq!(host.did().as_str(), text("identity"));
+    let session = verify_open(&host, &delegated, &challenge, Some(&policy), time).unwrap();
+    assert!(verify_open(&key(99), &delegated, &challenge, Some(&policy), time).is_err());
     assert_eq!(session.principal(), person.did());
     assert_eq!(session.principal().as_str(), text("principal"));
     for name in ["missingKey", "unknownKey"] {
         let refused = open(&v[name]);
         assert!(
-            verify_open(&key(99), &refused, &challenge, Some(&policy), time).is_err(),
+            verify_open(&host, &refused, &challenge, Some(&policy), time).is_err(),
             "{name}"
         );
     }

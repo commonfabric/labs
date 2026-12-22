@@ -1981,6 +1981,7 @@ pub(super) async fn routed(
             return;
         }
     };
+    let opened_on = header.opened_on();
     let proof_check = header.check_binding_proof_for_authority(&authority);
     let binding_proof_verified = proof_check.is_ok();
     let has_proof = header
@@ -2036,6 +2037,7 @@ pub(super) async fn routed(
             &client_kind,
             &authority,
             router_identity.clone(),
+            opened_on.as_ref(),
             require_session_binding,
         )
         .ok()

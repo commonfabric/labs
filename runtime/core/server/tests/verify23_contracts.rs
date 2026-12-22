@@ -913,6 +913,7 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
         Delegation::issue(
             &key(2),
             key(4).did().clone(),
+            None,
             Kind::Represents,
             Scope::ALL,
             0,
@@ -924,6 +925,7 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
         Delegation::issue(
             &key(4),
             key(1).did().clone(),
+            Some(key(99).did().clone()),
             Kind::Represents,
             Scope::ALL,
             start,
@@ -937,6 +939,7 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
         ReadDelegation::issue(
             &key(1),
             key(2).did().clone(),
+            Some(key(99).did().clone()),
             ReadsFor,
             Scope {
                 spaces: Covered::Only(vec![key(1).did().clone()]),

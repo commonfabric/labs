@@ -15,6 +15,7 @@ import {
   type Delegation,
   encodeDetachedDelegation,
   encodeScope,
+  holdsOn,
   keyThumbprint,
   proveOpen,
   proveRenewal,
@@ -129,6 +130,10 @@ class Opening {
     const { chain = [], scope, readsFor } = this.options;
     const { nonce, identity, time } = challenge;
     this.clock = performance.now() - Number(time);
+    const links = readsFor ? [...chain, readsFor] : chain;
+    if (!links.every((link) => holdsOn(link, identity))) {
+      throw new Error("The delegation is not for this server");
+    }
     const actor = verifyChain(chain, this.key.did, scope, time, () => false);
     this.principal = actor.principal;
     this.bound = readsFor
@@ -137,7 +142,7 @@ class Opening {
     const proof = proveOpen(this.key, challenge, authority);
     const publicKey = this.key.publicKey;
     this.anchor = sessionAnchor(identity, nonce, this.nonce, publicKey);
-    const issued = (readsFor ? [...chain, readsFor] : chain).filter((link) =>
+    const issued = links.filter((link) =>
       link.issuer !== this.key.did && !presented.has(link.issuer)
     );
     this.presents = [this.key.did, ...issued.map((link) => link.issuer)];

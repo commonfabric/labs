@@ -27,8 +27,14 @@ import {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-/** The purpose of the signed bytes of a delegation. */
-const delegationDomain = encoder.encode("cf-row/delegation-v2\0");
+/** The purpose of the signed bytes of a delegation that names its server. */
+const delegationDomain = encoder.encode("cf-row/delegation-v3\0");
+
+/**
+ * The purpose of one that names none: a control statement, or a delegation
+ * that a release statement or a store carries.
+ */
+const unboundDelegationDomain = encoder.encode("cf-row/delegation-v2\0");
 
 /** The purpose of a delegation in the earlier version of the format. */
 const earlierDelegationDomain = encoder.encode("cf-row/delegation\0");
@@ -88,6 +94,14 @@ export interface Delegation {
 
   /** Key receiving authority. */
   delegate: string;
+
+  /**
+   * The one server that takes the delegation in a session. A control statement
+   * names none. A record under the purpose `cf-row/delegation-v2` names none
+   * either: it is read where a release statement or a store carries it, and
+   * opens no session.
+   */
+  server?: string;
 
   /** Position in the chain or a separate `reads-for` grant. */
   kind: typeof kinds[number];
@@ -280,8 +294,18 @@ type Unsigned = Omit<Delegation, "issuerKey" | "signature">;
 export function isControl(link: Unsigned) {
   const s = link.scope;
   return link.kind === "represents" && link.expires === undefined &&
-    s.role === "owner" && s.further && s.spaces === "all" &&
+    link.server === undefined && s.role === "owner" && s.further &&
+    s.spaces === "all" &&
     s.verbs === "all" && s.reads === undefined;
+}
+
+/**
+ * Whether a session on `server` may present the delegation (IDENT-27). A
+ * reader of a signature made under the delegation does not ask: what was
+ * signed stays valid on every server.
+ */
+export function holdsOn(link: Delegation, server: string) {
+  return isControl(link) || link.server === server;
 }
 
 /** Checks the kind, role and lifetime on both signing and decoding. */
@@ -303,6 +327,7 @@ export function delegationBytes(link: Unsigned) {
         "id",
         "issuer",
         "delegate",
+        "server",
         "kind",
         "scope",
         "notBefore",
@@ -315,10 +340,18 @@ export function delegationBytes(link: Unsigned) {
   );
   validateDelegation(link);
   const w = new FrameWriter("payload");
-  w.bytes(link.earlier ? earlierDelegationDomain : delegationDomain);
+  requireValid(!link.earlier || link.server === undefined);
+  w.bytes(
+    link.earlier
+      ? earlierDelegationDomain
+      : link.server === undefined
+      ? unboundDelegationDomain
+      : delegationDomain,
+  );
   w.bytes(fixed(link.id, 16));
   w.bytes(encoder.encode(did(link.issuer)));
   w.bytes(encoder.encode(did(link.delegate)));
+  if (link.server !== undefined) w.bytes(encoder.encode(did(link.server)));
   w.u8(kinds.indexOf(link.kind));
   w.blob(encodeScope(link.scope));
   w.u64(link.notBefore);
@@ -430,9 +463,15 @@ function readDelegation(
     };
   } else parts = { ...open(bytes), key: undefined };
   const { payload, signature, rest } = parts;
+  const bound = !earlier &&
+    delegationDomain.every((byte, index) => payload[index] === byte);
   const r = reader(
     payload,
-    earlier ? earlierDelegationDomain : delegationDomain,
+    earlier
+      ? earlierDelegationDomain
+      : bound
+      ? delegationDomain
+      : unboundDelegationDomain,
   );
   const id = r.bytes(16);
   const issuer = did(decoder.decode(r.bytes(57)));
@@ -444,6 +483,7 @@ function readDelegation(
     id,
     issuer,
     delegate: did(decoder.decode(r.bytes(57))),
+    ...(bound && { server: did(decoder.decode(r.bytes(57))) }),
     kind: kinds[r.u8()],
     scope: decodeScope(r.blob()),
     notBefore: r.u64(),
@@ -471,8 +511,11 @@ export function detachDelegation(bytes: Bytes) {
 }
 
 /**
- * Issues a delegation without retaining the issuer's key.
+ * Issues a delegation without retaining the issuer's key. Only a control
+ * statement leaves out `server`.
  * RULING-PENDING(IDENT-10) RULING-PENDING(IDENT-22)
+ *
+ * @throws {TypeError} When another delegation names no server.
  */
 export function issueDelegation(
   key: SigningKey,
@@ -483,6 +526,7 @@ export function issueDelegation(
     issuer: key.did,
     id: crypto.getRandomValues(new Uint8Array(16)),
   };
+  requireValid(link.server !== undefined || isControl(link));
   return {
     ...link,
     issuerKey: key.publicKey,
