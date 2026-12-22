@@ -2,6 +2,7 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -19,6 +20,73 @@ use crate::{
 };
 
 const DAY: u64 = 86_400_000;
+const DEV_MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+const DEV_MAX_PENDING_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const DEV_UPLOAD_LIFETIME_MS: u64 = 300_000;
+const DEV_FILE_RETENTION_MS: u64 = DAY;
+
+/// Fills in each missing development upload limit independently while
+/// preserving any explicitly configured value (including `0`).
+fn apply_dev_upload_defaults(creation: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    for (key, default) in [
+        ("max_file_bytes", json!(DEV_MAX_FILE_BYTES)),
+        ("max_pending_file_bytes", json!(DEV_MAX_PENDING_FILE_BYTES)),
+        ("upload_lifetime_ms", json!(DEV_UPLOAD_LIFETIME_MS)),
+        ("file_retention_ms", json!(DEV_FILE_RETENTION_MS)),
+    ] {
+        if !creation.contains_key(key) {
+            creation.insert(key.into(), default);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Atomically replaces `path` via a mode-`0600` sibling temporary file so
+/// existing deployment policy files can be updated without weakening
+/// `keys::private`'s create-only guarantee for key material.
+fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".policy.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut temp = builder.tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Ensures an existing `cf dev` deployment's creation policy has a default
+/// quota and upload limits without clobbering explicit overrides (including `0`).
+fn ensure_dev_policy(dir: &Path) -> Result<()> {
+    let policy = dir.join("data/creation.json");
+    if policy.is_file()
+        && let Ok(mut creation) = serde_json::from_slice::<Value>(&fs::read(&policy)?)
+        && let Some(map) = creation.as_object_mut()
+    {
+        let mut changed = false;
+        if !map.contains_key("default") {
+            map.insert("default".into(), json!(8));
+            changed = true;
+        }
+        if apply_dev_upload_defaults(map) {
+            changed = true;
+        }
+        if changed {
+            replace_private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
+        }
+    }
+    Ok(())
+}
 
 /// Creates a deployment once without replacing an existing signer.
 pub fn init(args: &Init, development: bool) -> Result<Value> {
@@ -45,6 +113,9 @@ pub fn init(args: &Init, development: bool) -> Result<Value> {
     let mut creation = json!({"creators":creators,"invitation_lifetime_ms":DAY});
     if let Some(limit) = args.any_creator_limit {
         creation["default"] = json!(limit);
+    }
+    if development {
+        apply_dev_upload_defaults(creation.as_object_mut().expect("creation object"));
     }
     fs::create_dir_all(&data)?;
     if seed.try_exists()? || policy.try_exists()? || data.join("spaces").try_exists()? {
@@ -210,15 +281,7 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
             true,
         )?;
     } else {
-        let policy = dir.join("data/creation.json");
-        if policy.is_file()
-            && let Ok(mut creation) = serde_json::from_slice::<Value>(&fs::read(&policy)?)
-            && let Some(map) = creation.as_object_mut()
-            && !map.contains_key("default")
-        {
-            map.insert("default".into(), json!(8));
-            keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
-        }
+        ensure_dev_policy(&dir)?;
     }
     let entry = args
         .home_entry
@@ -316,4 +379,161 @@ async fn setup(
     println!("Sign in with {}", key.display());
     println!("Home {home}/~root");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_server::directory::CreationPolicy;
+
+    fn sample_init(dir: PathBuf) -> Init {
+        Init {
+            dir,
+            creator_key: vec![],
+            creator_limit: 8,
+            any_creator_limit: Some(8),
+            listen: ([127, 0, 0, 1], 8090).into(),
+        }
+    }
+
+    #[test]
+    fn init_sets_upload_defaults_for_dev_only() {
+        let dev_dir = tempfile::tempdir().unwrap();
+        init(&sample_init(dev_dir.path().to_owned()), true).unwrap();
+        let dev_policy: CreationPolicy =
+            serde_json::from_slice(&fs::read(dev_dir.path().join("data/creation.json")).unwrap())
+                .unwrap();
+        assert_eq!(dev_policy.max_file_bytes, DEV_MAX_FILE_BYTES);
+        assert_eq!(
+            dev_policy.max_pending_file_bytes,
+            DEV_MAX_PENDING_FILE_BYTES
+        );
+        assert_eq!(dev_policy.upload_lifetime_ms, DEV_UPLOAD_LIFETIME_MS);
+        assert_eq!(dev_policy.file_retention_ms, DEV_FILE_RETENTION_MS);
+
+        let prod_dir = tempfile::tempdir().unwrap();
+        init(&sample_init(prod_dir.path().to_owned()), false).unwrap();
+        let prod_policy: CreationPolicy =
+            serde_json::from_slice(&fs::read(prod_dir.path().join("data/creation.json")).unwrap())
+                .unwrap();
+        assert_eq!(prod_policy.max_file_bytes, 0);
+        assert_eq!(prod_policy.max_pending_file_bytes, 0);
+        assert_eq!(prod_policy.upload_lifetime_ms, 0);
+        assert_eq!(prod_policy.file_retention_ms, 0);
+    }
+
+    #[test]
+    fn dev_upload_defaults_fill_missing_keys_and_preserve_overrides() {
+        let mut disabled = json!({"default": 8, "max_file_bytes": 0});
+        assert!(apply_dev_upload_defaults(disabled.as_object_mut().unwrap()));
+        assert_eq!(disabled["max_file_bytes"], json!(0));
+        assert_eq!(
+            disabled["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(
+            disabled["upload_lifetime_ms"],
+            json!(DEV_UPLOAD_LIFETIME_MS)
+        );
+        assert_eq!(disabled["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+        assert!(!apply_dev_upload_defaults(
+            disabled.as_object_mut().unwrap()
+        ));
+
+        let mut partial = json!({"default": 8, "max_file_bytes": 2048});
+        assert!(apply_dev_upload_defaults(partial.as_object_mut().unwrap()));
+        assert_eq!(partial["max_file_bytes"], json!(2048));
+        assert_eq!(
+            partial["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(partial["upload_lifetime_ms"], json!(DEV_UPLOAD_LIFETIME_MS));
+        assert_eq!(partial["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+        assert!(!apply_dev_upload_defaults(partial.as_object_mut().unwrap()));
+
+        let mut legacy = json!({"default": 8, "creators": {}});
+        assert!(apply_dev_upload_defaults(legacy.as_object_mut().unwrap()));
+        assert_eq!(legacy["max_file_bytes"], json!(DEV_MAX_FILE_BYTES));
+        assert_eq!(legacy["upload_lifetime_ms"], json!(DEV_UPLOAD_LIFETIME_MS));
+    }
+
+    #[test]
+    fn ensure_dev_policy_replaces_existing_policy_across_consecutive_starts() {
+        // Matches `cf init <dir> --any-creator-limit 8` followed by two `cf dev` starts.
+        let dir = tempfile::tempdir().unwrap();
+        init(&sample_init(dir.path().to_owned()), false).unwrap();
+        let policy_path = dir.path().join("data/creation.json");
+        ensure_dev_policy(dir.path()).unwrap();
+        ensure_dev_policy(dir.path()).unwrap();
+        let policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        assert_eq!(policy["default"], json!(8));
+        assert_eq!(policy["max_file_bytes"], json!(DEV_MAX_FILE_BYTES));
+        assert_eq!(
+            policy["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(policy["upload_lifetime_ms"], json!(DEV_UPLOAD_LIFETIME_MS));
+        assert_eq!(policy["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&policy_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Old policy with explicit zero and custom overrides: fills only missing keys
+        // and stays idempotent across two consecutive starts.
+        let custom = tempfile::tempdir().unwrap();
+        fs::create_dir_all(custom.path().join("data")).unwrap();
+        let custom_policy = custom.path().join("data/creation.json");
+        fs::write(
+            &custom_policy,
+            serde_json::to_vec_pretty(&json!({
+                "default": 12,
+                "creators": {"did:example:alice": 4},
+                "max_file_bytes": 0,
+                "upload_lifetime_ms": 60_000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        ensure_dev_policy(custom.path()).unwrap();
+        ensure_dev_policy(custom.path()).unwrap();
+        let updated: Value = serde_json::from_slice(&fs::read(&custom_policy).unwrap()).unwrap();
+        assert_eq!(updated["default"], json!(12));
+        assert_eq!(updated["creators"], json!({"did:example:alice": 4}));
+        assert_eq!(updated["max_file_bytes"], json!(0));
+        assert_eq!(updated["upload_lifetime_ms"], json!(60_000));
+        assert_eq!(
+            updated["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(updated["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+
+        // Legacy policy missing `default` and upload keys gets all of them filled.
+        let legacy = tempfile::tempdir().unwrap();
+        fs::create_dir_all(legacy.path().join("data")).unwrap();
+        let legacy_policy = legacy.path().join("data/creation.json");
+        fs::write(
+            &legacy_policy,
+            serde_json::to_vec_pretty(&json!({"creators": {"did:example:bob": 2}})).unwrap(),
+        )
+        .unwrap();
+        ensure_dev_policy(legacy.path()).unwrap();
+        ensure_dev_policy(legacy.path()).unwrap();
+        let migrated: Value = serde_json::from_slice(&fs::read(&legacy_policy).unwrap()).unwrap();
+        assert_eq!(migrated["default"], json!(8));
+        assert_eq!(migrated["creators"], json!({"did:example:bob": 2}));
+        assert_eq!(migrated["max_file_bytes"], json!(DEV_MAX_FILE_BYTES));
+        assert_eq!(
+            migrated["max_pending_file_bytes"],
+            json!(DEV_MAX_PENDING_FILE_BYTES)
+        );
+        assert_eq!(
+            migrated["upload_lifetime_ms"],
+            json!(DEV_UPLOAD_LIFETIME_MS)
+        );
+        assert_eq!(migrated["file_retention_ms"], json!(DEV_FILE_RETENTION_MS));
+    }
 }

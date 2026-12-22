@@ -4,12 +4,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     future::Future,
-    io::Write,
+    io::{self, IoSlice, Write},
     net::SocketAddr,
     path::PathBuf,
-    pin::pin,
+    pin::{Pin, pin},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -44,10 +45,11 @@ use hyper_util::{
 };
 use serde::Serialize;
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::JoinSet,
-    time::{timeout, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -63,6 +65,9 @@ pub(crate) mod socket;
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const LINGER_TIMEOUT: Duration = Duration::from_secs(2);
+const LINGER_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const LINGER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Verified plans and their dependencies for an embedded execution core.
 #[derive(Default)]
@@ -1291,6 +1296,121 @@ async fn accepted_streams_disable_nagle() {
     assert!(stream.nodelay().unwrap());
 }
 
+/// Tracks whether an HTTP/1.1 connection closed before reaching client EOF so
+/// `serve_connection` can perform an RFC 9112 §9.6 lingering close instead of
+/// dropping unread request bytes with a TCP RST.
+struct LingerIo {
+    stream: Option<TcpStream>,
+    slot: Weak<Mutex<Option<TcpStream>>>,
+    read_eof: bool,
+    wrote_any: bool,
+}
+
+impl LingerIo {
+    fn new(stream: TcpStream, slot: Weak<Mutex<Option<TcpStream>>>) -> Self {
+        Self {
+            stream: Some(stream),
+            slot,
+            read_eof: false,
+            wrote_any: false,
+        }
+    }
+}
+
+impl Drop for LingerIo {
+    fn drop(&mut self) {
+        if self.wrote_any
+            && !self.read_eof
+            && let Some(slot) = self.slot.upgrade()
+            && let Some(stream) = self.stream.take()
+        {
+            *slot.lock().expect("linger slot") = Some(stream);
+        }
+    }
+}
+
+impl AsyncRead for LingerIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let remaining = buf.remaining();
+        let before = buf.filled().len();
+        let result = Pin::new(this.stream.as_mut().expect("active stream")).poll_read(cx, buf);
+        if remaining > 0 && matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            this.read_eof = true;
+        }
+        result
+    }
+}
+
+impl AsyncWrite for LingerIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(this.stream.as_mut().expect("active stream")).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            this.wrote_any = true;
+        }
+        result
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result =
+            Pin::new(this.stream.as_mut().expect("active stream")).poll_write_vectored(cx, bufs);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            this.wrote_any = true;
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().stream.as_mut().expect("active stream")).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().stream.as_mut().expect("active stream")).poll_shutdown(cx)
+    }
+}
+
+/// Half-closes the write side and drains unread request bytes until peer EOF
+/// or bounded limits so the kernel does not emit TCP RST while a reverse proxy
+/// or client is still reading an early error response (RFC 9112 §9.6).
+async fn linger_close(mut stream: TcpStream, stopping: &CancellationToken) {
+    let _ = stream.shutdown().await;
+    let deadline = Instant::now() + LINGER_TIMEOUT;
+    let mut drained = 0usize;
+    let mut scratch = [0u8; 8192];
+    while drained < LINGER_MAX_BYTES {
+        let cap = (LINGER_MAX_BYTES - drained).min(scratch.len());
+        let step = deadline.min(Instant::now() + LINGER_IDLE_TIMEOUT);
+        tokio::select! {
+            biased;
+            _ = stopping.cancelled() => break,
+            read = timeout_at(step, stream.read(&mut scratch[..cap])) => match read {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => drained = drained.saturating_add(n),
+            },
+        }
+    }
+}
+
 /// Bound on reading a routed stream's opening header so an authenticated
 /// router cannot park tasks indefinitely on silent streams.
 const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1370,18 +1490,108 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
     let service = TowerToHyperService::new(router);
     let mut builder = http1::Builder::new();
     builder.timer(TokioTimer::new());
-    let mut connection = pin!(
-        builder
-            .serve_connection(TokioIo::new(stream), service)
-            .with_upgrades()
-    );
-    tokio::select! {
-        _ = &mut connection => {}
-        _ = stopping.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+    let linger_slot = Arc::new(Mutex::new(None));
+    let io = TokioIo::new(LingerIo::new(stream, Arc::downgrade(&linger_slot)));
+    let result = {
+        let mut connection = pin!(builder.serve_connection(io, service).with_upgrades());
+        tokio::select! {
+            res = &mut connection => res,
+            _ = stopping.cancelled() => {
+                connection.as_mut().graceful_shutdown();
+                connection.await
+            }
         }
+    };
+    let stream = linger_slot.lock().expect("linger slot").take();
+    if result.is_ok()
+        && !stopping.is_cancelled()
+        && let Some(stream) = stream
+    {
+        linger_close(stream, &stopping).await;
     }
+}
+
+#[tokio::test]
+async fn early_reject_lingers_instead_of_resetting_streaming_upload() {
+    let router = Router::new()
+        .route(
+            "/forbid",
+            axum::routing::post(|| async { StatusCode::FORBIDDEN }),
+        )
+        .route(
+            "/too-large",
+            axum::routing::post(|request: Request| async move {
+                match axum::body::to_bytes(request.into_body(), 16).await {
+                    Ok(_) => StatusCode::OK,
+                    Err(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                }
+            }),
+        );
+    let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stopping = CancellationToken::new();
+    let server_stop = stopping.clone();
+    let server_router = router.clone();
+    let server = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = server_stop.cancelled() => break,
+                (stream, _) = accept_stream(&mut listener) => {
+                    tasks.spawn(serve_connection(stream, server_router.clone(), server_stop.clone()));
+                }
+            }
+        }
+        while tasks.join_next().await.is_some() {}
+    });
+
+    let payload = vec![b'a'; 1024 * 1024];
+    for (path, expected) in [
+        ("/forbid", "HTTP/1.1 403 "),
+        ("/too-large", "HTTP/1.1 413 "),
+    ] {
+        // Synchronous client writing a 1 MiB body before reading the response.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nContent-Type: image/jpeg\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let head = String::from_utf8_lossy(&response);
+        assert!(
+            head.starts_with(expected),
+            "{path} sync client got: {head:?}"
+        );
+
+        // Concurrent proxy-style client streaming chunks while reading the reply.
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        let write_headers = headers.into_bytes();
+        let write_payload = payload.clone();
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&write_headers).await?;
+            for chunk in write_payload.chunks(16 * 1024) {
+                if writer.write_all(chunk).await.is_err() {
+                    break;
+                }
+            }
+            io::Result::Ok(())
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        let _ = write_task.await;
+        let head = String::from_utf8_lossy(&response);
+        assert!(
+            head.starts_with(expected),
+            "{path} concurrent client got: {head:?}"
+        );
+    }
+
+    stopping.cancel();
+    server.await.unwrap();
 }
 
 type Lookup = Box<dyn FnOnce() + Send>;
