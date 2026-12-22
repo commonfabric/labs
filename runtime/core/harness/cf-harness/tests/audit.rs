@@ -1175,3 +1175,32 @@ fn audit_checks_a_handles_label_and_its_delegation_to_a_child() {
         "AUD-5: handle the parent did not name",
     );
 }
+
+#[test]
+fn audit_accepts_a_concurrent_read_prepared_before_its_tool_was_described_again() {
+    let mut script = bakery();
+    script.tools[0].descriptor.concurrent = true;
+    script.calls.insert(1, script.calls[0].clone());
+    let mut again = script.tools[0].clone();
+    again.descriptor.effect = ToolEffect::External;
+    script.calls[0].outcome.described.push(again);
+    let world = World::with_endpoint(
+        vec![
+            json!({"respond":{"message":{"calls":[
+                {"tool":"list_flavors","input":{}},
+                {"tool":"list_flavors","input":{}}
+            ]}}}),
+            says("Rye."),
+        ],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "List the flavors twice.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("concurrent");
+    client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+}

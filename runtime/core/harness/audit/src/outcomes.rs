@@ -93,24 +93,68 @@ impl Records {
                         EventBody::ToolCallOutcome(_) | EventBody::ModelMessage(_)
                     )
                 });
-            let mut descriptor = None;
+            // Newest first, each with whether this response's calls had begun.
+            let mut described = Vec::new();
+            let mut answering = true;
             for previous in before {
-                if let EventBody::ToolDescribed(tool) = &previous.body
-                    && &tool.provider == provider
-                    && tool.descriptor.name.as_str() == record.tool
-                {
-                    require(!tool.sink_changed, "AUD-3: invoked a withdrawn command")?;
-                    descriptor.get_or_insert(&tool.descriptor);
+                match &previous.body {
+                    EventBody::ModelMessage(_) => answering = false,
+                    EventBody::ToolDescribed(tool)
+                        if &tool.provider == provider
+                            && tool.descriptor.name.as_str() == record.tool =>
+                    {
+                        described.push((tool, answering));
+                    }
+                    _ => {}
                 }
             }
-            let descriptor = descriptor.or(initial).ok_or("AGENT-29: unknown tool")?;
-            require(
-                record.effect.is_some_and(|effect| {
-                    descriptor.effect == ToolEffect::ByInput || descriptor.effect.widest() == effect
-                }),
-                "AUD-3: incorrect effect",
-            )?;
-            crate::references::positions(descriptor, &self.handles.entries, &written, &sent)?;
+            // Concurrent reads are prepared together. One can describe
+            // another's tool before the other's outcome is recorded, so a
+            // read may have run under a description replaced since the
+            // response. Any other call ran under the newest one.
+            let replaced = described
+                .iter()
+                .take_while(|(_, answering)| *answering)
+                .count();
+            let usable = described
+                .iter()
+                .rposition(|(tool, _)| tool.sink_changed)
+                .map_or(0, |withdrawn| withdrawn + 1);
+            require(usable <= replaced, "AUD-3: invoked a withdrawn command")?;
+            let mut checked = Err(if usable > 0 {
+                "AUD-3: invoked a withdrawn command"
+            } else {
+                "AGENT-29: unknown tool"
+            });
+            for age in usable..=replaced {
+                let Some(descriptor) = described
+                    .get(age)
+                    .map(|(tool, _)| &tool.descriptor)
+                    .or(initial)
+                else {
+                    continue;
+                };
+                if age > 0 && !(descriptor.concurrent && descriptor.effect == ToolEffect::Read) {
+                    continue;
+                }
+                let found = require(
+                    record.effect.is_some_and(|effect| {
+                        descriptor.effect == ToolEffect::ByInput
+                            || descriptor.effect.widest() == effect
+                    }),
+                    "AUD-3: incorrect effect",
+                )
+                .and_then(|()| {
+                    crate::references::positions(descriptor, &self.handles.entries, &written, &sent)
+                });
+                if found.is_ok() || age == usable {
+                    checked = found;
+                }
+                if checked.is_ok() {
+                    break;
+                }
+            }
+            checked?;
         }
         let mut passed = Vec::new();
         crate::references::resolved(&self.handles.entries, &written, &sent, &mut passed)?;
