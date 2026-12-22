@@ -43,15 +43,36 @@ pub(crate) fn acquire(path: &Path) -> Result<(PathBuf, SpaceLock)> {
         }
         Err(error) => return Err(error.into()),
     };
-    let lock = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&path)?;
-    advisory(&lock, true)?;
-    Ok((path, SpaceLock(lock)))
+    let lock = hold(&path, file)?;
+    Ok((path, lock))
 }
+
+/// Locks the file that was opened at the path, if it is still there. An
+/// upgrade can have put another file in its place since.
+pub(crate) fn hold(path: &Path, file: File) -> Result<SpaceLock> {
+    advisory(&file, true)?;
+    let lock = SpaceLock(file);
+    if file_id(&lock.0.metadata()?) != file_id(&path.metadata()?) {
+        return Err(Error::SpaceLocked);
+    }
+    Ok(lock)
+}
+
+/// Tells a file from another that takes its name.
+#[cfg(unix)]
+pub(crate) fn file_id(file: &fs::Metadata) -> impl PartialEq + use<> {
+    use std::os::unix::fs::MetadataExt;
+    (file.dev(), file.ino())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn file_id(_: &fs::Metadata) -> impl PartialEq + use<> {}
 
 // SQLite uses byte ranges starting at 1 GiB. An open-file-description lock
 // on byte zero survives closes of independent SQLite connections.

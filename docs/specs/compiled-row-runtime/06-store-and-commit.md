@@ -94,14 +94,29 @@ CREATE TABLE r_4f2a (
   v_owner INTEGER NOT NULL,  -- visibility class of the owner index
   rest    BLOB    NOT NULL,  -- every other field, packed
   PRIMARY KEY (id)
-) WITHOUT ROWID;
+);
 
 CREATE INDEX r_4f2a_x1    ON r_4f2a (v_x1, f_12, id);   -- a declared index
 CREATE INDEX r_4f2a_in17  ON r_4f2a (v_in17, f_17, id); -- inverse index
 CREATE INDEX r_4f2a_owner ON r_4f2a (v_owner, owner, id);
-CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
+CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry, id) WHERE expiry IS NOT NULL;
 ```
 
+- **STORE-91.** A row table keeps SQLite's row number, so rows lie in the
+  order they were inserted and the rows of one event share pages.
+  Identifiers do not follow that order (DATA-17), so a table clustered by
+  them would spread each event over the whole file. No result, order, or
+  cursor depends on the row number. An index that this store creates names
+  the identifier, because SQLite adds only the row number to an index by
+  itself. The first open of a store whose row tables are clustered by
+  identifier rewrites it. The store copies the file to a new one, with the
+  rows of each partition in the order of their last write, syncs the copy,
+  and renames it over the old file. A crash leaves one of the two whole.
+  No row, version, or log entry changes. The open fails and leaves the
+  store as it was if the disk has less free room than one and a half times
+  the size of the file, if a reader holds the file, or if a table of the
+  copy has another number of rows. A pinned read of a parked store
+  (STORE-90) rewrites nothing and reads either order.
 - **STORE-4.** A table column that holds a field holds the field's _key
   encoding_, which [Core execution](04-core-execution.md) defines so that
   byte order equals the language's order for the type. SQLite compares these
@@ -906,6 +921,7 @@ Every table that only grows has a rule that shortens it.
 | A row with two references has one link label for both | STORE-75 | T-DATA-5 | D-028 |
 | Every signed event repeats a 1,952-byte ML-DSA-65 public key in `batch_log`, or an unsealed micro-frame writes unsigned rows into SQLite and forces a compensating transaction on disconnect | STORE-86, STORE-88, STORE-89 | T-STORE-30, T-STORE-31 | |
 | Waking parked upstream spaces for a read bumps each space's writer epoch and forces a sync per space | STORE-90 | T-STORE-31 | |
+| The rows of one event are spread over the whole table, so each event writes more pages as the table grows | STORE-91 | T-STORE-32 | |
 
 ## Tests
 
@@ -1083,6 +1099,18 @@ after the database is closed and reopened.
   stays at 0 syncs and unchanged writer epoch while $B$ promotes to writer
   mode once to commit its updated `interface_relation` and
   `upstream_watermarks` rows, which survive a close and reopen.
+- **T-STORE-32. The order of rows on disk.** Rows arrive in an order that
+  differs from the order of their identifiers. The table holds them as they
+  arrived, and each index returns them in its own order, with ties by
+  identifier. A store whose row tables are clustered by identifier opens
+  with the same rows, windows, definitions, text index, and counters as one
+  that never was, including commits that only the write-ahead log holds.
+  The next open rewrites nothing. A process killed during the copy, before
+  the rename, or after it leaves a store that each kind of open recovers in
+  full. An open that finds too little room, a reader, or an error in the
+  middle of the copy fails, leaves the old file and no copy, and a later
+  open succeeds. An open that finds a damaged row fails and leaves the old
+  file.
 
 ## Interfaces to other modules
 

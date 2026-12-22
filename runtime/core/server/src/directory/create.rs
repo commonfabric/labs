@@ -987,6 +987,78 @@ fn directory_lock_ends_with_the_last_writer_despite_a_duplicate_descriptor() -> 
 }
 
 #[test]
+fn the_first_start_upgrades_every_file_before_it_opens_a_space() -> HostResult<()> {
+    use commonfabric_core_identity::SigningKey;
+    use rusqlite::Connection;
+
+    let root = tempfile::tempdir()?;
+    let policy = || CreationPolicy {
+        default: Some(3),
+        ..Default::default()
+    };
+    let open = || Directory::open(root.path(), policy());
+    let directory = open()?;
+    let mut spaces = Vec::new();
+    for seed in 1..=3 {
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 0,
+            space_key: vec![],
+            signature: vec![],
+        };
+        genesis.sign(&key).unwrap();
+        directory.create(PrincipalId(id), &genesis)?;
+        spaces.push(id);
+    }
+    drop(directory);
+
+    let file = |id| layout::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+    let cluster = |id| {
+        Connection::open(file(id))?.execute_batch(
+            "DROP TABLE IF EXISTS r_1;
+             CREATE TABLE r_1 (id BLOB PRIMARY KEY CHECK(length(id) = 32),
+                 part INTEGER NOT NULL, version INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+             INSERT INTO r_1 VALUES (zeroblob(32), 0, 1);",
+        )
+    };
+    let clustered = || -> HostResult<Vec<bool>> {
+        let sql = "SELECT sql GLOB '*WITHOUT ROWID, STRICT' FROM sqlite_schema WHERE name='r_1'";
+        spaces
+            .iter()
+            .map(|&id| Ok(Connection::open(file(id))?.query_row(sql, [], |row| row.get(0))?))
+            .collect()
+    };
+    // An earlier version left these files, and one of them is damaged.
+    Connection::open(root.path().join("catalog.sqlite"))?
+        .execute_batch("PRAGMA user_version = 0")?;
+    for &id in &spaces {
+        cluster(id)?;
+    }
+    let undamaged = fs::read(file(spaces[1]))?;
+    fs::write(file(spaces[1]), "damaged")?;
+    drop(open()?);
+    fs::write(file(spaces[1]), undamaged)?;
+    assert_eq!(clustered()?, [false, true, false]);
+    // The next start tries the failed one again and records that all are done.
+    drop(open()?);
+    assert_eq!(clustered()?, [false; 3]);
+
+    // Later starts check no file. Opening a space still does.
+    cluster(spaces[2])?;
+    let directory = open()?;
+    assert_eq!(clustered()?, [false, false, true]);
+    let mut turn = directory.shared.available(spaces[2]).unwrap();
+    turn.slot.wake(&directory.shared, spaces[2])?;
+    drop(turn);
+    assert_eq!(clustered()?, [false; 3]);
+    Ok(())
+}
+
+#[test]
 fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostResult<()> {
     use super::SurfaceKind::{Template, Verb};
 
@@ -1176,6 +1248,11 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, import)?;
+        // A space behind a gate can be on its way to another host. Its first
+        // open upgrades it.
+        if gate.is_none() {
+            upgrade_files(&root, &catalog)?;
+        }
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1351,6 +1428,51 @@ impl Directory {
         };
         self.shared.create(actor, g, turn, Vec::new())
     }
+}
+
+/// Brings every space to the file layout that this version writes, one after
+/// another and before the server opens any of them. The catalog records when
+/// all are done. A space that fails is left as it was, and its next open
+/// tries again.
+fn upgrade_files(root: &Path, catalog: &Catalog) -> HostResult<()> {
+    if catalog.files_upgraded()? {
+        return Ok(());
+    }
+    let upgrade = |id| -> HostResult<()> {
+        let file = layout::locate(&root.join("data"), id)?.join("space.sqlite");
+        if matches!(read_registration(root, id)?, Registration::Active { .. })
+            && file.try_exists()?
+        {
+            Store::upgrade(&file)?;
+        }
+        Ok(())
+    };
+    let spaces = match super::catalog::entries(&root.join("records")) {
+        Ok(spaces) => spaces,
+        Err(error) => {
+            crate::auth::log_error("Cannot list the spaces to upgrade", error);
+            return Ok(());
+        }
+    };
+    let mut failed = 0;
+    for (index, &id) in spaces.iter().enumerate() {
+        if let Err(error) = upgrade(id) {
+            failed += 1;
+            let space = crate::auth::redacted_space(&id);
+            crate::auth::log_error(&format!("Cannot upgrade the file of {space}"), error);
+        }
+        if (index + 1).is_multiple_of(100) {
+            eprintln!(
+                "Checked the files of {} of {} spaces",
+                index + 1,
+                spaces.len()
+            );
+        }
+    }
+    if failed == 0 {
+        catalog.record_files_upgraded()?;
+    }
+    Ok(())
 }
 
 /// Finishes one space the catalog marks open: recovers and parks a

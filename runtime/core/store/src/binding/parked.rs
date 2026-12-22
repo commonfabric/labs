@@ -25,9 +25,25 @@ impl ParkedRead {
         if !index.try_exists()? && has_content()? && !index.try_exists()? {
             return Err(Error::Format("WAL requires recovery before a parked read"));
         }
+        let file = path.metadata()?;
         // SQLite pins the WAL read mark across checkpoints. An immutable
         // connection would miss a concurrent writer replacing main-file pages.
         let db = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::pin(db, path, &file)
+    }
+
+    /// Starts the read of a connection to the file that was at the path.
+    pub(crate) fn pin(db: Database, path: PathBuf, file: &std::fs::Metadata) -> Result<Self> {
+        let read = Self::start(db, path.clone());
+        // An upgrade can replace the file before the first read, which then
+        // finds the WAL of the new file beside the pages of the old one.
+        if lock::file_id(&path.metadata()?) != lock::file_id(file) {
+            return Err(Error::SpaceLocked);
+        }
+        read
+    }
+
+    fn start(db: Database, path: PathBuf) -> Result<Self> {
         db.keep_wal_on_close()?;
         db.batch("BEGIN DEFERRED")?;
         if !current_metadata(&db)? {

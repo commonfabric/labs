@@ -376,14 +376,15 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
     );
     let (first_wake, first_bytes, first_read, rows, steps) = observations[0];
     assert!(
-        first_wake <= 20 && first_bytes <= 128 * 1024 && first_read <= 10,
+        first_wake <= 20 && first_bytes <= 128 * 1024 && first_read <= 11,
         "{observations:?}"
     );
     for (wake, bytes, read, wake_rows, wake_steps) in &observations {
         assert_eq!((*wake_rows, *wake_steps), (rows, steps));
-        // A point lookup can acquire one more B-tree level as the file grows.
+        // A point lookup descends the index of identifiers and then the table.
+        // Each can acquire one more B-tree level as the file grows.
         assert!(
-            first_wake.abs_diff(*wake) <= 1 && first_read.abs_diff(*read) <= 1,
+            first_wake.abs_diff(*wake) <= 1 && first_read.abs_diff(*read) <= 2,
             "{observations:?}"
         );
         assert!(first_bytes.abs_diff(*bytes) <= 4096, "{observations:?}");

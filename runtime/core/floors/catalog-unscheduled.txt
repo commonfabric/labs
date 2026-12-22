@@ -2,6 +2,10 @@
 # The implementation plan in docs/history/plans/compiled-row-runtime is
 # archived, so these wait here until a live plan schedules them.
 
+# Store and commit: rows stored in the order they arrive. Written with STORE-91
+# in runtime/core/store/tests/crash/layout.rs, outside any package.
+T-STORE-32
+
 # Queries, views, and rules: a warning before a bound.
 T-VIEW-29
 

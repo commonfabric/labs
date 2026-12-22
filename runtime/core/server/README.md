@@ -114,6 +114,17 @@ recovery. The catalog also holds creator counts, revocations, one-shot wake
 deadlines and follow subscriptions. Deleting the catalog loses schedules and
 subscriptions.
 
+A release can change the file layout of a space. The first start of that release
+upgrades every space, one after another, before the server listens, and records
+this in the catalog. Each upgrade writes a second file beside `space.sqlite` and
+then renames it. It needs free disk of one and a half times the size of the
+largest space. An index of more than 256 MB is sorted in temporary files, which
+SQLite puts in `/var/tmp` unless `SQLITE_TMPDIR` names another directory. On a
+disk that reads and writes 290 MB/s, expect about 10 seconds for each gigabyte.
+The log names each upgrade and its duration. A space that fails, for example
+because the disk is too full, keeps its old file and stays closed. The next
+request for it, or the next start, tries again from the beginning.
+
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
 the subscriptions of one space together. `follows` and `followers` query them in
@@ -407,7 +418,8 @@ With a gate, the server neither opens nor changes the files of a space that was
 open when the last process exited until the gate admits it. The first turn the
 gate admits recovers the space before anything else uses it, and then delivers
 its pending effects. A space that fails to recover stays unavailable; the server
-still starts. Without a gate, opening a directory recovers every such space.
+still starts. Without a gate, opening a directory recovers every such space. A
+server with a gate also leaves the upgrade of a space's file to that first turn.
 
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed

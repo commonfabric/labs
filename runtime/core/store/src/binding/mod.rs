@@ -32,6 +32,7 @@ pub(crate) use release::MigrationImage;
 pub use release::ReleaseMigration;
 pub mod groups;
 mod retention;
+mod rewrite;
 mod rows;
 pub(crate) mod sender;
 pub use sender::SenderLimits;
@@ -126,6 +127,12 @@ pub enum Error {
     /// Another store holds the space writer lock.
     SpaceLocked,
 
+    /// The disk has too little room to upgrade the space, which is unchanged.
+    DiskSpace {
+        needed: u64,
+        free: u64,
+    },
+
     /// A complete WAL header or frame failed validation.
     WalCorrupt {
         offset: u64,
@@ -166,6 +173,12 @@ impl fmt::Display for Error {
                 formatter.write_str("The commit outcome is indeterminate until the store reopens")
             }
             Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
+            Self::DiskSpace { needed, free } => write!(
+                formatter,
+                "Upgrading the space needs {} MB of free disk, but only {} MB are free",
+                needed.div_ceil(1_000_000),
+                free / 1_000_000
+            ),
             Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
             Self::BelowChangeFloor { partition, floor } => write!(
                 formatter,
@@ -627,6 +640,16 @@ impl Store {
         Ok(store)
     }
 
+    /// Brings a closed space to the file layout that this version writes.
+    /// Does no more than read the file if it has that layout already.
+    pub fn upgrade(path: impl AsRef<Path>) -> Result<()> {
+        let (store, _) = Self::open_lease(path.as_ref(), None, ReadConnection::Lease)?;
+        if store.checkpointer.is_some() {
+            store.park()?;
+        }
+        Ok(())
+    }
+
     /// Opens a private deployment database shared only with its snapshot
     /// readers. SQLite keeps both the rollback journal and temp tables in RAM.
     pub fn open_in_memory() -> Result<Self> {
@@ -685,7 +708,7 @@ impl Store {
     ) -> Result<(Self, SpacePositions)> {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("lock")?;
-        let (path, lock) = lock::acquire(path)?;
+        let (path, mut lock) = lock::acquire(path)?;
         #[cfg(all(test, unix))]
         crate::park::fault::wake("WAL validation")?;
         let wal_bytes_read = wal::validate(&path)?;
@@ -717,7 +740,8 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current =
+                mode.as_slice() == ["wal"] && current_metadata(&db)? && !rewrite::needed(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -728,15 +752,23 @@ impl Store {
             let page_size = page_size(&db)?;
             (db, None, page_size, head)
         } else {
-            synced::prepare(&path)?;
-            let db = Database::open(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-            )?;
-            if managed {
-                db.keep_wal_on_close()?;
-            }
+            let connect = || {
+                synced::prepare(&path)?;
+                let db = Database::open(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                )?;
+                if managed {
+                    db.keep_wal_on_close()?;
+                }
+                Ok::<_, Error>(db)
+            };
+            let mut db = connect()?;
             retention::prepare(&db, generation)?;
+            if rewrite::needed(&db)? {
+                lock = rewrite::replace(db, &path, lock)?;
+                db = connect()?;
+            }
             let (checkpointer, page_size) = Self::configure_writer(&db, &path, managed)?;
             let head = Self::prepare_metadata(
                 &db,
@@ -2444,8 +2476,10 @@ fn migrate(
     }
     let staged = format!("{table}_migration");
     db.batch(&schema.create_table(&staged))?;
+    // Rows can need new label classes. A replica that received the rows in
+    // another order must number those classes alike.
     let select = format!(
-        "SELECT {} FROM {table}",
+        "SELECT {} FROM {table} ORDER BY id",
         previous.value_columns().join(", ")
     );
     for raw in rows::select_rows(db, &select, [], previous)? {

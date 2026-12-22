@@ -2,6 +2,7 @@
 
 mod fixture;
 pub(crate) mod io;
+mod layout;
 mod maintenance;
 mod resources;
 mod source;

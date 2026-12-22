@@ -176,6 +176,48 @@ fn window(index: Index) -> Window<'static> {
     }
 }
 
+#[test]
+fn rows_are_stored_as_they_arrive_and_read_in_the_order_of_their_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    // The rows tie in the owner index, whose only order is the identifier.
+    for number in [9, 3, 7, 1] {
+        store
+            .write(|tx| tx.upsert(RELATION, &row(number, GRANTED)))
+            .unwrap();
+    }
+    let mut edited = row(3, GRANTED);
+    edited.version = 1;
+    edited.fields.insert(2, Value::number(30.0));
+    store.write(|tx| tx.upsert(RELATION, &edited)).unwrap();
+
+    let inspect = Connection::open(&path).unwrap();
+    let stored = inspect
+        .prepare(&format!(
+            "SELECT id FROM {} ORDER BY rowid",
+            relation_table(&inspect)
+        ))
+        .unwrap()
+        .query_map([], |row| row.get::<_, [u8; 32]>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(stored, [9, 3, 7, 1].map(id));
+
+    let mut reader = store.reader().unwrap();
+    let ids = |rows: Vec<Row>| rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let owned = reader
+        .read(|read| read.window(RELATION, window(Index::Owner)))
+        .unwrap();
+    assert_eq!(ids(owned), [1, 3, 7, 9].map(id));
+    let ordered = reader
+        .read(|read| read.window(RELATION, window(ORDERED)))
+        .unwrap();
+    assert_eq!(ids(ordered), [1, 7, 9, 3].map(id));
+}
+
 fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
     for &index in indexes {
         // Each access path starts with its own cold SQLite pager.

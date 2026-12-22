@@ -108,7 +108,7 @@ impl Database {
         Ok(db)
     }
 
-    pub(super) fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
+    pub(crate) fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
         let db = Self::connect(path, flags)?;
         db.configure()?;
         Ok(db)

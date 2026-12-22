@@ -214,6 +214,29 @@ impl Drop for WalBudget<'_> {
     }
 }
 
+/// Bytes that an ordinary user can still write to the disk that holds `path`.
+#[cfg(unix)]
+pub(super) fn free_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends in NUL, and a zero result means the call filled `stat`.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stat.assume_init()
+    };
+    // The width of these fields depends on the platform.
+    #[allow(clippy::unnecessary_cast)]
+    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+#[cfg(not(unix))]
+pub(super) fn free_bytes(_: &std::path::Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
 pub(super) fn take_page_reads(connection: &Connection) -> rusqlite::Result<u64> {
     let mut current = 0;
     let mut high_water = 0;

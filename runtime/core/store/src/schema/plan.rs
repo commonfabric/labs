@@ -491,9 +491,13 @@ impl Schema {
             .collect()
     }
 
+    /// A row table keeps SQLite's row number, so rows lie in the order they
+    /// were inserted and the rows of one event share pages. Identifiers are
+    /// random, so a table clustered by them would spread each event over the
+    /// whole file. No read depends on the row number.
     pub(crate) fn create_table(&self, table: &str) -> String {
         let mut columns = vec![
-            "id BLOB PRIMARY KEY CHECK(length(id) = 32)".to_owned(),
+            "id BLOB NOT NULL PRIMARY KEY CHECK(length(id) = 32)".to_owned(),
             "part INTEGER NOT NULL".into(),
             "owner BLOB NOT NULL CHECK(length(owner) = 32)".into(),
             "issuer BLOB CHECK(length(issuer) = 32)".into(),
@@ -521,10 +525,7 @@ impl Schema {
                 .keys()
                 .map(|name| format!("v_{name} INTEGER NOT NULL")),
         );
-        format!(
-            "CREATE TABLE {table} ({}) WITHOUT ROWID, STRICT",
-            columns.join(", ")
-        )
+        format!("CREATE TABLE {table} ({}) STRICT", columns.join(", "))
     }
 
     pub(crate) fn has_lookup(&self) -> bool {
@@ -560,14 +561,16 @@ impl Schema {
         }))
     }
 
+    /// Every index names the identifier, which readers take from the index
+    /// and which orders rows that tie on the other columns.
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
         let mut indexes = vec![format!(
-            "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
+            "CREATE INDEX {table}_exp ON {table} (expiry, id) WHERE expiry IS NOT NULL"
         )];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
             indexes.push(format!(
-                "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
+                "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence, id)"
             ));
         }
         for (name, access) in &self.indexes {

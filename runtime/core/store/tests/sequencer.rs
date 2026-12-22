@@ -2800,7 +2800,7 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
                 reference: FieldId(3),
             },
         );
-    let seed = |path: &Path| {
+    let seed = |path: &Path, written: [u64; 3]| {
         let mut store = Store::open(path).unwrap();
         store.install_plan(&before).unwrap();
         let mut labels = LabelStore::open(&store).unwrap();
@@ -2823,10 +2823,10 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             .unwrap();
         store
             .write(|w| {
-                for n in 0..3 {
+                for n in written {
                     let mut item = row(n, 0, 1);
                     item.labels = RowLabels {
-                        existence: if n == 2 { 4 } else { 0 },
+                        existence: [0, 2, 4][n as usize],
                         ..Default::default()
                     };
                     item.fields.insert(2, Value::Bytes(vec![1]));
@@ -2855,14 +2855,15 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
         delegation_ids: vec![[1; 16], [2; 16]],
     };
     let (store, result) = save_source_fixture(
-        seed(&path),
+        seed(&path, [0, 1, 2]),
         &[(&root, "Entry")],
         "indexed",
         Some(Box::new(key)),
         Some(provenance.clone()),
     );
     let pos = result.unwrap().durable;
-    let mut copy = seed(&replica);
+    // Two rows need new classes, and the log of the batch names no class.
+    let mut copy = seed(&replica, [2, 1, 0]);
     store
         .read(|snapshot| {
             Sequencer::open(&mut copy, BatchLimits::default())?.replay_source_batch(
@@ -2894,6 +2895,12 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             Some(key)
         );
     }
+    let visibility = |store: &Store| {
+        store
+            .read(|s| Ok([0, 1, 2].map(|n| s.get(RELATION, &id(n)).unwrap().unwrap().visibility)))
+            .unwrap()
+    };
+    assert_eq!(visibility(&copy), visibility(&store));
     drop(store);
     drop(copy);
     for path in [&path, &replica] {

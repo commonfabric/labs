@@ -641,7 +641,7 @@ pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<
     let table = schema.table(relation);
     for (column, condition) in schema.projection_labels() {
         indexes.push(format!(
-            "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
+            "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}, id) WHERE {condition}"
         ));
     }
     for (name, access) in &schema.indexes {

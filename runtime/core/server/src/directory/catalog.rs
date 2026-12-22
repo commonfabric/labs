@@ -177,6 +177,18 @@ impl Catalog {
         self.0.lock().expect("directory catalog")
     }
 
+    /// Whether an earlier start brought every space to the current layout.
+    pub fn files_upgraded(&self) -> HostResult<bool> {
+        let version = self
+            .db()
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+        Ok(version != 0)
+    }
+
+    pub fn record_files_upgraded(&self) -> HostResult<()> {
+        Ok(self.db().execute_batch("PRAGMA user_version = 1")?)
+    }
+
     pub fn recovery(&self) -> HostResult<Vec<Active>> {
         let db = self.db();
         let mut rows =
@@ -540,7 +552,7 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
     Ok(())
 }
 
-fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
+pub(super) fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
     let mut ids = vec![];
     for entry in fs::read_dir(tree)? {
         let entry = entry?;
