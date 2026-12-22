@@ -78,21 +78,19 @@ label, fault, and count is identical byte for byte.
   numbers at the edges of exact integers, negative zero, not-a-number, and
   resource exhaustion.
 
-**Plain evaluation.** Each derived value in a pattern's source is run as
-ordinary JavaScript over arrays of the rows a viewer may read, and compared
-with what the compiled plan returns to that viewer. The harness supplies
-the comparison of strings, by code point (LANG-75), because a JavaScript
-engine's own `<` orders a few pairs differently. The harness also supplies
-what a plain array cannot hold. Each row comes with a table of the labels
-of its fields, and the harness's `hasIntegrity` and the row modes of a
-read that requires integrity are answered from that table by the kernel's
-comparison. An input that is unavailable is a wrapper object with its
-reason: the harness's guards read it, and the harness skips a derived
-value whose unguarded input is a wrapper and gives it the reason VIEW-80
-ranks first. Nothing else of the engine is used.
+**Plain evaluation.** Generated programs are run as ordinary JavaScript and
+as compiled patterns, and their results are compared. One generator writes
+functions over scalars and arrays, and each function runs in a handler and in
+a live view. The other writes queries over a stored collection, and each is
+compared after every event of a generated sequence, over plain arrays that
+had the same changes. A fixed list of fixtures covers each construct and each
+library member with a stated value. String comparisons whose order differs by
+code point (LANG-75) are fixtures with a stated value, because a JavaScript
+engine's own `<` orders them differently.
 
-- **VERIFY-11.** Before the compiler exists, the test holds the hand-written
-  plans to the source. After, it holds the compiler.
+- **VERIFY-11.** The compiler refuses some of the fixtures. A committed list
+  names each one with its diagnostic, and the test fails when a refusal
+  appears or disappears without a change to the list.
 
 **A batch equals its events.** A batch of events gives the same rows,
 labels, refusals, and outcomes as the same events committed one at a time
@@ -183,7 +181,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 | Deep generation | The same properties with many more cases and larger sizes | On `main`, and before a gate |
 | Browser | The client's integration tests | Pull requests that touch the client or the protocol |
 | Two servers | The multi-server harness (two and four processes) | Pull requests that touch what crosses servers |
-| Parity | Each rewritten pattern against its original's tests | Pull requests that touch a pattern or the compiler |
+| Pattern tests | `cf test` over `patterns/` | Pull requests that touch a pattern or the compiler |
 | Results | The results script on the reference machine | Before each gate |
 
 ## Failure modes this design rules out
@@ -263,11 +261,11 @@ code it tests.
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 | [The agent harness](26-agent-harness.md#tests) | `T-AGENT-1` to `T-AGENT-20` | 20 | The harness lane: H.3 for the readings of the source, H.5, H.6 and H.8 for the parts that need a sandbox or a space, H.10 for the research profile |
 | [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-17` | 17 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider |
-| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-15` | 15 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
+| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-16` | 16 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 545 tests in all. The six tests of this module run for every
+There are 546 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

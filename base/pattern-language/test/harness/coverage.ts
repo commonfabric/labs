@@ -1,23 +1,23 @@
-/** Collects the sources shared by plain evaluation and native type agreement. */
+/** Collects the fixtures whose compiled form the comparison runs. */
 
-import { plainAuthoringMatrix } from "./authoring-matrix.ts";
+import { allAuthoringMatrix } from "./authoring-matrix.ts";
 import type { FixtureCase } from "./fixtures.ts";
 import { generatedPrograms } from "./generated.ts";
+import { renameAndReorderCases } from "./invariance.ts";
 import { stdlibContexts, stdlibMatrix } from "./stdlib-matrix.ts";
-import { surveyWorkloads } from "./survey.ts";
 import { syntaxMatrix } from "./syntax-matrix.ts";
 
 /** Names each corpus entry so regressions identify the construct under test. */
 export function* fixtureCases(): Iterable<readonly [string, FixtureCase]> {
-  for (const { kinds, test } of syntaxMatrix) yield [kinds.join(", "), test];
+  for (const { kinds, test } of syntaxMatrix) yield [kinds.join(" "), test];
   for (const { owner, member, test } of stdlibMatrix) {
     yield [`${owner}.${member}`, test];
   }
-  for (const { exports, test } of plainAuthoringMatrix) yield [exports, test];
+  for (const { exports, test } of allAuthoringMatrix) yield [exports, test];
   yield* Object.entries(stdlibContexts);
-  yield* Object.entries(surveyWorkloads);
   let index = 0;
   for (const test of generatedPrograms()) {
-    yield [`generated program ${++index}`, test];
+    yield [`branch program ${++index}`, test];
   }
+  yield* renameAndReorderCases();
 }
