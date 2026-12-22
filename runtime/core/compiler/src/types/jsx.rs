@@ -435,7 +435,7 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.error(
                             a.span,
                             "use a literal name of lowercase letters, digits, `-` and `_`, \
-                             other than `panel` or one that begins with `cf-`",
+                             other than `panel`, `k` or one that begins with `cf-`",
                         ));
                     }
                     if k == "discloses" && !tag.is_empty() {

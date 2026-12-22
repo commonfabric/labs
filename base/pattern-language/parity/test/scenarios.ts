@@ -1260,7 +1260,7 @@ function topics(): Scenario {
     },
     preferences: () => ({ shown: 50 }),
     personal: () => ({
-      openNumber: 0,
+      selectedNumber: 0,
       title: "",
       body: "",
       commentDraft: "",

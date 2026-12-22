@@ -10,12 +10,12 @@ export interface UrlParameters {
 }
 
 /**
- * Accepts the names a pattern may give a parameter. The shell keeps `panel`
- * and every name that begins with `cf-` for itself.
+ * Accepts the names a pattern may give a parameter. The shell keeps `panel`,
+ * the `k` of a device link and every name that begins with `cf-` for itself.
  */
 export function isUrlParameter(name: unknown): name is string {
   return typeof name === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(name) &&
-    name !== "panel" && !name.startsWith("cf-");
+    name !== "panel" && name !== "k" && !name.startsWith("cf-");
 }
 
 /**

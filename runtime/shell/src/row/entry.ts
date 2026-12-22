@@ -333,6 +333,13 @@ async function browserRuntime(
       }
     })
     : undefined;
+  if (urlParameters) {
+    // Only a person or a link in the page raises this event. A different
+    // fragment opens as a different link does.
+    globalThis.addEventListener("hashchange", ({ newURL }) => {
+      if (!looksLikeDeviceLink(new URL(newURL).hash)) location.reload();
+    });
+  }
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (!session) {

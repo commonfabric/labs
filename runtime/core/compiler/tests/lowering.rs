@@ -5514,6 +5514,7 @@ fn url_parameters_bind_only_literal_names_and_session_local_handlers() {
     let (_, plan) = accepted(&request(src));
     for (from, to) in [
         (r#"name="topic""#, r#"name="panel""#),
+        (r#"name="topic""#, r#"name="k""#),
         (r#"name="topic""#, r#"name="cf-topic""#),
         (r#"name="topic""#, r#"name="Topic""#),
         (r#"name="topic""#, "name={s.open}"),

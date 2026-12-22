@@ -42,9 +42,8 @@ export const discussion =
 export const sharedLink =
   test("The open topic is shared with the page's URL, from the list and from a private search", (t) => {
     const ada = t.owner("Ada");
-    const ben = t.reader("Ben");
+    const ben = t.writer("Ben");
     const board = Topics({});
-    const link = control("cf-url-param", "");
     return [
       ada.sends(board.file, {
         rows: [
@@ -52,12 +51,12 @@ export const sharedLink =
           { author: "Ada", title: "Dinner", body: "When", continuation: [] },
         ],
       }),
-      ben.sees(link.value, ""),
+      ben.sees(control("cf-url-param", "").value, ""),
       ben.presses(button("#1 Lunch · 0 comments")),
-      ben.sees(link.value, "1"),
-      ada.sees(link.value, ""),
+      ben.sees(control("cf-url-param", "").value, "1"),
+      ada.sees(control("cf-url-param", "").value, ""),
       ben.fills(field("Search"), "dinner"),
       ben.presses(button("#2 Dinner · 0 comments")),
-      ben.sees(link.value, "2"),
+      ben.sees(control("cf-url-param", "").value, "2"),
     ];
   });

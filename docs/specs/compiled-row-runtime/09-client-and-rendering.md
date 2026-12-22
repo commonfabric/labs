@@ -803,24 +803,25 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
-- **CLIENT-132.** `cf-url-param` shares one string with a parameter of the
-  page's URL. Its `name` is a constant of up to 32 lowercase letters,
-  digits, `-`, and `_`, begins with a letter, and is neither `panel` nor a
-  name that begins with `cf-`, which are the shell's. When the page opens
-  with the parameter and the pattern shows another `value`, the host sends
-  the control's `change` event once with the text from the URL. After that
-  the URL follows `value`, with no new entry in the page's history, and an
-  empty `value` removes the parameter. Copying the URL therefore copies the
-  state it names.
+- **CLIENT-132.** `cf-url-param` shares one string with a parameter in the
+  fragment of the page's URL, the part after the `#`. Its `name` is a
+  constant of up to 32 lowercase letters, digits, `-`, and `_` that begins
+  with a letter. The shell keeps `panel`, `k`, and every name that begins
+  with `cf-`. When the page opens with the parameter and the pattern shows
+  another `value`, the host sends the control's `change` event once with the
+  text from the URL. After that the URL follows `value`, with no new entry
+  in the page's history, and an empty `value` removes the parameter. Copying
+  the URL therefore copies the state it names. A change of the fragment by
+  the person opens the page again.
   - A person can be led to open a link without choosing what it says, so
     the event counts as no gesture. A plan is refused unless the event is
     bound to a handler that runs on the client (CLIENT-52), and such a
     handler writes only session-scope rows. The text is untrusted: the
     handler checks it.
-  - The URL is sent to the deployment when the page loads, and stays in the
-    browser's history. The hole of `value` has a sink that only a public
-    value reaches (CLIENT-62). A pattern shares a private field by
-    declaring what it shares in a field with no confidentiality.
+  - The address bar is a display to the viewer, so `value` may hold what
+    that viewer may read, a private value included (CLIENT-62). A browser
+    sends no fragment to a server. It does keep the URL in its history, and
+    a person who copies the URL shares what it holds.
   - Only the root template of the page's own pattern controls the URL. The
     control does nothing in a sub-pattern, in an item of a list, in one arm
     of a conditional, in an instance the page shows inside another, in a
@@ -1894,8 +1895,10 @@ run in a native application in place of a browser.
   new entry in the history. The URL opened in a second browser shows the
   same. An empty value removes the parameter. A plan that binds the event
   to a handler that writes a space-scope field is refused, as is one whose
-  name is `panel` or is not a constant. A private value does not reach the
-  URL. The control in a sub-pattern neither reads nor changes the URL.
+  name is `panel` or is not a constant. A value private to the viewer
+  reaches the URL, no request carries it, and a value the viewer may not
+  read does not reach it. The control in a sub-pattern neither reads nor
+  changes the URL.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

@@ -17,12 +17,16 @@ export interface RowLocation {
   /** Whether to preserve the embedding route. */
   embed: boolean;
 
-  /** Values the pattern at this address shares with the URL, by name. */
+  /**
+   * Values the pattern at this address shares with the URL, by name. They
+   * follow the `#`, which a browser keeps from every server, because they can
+   * be private to the viewer.
+   */
   parameters?: ReadonlyMap<string, string>;
 }
 
-/** Longest query of a space link, in characters, with its question mark. */
-const queryLimit = 2048;
+/** Longest fragment of a space link, in characters, with its `#`. */
+const fragmentLimit = 2048;
 
 /** Builds a fresh location without inheriting the previous query or fragment. */
 export function rowLocation(base: URL, state: RowLocation) {
@@ -33,17 +37,19 @@ export function rowLocation(base: URL, state: RowLocation) {
     }
     url.searchParams.set("panel", state.panel);
   }
+  const parameters = new URLSearchParams();
   for (const [name, value] of state.parameters ?? []) {
     if (!isUrlParameter(name)) throw new Error("Unknown parameter");
-    url.searchParams.set(name, value);
+    parameters.set(name, value);
   }
+  url.hash = parameters.toString();
   return url;
 }
 
 /**
- * Reads only a location the canonical writer could produce. The path is
- * compared after percent-decoding, since a chat app or a carrier may escape a
- * character such as `~` that the writer leaves bare (SHARE-29).
+ * Reads only a location the canonical writer could produce. The path and query
+ * are compared after percent-decoding, since a chat app or a carrier may
+ * escape a character such as `~` that the writer leaves bare (SHARE-29).
  */
 export function readLocation(url: URL): RowLocation {
   const embed = url.pathname.startsWith("/.embed/");
@@ -53,8 +59,8 @@ export function readLocation(url: URL): RowLocation {
     panel !== null && panel !== "members" && panel !== "history" &&
     panel !== "inspector"
   ) throw new Error("Unknown panel");
-  const query = [...url.searchParams].filter(([name]) => name !== "panel");
-  const parameters = new Map(query);
+  const shared = new URLSearchParams(url.hash.slice(1));
+  const parameters = new Map(shared);
   const state: RowLocation = {
     address,
     embed,
@@ -62,11 +68,11 @@ export function readLocation(url: URL): RowLocation {
     ...(parameters.size ? { parameters } : {}),
   };
   const canonical = rowLocation(url, state);
+  const page = ({ pathname, search }: URL) =>
+    decodeURIComponent(pathname + search);
   if (
-    url.hash || url.search.length > queryLimit ||
-    decodeURIComponent(canonical.pathname) !==
-      decodeURIComponent(url.pathname) ||
-    canonical.searchParams.size !== url.searchParams.size
+    page(canonical) !== page(url) || url.hash.length > fragmentLimit ||
+    parameters.size !== shared.size
   ) {
     throw new Error("Invalid row location");
   }
@@ -75,9 +81,8 @@ export function readLocation(url: URL): RowLocation {
 
 /**
  * Lets the pattern on the page read and change the parameters of its URL. A
- * change drops every parameter the pattern has not claimed, such as a tracking
- * parameter that a link was sent with, and leaves out a value too long to be
- * in a link.
+ * change drops every parameter the pattern has not claimed, and leaves out a
+ * value too long to be in a link.
  */
 export function pageParameters(
   state: RowLocation,
@@ -102,7 +107,7 @@ export function pageParameters(
       const link = () =>
         rowLocation(new URL(location.href), { ...state, parameters: next });
       let url = link();
-      if (url.search.length > queryLimit) {
+      if (url.hash.length > fragmentLimit) {
         next.delete(name);
         url = link();
       }

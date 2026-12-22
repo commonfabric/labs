@@ -69,6 +69,7 @@ describe("url-parameter", () => {
         const name of [
           "",
           "panel",
+          "k",
           "cf-x",
           "Topic",
           "1a",

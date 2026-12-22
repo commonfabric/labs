@@ -310,12 +310,14 @@ confirmed result separate.
   field with the page's URL. Put
   `<cf-url-param name="recipe" value={s.open} oncf-change={openLinked(s)} />`
   directly inside the outermost element of the entry's `[UI]`. Opening
-  `?recipe=plum` calls the handler once, and from then on the URL follows
+  `#recipe=plum` calls the handler once, and from then on the URL follows
   `value`. An empty `value` removes the parameter. The handler takes
   `{ detail: { value: string } }`, checks the text and writes only
-  `PerSession` fields. The value must be public, so leave
-  `Confidential` off the field. The control does nothing in a sub-pattern, a
-  list item, a conditional or an embedded instance.
+  `PerSession` fields. The value can be private to the viewer.
+  It stays in the browser, but its history keeps the URL and a copied URL
+  shares it, so choose fields a person expects to find in a link. The
+  control does nothing in a sub-pattern, a list item, a conditional or an
+  embedded instance.
   [Topics](../../../patterns/apps/topics/ui.tsx) links to the open topic
   this way.
 - Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding

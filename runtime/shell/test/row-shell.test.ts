@@ -1238,8 +1238,8 @@ describe("Row shell browser", () => {
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);
-    for (const query of ["&panel=history", "&cf-secret=x", "&Secret=x"]) {
-      expect(() => readLocation(new URL(url.href + query)), query).toThrow();
+    for (const more of ["&secret=x", "&panel=history", "#k=x", "#Secret=x"]) {
+      expect(() => readLocation(new URL(url.href + more)), more).toThrow();
     }
     expect(() => rowLocation(url, { ...state, address: address + "#secret" }))
       .toThrow();
@@ -1251,47 +1251,55 @@ describe("Row shell browser", () => {
     ).toThrow();
   });
 
-  it("reads the pattern's parameters beside the panel in either order (SHARE-29)", () => {
+  it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
     const base = rowLocation(new URL(origin), { address, embed: false }).href;
     const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
-    const state = { address, embed: false, panel: "history" as const };
-    const url = rowLocation(new URL(origin), { ...state, parameters });
-    expect(readLocation(url)).toEqual({ ...state, parameters });
+    const state = {
+      address,
+      embed: false,
+      panel: "history" as const,
+      parameters,
+    };
+    const url = rowLocation(new URL(origin), state);
+    expect(url.search).toBe("?panel=history");
+    expect(readLocation(url)).toEqual(state);
     expect(
-      readLocation(new URL(base + "?q=a%20b%2Bc%26d&panel=history&topic=4819")),
-    )
-      .toEqual({ ...state, parameters });
+      readLocation(
+        new URL(base + "?panel=history#q=a%20b%2Bc%26d&topic=4819"),
+      ),
+    ).toEqual(state);
     for (
-      const query of [
-        "?topic=1&topic=2",
-        "?topic=1#x",
-        "?topic=" + "1".repeat(2048),
-        "/1?topic=1",
+      const more of [
+        "?topic=1",
+        "#topic=1&topic=2",
+        "#topic=" + "1".repeat(2048),
+        "/1#topic=1",
       ]
-    ) expect(() => readLocation(new URL(base + query)), query).toThrow();
+    ) expect(() => readLocation(new URL(base + more)), more).toThrow();
   });
 
   it("changes a claimed parameter and drops the ones no pattern claims", () => {
     const base = rowLocation(new URL(origin), { address, embed: false }).href;
-    using page = browser(base + "?fbclid=x&topic=1&q=tea");
+    using page = browser(base + "#other=x&topic=1&q=tea");
     const state = readLocation(new URL(page.location.href));
-    const query = pageParameters(
+    const parameters = pageParameters(
       state,
       (url) => history.replaceState(null, "", url),
     );
-    expect(query.read("topic")).toBe("1");
-    query.write("topic", "2");
-    expect(page.location.search).toBe("?topic=2");
+    expect(parameters.read("topic")).toBe("1");
+    parameters.write("topic", "2");
+    expect(page.location.hash).toBe("#topic=2");
     // A second control still receives what the link gave it.
-    expect(query.read("q")).toBe("tea");
-    query.write("q", "tea");
-    expect(page.location.search).toBe("?topic=2&q=tea");
+    expect(parameters.read("q")).toBe("tea");
+    parameters.write("q", "tea");
+    expect(page.location.hash).toBe("#topic=2&q=tea");
     state.panel = "history";
-    query.write("topic", undefined);
-    expect(page.location.search).toBe("?panel=history&q=tea");
-    expect(query.read("topic")).toBeUndefined();
-    query.write("q", "x".repeat(4096));
+    parameters.write("topic", undefined);
     expect(page.location.search).toBe("?panel=history");
+    expect(page.location.hash).toBe("#q=tea");
+    expect(parameters.read("topic")).toBeUndefined();
+    parameters.write("q", "x".repeat(4096));
+    expect(page.location.hash).toBe("");
     expect(readLocation(new URL(page.location.href)).panel).toBe("history");
   });
 

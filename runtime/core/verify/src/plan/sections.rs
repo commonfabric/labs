@@ -2747,14 +2747,15 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
 }
 
 /// Accepts a name that a pattern may give a parameter of its page's URL. The
-/// shell keeps `panel` and every name that begins with `cf-` for itself.
+/// shell keeps `panel`, the `k` of a device link and every name that begins
+/// with `cf-` for itself.
 pub fn url_parameter(name: &str) -> bool {
     name.len() <= 32
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .bytes()
             .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-        && name != "panel"
+        && !matches!(name, "panel" | "k")
         && !name.starts_with("cf-")
 }
 
