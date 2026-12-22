@@ -16,6 +16,7 @@ pub(super) struct Demand {
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
+    pub has_local_children: bool,
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
@@ -63,41 +64,9 @@ impl ProjectedEditor {
     }
 }
 
-/// Returns true when any child plan in `children_plans` owns its own state
-/// (for example child-owned `PerUser`/`PerSession` relations or
-/// defaulted/scoped/wish inputs such as per-viewer interactive row state), which
-/// `mounts::application` does not materialize on the server projection path.
-/// Forwarding-only JSX handlers (`() => s.parentVerb(...)`) do not make a child
-/// stateful because `mounts::application` forwards `Capture::Verb` handles.
-fn has_stateful_child(children_plans: &BTreeSet<PlanHash>, assets: &PlanAssets) -> bool {
-    children_plans.iter().any(|hash| {
-        let Some(asset) = assets.entries.get(hash) else {
-            return false;
-        };
-        let child = asset.installed.verified().executable();
-        child.relations.values().any(|r| r.scope != Scope::PerSpace)
-            || child.inputs.values().any(|i| {
-                i.default.is_some()
-                    || matches!(i.scope, Some(Scope::PerUser | Scope::PerSession))
-                    || i.wish.is_some()
-            })
-    })
-}
-
-fn checked_destinations(plan: &ExecutablePlan) -> bool {
-    plan.templates
-        .values()
-        .flat_map(|t| t.holes.values())
-        .any(|h| {
-            matches!(
-                h.sink,
-                SinkClass::InsideLink
-                    | SinkClass::OutsideLink
-                    | SinkClass::Title
-                    | SinkClass::BlobSource
-            )
-        })
-}
+use commonfabric_core_exec::client::projected::{
+    checked_destinations, local_child, requires_server_projection,
+};
 
 impl Demand {
     /// Hydrate response rows for the server-side join, keeping them out of
@@ -264,6 +233,7 @@ impl Demand {
         let mut children_plans = BTreeSet::new();
         let mut captures = BTreeSet::new();
         let mut withheld_child_capture = false;
+        let mut has_local_children = false;
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -357,36 +327,52 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
-                        if plan.interface.ref_sites.contains_key(sub_plan) {
+                        let site_local = if plan.interface.ref_sites.contains_key(sub_plan) {
                             children_plans.extend(plan.sub_plans.values().filter_map(|s| {
                                 match s.target {
                                     SubPlanTarget::Plan { hash } => Some(hash),
                                     _ => None,
                                 }
                             }));
+                            false
                         } else {
-                            children_plans.insert(match sub.target {
+                            let hash = match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
                                 SubPlanTarget::Reference { interface } => {
                                     assets.provider(interface).ok_or("Unresolved application")?
                                 }
-                            });
+                            };
+                            children_plans.insert(hash);
+                            matches!(sub.target, SubPlanTarget::Plan { .. })
+                                && assets.entries.get(&hash).is_some_and(|asset| {
+                                    local_child(asset.installed.verified().executable())
+                                })
+                        };
+                        if site_local {
+                            has_local_children = true;
                         }
-                        for binding in sub.bindings.values().chain(bindings.values()) {
+                        let mut site_withheld = false;
+                        for binding in sub
+                            .bindings
+                            .iter()
+                            .filter(|(k, _)| !bindings.contains_key(k))
+                            .map(|(_, v)| v)
+                            .chain(bindings.values())
+                        {
                             match binding {
                                 Binding::Collection { relation } => {
                                     captures.insert(*relation);
-                                    withheld_child_capture = true;
+                                    site_withheld = true;
                                 }
                                 Binding::Compute { .. } => {
-                                    withheld_child_capture = true;
+                                    site_withheld = true;
                                 }
                                 Binding::Input { input }
                                     if policy.inputs.get(input).is_none_or(|f| {
                                         plan.relations[&f.relation].scope != Scope::PerSession
                                     }) =>
                                 {
-                                    withheld_child_capture = true;
+                                    site_withheld = true;
                                 }
                                 _ => {}
                             }
@@ -395,6 +381,9 @@ impl Demand {
                             {
                                 mounted.insert(*view);
                             }
+                        }
+                        if !site_local && site_withheld {
+                            withheld_child_capture = true;
                         }
                     }
                     TemplateNode::MemberView { interface, .. } => {
@@ -482,9 +471,7 @@ impl Demand {
         let mut project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                child.reads_membership()
-                    || !child.interface.opened_handlers.is_empty()
-                    || checked_destinations(&child)
+                requires_server_projection(&child)
             });
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
@@ -496,15 +483,9 @@ impl Demand {
             || !plan.interface.text_contracts.is_empty();
         // When the parent withholds raw relations (`projected_only`) and passes
         // withheld state (collections, non-session inputs, or computed captures)
-        // into stateless child sub-plans, the browser cannot evaluate those
-        // children locally and needs server-projected `policy.mounts`. Stateful
-        // children with their own handlers or viewer/session state (such as
-        // per-viewer interactive row components) stay on the browser composition path.
-        if projected_only
-            && withheld_child_capture
-            && !children_plans.is_empty()
-            && !has_stateful_child(&children_plans, assets)
-        {
+        // into any stateless child sub-plan, enable server-projected mounts for
+        // those children while stateful sibling children stay browser-composed.
+        if projected_only && withheld_child_capture {
             project_children = true;
         }
         if projected_only {
@@ -550,6 +531,7 @@ impl Demand {
             wishes,
             children: children_plans,
             project_children,
+            has_local_children,
             captures,
             applied: BTreeMap::new(),
             member_interfaces,

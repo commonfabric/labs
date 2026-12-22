@@ -60,6 +60,12 @@ pub trait Snapshot {
         Err(Refusal::Missing)
     }
 
+    /// Returns true when the given static child plan stays on the browser
+    /// composition path alongside server-projected sibling mounts.
+    fn is_local_child(&self, _hash: PlanHash) -> bool {
+        false
+    }
+
     fn minimum(
         &self,
         interface: InterfaceId,
@@ -113,6 +119,7 @@ pub(crate) struct MountedRoot<'a> {
     pub node: Option<&'a Mounted>,
     pub changes: &'a [Change],
     pub first_child: u32,
+    pub only_local: bool,
 }
 
 impl Composition {
@@ -146,6 +153,7 @@ impl Composition {
             fuel,
             renderer: self.renderer.clone(),
             previous: &self.children,
+            only_local: mounted.as_ref().is_some_and(|root| root.only_local),
             providers: PlanTable::new(),
             patterns: PlanTable::new(),
             replaced: crate::Seen::new(),
@@ -220,6 +228,7 @@ struct Frame<'a> {
     fuel: u64,
     renderer: Renderer,
     previous: &'a PlanTable<SlotRef, Child>,
+    only_local: bool,
     replaced: crate::Seen<InstanceRef>,
     providers: PlanTable<(PlanHash, InterfaceId, ViewId, PlanHash), Option<ViewId>>,
     patterns: PlanTable<PlanHash, PlanTable<SubPlanUseId, FieldId>>,
@@ -309,6 +318,19 @@ impl Frame<'_> {
         let Source {
             evaluator, request, ..
         } = source;
+        if self.only_local && depth == 1 {
+            let local = matches!(
+                slot,
+                Slot::Application(id, _)
+                    if matches!(
+                        evaluator.plan().sub_plans[id].target,
+                        SubPlanTarget::Plan { hash } if self.snapshot.is_local_child(hash)
+                    )
+            );
+            if !local {
+                return Ok(());
+            }
+        }
         self.fuel = self.fuel.checked_sub(1).ok_or(Refusal::Limit)?;
         // Region IDs are implicit and can be reused by a new arm.
         let mut ancestor = &address.instance;

@@ -733,7 +733,7 @@ impl Read<'_> {
                             &mut counters,
                             access,
                             demand.projected_only,
-                            demand.project_children,
+                            demand.project_children && !demand.has_local_children,
                             Refusal::Refused,
                         );
                         if attempt.is_err() {

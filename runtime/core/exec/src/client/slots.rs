@@ -33,6 +33,7 @@ pub(super) struct Trees {
 #[derive(Clone, Default)]
 struct Tree {
     windows: Option<projected::Windows>,
+    window_ids: PlanTable<u32, u32>,
     composition: Composition,
     ids: PlanTable<u32, u32>,
     active: Vec<Rc<Context>>,
@@ -143,40 +144,41 @@ impl Trees {
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
     ) -> Result<EventSource, Refusal> {
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
+        for (&id, tree) in &self.trees {
+            if let Some(windows) = &tree.windows
+                && let Some((&local, _)) = tree
+                    .window_ids
+                    .iter()
+                    .find(|(_, global)| **global == *target)
+            {
+                *target = local;
+                return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            }
+            if let Some((&local, _)) = tree.ids.iter().find(|(_, global)| **global == *target) {
+                *target = local;
+                for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
+                    let plan = plans[&hash].verified();
+                    if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
+                        let context = tree
+                            .active
+                            .iter()
+                            .find(|c| c.hash == hash && &c.key == key)
+                            .ok_or(Refusal::Missing)?;
+                        return Ok(EventSource {
+                            id,
+                            plan: hash,
+                            instance: context.instance.clone(),
+                            world: context.world.clone(),
+                            row: row.cloned(),
+                            binding: binding.clone(),
+                            projected: None,
+                        });
                     }
                 }
-            }
-            return Err(Refusal::Missing);
-        };
-        *target = local;
-        if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
-        }
-        for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
-            let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
-                let context = tree
-                    .active
-                    .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
-                    id,
-                    plan: hash,
-                    instance: context.instance.clone(),
-                    world: context.world.clone(),
-                    row: row.cloned(),
-                    binding: binding.clone(),
-                    projected: None,
-                });
+                return Err(Refusal::Refused);
             }
         }
-        Err(Refusal::Refused)
+        Err(Refusal::Missing)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -193,6 +195,7 @@ impl Trees {
             library,
             root,
             remaining,
+            only_local,
             labels,
             counters,
         } = source;
@@ -218,6 +221,7 @@ impl Trees {
                 node: root,
                 changes: &roots.changes,
                 first_child: CHILD,
+                only_local,
             }),
         )?;
         tree.active = library.into_contexts();
@@ -226,7 +230,7 @@ impl Trees {
                 roots.templates.push(template);
             }
         }
-        self.translate(id, batch.commands.into_iter(), out)
+        self.translate(id, false, batch.commands.into_iter(), out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,18 +258,24 @@ impl Trees {
             roots,
             labels,
             counters,
-            &mut tree.ids,
+            &mut tree.window_ids,
         )?;
-        self.translate(id, commands.into_iter(), out)
+        self.translate(id, true, commands.into_iter(), out)
     }
 
     fn translate(
         &mut self,
         id: u32,
+        projected: bool,
         commands: impl Iterator<Item = Command>,
         out: &mut Vec<Command>,
     ) -> Result<(), Refusal> {
         let tree = self.trees.get_mut(&id).ok_or(Refusal::Missing)?;
+        let ids = if projected {
+            &mut tree.window_ids
+        } else {
+            &mut tree.ids
+        };
         for mut command in commands {
             let mount = match &command {
                 Command::MountSlot { instance, .. }
@@ -278,10 +288,10 @@ impl Trees {
                     .checked_add(1)
                     .filter(|id| *id < CHILD)
                     .ok_or(Refusal::Limit)?;
-                tree.ids.insert(local, CHILD | self.next);
+                ids.insert(local, CHILD | self.next);
             }
             let id = |id: &mut u32| -> Result<(), Refusal> {
-                *id = *tree.ids.get(id).ok_or(Refusal::Missing)?;
+                *id = *ids.get(id).ok_or(Refusal::Missing)?;
                 Ok(())
             };
             match &mut command {
@@ -330,6 +340,7 @@ pub(super) struct Paint<'a> {
     pub library: Library<'a>,
     pub root: Option<&'a render::Mounted>,
     pub remaining: u64,
+    pub only_local: bool,
     pub labels: &'a mut LabelDictionary,
     pub counters: &'a mut EvalCounters,
 }
@@ -579,6 +590,11 @@ impl render::Snapshot for Library<'_> {
             .ref_inputs
             .get(&field)
             .copied()
+    }
+    fn is_local_child(&self, hash: PlanHash) -> bool {
+        self.plans
+            .get(&hash)
+            .is_some_and(|plan| projected::local_child(plan.verified().executable()))
     }
     fn minimum(
         &self,

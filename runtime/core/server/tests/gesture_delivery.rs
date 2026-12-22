@@ -2645,7 +2645,7 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
-async fn projected_only_root_keeps_stateful_child_sub_plan_interactive() {
+async fn projected_only_root_renders_and_reloads_stateful_child_sub_plan() {
     let source = r#"
 import { handler, pattern, TITLE, UI, type Default, type PatternState, type PerSpace, type PerUser } from "@commonfabric/pattern-language";
 
@@ -2702,6 +2702,198 @@ export default pattern((s: PatternState<State>) => {
     app.reload(0).await;
     app.reload(1).await;
     assert_eq!(app.view(0).one("span").text, "hello:closed");
+    assert_eq!(app.view(1).one("span").text, "hello:closed");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_mixes_withheld_stateless_child_and_stateful_sibling_child() {
+    let source = r#"
+import { handler, pattern, TITLE, UI, type Default, type PatternState, type PerSpace, type PerUser } from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+  hidden: string;
+}
+
+const Plain = pattern((s: PatternState<{ labels: Row[] }>) => ({
+  [UI]: (
+    <section>
+      <p>count:{s.labels.length}</p>
+      <ul>{s.labels.map((item) => <li>{item.text}</li>)}</ul>
+    </section>
+  ),
+}));
+
+interface ChildInput {
+  text: string;
+  open: PerUser<Default<boolean, false>>;
+}
+
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+
+const StatefulChild = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.text}:{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+    </div>
+  ),
+}));
+
+interface State {
+  title: PerSpace<Default<string, "Room">>;
+  note: PerUser<Default<string, "secret-note">>;
+  secret: PerSpace<Default<string, "raw-secret">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+
+const seed = handler<void, Pick<State, "items">>((_, s) => {
+  s.items.push({ text: "hello", hidden: "internal-only" });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const add = seed(s);
+  return {
+    [TITLE]: s.title,
+    note: s.note,
+    secret: s.secret,
+    seed: add,
+    [UI]: (
+      <div>
+        <button type="button" onClick={add}>Add</button>
+        <Plain labels={s.items} />
+        {s.items.map((item) => <StatefulChild text={item.text} />)}
+      </div>
+    ),
+  };
+});
+"#;
+    let compiled = compile(source);
+    let hash = commonfabric_core_ir::plan::PlanHash(compiled.plan_hash);
+    let ui = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+
+    // Initial empty list renders the server-projected stateless child cleanly.
+    for viewer in [0, 1] {
+        assert_eq!(app.view(viewer).one("p").text, "count:0");
+        assert_eq!(app.view(viewer).all("li").count(), 0);
+        assert_eq!(app.view(viewer).all("span").count(), 0);
+    }
+
+    // Populating the list renders both the server-projected stateless child and
+    // the browser-composed stateful sibling child for both viewers.
+    let added = app.fire(0, click("Add")).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in [0, 1] {
+        assert_eq!(app.view(viewer).one("p").text, "count:1");
+        assert_eq!(app.view(viewer).one("li").text, "hello");
+        assert_eq!(app.view(viewer).one("span").text, "hello:closed");
+    }
+
+    // Reloading both viewers preserves both child views.
+    app.reload(0).await;
+    app.reload(1).await;
+    for viewer in [0, 1] {
+        assert_eq!(app.view(viewer).one("p").text, "count:1");
+        assert_eq!(app.view(viewer).one("li").text, "hello");
+        assert_eq!(app.view(viewer).one("span").text, "hello:closed");
+    }
+
+    // Verify raw singleton and collection rows stay withheld on the wire.
+    let (_socket, first) = socket::connect_view(app.addr, 7, hash, 1, false, ui).await;
+    assert!(!has_text(&first.rows, "secret-note"));
+    assert!(!has_text(&first.rows, "raw-secret"));
+    assert!(!has_text(&first.rows, "internal-only"));
+
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_routes_events_for_projected_and_local_sibling_children() {
+    let source = r#"
+import { handler, pattern, TITLE, UI, type Default, type PatternState, type PerSession, type PerSpace, type PerUser, type Verb } from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+const Plain = pattern((s: PatternState<{ labels: Row[]; onAdd: Verb<{ text: string }> }>) => ({
+  [UI]: (
+    <section>
+      <p>count:{s.labels.length}</p>
+      <button type="button" onClick={() => s.onAdd({ text: "hello" })}>AddFromPlain</button>
+    </section>
+  ),
+}));
+
+interface ChildInput {
+  text: string;
+  open: PerSession<Default<boolean, false>>;
+}
+
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+
+const SessionChild = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.text}:{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+    </div>
+  ),
+}));
+
+interface State {
+  title: PerSpace<Default<string, "Room">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+
+const seed = handler<{ text: string }, Pick<State, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const add = seed(s);
+  return {
+    [TITLE]: s.title,
+    note: s.note,
+    seed: add,
+    [UI]: (
+      <div>
+        <Plain labels={s.items} onAdd={add} />
+        {s.items.map((item) => <SessionChild text={item.text} />)}
+      </div>
+    ),
+  };
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("p").text, "count:0");
+    // Event originating inside the server-projected stateless child routes via `window_ids`.
+    let added = app.fire(0, click("AddFromPlain")).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    assert_eq!(app.view(0).one("p").text, "count:1");
+    assert_eq!(app.view(1).one("p").text, "count:1");
+    assert_eq!(app.view(0).one("span").text, "hello:closed");
+    assert_eq!(app.view(1).one("span").text, "hello:closed");
+
+    // Event originating inside the browser-composed stateful sibling routes via `ids`.
+    let toggled = app.fire(0, click("Toggle")).await;
+    assert!(toggled.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "hello:open");
     assert_eq!(app.view(1).one("span").text, "hello:closed");
     app.shutdown().await;
 }

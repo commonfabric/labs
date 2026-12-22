@@ -174,6 +174,45 @@ pub fn sites(root: &TemplateNode) -> Vec<&TemplateNode> {
     result
 }
 
+/// Whether any template hole targets a display destination checked on the server.
+pub fn checked_destinations(plan: &ExecutablePlan) -> bool {
+    plan.templates
+        .values()
+        .flat_map(|t| t.holes.values())
+        .any(|h| {
+            matches!(
+                h.sink,
+                SinkClass::InsideLink
+                    | SinkClass::OutsideLink
+                    | SinkClass::Title
+                    | SinkClass::BlobSource
+            )
+        })
+}
+
+/// Whether a child plan requires server-side projection rather than browser composition.
+pub fn requires_server_projection(plan: &ExecutablePlan) -> bool {
+    plan.reads_membership()
+        || !plan.interface.opened_handlers.is_empty()
+        || checked_destinations(plan)
+}
+
+/// Returns true when a static child plan owns its own state (for example
+/// child-owned `PerUser`/`PerSession` relations or defaulted/scoped/wish
+/// inputs) and does not require server-side projection. Such children stay
+/// on the browser's local composition path even when sibling children are
+/// server-projected.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn local_child(child: &ExecutablePlan) -> bool {
+    !requires_server_projection(child)
+        && (child.relations.values().any(|r| r.scope != Scope::PerSpace)
+            || child.inputs.values().any(|i| {
+                i.default.is_some()
+                    || matches!(i.scope, Some(Scope::PerUser | Scope::PerSession))
+                    || i.wish.is_some()
+            }))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Selects captures only in regions and lists actually mounted by the checked view.
 pub fn owners(

@@ -303,6 +303,12 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
+                    if depth == 0
+                        && matches!(site.target, SubPlanTarget::Plan { .. })
+                        && projected::local_child(&child)
+                    {
+                        continue;
+                    }
                     let Some(world) =
                         application(eval, &child, &row, &captures, &configured, labels)
                     else {

@@ -2067,18 +2067,60 @@ impl BrowserCore {
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
-                    trees.windows(
-                        request.id,
-                        subscriptions,
-                        &sub,
-                        &self.plans,
-                        mounts,
-                        &evaluator,
-                        &mut roots,
-                        &mut batch.children,
-                        &mut labels,
-                        &mut counters,
-                    )
+                    let has_local_children = verified.executable().sub_plans.values().any(|sub| {
+                        matches!(
+                            sub.target,
+                            SubPlanTarget::Plan { hash }
+                                if self.plans.get(&hash).is_some_and(|plan| {
+                                    projected::local_child(plan.verified().executable())
+                                })
+                        )
+                    });
+                    trees
+                        .windows(
+                            request.id,
+                            subscriptions,
+                            &sub,
+                            &self.plans,
+                            mounts,
+                            &evaluator,
+                            &mut roots,
+                            &mut batch.children,
+                            &mut labels,
+                            &mut counters,
+                        )
+                        .and_then(|()| {
+                            if !has_local_children {
+                                return Ok(());
+                            }
+                            slots::Library::new(
+                                self,
+                                &mut labels,
+                                &policy,
+                                &sub,
+                                &evaluator,
+                                snapshot,
+                            )
+                            .and_then(|library| {
+                                trees.refresh(
+                                    slots::Paint {
+                                        id: request.id,
+                                        sub: &sub,
+                                        evaluator: &evaluator,
+                                        library,
+                                        root: subscriptions.root(request.id),
+                                        remaining: BUDGET
+                                            .checked_sub(counters.fuel_used - start)
+                                            .ok_or(Refusal::Limit)?,
+                                        only_local: true,
+                                        labels: &mut labels,
+                                        counters: &mut counters,
+                                    },
+                                    &mut roots,
+                                    &mut batch.children,
+                                )
+                            })
+                        })
                 } else {
                     slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, snapshot)
                         .and_then(|library| {
@@ -2092,6 +2134,7 @@ impl BrowserCore {
                                     remaining: BUDGET
                                         .checked_sub(counters.fuel_used - start)
                                         .ok_or(Refusal::Limit)?,
+                                    only_local: false,
                                     labels: &mut labels,
                                     counters: &mut counters,
                                 },
