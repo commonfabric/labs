@@ -39,8 +39,12 @@ fn inline_scripts(html: &str) -> Vec<&str> {
 /// source, because files people upload are shown from `blob:` locations. The
 /// page hashes with WebAssembly, and `'wasm-unsafe-eval'` admits no JavaScript.
 pub(crate) fn shell(html: &[u8]) -> HostResult<HeaderValue> {
+    // A browser hashes a script after its parser has made every line end `\n`.
+    let html = std::str::from_utf8(html)?
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut scripts = String::from("'self' 'wasm-unsafe-eval'");
-    for script in inline_scripts(std::str::from_utf8(html)?) {
+    for script in inline_scripts(&html) {
         scripts += &format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script)));
     }
     Ok(format!(
@@ -99,6 +103,9 @@ mod tests {
         )));
         assert!(!policy.contains("'unsafe-eval'"));
         assert_eq!(policy.matches("'unsafe-inline'").count(), 1);
+        for end in ["\r\n", "\r"] {
+            assert_eq!(shell(html.replace('\n', end).as_bytes()).unwrap(), policy);
+        }
         assert!(shell(&[0xff]).is_err());
     }
 }

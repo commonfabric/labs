@@ -67,7 +67,8 @@ statement the host has signed for it, and `mountAddress` draws an address in an
 element of the host's document. The server lists the host's origin in
 `host_origins`. The device's seed is in that origin's storage, so the host
 serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
-host's page directly, so the host sets its own policy: `frame-src 'none'`, and
-no `script-src` that refuses a guest's script. The
-[host browser test](test/row-host-browser.test.ts) runs a host page on another
-origin than the server.
+host's page directly, so the host sets its own policy, which the guest also runs
+under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
+`default-src` where the policy has no `script-src`, otherwise refuses the
+guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
+host page on another origin than the server.
