@@ -13,6 +13,8 @@
     "origin": {
       "kind": "url-fetch",
       "url": "https://mill.example/hours",
+      "redirects": ["https://mill.example/hours/"],
+      "anonymous": true,
       "final_url": "https://mill.example/opening-hours"
     },
     "received_at": "2026-12-14T09:26:40Z",

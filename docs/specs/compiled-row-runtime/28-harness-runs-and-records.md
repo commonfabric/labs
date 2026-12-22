@@ -111,9 +111,13 @@ agent's work
   | `events.follow` | Sends a session's events from a position as they are recorded, until stopped. Every event and notice sent for it names the request that started it |
   | `events.stop` | Ends the follow a request started. No event of that follow is sent after the response |
   | `export` | Writes a session's records to a directory the connection may write |
+  | `file.put` | Stores bytes as a file of a session the connection drives, within the profile's bounds for an image. The bytes follow the request as they are: the next stated number of bytes on a socket, or the next binary message on a WebSocket, which holds exactly that many. Anything else ends the connection, and so does, after its refusal, any line naming `file.put` that the harness cannot use or that states a file above the bound |
 
   A prompt part of `turn.start` and of `turn.message` is the part of
-  AGENT-50: a role, bytes, a label, and evidence.
+  AGENT-50: a role, bytes, a label, and evidence. A part that is an image
+  names a file of the session by its digest, type and size, which the
+  caller puts first with `file.put`; a part that names no such file
+  refuses the turn or the message.
 
   A caller authorized to supply a profile may declare
   `prompt_confidentiality` on `session.open`. The declaration covers the
@@ -138,8 +142,8 @@ agent's work
   canceled; a change of status, including `awaiting` with what is
   awaited; a model request's attempt; a complete message of a model; a
   tool call's outcome, with the record of AGENT-51; a tool described again
-  (TOOL-18); a child started and
-  completed; a decision of the gate or of the check of a label; a
+  (TOOL-18); a child started, with what its asker listed in its ceiling
+  and why it may read beyond its parent's (AGENT-60), and completed; a decision of the gate or of the check of a label; a
   replacement of context; and usage. One set serves `run`, a job, and a
   page.
 - **RUN-10.** An event shows a caller what the model was shown, and never the
@@ -372,6 +376,48 @@ and this section is built on its proposal.
     was returned with, and no integrity one of those labels lacks. A
     child's handle has at least the label the parent had returned for it
     when the child started.
+
+  Two clauses are checked as follows.
+
+  - **AUD-22**, a prompt part's evidence, is checked against the part as it
+    was recorded. A direct command has evidence, the evidence binds the digest
+    of the part's bytes, its capture is used by one turn alone, and its label is
+    within the ceiling. Where the loop replaced card numbers in the part's words
+    (AGENT-59), the recorded part holds the masked words and the evidence the
+    loop minted again over them, which CFC §8.10.5 allows trusted code to mint
+    for a transformed value. The binding beside it then names the capture of
+    the evidence the loop accepted, the digest of the masked words, and how many
+    numbers it replaced. The audit checks that the binding's capture is the
+    evidence's, that its digest is the recorded part's, and that the part's
+    words hold at least as many masked numbers as it counts. The words as given
+    have no digest in the export, since the masked words beside it would leave
+    only the digits to find. A prompt part whose words hold a card number fails
+    the audit under AGENT-59.
+  - **AGENT-26** and **AUD-23** are checked against the ceiling as it stood:
+    the profile's, with each atom an event records as listed (AGENT-60) as a
+    clause of its own. What a session's events record as listed only grows,
+    and an event fails the audit under AGENT-60 where it lists less than the
+    event before it. A ceiling decision on a call or a prompt holds the
+    profile's ceiling with atoms its event records as listed. A child's
+    ceiling is within its parent's profile ceiling with what the parent's last
+    event lists. What the event of a child's start records its asker listed
+    for it, and every atom the child's own events list, is within its
+    parent's ceiling as that event lists it, apart from a web page's caveats
+    and what the reason the event records admits: for a child that returns to
+    a release and can only return what it read, `User(p)` where its asker
+    listed it, and for a browsing run's main agent, the person's account
+    data and released values at a site that its own mediators list. A start
+    whose reason names a person who gave none of the direct commands of the
+    parent's call fails the audit, as does one that gives a run's reason for
+    a child other than one whose profile has a built-in `browsing` provider
+    of the `run` role that the parent's `browsing` provider of the `job` role
+    asked for, or of the `reading` role that one of the `run` role asked for.
+    A clause that holds a page's caveat beside other atoms is judged against
+    a ceiling without its caveats. An event of a revision before the listing was recorded is
+    judged against the profile's ceiling. A child's start records what its
+    asker listed from revision 8 of `Event` and the reason from revision 9,
+    so a child whose start is of a revision before 9 is judged as one whose
+    asker gave no reason.
 
   The audit does not check these numbers:
 

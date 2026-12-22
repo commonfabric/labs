@@ -313,9 +313,14 @@ impl Index {
         outcome.raw = Some(Content::Inline(
             serde_json::from_slice(bytes).map_err(|_| Class::fault())?,
         ));
+        // The corpus is the deployment's own, so it carries no web page's
+        // caveats. CFC has no ingest kind for a deployment's own service, so
+        // the receipt names a URL fetch.
         outcome.origin = Some(StatedOrigin {
             origin: IngestSource::UrlFetch {
                 url: self.url.to_string(),
+                redirects: vec![],
+                anonymous: false,
                 final_url: self.url.to_string(),
             },
             authenticated: None,

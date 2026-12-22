@@ -175,6 +175,27 @@ impl JsonSchema for Label {
     }
 }
 
+/// An atom a mediator listed in a session's ceiling, which the ceiling
+/// holds as a clause of its own (AGENT-60): the kernel's confidentiality
+/// atom, in the kernel's serialized form.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Listed(pub kernel::Atom);
+
+impl JsonSchema for Listed {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Listed".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        generator.subschema_for::<AtomForm>()
+    }
+}
+
 kernel_form!(AtomForm, "Atom", |generator| {
     let policy = generator.subschema_for::<PolicyRefForm>();
     let environment = generator.subschema_for::<RuntimeEnvironmentForm>();
@@ -203,6 +224,26 @@ kernel_form!(AtomForm, "Atom", |generator| {
             variant(
                 "redacted",
                 object(json!({ "digest": bytes32() }), &["digest"], false),
+            ),
+            variant(
+                "resource",
+                object(
+                    json!({
+                        "class": string(),
+                        "subject": string(),
+                        "scope": { "type": "object", "additionalProperties": string() },
+                    }),
+                    &["class", "subject", "scope"],
+                    false,
+                ),
+            ),
+            variant(
+                "caveat",
+                object(
+                    json!({ "kind": string(), "source": variant("web_page", string()) }),
+                    &["kind", "source"],
+                    false,
+                ),
             ),
         ],
     })
@@ -300,6 +341,18 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
             ),
             variant("external_ingest", json!(ingest)),
             variant(
+                "network_provenance",
+                object(
+                    json!({
+                        "host": string(),
+                        "tls": { "type": "boolean" },
+                        "code_hash": optional_string(),
+                    }),
+                    &["host", "tls"],
+                    true,
+                ),
+            ),
+            variant(
                 "runtime_image",
                 object(json!({ "image_hash": string() }), &["image_hash"], true),
             ),
@@ -308,6 +361,71 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
                 object(json!({ "subject": string() }), &["subject"], true),
             ),
             variant("prompt_slot_influence", json!(influence)),
+            variant(
+                "release_decided",
+                object(
+                    json!({
+                        "declassifier": string(),
+                        "site": string(),
+                        "intent_id": string(),
+                        "value_digest": string(),
+                    }),
+                    &["declassifier", "site", "intent_id", "value_digest"],
+                    true,
+                ),
+            ),
+            variant(
+                "answer_released",
+                object(
+                    json!({
+                        "person": string(),
+                        "site": string(),
+                        "intent_id": string(),
+                        "structure_digest": string(),
+                    }),
+                    &["person", "site", "intent_id", "structure_digest"],
+                    true,
+                ),
+            ),
+            variant(
+                "need_released",
+                object(
+                    json!({
+                        "need": string(),
+                        "browsing_scope": string(),
+                        "intent_id": string(),
+                        "basis": string(),
+                        "value_digest": string(),
+                    }),
+                    &["need", "browsing_scope", "intent_id", "basis", "value_digest"],
+                    true,
+                ),
+            ),
+            variant(
+                "fetch_prompt_covered",
+                object(
+                    json!({
+                        "text_digest": string(),
+                        "conversation": string(),
+                        "intent_id": string(),
+                    }),
+                    &["text_digest", "conversation", "intent_id"],
+                    true,
+                ),
+            ),
+            variant(
+                "generalized",
+                object(
+                    json!({
+                        "level": string(),
+                        "by": string(),
+                        "input_digest": string(),
+                        "value_digest": string(),
+                    }),
+                    &["level", "by", "input_digest", "value_digest"],
+                    true,
+                ),
+            ),
         ],
     })
 });

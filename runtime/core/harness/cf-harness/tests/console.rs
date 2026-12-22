@@ -195,7 +195,9 @@ async fn run_26_only_the_configured_entry_can_give_a_direct_command() {
             .await;
         let session = &opened["result"]["session"]["session"];
         let part = serde_json::from_value(json!({"role":"direct-command","text":"Bake.","evidence":{"kit":{"subject":binary::SUBJECT}}})).unwrap();
-        let part = binary::part(&mut captures, &part, std::path::Path::new("/")).unwrap();
+        let part = binary::part(&mut captures, &part, std::path::Path::new("/"))
+            .unwrap()
+            .0;
         let started = page
             .request("turn.start", json!({"session":session,"parts":[part]}))
             .await;
@@ -208,4 +210,43 @@ async fn run_26_only_the_configured_entry_can_give_a_direct_command() {
             role
         );
     }
+}
+
+#[tokio::test]
+async fn a_file_put_over_the_websocket_is_the_next_binary_message() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\npicture";
+    let world = World::new(
+        vec![],
+        json!({"attachments":{"media_types":["image/png"],"max_bytes":32}}),
+    );
+    world.configure(&json!({"connections":{"socket":{"viewer":{}}}}));
+    let (server, address) = console(&world);
+    let mut page = Page::open(address).await;
+    page.request("connect", json!({"secret":server.secret("viewer")}))
+        .await;
+    let opened = page
+        .request("session.open", json!({"profile":{"name":"main"}}))
+        .await;
+    let session = opened["result"]["session"]["session"].clone();
+    let put = |bytes: usize| {
+        Message::text(
+            json!({"id":"put","method":"file.put","params":{"session":session,"media_type":"image/png","bytes":bytes}})
+                .to_string(),
+        )
+    };
+    page.0.send(put(PNG.len())).await.unwrap();
+    page.0.send(Message::binary(PNG.to_vec())).await.unwrap();
+    let reply = page.next().await.unwrap();
+    assert_eq!(
+        reply["result"]["file"]["digest"],
+        harness_records::Digest::of(PNG).as_str()
+    );
+    // A binary message of another size is not the file's bytes, and the
+    // connection ends.
+    page.0.send(put(PNG.len())).await.unwrap();
+    page.0
+        .send(Message::binary(PNG[..3].to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(page.next().await, None);
 }

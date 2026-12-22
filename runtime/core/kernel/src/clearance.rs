@@ -25,8 +25,31 @@ pub struct Clearance {
 pub(crate) struct AccessRequirements {
     pub(crate) facts: Vec<Atom>,
     required_integrity: Vec<IntegrityPattern>,
+    /// The caveat kinds the clearance admits (`Principal::admitting`).
+    caveats: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     hash: u64,
+}
+
+impl AccessRequirements {
+    fn new(
+        facts: Vec<Atom>,
+        required_integrity: Vec<IntegrityPattern>,
+        caveats: Vec<String>,
+    ) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            hash: {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut state = DefaultHasher::new();
+                (&facts, &required_integrity, &caveats).hash(&mut state);
+                state.finish()
+            },
+            facts,
+            required_integrity,
+            caveats,
+        }
+    }
 }
 
 // One clearance can serve thousands of reads. Hash the immutable requirements
@@ -54,18 +77,29 @@ impl Clearance {
             now: principal.now,
             derivations: Arc::default(),
             position,
-            requirements: Arc::new(AccessRequirements {
-                #[cfg(not(target_arch = "wasm32"))]
-                hash: {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut state = DefaultHasher::new();
-                    (&facts, &required_integrity).hash(&mut state);
-                    state.finish()
-                },
+            requirements: Arc::new(AccessRequirements::new(
                 facts,
                 required_integrity,
-            }),
+                Vec::new(),
+            )),
         }
+    }
+
+    /// The same clearance admitting caveats of these kinds
+    /// (`Principal::admitting`).
+    pub fn admitting(mut self, mut caveats: Vec<String>) -> Self {
+        crate::sort_unique(&mut caveats);
+        let AccessRequirements {
+            facts,
+            required_integrity,
+            ..
+        } = &*self.requirements;
+        self.requirements = Arc::new(AccessRequirements::new(
+            facts.clone(),
+            required_integrity.clone(),
+            caveats,
+        ));
+        self
     }
 
     /// Compares authenticated facts, floors and derivations only. Any
@@ -103,7 +137,8 @@ impl Clearance {
         label: &FactoredLabel,
         value_digest: Option<&str>,
     ) -> bool {
-        let principal = make_principal(self.now, &self.requirements.facts);
+        let principal = make_principal(self.now, &self.requirements.facts)
+            .admitting(&self.requirements.caveats);
         // RULING-PENDING(LABEL-92)
         label.allows(&principal) && self.satisfies_integrity(label, value_digest)
     }
@@ -129,6 +164,87 @@ impl Clearance {
 mod tests {
     use super::*;
     use crate::{DerivedIntegrity, ExternalIngest, IntegrityAtom, Label, LabelDictionary};
+
+    #[test]
+    fn a_display_admits_only_the_caveat_kinds_it_names_and_only_a_field_write_sets_them_aside() {
+        use crate::{CaveatSource, PROMPT_INFLUENCE, PROMPT_INJECTION};
+        let mut dictionary = LabelDictionary::new();
+        let alice = Atom::User("did:key:alice".into());
+        let caveat = |kind: &str| {
+            vec![Atom::Caveat {
+                kind: kind.into(),
+                source: CaveatSource::WebPage("https://a.example".into()),
+            }]
+        };
+        let fetched = dictionary
+            .intern(Label {
+                confidentiality: vec![
+                    vec![alice.clone()],
+                    caveat(PROMPT_INJECTION),
+                    caveat(PROMPT_INFLUENCE),
+                ],
+                integrity: vec![],
+            })
+            .unwrap();
+        let display = |who: &Atom, kinds: &[&str]| {
+            Clearance::new(
+                &make_principal(0, std::slice::from_ref(who)),
+                &[],
+                MemoPosition::default(),
+            )
+            .admitting(kinds.iter().map(|k| (*k).into()).collect())
+        };
+        let both = [PROMPT_INJECTION, PROMPT_INFLUENCE];
+        assert!(
+            !dictionary
+                .can_access_id(&display(&alice, &[]), &fetched)
+                .unwrap()
+        );
+        assert!(
+            !dictionary
+                .can_access_id(&display(&alice, &[PROMPT_INFLUENCE]), &fetched)
+                .unwrap()
+        );
+        assert!(
+            dictionary
+                .can_access_id(&display(&alice, &both), &fetched)
+                .unwrap()
+        );
+        assert!(
+            !dictionary
+                .can_access_id(&display(&Atom::User("did:key:bob".into()), &both), &fetched)
+                .unwrap(),
+            "admitting the caveats discharges no other clause"
+        );
+        // Another caveat kind is compared wherever the prompt caveats are not.
+        let other = dictionary
+            .intern(Label {
+                confidentiality: vec![caveat("https://commonfabric.org/cfc/concepts/raw-audio")],
+                integrity: vec![],
+            })
+            .unwrap();
+        let code = display(&alice, &crate::WEB_PAGE_CAVEATS);
+        assert!(dictionary.can_access_id(&code, &fetched).unwrap());
+        assert!(!dictionary.can_access_id(&code, &other).unwrap());
+        let field = dictionary
+            .intern(Label {
+                confidentiality: vec![vec![alice]],
+                integrity: vec![],
+            })
+            .unwrap();
+        assert!(
+            !dictionary.can_write_ids(&fetched, &field).unwrap(),
+            "a caveat fits no declared ceiling"
+        );
+        assert!(
+            dictionary.can_store_ids(&fetched, &field).unwrap(),
+            "a field's write sets it aside"
+        );
+        assert!(
+            !dictionary.can_store_ids(&other, &field).unwrap(),
+            "but not another kind"
+        );
+    }
 
     #[test]
     fn receipt_backed_clearance_requires_the_current_value_digest() {

@@ -1047,8 +1047,9 @@ mod visibility_tests {
         let mut table = 1u32.to_le_bytes().to_vec();
         table.extend(7u32.to_le_bytes());
         table.extend([0; 28]);
-        table.extend(12u32.to_le_bytes());
-        table.extend([0; 20]);
+        // The access: empty facts, display, required and display caveats.
+        table.extend(16u32.to_le_bytes());
+        table.extend([0; 24]);
         table.extend(u32::MAX.to_le_bytes());
         table.extend(1u32.to_le_bytes());
         let start = table.len();

@@ -160,6 +160,70 @@
             "redacted"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "resource": {
+              "properties": {
+                "class": {
+                  "type": "string"
+                },
+                "scope": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "subject": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "class",
+                "subject",
+                "scope"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "caveat": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "source": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "web_page": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "web_page"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "kind",
+                "source"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "caveat"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -211,10 +275,6 @@
         "max_bytes"
       ],
       "type": "object"
-    },
-    "AttachmentData": {
-      "description": "The bytes of an attachment in standard base64 with padding.",
-      "type": "string"
     },
     "AttemptId": {
       "description": "The identifier of one attempt of a model request (AGENT-23).",
@@ -743,6 +803,49 @@
       ],
       "type": "object"
     },
+    "CaveatAssessment": {
+      "description": "A caveat that code discharged on one outbound action (CFC §8.10.5): the `CaveatAssessment` the harness mints for the influence caveat on the request of an anonymous fetch, which acts as no one (WF6).",
+      "properties": {
+        "kind": {
+          "description": "The caveat's kind.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "Why code may discharge it: `stateless`, an action that carries no cookie, credential, client certificate or body.",
+          "type": "string"
+        },
+        "result": {
+          "description": "`supported`.",
+          "type": "string"
+        },
+        "sink": {
+          "description": "The sink the action reached, `web.fetch`.",
+          "type": "string"
+        },
+        "sink_class": {
+          "description": "The class of that sink, `action`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "The web page the caveat names as its source.",
+          "type": "string"
+        },
+        "value_ref": {
+          "description": "The SHA-256 digest, as hex, of the request's address.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "source",
+        "sink",
+        "sink_class",
+        "value_ref",
+        "purpose",
+        "result"
+      ],
+      "type": "object"
+    },
     "Check": {
       "description": "Which check made a decision (AGENT-34).",
       "oneOf": [
@@ -874,6 +977,24 @@
         "child": {
           "$ref": "#/$defs/ChildRecord",
           "description": "The child, with no terminal state."
+        },
+        "exceeding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exceeding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the child may read a person's clauses beyond its parent's ceiling, where the provider that asked for it says it may, recorded from revision 9."
+        },
+        "listed": {
+          "description": "The atoms the provider that asked for the child listed in its ceiling from its start (AGENT-60), recorded from revision 8.",
+          "items": {
+            "$ref": "#/$defs/Atom"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1322,6 +1443,13 @@
     "DecisionBasis": {
       "description": "The labels and the evidence a decision was made on (AGENT-34, AH-CFC-16).",
       "properties": {
+        "assessed": {
+          "description": "The caveats code discharged on what the decision let out.",
+          "items": {
+            "$ref": "#/$defs/CaveatAssessment"
+          },
+          "type": "array"
+        },
         "evidence": {
           "description": "The evidence of direct commands the gate was given.",
           "items": {
@@ -2461,6 +2589,13 @@
         "label_assumed": {
           "description": "The model has seen a view whose confidentiality was assumed.",
           "type": "boolean"
+        },
+        "listed": {
+          "description": "The atoms mediators had listed in the session's ceiling when the event was recorded, in order, each a clause of the ceiling of its own (AGENT-60). Within a session they only grow.",
+          "items": {
+            "$ref": "#/$defs/Atom"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -2593,6 +2728,47 @@
         "next"
       ],
       "type": "object"
+    },
+    "Exceeding": {
+      "description": "Why a child may read clauses of a person's beyond its parent's ceiling, as the provider that asks for it states: what it returns reaches its parent only through a rule that releases it, or under its own label, which the parent reads only where its ceiling admits it (CFC §13.13.19.4, AGENT-60).",
+      "oneOf": [
+        {
+          "description": "The child can only return what it read, to a rule that releases it, as the model call that answers a need does (CFC §13.13.19.13). Its asker may list `User(person)` for it, the atom the rule releases on.",
+          "properties": {
+            "for": {
+              "const": "release",
+              "type": "string"
+            },
+            "person": {
+              "description": "The person, as a DID.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "for",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The child is the main agent of a browsing run, or of a reading run, that its parent's browsing provider starts, whose ceiling admits the person's account data and released values at every site whatever its starter's admits (BD22). Its own mediators list them site by site.",
+          "properties": {
+            "for": {
+              "const": "run",
+              "type": "string"
+            },
+            "person": {
+              "description": "The person, as a DID.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "for",
+            "person"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ExportParams": {
       "description": "The parameters of `export`.",
@@ -2885,6 +3061,44 @@
       ],
       "type": "object"
     },
+    "FilePutParams": {
+      "description": "The parameters of `file.put`. The file's bytes follow the request as they are: the next `bytes` bytes on a socket, or the next binary message on a WebSocket, which holds exactly `bytes` bytes.",
+      "properties": {
+        "bytes": {
+          "description": "How many bytes follow.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "media_type": {
+          "description": "The media type of the bytes.",
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The session whose file it is."
+        }
+      },
+      "required": [
+        "session",
+        "media_type",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "FilePutResult": {
+      "description": "The result of `file.put`: the file, as a prompt part that is an image names it.",
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/Attachment",
+          "description": "The file."
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
     "FileRef": {
       "description": "A file under the work root, named by the digest of its content (AGENT-48).",
       "properties": {
@@ -2999,6 +3213,19 @@
         },
         {
           "additionalProperties": false,
+          "description": "The mediator this call of the parent's went to stated the referent for the child it asked for (AGENT-57).",
+          "properties": {
+            "mediator": {
+              "$ref": "#/$defs/CallId"
+            }
+          },
+          "required": [
+            "mediator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The worker admitted this named request input (EFFECT-62).",
           "properties": {
             "request": {
@@ -3099,10 +3326,6 @@
       "description": "A key a caller states so that a request delivered twice starts one session or one turn (RUN-4).",
       "type": "string"
     },
-    "ImageData": {
-      "description": "The bytes of an image a prompt part carries, in the standard base64 alphabet with padding. The harness stores them as the file the part's `image` names, and no record holds them.",
-      "type": "string"
-    },
     "IngestSource": {
       "description": "Where content came from, as a provider states it: the origin the kernel reads for an external ingest (TOOL-8).",
       "oneOf": [
@@ -3137,6 +3360,10 @@
         {
           "description": "A fetch of a URL.",
           "properties": {
+            "anonymous": {
+              "description": "The request carried no cookie, credential, client certificate, body or signature, and went to public addresses alone (CFC §5.6.1): what anyone holding the address receives.",
+              "type": "boolean"
+            },
             "final_url": {
               "description": "The URL that answered, after every redirect.",
               "type": "string"
@@ -3144,6 +3371,13 @@
             "kind": {
               "const": "url-fetch",
               "type": "string"
+            },
+            "redirects": {
+              "description": "The target of each redirect the fetch followed, in order, the URL that answered excluded.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "url": {
               "description": "The URL that was asked for.",
@@ -3337,6 +3571,37 @@
         {
           "additionalProperties": false,
           "properties": {
+            "network_provenance": {
+              "additionalProperties": false,
+              "properties": {
+                "code_hash": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "host": {
+                  "type": "string"
+                },
+                "tls": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "host",
+                "tls"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "network_provenance"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "runtime_image": {
               "additionalProperties": false,
               "properties": {
@@ -3385,6 +3650,171 @@
           },
           "required": [
             "prompt_slot_influence"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "release_decided": {
+              "additionalProperties": false,
+              "properties": {
+                "declassifier": {
+                  "type": "string"
+                },
+                "intent_id": {
+                  "type": "string"
+                },
+                "site": {
+                  "type": "string"
+                },
+                "value_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "declassifier",
+                "site",
+                "intent_id",
+                "value_digest"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "release_decided"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer_released": {
+              "additionalProperties": false,
+              "properties": {
+                "intent_id": {
+                  "type": "string"
+                },
+                "person": {
+                  "type": "string"
+                },
+                "site": {
+                  "type": "string"
+                },
+                "structure_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "person",
+                "site",
+                "intent_id",
+                "structure_digest"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "answer_released"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "need_released": {
+              "additionalProperties": false,
+              "properties": {
+                "basis": {
+                  "type": "string"
+                },
+                "browsing_scope": {
+                  "type": "string"
+                },
+                "intent_id": {
+                  "type": "string"
+                },
+                "need": {
+                  "type": "string"
+                },
+                "value_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "need",
+                "browsing_scope",
+                "intent_id",
+                "basis",
+                "value_digest"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "need_released"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fetch_prompt_covered": {
+              "additionalProperties": false,
+              "properties": {
+                "conversation": {
+                  "type": "string"
+                },
+                "intent_id": {
+                  "type": "string"
+                },
+                "text_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text_digest",
+                "conversation",
+                "intent_id"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "fetch_prompt_covered"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "generalized": {
+              "additionalProperties": false,
+              "properties": {
+                "by": {
+                  "type": "string"
+                },
+                "input_digest": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string"
+                },
+                "value_digest": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "level",
+                "by",
+                "input_digest",
+                "value_digest"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "generalized"
           ],
           "type": "object"
         }
@@ -3680,6 +4110,31 @@
           "type": "string"
         }
       ]
+    },
+    "MaskedWords": {
+      "description": "The binding the loop mints for a direct command whose card numbers it replaced (AGENT-59, CFC §8.10.5). Value-bound evidence stops matching after a transform that is not an exact copy unless trusted code mints new evidence for the transformed value, and the loop is that code: it has just accepted the evidence over the words as given. The part's `evidence` is then that evidence minted again over the masked words, which differs from the accepted evidence only in the digest of the value, and this binding names the evidence it came from.\n\nThe digest of the words as given is not kept: the masked words stand beside it, so the digits alone would be unknown, and a number of 13 to 19 digits whose issuer is known falls to a search of a billion digests.",
+      "properties": {
+        "capture": {
+          "description": "The capture the accepted evidence named.",
+          "type": "string"
+        },
+        "numbers": {
+          "description": "How many card numbers the loop replaced.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value_digest": {
+          "description": "The SHA-256 digest, as hex, of the masked words, which the minted evidence binds.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "capture",
+        "numbers",
+        "value_digest"
+      ],
+      "type": "object"
     },
     "Message": {
       "anyOf": [
@@ -4562,6 +5017,13 @@
           },
           "type": "array"
         },
+        "task": {
+          "description": "The class of the `Resource` alternative the loop adds to the subject's clause of each prompt part whose evidence it accepted, scoped to the session as `browsingScope` (AGENT-58), such as `browser-task` for a profile that may start browsing runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "working_directory": {
           "description": "The working directory, as a path inside the mounts.",
           "type": "string"
@@ -4787,17 +5249,6 @@
         }
       ],
       "properties": {
-        "data": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ImageData"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "For a part that is an image: the image's bytes. A sender leaves them out where the session already holds the file `image` names."
-        },
         "evidence": {
           "anyOf": [
             {
@@ -5226,6 +5677,17 @@
           "$ref": "#/$defs/Label",
           "description": "The label the part entered the context with: the stated label joined with the connection's default."
         },
+        "masked": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaskedWords"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the loop replaced payment card numbers in the part's words after it accepted the evidence over the words as given (AGENT-59): the binding it minted for the masked words (CFC §8.10.5)."
+        },
         "stated_label": {
           "anyOf": [
             {
@@ -5540,6 +6002,17 @@
         {
           "properties": {
             "method": {
+              "const": "file.put",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/$defs/FilePutParams"
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {
               "not": {
                 "enum": [
                   "connect",
@@ -5554,7 +6027,8 @@
                   "events.read",
                   "events.follow",
                   "events.stop",
-                  "export"
+                  "export",
+                  "file.put"
                 ]
               }
             }
@@ -7638,6 +8112,13 @@
           },
           "type": "array"
         },
+        "task": {
+          "description": "The class of the `Resource` alternative the loop adds to the subject's clause of each prompt part whose evidence it accepted, scoped to the session as `browsingScope` (AGENT-58), such as `browser-task` for a profile that may start browsing runs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "working_directory": {
           "description": "The working directory, as a path inside the mounts.",
           "type": "string"
@@ -8608,13 +9089,6 @@
     "ToolOutcome": {
       "description": "The outcome of a tool call, as a provider returns it (TOOL-6).",
       "properties": {
-        "attachment_data": {
-          "description": "In an endpoint response, one base64 string per attachment in `view.attachments`, in order. Each decodes to the stated byte count and SHA-256 digest. The harness stores the files and omits this field from the recorded outcome.",
-          "items": {
-            "$ref": "#/$defs/AttachmentData"
-          },
-          "type": "array"
-        },
         "described": {
           "description": "The tools of the session that the provider describes again, because the plan behind them changed (TOOL-18). The loop ignores one whose name the session does not hold from this provider (TOOL-4).",
           "items": {

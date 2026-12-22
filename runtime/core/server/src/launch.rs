@@ -57,6 +57,12 @@ struct Config {
     valid_for_ms: Option<u64>,
     events_per_second: Option<u32>,
     presence: Option<commonfabric_core_protocol::presence::PresenceLimits>,
+    /// The bounds of the browser relay. A deployment that sets them offers
+    /// `browser-host`.
+    browser_host: Option<crate::browser::Limits>,
+    /// The caveat kinds the person's own display admits where it lists
+    /// `web-disclosure`: some or all of a web page's two, both by default.
+    display_caveats: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
     server: Option<String>,
     max_sessions: Option<u32>,
@@ -128,6 +134,8 @@ impl Config {
         }
         override_json!("CREATION", config.creation);
         override_json!("PRESENCE", config.presence);
+        override_json!("BROWSER_HOST", config.browser_host);
+        override_json!("DISPLAY_CAVEATS", config.display_caveats);
         override_json!("MAX_SESSIONS", config.max_sessions);
         override_json!("LIFETIME_MS", config.lifetime_ms);
         override_json!("VALID_FOR_MS", config.valid_for_ms);
@@ -213,10 +221,16 @@ pub async fn serve(
     };
     let seed = location(base, "SIGNING_SEED_FILE", config.signing_seed_file)
         .ok_or("CF_SIGNING_SEED_FILE is required")?;
+    let mut features = config.features;
+    let browser_feature = commonfabric_core_protocol::browser::FEATURE;
+    if config.browser_host.is_some() && !features.offers.iter().any(|f| f == browser_feature) {
+        features.offers.push(browser_feature.into());
+    }
     let mut settings = SessionConfig {
         authority: config.authority,
-        features: config.features,
+        features,
         presence: config.presence,
+        browser_host: config.browser_host,
         ..Default::default()
     };
     settings.valid_for_ms = config.valid_for_ms.unwrap_or(settings.valid_for_ms);
@@ -225,6 +239,9 @@ pub async fn serve(
         .unwrap_or(settings.events_per_second);
     settings.max_sessions = config.max_sessions.unwrap_or(settings.max_sessions);
     settings.lifetime_ms = config.lifetime_ms.unwrap_or(settings.lifetime_ms);
+    if let Some(kinds) = config.display_caveats {
+        settings.display_caveats = kinds;
+    }
     if let Some(policy) = &mut settings.delegations {
         policy.represents_ms = config.represents_ms.unwrap_or(policy.represents_ms);
         policy.acts_for_ms = config.acts_for_ms.unwrap_or(policy.acts_for_ms);

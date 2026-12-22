@@ -263,6 +263,7 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         }
         crate::presence::PRESENT
         | crate::presence::PRESENCE
+        | crate::browser::HOST..=crate::browser::UNRELAY
         | 13..=20
         | 22
         | 24

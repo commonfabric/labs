@@ -1,0 +1,69 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 9
+  },
+  "id": "evt_0014",
+  "session": "ses_4b0d",
+  "position": 14,
+  "time": 1797238914000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "child-started",
+  "body": {
+    "child": {
+      "call": "run_1:resp_2:0",
+      "session": "ses_b7e1",
+      "run": "run_b1",
+      "profile": "browsing-run",
+      "records": "ses_b7e1"
+    },
+    "listed": [
+      {
+        "resource": {
+          "class": "browser-task",
+          "subject": "did:key:z6MkAda",
+          "scope": {
+            "browsingScope": "ses_4b0d"
+          }
+        }
+      }
+    ],
+    "exceeding": {
+      "for": "run",
+      "person": "did:key:z6MkAda"
+    }
+  },
+  "labels": {
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          },
+          {
+            "resource": {
+              "class": "browser-task",
+              "subject": "did:key:z6MkAda",
+              "scope": {
+                "browsingScope": "ses_4b0d"
+              }
+            }
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "listed": [
+      {
+        "resource": {
+          "class": "browser-task",
+          "subject": "did:key:z6MkAda",
+          "scope": {
+            "browsingScope": "ses_4b0d"
+          }
+        }
+      }
+    ]
+  }
+}

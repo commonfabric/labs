@@ -1,10 +1,22 @@
 //! RULING-PENDING(LABEL-102) Admission of bytes observed at a host boundary.
 
 use crate::{
-    Atom, Confidentiality, ExternalIngest, IngestKind, IntegrityAtom, Label, PinnedSource,
+    Atom, CaveatSource, Confidentiality, ExternalIngest, IngestKind, IntegrityAtom, Label,
+    PROMPT_INFLUENCE, PROMPT_INJECTION, PinnedSource,
 };
 
-/// Origin the trusted adapter observed, including both ends of a redirect.
+/// The two caveats of what a web page at `source` wrote, each a clause of
+/// its own.
+pub fn web_page_caveats(source: &str) -> [Vec<Atom>; 2] {
+    [PROMPT_INJECTION, PROMPT_INFLUENCE].map(|kind| {
+        vec![Atom::Caveat {
+            kind: kind.into(),
+            source: CaveatSource::WebPage(source.into()),
+        }]
+    })
+}
+
+/// Origin the trusted adapter observed, including every end of a redirect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IngestOrigin {
     Channel {
@@ -14,6 +26,12 @@ pub enum IngestOrigin {
     },
     UrlFetch {
         url: String,
+        /// The target of each redirect the fetch followed, in order, the
+        /// final URL excluded.
+        redirects: Vec<String>,
+        /// The request was anonymous (CFC §5.6.1): no cookie, credential,
+        /// client certificate, body or signature, to public addresses alone.
+        anonymous: bool,
         final_url: String,
     },
     Pinned(PinnedSource),
@@ -41,6 +59,20 @@ pub(crate) fn digest(bytes: &[u8; 32]) -> String {
 
 fn identifier(value: &str) -> bool {
     !value.is_empty() && !value.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+/// The serialization of the origin of `url`, a URL `valid_fetch_url`
+/// accepts: its scheme and host, lowercase, and its port where it is not the
+/// scheme's own.
+fn origin_of(url: &str) -> String {
+    let uri: http::Uri = url.parse().expect("a valid fetch URL parses");
+    let scheme = uri.scheme_str().expect("a valid fetch URL has a scheme");
+    let authority = uri.authority().expect("a valid fetch URL has an authority");
+    let port = match (scheme, authority.port_u16()) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
+        (_, Some(port)) => format!(":{port}"),
+    };
+    format!("{scheme}://{}{port}", authority.host().to_ascii_lowercase())
 }
 
 /// Checks the URL syntax accepted for both ends of a fetch receipt.
@@ -109,9 +141,28 @@ pub fn external_ingest_label(origin: &IngestOrigin, stamp: &IngestStamp) -> Opti
                 value_digest,
             }
         }
-        IngestOrigin::UrlFetch { url, final_url }
-            if valid_fetch_url(url) && valid_fetch_url(final_url) =>
+        IngestOrigin::UrlFetch {
+            url,
+            redirects,
+            anonymous,
+            final_url,
+        } if valid_fetch_url(url)
+            && redirects.iter().all(|r| valid_fetch_url(r))
+            && valid_fetch_url(final_url) =>
         {
+            // An anonymous fetch's value has both caveats for each distinct
+            // origin the fetch read from (§5.6.1): what an address serves to
+            // anyone is a web page's words, whichever hop wrote them.
+            if *anonymous {
+                let mut origins: Vec<String> = Vec::new();
+                for hop in std::iter::once(url).chain(redirects).chain([final_url]) {
+                    let origin = origin_of(hop);
+                    if !origins.contains(&origin) {
+                        origins.push(origin);
+                    }
+                }
+                confidentiality.extend(origins.iter().flat_map(|o| web_page_caveats(o)));
+            }
             ExternalIngest::UrlFetch {
                 url: url.clone(),
                 final_url: final_url.clone(),
@@ -259,9 +310,60 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_gives_both_caveats_for_each_distinct_origin_it_read_from() {
+        let origin = IngestOrigin::UrlFetch {
+            url: "http://a.example/x".into(),
+            redirects: vec![
+                "https://a.example/y".into(),
+                "https://A.example:443/z".into(),
+            ],
+            anonymous: true,
+            final_url: "https://c.example:8443/w".into(),
+        };
+        let mut observed = stamp(&origin);
+        observed.authenticated_origin = None;
+        let label = external_ingest_label(&origin, &observed).unwrap();
+        let mut signed = origin.clone();
+        if let IngestOrigin::UrlFetch { anonymous, .. } = &mut signed {
+            *anonymous = false;
+        }
+        assert_eq!(
+            external_ingest_label(&signed, &observed)
+                .unwrap()
+                .confidentiality,
+            [vec![Atom::Expires(100)]],
+            "a signed fetch is no web page's words for anyone"
+        );
+        let expected: Vec<Vec<Atom>> = std::iter::once(vec![Atom::Expires(100)])
+            .chain(
+                [
+                    "http://a.example",
+                    "https://a.example",
+                    "https://c.example:8443",
+                ]
+                .into_iter()
+                .flat_map(web_page_caveats),
+            )
+            .collect();
+        assert_eq!(label.confidentiality, expected);
+        let bad = IngestOrigin::UrlFetch {
+            url: "http://a.example/x".into(),
+            redirects: vec!["ftp://a.example/y".into()],
+            anonymous: false,
+            final_url: "https://a.example/w".into(),
+        };
+        assert!(
+            external_ingest_label(&bad, &observed).is_none(),
+            "a redirect to no web address"
+        );
+    }
+
+    #[test]
     fn t_label_37_a_redirect_records_both_urls_and_cannot_satisfy_a_pin() {
         let origin = IngestOrigin::UrlFetch {
             url: "http://example.org/start".into(),
+            redirects: vec![],
+            anonymous: false,
             final_url: "https://example.org/end".into(),
         };
         let mut observed = stamp(&origin);
@@ -299,6 +401,8 @@ mod tests {
             tool(),
             IngestOrigin::UrlFetch {
                 url: "https://a.org".into(),
+                redirects: vec![],
+                anonymous: false,
                 final_url: "https://a.org".into(),
             },
         ] {
@@ -330,6 +434,8 @@ mod tests {
         let url = "http://[::1]:8080/index";
         let origin = IngestOrigin::UrlFetch {
             url: url.into(),
+            redirects: vec![],
+            anonymous: false,
             final_url: url.into(),
         };
         let mut observed = stamp(&origin);
@@ -353,6 +459,8 @@ mod tests {
         ] {
             let bad = IngestOrigin::UrlFetch {
                 url: "http://a.example".into(),
+                redirects: vec![],
+                anonymous: false,
                 final_url: url.into(),
             };
             assert!(external_ingest_label(&bad, &stamp(&bad)).is_none(), "{url}");

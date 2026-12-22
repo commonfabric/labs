@@ -391,6 +391,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
         role: Ceiling::Writer,
         reads: Some(vec![did(1)]),
         further: false,
+        browse: false,
     };
     let link = issue(1, 2, Kind::ActsFor, scope, 0, Some(500));
     let delegation = link.id;

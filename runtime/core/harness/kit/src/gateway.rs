@@ -22,16 +22,19 @@ use crate::{
 };
 
 /// A value a step takes from the request it replies to, for a later reply
-/// to use (HTEST-9). The value is the output of one tool call, or a part of
-/// it.
+/// to use (HTEST-9). The value is the output of one tool call, or the text
+/// of the request's messages, or a part of either.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
     /// The name a reply writes as `{{capture.NAME}}`.
     pub name: String,
     /// The ordinal, among the tool calls of the request, of the call whose
-    /// output is read.
-    pub output_of: usize,
+    /// output is read. Absent, the text of the request's messages is read,
+    /// each on a line of its own, such as the list of the handles a child
+    /// holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_of: Option<usize>,
     /// A JSON Pointer into the output read as JSON. The value there is
     /// captured, as its text where it is a string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,19 +323,31 @@ fn substitute_value(value: &mut Value, captures: &BTreeMap<String, String>) -> R
 }
 
 fn capture(capture: &Capture, view: &RequestView) -> Result<String, String> {
-    let output = view
-        .items
-        .iter()
-        .find_map(|item| match item {
-            Item::Output { of, text, .. } if *of == Some(capture.output_of) => Some(text),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            format!(
-                "capture `{}`: the request holds no output of call {}",
-                capture.name, capture.output_of
-            )
-        })?;
+    let output = match capture.output_of {
+        Some(ordinal) => view
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Output { of, text, .. } if *of == Some(ordinal) => Some(text.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "capture `{}`: the request holds no output of call {ordinal}",
+                    capture.name
+                )
+            })?,
+        None => view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Message { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    let output = &output;
     if capture.withheld {
         return held_handle(output)
             .map(|handle| handle.as_str().to_owned())
@@ -1178,7 +1193,7 @@ mod tests {
                 capture: vec![
                     Capture {
                         name: "handle".into(),
-                        output_of: 0,
+                        output_of: Some(0),
                         pointer: Some("/handle".into()),
                         after: None,
                         until: None,
@@ -1186,7 +1201,7 @@ mod tests {
                     },
                     Capture {
                         name: "word".into(),
-                        output_of: 0,
+                        output_of: Some(0),
                         pointer: Some("/note".into()),
                         after: Some("is ".into()),
                         until: Some(".".into()),
@@ -1239,7 +1254,7 @@ mod tests {
         let step = Step {
             capture: vec![Capture {
                 name: "handle".into(),
-                output_of: 0,
+                output_of: Some(0),
                 pointer: None,
                 after: None,
                 until: None,
@@ -1300,7 +1315,7 @@ mod tests {
         let steps = vec![Step {
             capture: vec![Capture {
                 name: "handle".into(),
-                output_of: 0,
+                output_of: Some(0),
                 pointer: None,
                 after: None,
                 until: None,

@@ -131,6 +131,8 @@ pub fn init(args: &Init, development: bool) -> Result<Value> {
     });
     if development {
         settings["acts_for_ms"] = json!(DAY);
+        // Room for two of the largest frames relayed to one session.
+        settings["browser_host"] = json!({"max_unsent_bytes": 1 << 25, "max_channels": 16});
     }
     keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
     keys::private(&config, &serde_json::to_vec_pretty(&settings)?)?;
@@ -389,7 +391,9 @@ async fn setup(
             acts_for: true,
             expires: Some(agent_expiry(now())),
             no_expiry: false,
-            grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
+            grant_scope: Some(json!({
+                "spaces": [client.principal().as_str()], "further": false, "browse": true
+            })),
             out: out.clone(),
         };
         let result =

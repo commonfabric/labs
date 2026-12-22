@@ -2052,6 +2052,9 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         return StatusCode::BAD_REQUEST.into_response();
     };
     let media = media.to_owned();
+    let Some(fetched) = fetched(headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let directory = state.directory.shared.clone();
     let limit = directory.policy.max_file_bytes;
     if limit == 0 {
@@ -2064,7 +2067,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         return unavailable();
     };
     match state
-        .lookup(move || directory.upload(turn, &peer, media, &bytes))
+        .lookup(move || directory.upload(turn, &peer, media, &bytes, &fetched))
         .await
     {
         Ok(Ok(Some(Ok(result)))) => {
@@ -2074,6 +2077,43 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         _ => StatusCode::FORBIDDEN.into_response(),
     }
+}
+
+/// The web fetches an upload states its bytes came from, one per
+/// `x-cf-fetched` header, or `None` where a header does not have that form.
+fn fetched(headers: &HeaderMap) -> Option<Vec<crate::directory::Fetched>> {
+    use commonfabric_core_protocol::upload::{FETCHED_HEADER, Fetched};
+    headers
+        .get_all(FETCHED_HEADER)
+        .iter()
+        .map(|value| Fetched::parse(value.to_str().ok()?))
+        .collect()
+}
+
+#[test]
+fn an_upload_states_each_fetch_in_a_header_of_its_own() {
+    use commonfabric_core_protocol::upload::{FETCHED_HEADER, Fetched};
+    let headers = |values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(FETCHED_HEADER, value.parse().unwrap());
+        }
+        fetched(&headers)
+    };
+    let fetch = |n: u8| Fetched {
+        received_at: format!("2026-12-20T10:00:0{n}Z"),
+        url: format!("https://a.example/{n}"),
+        redirects: vec![format!("https://c.example/{n}")],
+        final_url: format!("https://b.example/{n}"),
+    };
+    assert_eq!(headers(&[]), Some(vec![]));
+    let stated = [fetch(1).header().unwrap(), fetch(2).header().unwrap()];
+    assert_eq!(
+        headers(&[&stated[0], &stated[1]]),
+        Some(vec![fetch(1), fetch(2)])
+    );
+    // One malformed header refuses them all.
+    assert_eq!(headers(&[&stated[0], "2026-12-20T10:00:00Z"]), None);
 }
 
 fn valid_media(value: &str) -> bool {

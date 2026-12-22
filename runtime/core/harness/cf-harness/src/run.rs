@@ -401,7 +401,6 @@ async fn turn(
                     content: prompt.into(),
                     label: None,
                     evidence: None,
-                    data: None,
                 },
             };
             let prompt_confidentiality = match (&options.declaration, &options.profile) {

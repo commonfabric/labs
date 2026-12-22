@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 #[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
 
@@ -32,13 +34,33 @@ pub use clearance::Clearance;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
+    web_fetch::{PictureRecord, picture_record, stored_picture_evidence},
 };
 pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
-pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};
+pub use ingest::{
+    IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url, web_page_caveats,
+};
+
+/// The caveat that what a web page wrote has not been screened for
+/// instructions aimed at a model.
+pub const PROMPT_INJECTION: &str =
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened";
+/// The caveat that what a web page wrote may steer a model that reads it.
+pub const PROMPT_INFLUENCE: &str = "https://commonfabric.org/cfc/concepts/prompt-influence";
+/// The prompt caveats of §10.1, which a web page's words carry: material
+/// risk unscreened, screened at ingress or for the value, or in its legacy
+/// single form, and influence.
+pub const WEB_PAGE_CAVEATS: [&str; 5] = [
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk",
+    PROMPT_INJECTION,
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-ingress-screened",
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-value-screened",
+    PROMPT_INFLUENCE,
+];
 pub use integrity::{
     DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
@@ -88,6 +110,36 @@ pub enum Atom {
     Redacted {
         digest: [u8; 32],
     },
+    /// A class of a subject's data, narrowed by its scope (§4.1.2), such as
+    /// the person's account data at one site (§13.13.19.2).
+    Resource {
+        class: String,
+        subject: String,
+        scope: BTreeMap<String, String>,
+    },
+    /// A caveat of a kind on content that came from its source (§4.1.2). A
+    /// clause of caveats alone answers to an observation policy, not to a
+    /// ceiling (§13.13.19.4).
+    Caveat {
+        kind: String,
+        source: CaveatSource,
+    },
+}
+
+/// What a caveat names as its source (§4.1.2).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case")
+)]
+pub enum CaveatSource {
+    /// A web page, named by its site or by the serialization of its origin;
+    /// `null` names an address with neither (§13.13.19.1).
+    WebPage(String),
 }
 
 /// Standard runtime principal environments from §4.1.2.
@@ -175,6 +227,18 @@ pub enum IntegrityAtom {
         message_id: Option<String>,
     },
     ExternalIngest(ExternalIngest),
+    /// Transport provenance of the exact bytes a host fetch received
+    /// (§5.6.1): the answering host, whether the connection used TLS, and
+    /// the fetch implementation's identity where the deployment records one.
+    NetworkProvenance {
+        host: String,
+        tls: bool,
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
+        code_hash: Option<String>,
+    },
     /// Environment provenance from a measured runtime image.
     RuntimeImage {
         image_hash: String,
@@ -186,6 +250,53 @@ pub enum IntegrityAtom {
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
+    /// A declassifier released the value whose digest is `value_digest` to
+    /// `site`, on the consent of the capture `intent_id` (CFC §13.13.19.8,
+    /// R-declassify). Bound to that value.
+    ReleaseDecided {
+        declassifier: String,
+        site: String,
+        intent_id: String,
+        value_digest: String,
+    },
+    /// The harness released the structure of a search's answer, whose
+    /// digest is `structure_digest`, to `site`, for `person` (CFC
+    /// §13.13.19.8, R-answer). Bound to that structure.
+    AnswerReleased {
+        person: String,
+        site: String,
+        intent_id: String,
+        structure_digest: String,
+    },
+    /// The harness released the value whose digest is `value_digest` to the
+    /// task of `browsing_scope`, for the stated need whose JSON is `need`,
+    /// on the consent of `intent_id`; `basis` is `uninfluenced`, or the
+    /// assessor of the need (CFC §13.13.19.13, R-need). Bound to that value.
+    NeedReleased {
+        need: String,
+        browsing_scope: String,
+        intent_id: String,
+        basis: String,
+        value_digest: String,
+    },
+    /// The text whose digest is `text_digest`, as the model is given it, is
+    /// the person's direct command in `conversation`, on the consent of
+    /// `intent_id`: the guard of R-fetch-prompt (CFC §18.3.4, WF6). Bound to
+    /// that text.
+    FetchPromptCovered {
+        text_digest: String,
+        conversation: String,
+        intent_id: String,
+    },
+    /// The value whose digest is `value_digest`, reduced to `level` by
+    /// `by` (`code`, or the agent that reduced it) from what had the digest
+    /// `input_digest` (CFC §13.13.19.13, BD32). Bound to that value.
+    Generalized {
+        level: String,
+        by: String,
+        input_digest: String,
+        value_digest: String,
+    },
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.
@@ -271,11 +382,22 @@ pub struct Label {
     pub integrity: Vec<IntegrityAtom>,
 }
 
-/// Exact facts the caller has authenticated for one access check.
+/// Exact facts the caller has authenticated for one access check, and the
+/// caveat kinds it admits: none at a sink that checks them, a web page's at
+/// a display the person alone reads (WF7) and in code, which a clause of the
+/// prompt caveats alone does not restrict (WF8).
 pub struct Principal<'a> {
     /// Seconds since the Unix epoch, for comparison with [`Atom::Expires`].
     now: u64,
     facts: &'a [Atom],
+    caveats: &'a [String],
+}
+
+impl<'a> Principal<'a> {
+    /// The same principal admitting caveats of these kinds.
+    pub fn admitting(self, caveats: &'a [String]) -> Self {
+        Self { caveats, ..self }
+    }
 }
 
 /// Checks whether `label`'s confidentiality is within `ceiling`, meaning
@@ -517,5 +639,60 @@ mod tests {
             &[],
             &check(&bindings)
         ));
+    }
+
+    fn account_data(site: &str) -> Atom {
+        Atom::Resource {
+            class: "web-account-data".into(),
+            subject: "did:key:ada".into(),
+            scope: [("site".to_string(), site.to_string())].into(),
+        }
+    }
+
+    #[test]
+    fn a_resource_alternative_is_within_a_ceiling_that_holds_it_for_that_site_only() {
+        let label = Label {
+            confidentiality: vec![vec![
+                disclosure("did:key:ada"),
+                account_data("https://shop.example"),
+            ]],
+            integrity: vec![],
+        };
+        let ceiling = |site: &str| Label {
+            confidentiality: vec![vec![account_data(site)]],
+            integrity: vec![],
+        };
+        assert!(within_ceiling(&label, &ceiling("https://shop.example")));
+        assert!(!within_ceiling(&label, &ceiling("https://bank.example")));
+        assert!(can_access(
+            &make_principal(0, &[account_data("https://shop.example")]),
+            &label
+        ));
+        assert!(!can_access(
+            &make_principal(0, &[account_data("https://bank.example")]),
+            &label
+        ));
+    }
+
+    #[test]
+    fn a_caveat_names_its_source_page_and_round_trips_as_json() {
+        let caveat = Atom::Caveat {
+            kind: "https://commonfabric.org/cfc/concepts/prompt-influence".into(),
+            source: CaveatSource::WebPage("https://shop.example".into()),
+        };
+        let json = serde_json::to_value(&caveat).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"caveat": {
+                "kind": "https://commonfabric.org/cfc/concepts/prompt-influence",
+                "source": {"web_page": "https://shop.example"},
+            }})
+        );
+        assert_eq!(serde_json::from_value::<Atom>(json).unwrap(), caveat);
+        let other = Atom::Caveat {
+            kind: "https://commonfabric.org/cfc/concepts/prompt-influence".into(),
+            source: CaveatSource::WebPage("https://bank.example".into()),
+        };
+        assert_ne!(caveat, other);
     }
 }

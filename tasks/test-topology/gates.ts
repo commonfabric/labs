@@ -181,7 +181,6 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/core/reference/",
       "runtime/core/exec/",
       "runtime/core/abi/",
-      "runtime/agent-browsing/src/",
       "runtime/client/src/",
       "base/pattern-language/test/",
       "tasks/cfc-spec-header.ts",

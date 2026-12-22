@@ -1,0 +1,63 @@
+{
+  "schema": {
+    "name": "Event",
+    "revision": 7
+  },
+  "id": "evt_0021",
+  "session": "ses_7f3a",
+  "position": 21,
+  "time": 1797238821000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "decision",
+  "body": {
+    "check": "destination",
+    "subject": {
+      "call": "run_1:resp_4:0"
+    },
+    "verdict": "allowed",
+    "raw": {
+      "labels": [
+        {
+          "role": "conversation",
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "caveat": {
+                    "kind": "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+                    "source": {
+                      "web_page": "https://news.example"
+                    }
+                  }
+                }
+              ],
+              [
+                {
+                  "caveat": {
+                    "kind": "https://commonfabric.org/cfc/concepts/prompt-influence",
+                    "source": {
+                      "web_page": "https://news.example"
+                    }
+                  }
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ],
+      "assessed": [
+        {
+          "kind": "https://commonfabric.org/cfc/concepts/prompt-influence",
+          "source": "https://news.example",
+          "sink": "web.fetch",
+          "sink_class": "action",
+          "value_ref": "057ae1922040cce10a5d592e7d5ede43de4fd0f4ae59305840e70d20de1f6756",
+          "purpose": "stateless",
+          "result": "supported"
+        }
+      ]
+    }
+  }
+}

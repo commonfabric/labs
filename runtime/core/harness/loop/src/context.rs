@@ -6,10 +6,15 @@
 
 use std::borrow::Cow;
 
-use harness_records::{Content, Event, EventBody, MessageSource, PartContent, RecordedPart};
+use harness_records::{
+    Content, Event, EventBody, MessageSource, PartContent, PromptRole, RecordedPart,
+};
 use serde_json::Value;
 
-use crate::gateway::{ContextCall, ContextItem};
+use crate::{
+    gateway::{ContextCall, ContextItem},
+    provider::Beyond,
+};
 
 /// The context of one session.
 #[derive(Default)]
@@ -32,6 +37,9 @@ pub(crate) struct Context {
     added: u64,
     /// The bytes of all the items.
     bytes: u64,
+    /// What the context holds beside the words of the last turn's direct
+    /// commands and the text the harness fixed. It only grows.
+    beyond: Beyond,
 }
 
 /// The bytes an item adds to a request.
@@ -113,6 +121,23 @@ impl Context {
         }
     }
 
+    /// What the context holds beside the words of the last turn's direct
+    /// commands and the text the harness fixed.
+    pub(crate) fn beyond(&self) -> Beyond {
+        self.beyond
+    }
+
+    /// Notes what `parts`, which a caller gave, hold beside a direct
+    /// command's words.
+    fn given(&mut self, parts: &[RecordedPart]) {
+        for part in parts.iter().filter(|p| p.role != PromptRole::DirectCommand) {
+            match part.raw.as_ref().and_then(|raw| raw.stated_label.as_ref()) {
+                Some(_) => self.beyond.labeled = true,
+                None => self.beyond.unlabeled = true,
+            }
+        }
+    }
+
     /// Whether a caller's parts are stored that no request has held.
     pub(crate) fn has_queued(&self) -> bool {
         !self.queued.is_empty()
@@ -147,6 +172,10 @@ impl Context {
                 // Parts that arrived for the turn before, after its model's
                 // last response, are context of this one.
                 self.release(u64::MAX);
+                // So is everything earlier turns held, which no consent of
+                // this one covers.
+                self.beyond.labeled |= !self.items.is_empty();
+                self.given(&started.parts);
                 self.parts.clear();
                 self.prompt(&started.parts);
             }
@@ -155,6 +184,7 @@ impl Context {
                 // to read it.
                 MessageSource::Loop => self.prompt(&message.parts),
                 MessageSource::Caller => {
+                    self.given(&message.parts);
                     for part in &message.parts {
                         self.queued.push((event.position, part_item(part)));
                     }
@@ -184,12 +214,18 @@ impl Context {
                 });
                 self.counted(raw.context_tokens);
             }
-            EventBody::ToolCallOutcome(outcome) => self.push(ContextItem::Outcome {
-                call: outcome.record.call.clone(),
-                tool: outcome.record.tool.clone(),
-                outcome: outcome.record.outcome.clone(),
-            }),
+            EventBody::ToolCallOutcome(outcome) => {
+                self.beyond.labeled = true;
+                self.push(ContextItem::Outcome {
+                    call: outcome.record.call.clone(),
+                    tool: outcome.record.tool.clone(),
+                    outcome: outcome.record.outcome.clone(),
+                });
+            }
             EventBody::ContextReplaced(replaced) => {
+                // A context read from the log starts at its last
+                // replacement, whose summary may hold anything before it.
+                self.beyond = Beyond::BOTH;
                 // The context after a replacement holds every prompt part of
                 // the turn with its role, and the summary as context. It
                 // holds no call, so none is without its result (AGENT-19).

@@ -224,8 +224,8 @@ impl Client {
         })
     }
 
-    /// Checks both the wire response and the bytes of each decoded file.
-    pub(crate) fn check_body(&self, body: &[u8]) -> Result<(), ClientError> {
+    /// Refuses a body that repeats the secret.
+    fn check_body(&self, body: &[u8]) -> Result<(), ClientError> {
         if harness_model::repeats(&self.secret, body) {
             return Err(ClientError::SecretRepeated);
         }

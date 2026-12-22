@@ -78,9 +78,18 @@ database. A space backup alone cannot restore collected bytes.
 A writer sends a raw body to `POST /api/upload` with the session token in
 `Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
 media type in `Content-Type`. Supply the returned receipt with the file in the
-event. For `POST /api/fetch`, use the same authorization header and a JSON body
-with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
-`path`. A single byte range is optional. The session must still have that
+event. An upload may also state, in one `X-CF-Fetched` header for each fetch,
+the anonymous web fetch its bytes came from: the time the bytes were received in
+RFC 3339 UTC, the address asked for, the target of each redirect followed, and
+the address that answered, separated by single spaces. The server keeps those
+statements with the receipt only when the key that signed the session is listed
+by DID in `trusted_fetchers` in `creation.json`; list there the keys of the
+hosts that fetch for agents. When an event admits the file, the server mints
+each fetch's URL-fetch ingest and network provenance on the file's reference. An
+upload that states a fetch from any other session, or states one malformed, is
+refused. For `POST /api/fetch`, use the same authorization header and a JSON
+body with the delivered `space`, `instance`, `view`, `row`, `column`, and any
+nested `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
@@ -150,16 +159,18 @@ sets them itself, so build it from the server's revision. The compatibility
 binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
 resolves paths from the working directory.
 
-| Field          | Meaning                                                                                                                                              |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static_dir`   | Public asset directory, defaulting to `data_dir/public`.                                                                                             |
-| `data_dir`     | Required private directory containing `creation.json`.                                                                                               |
-| `listen`       | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
-| `server`       | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
-| `features`     | Arrays named `offers` and `requires`. Require `base` and offer every required feature.                                                               |
-| `compile`      | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
-| `dev_origins`  | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
-| `host_origins` | Exact page origins or HTTPS machine names under a named tailnet, on a listener of any address. Defaults to none.                                     |
+| Field             | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static_dir`      | Public asset directory, defaulting to `data_dir/public`.                                                                                                                                                                                                                                                                                                                                                                                  |
+| `data_dir`        | Required private directory containing `creation.json`.                                                                                                                                                                                                                                                                                                                                                                                    |
+| `listen`          | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                                                                                                                                                                                                                                                                                                      |
+| `server`          | Optional deployment DID. Startup checks it against the signing seed.                                                                                                                                                                                                                                                                                                                                                                      |
+| `features`        | Arrays named `offers` and `requires`. Require `base` and offer every required feature.                                                                                                                                                                                                                                                                                                                                                    |
+| `compile`         | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`.                                                                                                                                                                                                                                                                                      |
+| `dev_origins`     | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                                                                                                                                                                                                                                                                                                          |
+| `host_origins`    | Exact page origins or HTTPS machine names under a named tailnet, on a listener of any address. Defaults to none.                                                                                                                                                                                                                                                                                                                          |
+| `browser_host`    | `max_unsent_bytes` held for one session and `max_channels` for one session. A deployment that sets it offers `browser-host` and relays agent browsing between a person's hosts and the agents that may reach them.                                                                                                                                                                                                                        |
+| `display_caveats` | The caveat kinds, as full URIs, that the person's own display admits where its session lists `web-disclosure` and its chain has no acts-for link: a web page's, `https://commonfabric.org/cfc/concepts/prompt-injection-risk` in each tier and `https://commonfabric.org/cfc/concepts/prompt-influence`, all by default. Such a display shows the page's disclosure beside each value that carries them (WF7). Any other kind is refused. |
 
 Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `creation_file`, the inline `creation` policy, `max_sessions`,

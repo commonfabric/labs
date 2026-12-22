@@ -130,6 +130,37 @@ of a session of its own (AGENT-39).
   whatever role its sender stated. A part's label is tested against the ceiling
   before the part enters the context, and a part above the ceiling refuses the
   turn or the message that carried it.
+- **AGENT-58.** A profile may name a _task class_. For each prompt part
+  whose evidence the loop accepted, the loop adds
+  `Resource{class, subject, scope: {browsingScope: <the session>}}`, where
+  the class is the profile's and the subject the evidence's, as an
+  alternative to each clause of the part's label that admits `User(subject)`.
+  No other part gains it. This is R-prompt of CFC §13.13.19.10: the words the
+  person gave as a command may go to the sites of a browsing task the session
+  starts, and nothing else of the person's may.
+- **AGENT-61.** In a session that has an anonymous fetch among its tools, for
+  each prompt part whose evidence the loop accepted as a direct command, the
+  loop adds `Resource{class: "web-fetch-task", subject, scope: {conversation:
+  <the session>}}`, where the subject is the evidence's, as an alternative to
+  each clause of the part's label that admits `User(subject)`. It guards the
+  alternative with `FetchPromptCovered{textDigest, conversation, intentId}`,
+  bound to the part's words once their card numbers are masked (AGENT-59), whose
+  `intentId` is the capture of the accepted evidence. No other part gains it.
+  This is R-fetch-prompt of CFC §18.3.4: the person's words, and what a model
+  derives from them, may go in the requests of the session's anonymous fetches,
+  and nothing else of the person's may.
+- **AGENT-59.** Before any model reads a prompt part, the loop replaces each
+  payment card number in its words with words that show only its last four
+  digits, in the masked form of agent browsing's contract E. It does so once it
+  has accepted the part's evidence over the words as given. It mints that
+  evidence again over the masked words, with a binding that names the capture
+  of the evidence it accepted and the count of numbers replaced (CFC §8.10.5),
+  and keeps no digest of the words as given. The digits of a direct command's
+  numbers are held in the loop's memory alone, from when it accepts the part
+  until its turn ends, however it ends. Only a mediator is given them, with
+  the command's words, and no record, transcript, export, model request or
+  child's prompt holds them. A command of a turn that this process did not
+  accept carries no digits. A part with no accepted evidence keeps no number.
 - **AGENT-49.** A session keeps, from one turn to the next, its model context,
   the conversation's label, its handle table, and its providers. The context a
   later turn starts with holds everything the earlier runs stored, whether a run
@@ -366,10 +397,20 @@ word _provider_ alone always means a tool provider.
   endpoint, a site. Such a call is sent only when the kernel finds that the
   conversation's label, joined with the label of every value the call passes by
   handle (AGENT-38), flows to the label the configuration gives that
-  destination. The model service is such a destination for every model request,
-  and a search the model service runs itself is one for the requests of a
-  profile that turns it on. What label each kind of destination has is a row of
-  [Rulings needed](#rulings-needed).
+  destination. An anonymous fetch (TOOL-28) is held to the public web's ceiling
+  in place of the destination's label (§18.3.4, WF6). Code first discharges the
+  influence caveats in what the fetch sends, on its request alone, which acts as
+  no one, and the decision records each assessment. Then each clause left must
+  have, among its alternatives, the material-risk caveat or the release of the
+  person's words that AGENT-61 adds for the session. CFC fixes this ceiling. No
+  configured label widens it, and a deployment that gives the destination no
+  label fetches nothing. A run that holds no accepted evidence of a direct
+  command, its consent, fetches nothing either. So a run whose context holds
+  what pages wrote, or the person's own command, may fetch, and one whose
+  context holds anything else of the person's fetches nothing. The model service
+  is such a destination for every model request, and a search the model service
+  runs itself is one for the requests of a profile that turns it on. What label
+  each kind of destination has is a row of [Rulings needed](#rulings-needed).
 - **AGENT-30.** A call whose effect class is not `read` passes the gate
   only when the turn holds accepted evidence of a direct command
   (AGENT-50, AH-TOOL-4, AH-CFC-3). Context, quoted material, a skill, a
@@ -476,6 +517,70 @@ model never sees an address.
   the parent's check of AGENT-27 as any outcome does (AH-CFC-13). The child's
   transcript, its tools' outputs, and its failures' detail stay in the child's
   records (AH-DEL-3).
+- **AGENT-57.** A provider may answer a call, instead of with an outcome,
+  with the child runs it needs first, and the loop runs them, in the order
+  asked, and asks the provider again with what each returned, until the
+  provider gives the call's outcome. Each request names one of the session's
+  child profiles, gives the child's prompt as parts of the role context with
+  the labels the provider states for them, names the handles of the call the
+  child is to hold and the referents the provider names for the child alone,
+  and may give the schema the child owes in place of its profile's. A
+  mediator's call is given the words of the turn's direct commands, each with
+  its label and its evidence's subject, and a child's calls its parent's, so
+  that code can put what the person asked before a child that judges
+  consent; no other provider is given them. The child is a child run under AGENT-39 to AGENT-43: its ceiling
+  is tested against its parent's, each part and each handle against its own,
+  and it has records, limits and a terminal state of its own under the call.
+  What it returns goes to the provider with its conversation label, and to no
+  model. The loop runs such a call alone. A mediator's call is also told what
+  the run's context held beside those words and the text the harness fixed: a
+  part with no accepted evidence and no stated label, and anything that carries
+  a label of its own, an earlier turn and a tool's outcome among them, so that
+  code can tell a start that R-prompt covers (CFC BD33). A provider may say that
+  a message to the run (RUN-7) interrupts a tool's calls: a message the run's
+  model has not read cancels each child such a call runs, as canceling a run
+  does (AGENT-18), and the provider is asked again with the canceled return, so
+  the model reads the message with the call's outcome. Code that has to start an agent no
+  model chose, such as a checker of a proposed action, starts it this way.
+  The child's handle table records a referent the provider named as the
+  mediator's, by its parent's call, and a handle of the call as the
+  parent's; the audit takes a child of the parent's call to a mediator, and
+  each referent it states, on the mediator's word, and reports the passages
+  each run's answer cites, a child's among them (BD34).
+- **AGENT-60.** A mediator may list atoms in its session's ceiling, for the
+  session's person alone, and never removes one: atoms it takes from the
+  site-typed arguments of its own operations, and atoms that trusted code puts
+  only beside the person, where the ceiling already admits them there. The loop
+  adds what a mediator lists to the ceiling before it judges each of that
+  provider's calls, before it mediates each of its outcomes and before it starts
+  the children the provider asks for, and a child a provider asks for may list
+  atoms of its parent's ceiling in its own from its start, and a web page's
+  caveats, which answer to the child's observation policy and not to its
+  ceiling (CFC §13.13.19.4): a listed caveat admits a clause of caveats alone,
+  and a clause that holds a caveat beside other atoms is judged against the
+  ceiling without its caveats. A child may read a person's clauses beyond its
+  parent's ceiling only where its request says why, as CFC §13.13.19.4 allows
+  wherever what returns to the parent passes a rule that releases it, and
+  names the person, whom the loop requires to have given one of the direct
+  commands the provider was given (CFC BD22). One whose request says it
+  returns to a release, as a model call that reads the person's data for a
+  need does (CFC §13.13.19.13), may list from its start `User(p)`, the atom
+  the release rule releases on, and the loop refuses it unless it can only
+  return what it read: its profile offers it no provider's tool and no loop
+  tool but `finish` and `submit_result`, and its model no tool of the
+  service's own. One whose request says it is a browsing run's main agent
+  may have its own mediators list the person's account data and released
+  values at a site (CFC BD22). The parent records with each child's start
+  what its asker listed for it and the reason its request gave. This is how a
+  ceiling that admits an atom at every site (CFC §13.13.19.4) is held by a
+  kernel whose ceilings hold atoms and no patterns. The loop likewise lists
+  the web-page caveats of the label it gives an outcome of a provider labeled
+  by origin, which the kernel derived. What the ceiling lists, the label of
+  the model service admits too, so that what a session may read its model may
+  be shown (AGENT-56). Each event records with its labels the atoms the
+  ceiling lists when it is recorded, so a session restored after its process
+  ended lists what its last event recorded, and the audit judges each event
+  against the ceiling that event records.
 - **AGENT-43.** A child runs as a task of its parent's process, with records of
   its own. Canceling the parent cancels it, and a failure of the store in the
   child stops the parent as a failure of the store does. The parent's record
@@ -525,7 +630,19 @@ _durable_ when the sync that covers it has completed.
   content, under the work root, and is never changed (AH-OBS-1). An
   attachment's type and size are tested against the profile's bounds
   before it is shown, and its file is read under the label of the outcome
-  it belongs to (AH-OBS-2).
+  it belongs to (AH-OBS-2). A provider may list a file it stored as a
+  referent of kind `file`, whose identity is the file's digest and whose
+  shape is its media type; a provider that lists a file it did not store
+  fails the run. A tool given such a handle may read the file, and is
+  given with it every anonymous fetch of the current run whose bytes the
+  file holds (CFC §18.3.4), with its redirects, taken from the outcomes
+  the store recorded for the host's own web fetcher, and for no other
+  provider, whatever its trust.
+  The Fabric provider stores a file it is given for an argument of type
+  `BlobRef` of a verb in the space before the call, stating those fetches
+  (EFFECT-57), and passes the receipt in the handle's place. A view, and a
+  verb a person approves, takes no file: a receipt lapses before a person
+  may answer.
 - **AGENT-52.** Every record of a session is under the _work root_, in a
   directory named by the session's identifier, and an identifier that
   would name a path outside the root is refused (AH-ART-3). The work root

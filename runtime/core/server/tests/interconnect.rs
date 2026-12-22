@@ -3575,6 +3575,7 @@ async fn routed_browser_shell_delegated_engine_session_and_rejections() {
             verbs: Covered::Only(vec![]),
             reads: None,
             further: false,
+            browse: false,
         },
         now_ms.saturating_sub(1_000),
         Some(now_ms + 3_600_000),

@@ -80,8 +80,7 @@ pub(super) fn indexed(ty: &Type) -> bool {
                 .iter()
                 .any(|f| nested(&f.ty, repeated, inside || repeated)),
             Type::Optional(t) => nested(t, repeated, inside),
-            Type::Instance(_) | Type::Reference(_) => inside,
-            _ => false,
+            t => inside && handle_kind(t).is_some(),
         }
     }
     nested(ty, false, false)
@@ -107,7 +106,35 @@ fn record(
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
+/// The kind of handle a position of type `t` takes: a row, an instance, or a
+/// file of the session, which the provider stores in the space before the
+/// call.
+pub(super) fn handle_kind(t: &Type) -> Option<&'static str> {
+    match t {
+        Type::Instance(_) => Some("instance"),
+        Type::Reference(_) => Some("row"),
+        Type::Scalar(s) if s == "blob" => Some(FILE_KIND),
+        _ => None,
+    }
+}
+
+/// The schema of a position that takes a handle of `kind`, which the loop
+/// resolves at `path`, or an index into the separate handle array.
+fn handle(kind: &str, path: &str, refs: &mut Vec<ReferencePosition>, indirect: bool) -> Value {
+    if indirect {
+        return json!({"type":"integer","minimum":0,"description":format!("Index of a {kind} in handles")});
+    }
+    refs.push(ReferencePosition {
+        pointer: path.into(),
+        kind: Some(kind.into()),
+    });
+    json!({"type":"string","description":format!("A {kind} handle")})
+}
+
 fn schema(t: &Type, path: &str, refs: &mut Vec<ReferencePosition>, indirect: bool) -> Value {
+    if let Some(kind) = handle_kind(t) {
+        return handle(kind, path, refs, indirect);
+    }
     match t {
         Type::Record(fs) => record(fs, path, refs, indirect),
         Type::Union(fs) => json!({"anyOf":fs.iter().map(|f| {
@@ -116,29 +143,16 @@ fn schema(t: &Type, path: &str, refs: &mut Vec<ReferencePosition>, indirect: boo
         }).collect::<Vec<_>>()}),
         Type::Optional(t) => json!({"anyOf":[schema(t,path,refs,indirect),{"type":"null"}]}),
         Type::Array(t) => json!({"type":"array","items":schema(t,path,refs,indirect)}),
-        Type::Reference(_) | Type::Instance(_) => {
-            let kind = if matches!(t, Type::Instance(_)) {
-                "instance"
-            } else {
-                "row"
-            };
-            if indirect {
-                return json!({"type":"integer","minimum":0,"description":format!("Index of a {kind} in handles")});
-            }
-            refs.push(ReferencePosition {
-                pointer: path.into(),
-                kind: Some(kind.into()),
-            });
-            json!({"type":"string","description":format!("A {kind} handle")})
-        }
-        Type::Opened(_) => json!(false),
+        // A reference or an instance takes a handle, described above, and an
+        // opened value takes nothing.
+        Type::Reference(_) | Type::Instance(_) | Type::Opened(_) => json!(false),
         Type::Scalar(s) => match s.as_str() {
             "value" => json!(true),
             "bool" | "boolean" => json!({"type":"boolean"}),
             "int" | "time" | "date" | "enum" => json!({"type":"integer"}),
             "number" => json!({"type":"number"}),
             "null" | "unit" | "undefined" => json!({"type":"null"}),
-            "record" | "blob" => json!({"type":"object"}),
+            "record" => json!({"type":"object"}),
             s if s.starts_with("decimal(") => json!({"type":"object"}),
             _ => json!({"type":"string"}),
         },
@@ -504,5 +518,41 @@ mod tests {
         assert!(made[0].starts_with("fabric_x_finish_"));
         assert!(made[2].starts_with("fabric_x__order_"));
         assert_eq!(BTreeSet::from(made.clone()).len(), made.len());
+    }
+
+    #[test]
+    fn a_blob_argument_takes_a_file_handle() {
+        let field = |name: &str, ty| Field {
+            id: 1,
+            name: name.into(),
+            ty,
+            optional: false,
+            label: String::new(),
+        };
+        let blob = || Type::Scalar("blob".into());
+        let mut refs = vec![];
+        let input = schema(
+            &Type::Record(vec![
+                field("picture", blob()),
+                field("note", Type::Scalar("record".into())),
+            ]),
+            "",
+            &mut refs,
+            false,
+        );
+        assert_eq!(input["properties"]["picture"]["type"], "string");
+        assert_eq!(input["properties"]["note"]["type"], "object");
+        assert_eq!(
+            refs,
+            [ReferencePosition {
+                pointer: "/picture".into(),
+                kind: Some(FILE_KIND.into()),
+            }]
+        );
+        let rows = Type::Array(Box::new(Type::Record(vec![field("picture", blob())])));
+        assert!(indexed(&rows));
+        assert!(!indexed(&Type::Array(Box::new(blob()))));
+        let input = schema(&rows, "", &mut vec![], true);
+        assert_eq!(input["items"]["properties"]["picture"]["type"], "integer");
     }
 }

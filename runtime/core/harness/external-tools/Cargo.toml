@@ -7,7 +7,6 @@ publish = false
 # The loop crate and the records crate are empty on WebAssembly, so this
 # crate is too and needs nothing there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-base64 = "0.22"
 harness-loop = { path = "../loop" }
 harness-model = { path = "../model" }
 harness-records = { path = "../records" }

@@ -428,6 +428,20 @@ impl LabelDictionary {
         Ok(fits)
     }
 
+    /// Tests the writer-fit of a write that keeps its label with what it
+    /// writes: the source's clauses of the prompt caveats alone restrict no
+    /// reader, so they travel with that label rather than fit the
+    /// destination (WF8).
+    pub fn can_store_ids(
+        &mut self,
+        source: &TimedLabel,
+        destination: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        let reduced = self.resolve(source)?.without_caveats();
+        let reduced = self.intern(reduced)?;
+        self.can_write_ids(&reduced, destination)
+    }
+
     /// Tests equivalence in the pinned writer-fit relation and compares integrity.
     pub fn equivalent_ids(
         &mut self,

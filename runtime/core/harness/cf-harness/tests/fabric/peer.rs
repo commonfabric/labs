@@ -1287,6 +1287,8 @@ impl Direct {
             canceled: &self.canceled,
             files: &NoFiles,
             progress: &NoFiles,
+            commands: &[],
+            beyond: harness_loop::Beyond::BOTH,
         }
     }
 }

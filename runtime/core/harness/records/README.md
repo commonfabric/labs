@@ -132,18 +132,18 @@ added to the sent type as well, and the same test file fails until it is.
 
 ## An image of a prompt part
 
-A prompt part that is an image carries the image's bytes in `data`, as base64,
-unless the session holds the file already. A `RecordedPart` has no such member.
+A prompt part that is an image names a file of the session by its digest, its
+media type and its size. A caller puts the file first with `file.put`, whose
+bytes follow the request as they are and are in no record.
 
 ## An attachment of an external tool
 
-On both `POST /calls` and `GET /calls/{id}`, a `ToolOutcome` with attachments
-carries an `attachment_data` array. It holds one standard padded base64 string
-per entry in `view.attachments`, in the same order. Omit it for a view without
-attachments. The provider checks each decoded length against `bytes` and the
-SHA-256 digest against `digest` before storing the files. Stored outcomes keep
-only the attachment metadata. See the
-[example](examples/ToolOutcome.attachment.json) and the
+A `ToolOutcome` names each attachment in `view.attachments` by its digest, its
+media type and its size. The endpoint serves the bytes of each, as they are, at
+`GET /calls/{id}/attachments/{digest}`. The provider checks each length against
+`bytes` and the SHA-256 digest against `digest` before storing the files, and
+holds an outcome's attachments together to the bound of one response's body. See
+the [example](examples/ToolOutcome.attachment.json) and the
 [standalone endpoint and schema release](../reference-endpoint/README.md).
 
 ## Schema names and revisions

@@ -12,6 +12,8 @@ pub mod live_root;
 #[path = "lifecycle_tests.rs"]
 mod tests;
 
+use commonfabric_core_kernel::WEB_PAGE_CAVEATS;
+use commonfabric_core_protocol::session::DISCLOSURE;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -47,6 +49,8 @@ pub struct Build {
 pub struct SessionConfig {
     pub limits: crate::queue::Limits,
     pub presence: Option<PresenceLimits>,
+    /// The bounds of the browser relay, where the deployment relays one.
+    pub browser_host: Option<crate::browser::Limits>,
     /// Delegated sessions require explicit caps and a home-space provider.
     pub delegations: Option<chain::Policy>,
     pub authority: Option<String>,
@@ -54,6 +58,10 @@ pub struct SessionConfig {
     pub lifetime_ms: u64,
     pub valid_for_ms: u64,
     pub features: Features,
+    /// The caveat kinds a session that lists `web-disclosure` admits at its
+    /// display: some or all of a web page's, in any tier (WF7, pending as
+    /// the kernel's `can_access` marks).
+    pub display_caveats: Vec<String>,
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
@@ -66,12 +74,14 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             presence: None,
+            browser_host: None,
             authority: None,
             delegations: Some(chain::Policy::local()),
             max_sessions: 8,
             lifetime_ms: 3_600_000,
             valid_for_ms: 60_000,
             features: Features::default(),
+            display_caveats: WEB_PAGE_CAVEATS.map(Into::into).into(),
             limits: Default::default(),
             builds: vec![],
             server_build: env!("CARGO_PKG_VERSION").into(),
@@ -137,12 +147,18 @@ struct Registry {
 pub struct Sessions(
     Arc<Mutex<Registry>>,
     Option<crate::presence::dispatch::Relay>,
+    Option<crate::browser::Hub>,
 );
 
 impl Sessions {
     /// Bound only for a deployment configured with presence limits.
     pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
         self.1.as_ref()
+    }
+
+    /// Bound only for a deployment configured with browser relay limits.
+    pub fn browser(&self) -> Option<&crate::browser::Hub> {
+        self.2.as_ref()
     }
 
     /// Revokes incompatible tokens before notifying their socket writers.
@@ -295,6 +311,22 @@ impl Deployment {
         {
             return Err("Invalid presence limits".into());
         }
+        let browser_feature = commonfabric_core_protocol::browser::FEATURE;
+        if config
+            .browser_host
+            .is_some_and(|l| l.max_unsent_bytes == 0 || l.max_channels == 0)
+            || (config.features.offers.iter().any(|f| f == browser_feature)
+                && config.browser_host.is_none())
+        {
+            return Err("Invalid browser relay limits".into());
+        }
+        if !config
+            .display_caveats
+            .iter()
+            .all(|kind| WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+        {
+            return Err("Invalid display caveats".into());
+        }
         if config.max_sessions == 0
             || config.lifetime_ms == 0
             || config.lifetime_ms > u32::MAX as u64
@@ -311,6 +343,7 @@ impl Deployment {
             config
                 .presence
                 .and_then(crate::presence::dispatch::Relay::new),
+            config.browser_host.map(crate::browser::Hub::new),
         );
         Ok(Self {
             key: Arc::new(key),
@@ -441,6 +474,11 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let release_session = supports(RELEASE_SESSION);
+        let display_caveats = if supports(DISCLOSURE) && !verified.acts_for() {
+            self.config.display_caveats.clone()
+        } else {
+            Vec::new()
+        };
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -486,6 +524,23 @@ impl Deployment {
             requirements.understands.iter().any(|f| f == FEATURE)
                 && registry.features.offers.iter().any(|f| f == FEATURE)
         });
+        let browser_feature = commonfabric_core_protocol::browser::FEATURE;
+        let browser = (requirements
+            .understands
+            .iter()
+            .any(|f| f == browser_feature)
+            && registry
+                .features
+                .offers
+                .iter()
+                .any(|f| f == browser_feature))
+        .then_some((
+            verified.access_principal().0,
+            crate::browser::Rights {
+                may_host: !verified.acts_for(),
+                may_reach: verified.browses(),
+            },
+        ));
         registry.sessions.insert(
             token,
             Active {
@@ -507,7 +562,11 @@ impl Deployment {
                 .features
                 .offers
                 .iter()
-                .filter(|f| *f != FEATURE && *f != RELEASE_SESSION)
+                .filter(|f| {
+                    *f != FEATURE
+                        && *f != RELEASE_SESSION
+                        && *f != commonfabric_core_protocol::browser::FEATURE
+                })
                 .cloned()
                 .collect(),
             principal: acting,
@@ -531,6 +590,9 @@ impl Deployment {
         {
             relay.connect(public_id, principal);
         }
+        let browser = browser.and_then(|(person, rights)| {
+            Some(self.sessions.browser()?.join(public_id, person, rights))
+        });
         let lease = Lease {
             signed,
             routed: false,
@@ -539,8 +601,10 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             release_session,
+            display_caveats,
             interaction,
             presence,
+            browser,
             authority: authority.to_owned(),
             sessions: self.sessions.clone(),
             public_id,
@@ -732,8 +796,10 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             release_session: false,
+            display_caveats: Vec::new(),
             interaction,
             presence: None,
+            browser: None,
             authority: authority.to_owned(),
             sessions: self.sessions.clone(),
             public_id,
@@ -759,8 +825,13 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub release_session: bool,
+    /// The caveat kinds the session's display admits.
+    pub display_caveats: Vec<String>,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
+    /// The session's place in the browser relay, where it listed the
+    /// feature.
+    pub browser: Option<crate::browser::Joined>,
     pub authority: String,
     sessions: Sessions,
 

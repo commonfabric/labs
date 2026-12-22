@@ -27,13 +27,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::Engine;
 use harness_records::{
     Attachment, Call, CapabilityDescription, ConnectParams, ConnectResult, Digest,
-    EventsFollowParams, EventsReadParams, ExportParams, IdempotencyKey, ImageData, PartContent,
-    Profile, ProfileChoice, PromptPart, ProtocolError, ProviderSource, Request, RequestId,
-    SessionId, SessionOpenParams, SessionParams, SessionResult, TurnMessageParams, TurnResult,
-    TurnStartParams,
+    EventsFollowParams, EventsReadParams, ExportParams, FilePutParams, FilePutResult,
+    IdempotencyKey, PartContent, Profile, ProfileChoice, PromptPart, ProtocolError, ProviderSource,
+    Request, RequestId, SessionId, SessionOpenParams, SessionParams, SessionResult,
+    TurnMessageParams, TurnResult, TurnStartParams,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -117,25 +116,25 @@ impl Place {
     }
 }
 
-/// The prompt part a scenario states, as it is sent. The files an image
-/// names are in `workspace`, and `captures` are those of the session.
+/// The prompt part a scenario states, as it is sent, with the bytes of the
+/// file an image part names, which are put first. The files an image names
+/// are in `workspace`, and `captures` are those of the session.
 pub fn part(
     captures: &mut Captures,
     part: &Part,
     workspace: &Path,
-) -> Result<PromptPart, DriverError> {
+) -> Result<(PromptPart, Option<Vec<u8>>), DriverError> {
     let (content, data) = match &part.image {
         None => (PartContent::Text(part.text.clone()), None),
         Some(image) => {
             let bytes = fs::read(workspace.join(&image.file))
                 .map_err(|error| failed(format!("{}: {error}", image.file)))?;
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let attachment = Attachment {
                 digest: Digest::of(&bytes),
                 media_type: image.media_type.clone(),
                 bytes: bytes.len() as u64,
             };
-            (PartContent::Image(attachment), Some(ImageData(data)))
+            (PartContent::Image(attachment), Some(bytes))
         }
     };
     let evidence = match &part.evidence {
@@ -153,13 +152,15 @@ pub fn part(
             &part.text,
         )),
     };
-    Ok(PromptPart {
-        role: part.role,
-        content,
-        label: part.label.clone(),
-        evidence,
+    Ok((
+        PromptPart {
+            role: part.role,
+            content,
+            label: part.label.clone(),
+            evidence,
+        },
         data,
-    })
+    ))
 }
 
 /// The source of a mount that stands for the scenario's workspace.
@@ -535,6 +536,37 @@ impl Connection {
             return Err(failed(format!("a request could not be sent: {error}")));
         }
         Ok(())
+    }
+
+    /// Puts `bytes` as a file of `session` with `file.put`, the bytes
+    /// following the request as they are.
+    pub fn put(
+        &mut self,
+        session: &SessionId,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<Result<FilePutResult, ProtocolError>, DriverError> {
+        let call = Call::FilePut(FilePutParams {
+            session: session.clone(),
+            media_type: media_type.into(),
+            bytes: bytes.len() as u64,
+        });
+        let id = self.send(&call)?;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| failed("the connection's input is closed"))?;
+        // A harness may end the connection when it refuses the request, so a
+        // write can fail after the refusal was sent.
+        let written = writer.write_all(bytes).and_then(|()| writer.flush());
+        match (self.response(&id), written) {
+            (Ok(Err(refused)), _) => Ok(Err(refused)),
+            (_, Err(error)) => Err(failed(format!("a file could not be sent: {error}"))),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(Ok(result)), Ok(())) => serde_json::from_value(result)
+                .map(Ok)
+                .map_err(|error| failed(format!("the result of `file.put`: {error}"))),
+        }
     }
 
     /// Sends a request and returns its identifier.
@@ -930,11 +962,23 @@ impl BinarySession {
         }
     }
 
+    /// The prompt parts `parts` state, after the file of each image is put.
     fn parts(&mut self, parts: &[Part]) -> Result<Vec<PromptPart>, DriverError> {
-        parts
-            .iter()
-            .map(|part| self::part(&mut self.captures, part, &self.workspace))
-            .collect()
+        let mut sent = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (part, bytes) = self::part(&mut self.captures, part, &self.workspace)?;
+            if let (Some(bytes), Some(image)) = (bytes, part.content.as_image()) {
+                let session = self.session.clone();
+                self.process
+                    .connection
+                    .put(&session, &image.media_type, &bytes)?
+                    .map_err(|refused| {
+                        failed(format!("`file.put` was refused: {}", refused.message))
+                    })?;
+            }
+            sent.push(part);
+        }
+        Ok(sent)
     }
 
     fn prompt(&mut self, call: &Call) -> Result<Accepted, DriverError> {

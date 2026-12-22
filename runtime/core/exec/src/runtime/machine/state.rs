@@ -1061,11 +1061,17 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks writer authority, confidentiality and the declared integrity floor.
+    /// `stored` where the write keeps its label with what it writes, a
+    /// field's value or a created row's existence: there a clause of the
+    /// prompt caveats alone travels with it rather than fits the ceiling
+    /// (WF8). A removal,
+    /// a reorder or a send keeps none, and fits whole.
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
         site: &InstructionSite,
+        stored: bool,
     ) -> Step<()> {
         let policy = self
             .environment
@@ -1094,10 +1100,10 @@ impl Machine<'_, '_, '_> {
         }
         let allowed = self.writer_allowed(destination)
             && (match existence_ceiling {
-                Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
+                Some(ceiling) => self.fits(label, ceiling, stored)?,
                 None => true,
             })
-            && self.labels.can_write_ids(label, &policy.ceiling)?
+            && self.fits(label, &policy.ceiling, stored)?
             && match &policy.integrity {
                 Some(floor) => self.labels.satisfies_integrity_id(floor, label)?,
                 None => true,
@@ -1106,6 +1112,14 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::write_refused(site));
         }
         Ok(())
+    }
+
+    fn fits(&mut self, label: &TimedLabel, ceiling: &TimedLabel, stored: bool) -> Step<bool> {
+        Ok(if stored {
+            self.labels.can_store_ids(label, ceiling)?
+        } else {
+            self.labels.can_write_ids(label, ceiling)?
+        })
     }
 
     /// Only the installed entry handler can witness its own field writes.
@@ -1206,7 +1220,7 @@ impl Machine<'_, '_, '_> {
                 self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site), staged)?;
-                self.admit(&entry.destination, &value.label, &entry.site)?;
+                self.admit(&entry.destination, &value.label, &entry.site, true)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -1215,11 +1229,12 @@ impl Machine<'_, '_, '_> {
                     .ok_or_else(Failure::policy_unavailable)?;
                 let existence = self.row_existence(key)?;
                 let readable_at = Self::join(self.labels, declared, &existence)?;
-                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
+                if !self.labels.can_store_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
             } else {
-                self.admit(&entry.destination, &entry.label, &entry.site)?;
+                let created = matches!(entry.change, Change::Create(..));
+                self.admit(&entry.destination, &entry.label, &entry.site, created)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
@@ -1232,6 +1247,7 @@ impl Machine<'_, '_, '_> {
                         &Destination::Field(key.relation, *field),
                         &value.label,
                         &entry.site,
+                        true,
                     )?;
                 }
             }

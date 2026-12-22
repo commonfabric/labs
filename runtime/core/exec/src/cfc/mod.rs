@@ -1,7 +1,9 @@
 //! Authenticated execution context and caller-visible delivery gates.
 
 use commonfabric_core_ir::plan::{self as ir, AtomParameter, atom_kind};
-use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, make_principal};
+use commonfabric_core_kernel::{
+    Atom, IntegrityPattern, MemoPosition, WEB_PAGE_CAVEATS, make_principal,
+};
 use std::rc::Rc;
 
 /// Evidence resolved for one viewer at the release position.
@@ -10,6 +12,10 @@ pub struct Access {
     pub facts: Vec<Atom>,
     pub display: Vec<Atom>,
     pub required: Vec<IntegrityPattern>,
+    /// The caveat kinds the viewer's display admits: it is marked for the
+    /// person alone, and shows each web page's disclosure beside a value
+    /// that carries the page's caveats (WF7).
+    pub display_caveats: Vec<String>,
 }
 
 impl Access {
@@ -23,7 +29,13 @@ impl Access {
             }
             Clearance::new(&make_principal(time, facts), &self.required, position)
         };
-        (resolve(&self.facts), resolve(&self.display))
+        // A clause of the prompt caveats alone restricts no reader, so code
+        // admits them (WF8); what it derives keeps them, and each sink checks
+        // them: the display here, for the kinds it admits (WF7).
+        (
+            resolve(&self.facts).admitting(WEB_PAGE_CAVEATS.map(Into::into).into()),
+            resolve(&self.display).admitting(self.display_caveats.clone()),
+        )
     }
 }
 

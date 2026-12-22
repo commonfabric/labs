@@ -5943,6 +5943,7 @@ pub(super) mod tests {
                     spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
                     role: Role::Reader,
                     further: false,
+                    browse: false,
                     verbs: Covered::Only(vec![]),
                     reads: None,
                 },
@@ -9714,7 +9715,13 @@ export const Work = pattern((s: PatternState<State>) => {
         let modified = marker.metadata()?.modified()?;
         // Re-arm the idle job twice with exactly the same marker timestamp.
         for bytes in [b"first".as_slice(), b"second"] {
-            let result = shared.upload(shared.turn(id).await?, &peer, "text/plain".into(), bytes);
+            let result = shared.upload(
+                shared.turn(id).await?,
+                &peer,
+                "text/plain".into(),
+                bytes,
+                &[],
+            );
             assert!(matches!(result, Ok(Some(Ok(_)))));
             assert_eq!(marker.metadata()?.modified()?, modified);
             assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
@@ -9736,6 +9743,75 @@ export const Work = pattern((s: PatternState<State>) => {
                 0
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_upload_states_a_fetch_only_in_a_session_a_trusted_key_signed() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _out) = connect(&host);
+        let (_delegated_lease, harness, _harness_out) =
+            connect_writer(&host, AuthorityCase::Delegate);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                max_file_bytes: 100,
+                max_pending_file_bytes: 1000,
+                upload_lifetime_ms: 60_000,
+                trusted_fetchers: [crate::auth::did(&harness.session.session_signing_key)].into(),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let fetch = |url: &str| super::super::Fetched {
+            received_at: "2026-12-20T10:00:00Z".into(),
+            url: url.into(),
+            redirects: Vec::new(),
+            final_url: "https://b.example/pic.png".into(),
+        };
+        let stated = [fetch("https://a.example/go")];
+        let upload = async |peer: &Peer, bytes: &[u8], fetched: &[super::super::Fetched]| {
+            matches!(
+                shared.upload(
+                    shared.turn(id).await.unwrap(),
+                    peer,
+                    "image/png".into(),
+                    bytes,
+                    fetched
+                ),
+                Ok(Some(Ok(_)))
+            )
+        };
+        assert!(upload(&harness, b"picture", &stated).await);
+        assert!(!upload(&owner, b"other", &stated).await);
+        assert!(!upload(&harness, b"third", &[fetch("ftp://a.example/go")]).await);
+        assert!(upload(&owner, b"plain", &[]).await);
+        let turn = shared.turn(id).await?;
+        let path = turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .path()
+            .with_file_name("files.sqlite");
+        drop(turn);
+        let db = rusqlite::Connection::open(path)?;
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT url, final_url FROM fetched")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            [(
+                "https://a.example/go".into(),
+                "https://b.example/pic.png".into()
+            )]
+        );
         Ok(())
     }
 

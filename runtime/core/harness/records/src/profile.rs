@@ -516,6 +516,12 @@ pub struct Profile<S = SecretValue> {
     /// with the class `timeout` (TOOL-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u64>,
+    /// The class of the `Resource` alternative the loop adds to the
+    /// subject's clause of each prompt part whose evidence it accepted,
+    /// scoped to the session as `browsingScope` (AGENT-58), such as
+    /// `browser-task` for a profile that may start browsing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// A profile as a snapshot holds it: the profile a session was accepted
@@ -535,6 +541,18 @@ impl<S> ToolEndpoint<S> {
 }
 
 impl<S> Profile<S> {
+    /// Whether a run of the profile can do nothing but return what it read:
+    /// no provider offers it a tool, its model has no native tool, and the
+    /// loop offers it none but those that end its run.
+    pub fn returns_only(&self) -> bool {
+        self.providers.iter().all(|entry| entry.tools.is_empty())
+            && self.model.native_tools.is_empty()
+            && self
+                .loop_tools
+                .iter()
+                .all(|tool| matches!(tool, LoopTool::Finish | LoopTool::SubmitResult))
+    }
+
     /// The profile with `convert` applied to each secret. A harness makes
     /// the profile of a snapshot this way, with the function that digests a
     /// secret.
@@ -580,6 +598,7 @@ impl<S> Profile<S> {
             attachments: self.attachments,
             idle_ms: self.idle_ms,
             pending_ms: self.pending_ms,
+            task: self.task,
         }
     }
 }

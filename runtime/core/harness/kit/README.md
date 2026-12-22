@@ -9,15 +9,11 @@ and reported. It links `harness-records` and no other crate of the harness.
 The kit records gateway, tool endpoint and browser host requests and reads the
 export. A scenario with a `rows` fixture is reported as `unsupported`.
 
-**Tier 1 holds the browsing scenarios** (H.11, T-TOOL-11, T-AGENT-7 and
-T-AGENT-10). They are Rust integration tests in
-[`harness-binary`](../cf-harness/tests/browsing.rs) and
-[`harness-browsing`](../browsing/tests/browsing.rs). The binary tests drive the
-control protocol and audit the exports. The scripted host uses a loopback socket
-and a reserved `.test` origin. It records operations by connection, can return
-page data or hold a reply until disconnect, and needs no browser, website, model
-service or sandbox. The [host protocol](../browsing/README.md) also serves
-deployments that supply a real browser.
+**The browsing scenarios are not the kit's.** The kit links no harness crate
+(HTEST-8), and the browser protocol is the browsing crate's, so the browsing
+provider's tests run against a stand-in host in
+[`harness-browsing`'s tests](../browsing/tests/provider.rs), and the row
+server's relay has tests of its own in the server crate.
 
 | Part                               | File                             |
 | ---------------------------------- | -------------------------------- |

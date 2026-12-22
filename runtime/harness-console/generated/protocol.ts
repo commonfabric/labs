@@ -14,6 +14,7 @@ export type Methods = {
   "events.follow": { params: EventsFollowParams; result: EventsFollowResult };
   "events.stop": { params: EventsStopParams; result: EventsStopResult };
   "export": { params: ExportParams; result: ExportResult };
+  "file.put": { params: FilePutParams; result: FilePutResult };
 };
 
 export type EventFrame = { "event": SentEvent; "follow": RequestId };
@@ -110,6 +111,14 @@ export type ExportParams = { "directory": string; "session": SessionId };
 
 export type ExportResult = { "directory": string; "files": Array<string> };
 
+export type FilePutParams = {
+  "bytes": number;
+  "media_type": string;
+  "session": SessionId;
+};
+
+export type FilePutResult = { "file": Attachment };
+
 export type SentEvent = ShownEvent | WithheldEvent;
 
 export type RequestId = string;
@@ -157,6 +166,7 @@ export type Profile = {
   "prompt_confidentiality"?: Confidentiality;
   "providers"?: Array<ProviderEntry>;
   "skills"?: Array<string>;
+  "task"?: string | null;
   "working_directory": string;
 };
 
@@ -222,7 +232,6 @@ export type SessionSummary = {
 };
 
 export type PromptPart = {
-  "data"?: ImageData | null;
   "evidence"?: PromptEvidence | null;
   "label"?: Label | null;
   "role": PromptRole;
@@ -235,6 +244,12 @@ export type TurnId = string;
 export type Label = {
   "confidentiality": Array<Array<Atom>>;
   "integrity": Array<IntegrityAtom>;
+};
+
+export type Attachment = {
+  "bytes": number;
+  "digest": Digest;
+  "media_type": string;
 };
 
 export type ShownEvent =
@@ -386,7 +401,15 @@ export type Atom =
   | { "space_reader": { "principal": string; "space": Array<number> } }
   | "custody_seal"
   | { "runtime": { "environment": RuntimeEnvironment } }
-  | { "redacted": { "digest": Array<number> } };
+  | { "redacted": { "digest": Array<number> } }
+  | {
+    "resource": {
+      "class": string;
+      "scope": Record<string, string>;
+      "subject": string;
+    };
+  }
+  | { "caveat": { "kind": string; "source": { "web_page": string } } };
 
 export type Timestamp = number;
 
@@ -407,14 +430,6 @@ export type RunState = {
 
 export type SessionStatus = "open" | "closed" | "failed";
 
-export type Attachment = {
-  "bytes": number;
-  "digest": Digest;
-  "media_type": string;
-};
-
-export type ImageData = string;
-
 export type PromptEvidence = {
   "influence": PromptSlotInfluence;
   "label": Label;
@@ -428,9 +443,58 @@ export type IntegrityAtom =
   | { "policy_certified": { "enforcer"?: Atom | null; "policy_id": string } }
   | { "authored_by": { "message_id"?: string | null; "sender": string } }
   | { "external_ingest": ExternalIngest }
+  | {
+    "network_provenance": {
+      "code_hash"?: string | null;
+      "host": string;
+      "tls": boolean;
+    };
+  }
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
-  | { "prompt_slot_influence": PromptSlotInfluence };
+  | { "prompt_slot_influence": PromptSlotInfluence }
+  | {
+    "release_decided": {
+      "declassifier": string;
+      "intent_id": string;
+      "site": string;
+      "value_digest": string;
+    };
+  }
+  | {
+    "answer_released": {
+      "intent_id": string;
+      "person": string;
+      "site": string;
+      "structure_digest": string;
+    };
+  }
+  | {
+    "need_released": {
+      "basis": string;
+      "browsing_scope": string;
+      "intent_id": string;
+      "need": string;
+      "value_digest": string;
+    };
+  }
+  | {
+    "fetch_prompt_covered": {
+      "conversation": string;
+      "intent_id": string;
+      "text_digest": string;
+    };
+  }
+  | {
+    "generalized": {
+      "by": string;
+      "input_digest": string;
+      "level": string;
+      "value_digest": string;
+    };
+  };
+
+export type Digest = string;
 
 export type SessionOpened = { "profile"?: ProfileName | null };
 
@@ -596,8 +660,6 @@ export type RunStatus =
   | { "status": "completed" }
   | { "status": "failed" }
   | { "status": "cancelled" };
-
-export type Digest = string;
 
 export type PromptSlotInfluence = {
   "event_id"?: string | null;

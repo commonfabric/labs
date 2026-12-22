@@ -67,6 +67,9 @@ pub(crate) struct ConfiguredProviders {
     pub(crate) destinations: DestinationLabels,
     pub(crate) home: PathBuf,
     pub(crate) scripts: BTreeMap<String, Digest>,
+    /// What reading runs' agents answered, which every browsing provider of
+    /// the harness shares.
+    pub(crate) readings: Arc<harness_browsing::Readings>,
 }
 
 impl Providers for ConfiguredProviders {
@@ -84,8 +87,7 @@ impl Providers for ConfiguredProviders {
         child: &SnapshotProfile,
     ) -> Result<(), Fault> {
         let hidden = harness_sandbox::Sandbox::validate_child(parent, child)?;
-        Knowledge::validate_child(child, &hidden)?;
-        Browsing::validate_child(parent, child)
+        Knowledge::validate_child(child, &hidden)
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
@@ -107,9 +109,9 @@ impl Providers for ConfiguredProviders {
             ProviderSource::BuiltIn { provider, .. } if provider == "knowledge" => {
                 Ok(Arc::new(Knowledge::new(entry, &self.home, &self.work)?))
             }
-            ProviderSource::BuiltIn { provider, .. } if provider == "browsing" => {
-                Ok(Arc::new(Browsing::new(entry, destination())?))
-            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "browsing" => Ok(Arc::new(
+                Browsing::new(entry, None)?.with_readings(self.readings.clone()),
+            )),
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))
             }

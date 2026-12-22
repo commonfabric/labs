@@ -8,6 +8,7 @@ use commonfabric_core_server::{
     compile::{CompileConfig, CompileMode},
     directory::CreationPolicy,
     http::serve_directory,
+    lifecycle::SessionConfig,
 };
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -25,6 +26,16 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
+        Self::start_with(dir, addr, deployment, Default::default()).await
+    }
+
+    /// Like [`Server::start`], except that the sessions take `config`.
+    pub(super) async fn start_with(
+        dir: &Path,
+        addr: Option<SocketAddr>,
+        deployment: u8,
+        config: SessionConfig,
+    ) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let listener = TcpListener::bind(addr.unwrap_or(([127, 0, 0, 1], 0).into()))
@@ -35,13 +46,14 @@ impl Server {
         let task = tokio::spawn(serve_directory(
             listener,
             public,
-            Auth::new(key(deployment), Default::default()).unwrap(),
+            Auth::new(key(deployment), config).unwrap(),
             dir.join("spaces"),
             CreationPolicy {
                 creators: [(key(1).did().to_string(), 2), (key(2).did().to_string(), 1)].into(),
                 max_file_bytes: 300_000,
                 max_pending_file_bytes: 500_000,
                 upload_lifetime_ms: 60_000,
+                trusted_fetchers: [key(1).did().to_string()].into(),
                 ..Default::default()
             },
             CompileConfig {
@@ -66,12 +78,22 @@ impl Server {
     }
 
     pub(super) async fn connect(&self, journal: Journal, signer: u8) -> Client {
+        self.connect_with(journal, signer, ClientConfig::default())
+            .await
+    }
+
+    pub(super) async fn connect_with(
+        &self,
+        journal: Journal,
+        signer: u8,
+        config: ClientConfig,
+    ) -> Client {
         Client::connect_with_config(
             &format!("ws://{}", self.addr),
             credentials(signer, self.deployment),
             journal,
             None,
-            ClientConfig::default(),
+            config,
         )
         .await
         .unwrap()

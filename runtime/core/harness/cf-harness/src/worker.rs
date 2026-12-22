@@ -484,7 +484,6 @@ impl Worker {
                 content: "An earlier run may have acted on this request.".into(),
                 label: (!context.is_public()).then_some(context),
                 evidence: None,
-                data: None,
             });
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
@@ -535,7 +534,6 @@ impl Worker {
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
                 evidence,
-                data: None,
             });
         }
         parts
@@ -720,16 +718,26 @@ impl Worker {
                         _permit: permit.take().expect("run admitted"),
                     })
                 };
-                let ended = tokio::select! {
+                let run = self.run(&row, lease.clone());
+                tokio::pin!(run);
+                let (ended, finished) = tokio::select! {
                     biased;
                     result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
-                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
-                    result = self.run(&row, lease.clone()) => result,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => (result, false),
+                    result = &mut run => (result, true),
                 };
                 // The next pass records the cancellation, which leaves the
                 // claim's signal unset until then.
                 if updates.borrow().as_ref().is_some_and(Request::canceled) {
                     continue;
+                }
+                // A request that stopped being live cancels its run, which
+                // then ends, and its session closes, ending what the
+                // session's providers hold for it, such as a browsing scope
+                // (RUN-15).
+                if !finished && lease.signal.is_canceled() {
+                    run.await?;
+                    eprintln!("cf-harness: a request stopped being live; its session is closed.");
                 }
                 return ended;
             }
@@ -977,7 +985,6 @@ impl Worker {
                     content: serde_json::to_string(&handles)?.into(),
                     label: Some(row.response.clone()),
                     evidence: None,
-                    data: None,
                 });
             }
             self.service
@@ -1552,6 +1559,7 @@ mod tests {
                 label_assumed: false,
                 event: None,
                 conversation: conversation.clone(),
+                listed: Vec::new(),
             };
             let (text, bound) = completed(outcome, Some(labels), false).unwrap();
             assert_eq!(text, message);
