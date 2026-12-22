@@ -326,13 +326,28 @@ tag 0 and a CRAB message, tag 1 and the server's epoch (stale epoch), or tag 2
 followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
 last frame on its stream.
 
-The server serves each stream as a session of its own: the principal acting as
-itself, with no delegation chain, scope or read grant, through the same dispatch
-as the session socket. A request may act only on the header's space, and the
-server answers any other with its refusal, as it answers a request for a space
-the session cannot see. The router renews the client's session, so a renewal on
-a stream ends it. A session that ends for another reason ends the stream without
-a CRAB `closing`, since the router's client session goes on.
+The server serves each stream under a lease of its own: the principal acting as
+itself, or with the delegation the header carries, through the same dispatch as
+the session socket. A request may act only on the header's space, and the server
+answers any other with its refusal, as it answers a request for a space the
+session cannot see. The router renews the client's session, so a renewal on a
+stream ends it. A session that ends for another reason ends the stream without a
+CRAB `closing`, since the router's client session goes on.
+
+A client may name only an identifier the server has sent to its session
+([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+The router splits one client session into a stream for each space, so the server
+keeps those identifiers for the client session: an event on one stream can carry
+a reference the server sent on another. Streams belong to the same session when
+the router's certificate identity and the header's session identifier,
+principal, binding and delegation are all equal. The identifiers are dropped
+when the session's last stream closes. A router must draw the session identifier
+at random for each client session it authenticates and never take it from the
+client. A stream whose session identifier is zero shares with no other.
+
+The server logs `Refused event` with the reason class of an event it refuses, a
+pseudonym for the space that lasts until the process exits, and the router if
+there is one. It logs at most 32 for each stream or socket session.
 
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and

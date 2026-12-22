@@ -1112,6 +1112,7 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
 pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
+    pub(crate) routed_sessions: crate::resolve::RoutedSessions,
     lookups: LookupPool,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
@@ -1189,6 +1190,7 @@ pub async fn serve(
     let state = Arc::new(HttpState {
         builds: Mutex::new(Arc::new(builds)),
         peers: Mutex::default(),
+        routed_sessions: Default::default(),
         directory,
         compiler,
         compile_frame,
@@ -1443,7 +1445,7 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
     endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
 }
 
-/// Serves each stream a router opens as a session of its own.
+/// Serves each stream a router opens under a lease of its own.
 async fn router_connection(
     state: Arc<HttpState>,
     gate: Arc<dyn crate::interconnect::InterconnectGate>,

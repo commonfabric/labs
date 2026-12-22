@@ -14,6 +14,7 @@ use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
+    resolve::RoutedSession,
 };
 use commonfabric_core_abi::administration::{self, Options};
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
@@ -1983,11 +1984,13 @@ async fn multiplex(
     result
 }
 
-/// Serves one interconnect stream as one session: the header's principal
-/// acting as itself, confined to the header's space, while `gate` admits
-/// that space at the header's epoch. A refusal is the stream's last frame.
-/// The router renews and ends the client's session, so a session that ends
-/// here for any other reason ends the stream without a CRAB `closing`.
+/// Serves one interconnect stream under a lease of its own: the header's
+/// principal acting as itself, confined to the header's space, while `gate`
+/// admits that space at the header's epoch. The stream shares the identifiers
+/// sent to its client with the other streams of the same routed session. A
+/// refusal is the stream's last frame. The router renews and ends the
+/// client's session, so a session that ends here for any other reason ends
+/// the stream without a CRAB `closing`.
 pub(super) async fn routed(
     state: Arc<HttpState>,
     gate: Arc<dyn InterconnectGate>,
@@ -2056,6 +2059,7 @@ pub(super) async fn routed(
         let _ = recv.stop(refused);
         return;
     }
+    let routed_session = RoutedSession::new(router_identity.as_deref(), &header);
     let scope = Arc::new(Scope {
         space: header.space,
         epoch: header.target_epoch,
@@ -2100,6 +2104,9 @@ pub(super) async fn routed(
             };
             let mut routing = register(&state, &lease, session, verified)?;
             routing.scope = Some((scope.clone(), changes));
+            if let Some(session) = routed_session {
+                routing.peer.share_ids(state.routed_sessions.join(session));
+            }
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {

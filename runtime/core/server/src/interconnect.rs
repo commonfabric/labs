@@ -10,7 +10,9 @@
 //! stream as one session of that principal acting as itself, confined to
 //! that space, and only while its [`InterconnectGate`] admits the space at
 //! that epoch. The host trusts the header because only a router holding a
-//! certificate from the configured client roots can connect.
+//! certificate from the configured client roots can connect. The streams of
+//! one client session share the identifiers the host has sent it, so a
+//! client can send a space a reference it received from another space.
 //!
 //! After the header each direction is a sequence of frames, a `u32`
 //! little-endian length and then that many bytes. Towards the host a frame
@@ -549,8 +551,10 @@ impl std::fmt::Debug for SessionBinding {
 /// does not know, to write it again, and acts on none of it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamOpenHeader {
-    /// The router's client session, for diagnostics. Each stream is a
-    /// session of its own on the host.
+    /// The router's client session. The host admits an identifier on a
+    /// stream if it sent that identifier on any open stream with the same
+    /// session, router, principal, binding and delegation. A router draws it
+    /// at random for each client session. Zero names none.
     pub session_id: [u8; 16],
     /// The principal the router verified, acting as itself: the digest its
     /// `did:peer:3` carries, which is SHA-256 of its `did:peer:2` key.
