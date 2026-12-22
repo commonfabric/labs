@@ -2361,8 +2361,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     };
     use commonfabric_core_abi::session::ClientKind;
     use commonfabric_core_client::{
-        Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
-        parse_lenient, space,
+        Address, BusyRetry, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle,
+        at, parse_lenient, space,
     };
     use futures_util::SinkExt;
     use serde_json::json;
@@ -2373,12 +2373,13 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         install_with_bindings(client, n, text, false).await
     }
 
-    async fn install_with_bindings(
+    // Saves a source in a space of its own. Returns the space's
+    // `instantiate` verb and the saved reply.
+    async fn save_source(
         client: &mut Client,
         n: u8,
         text: &str,
-        intersecting: bool,
-    ) -> HostResult<Address> {
+    ) -> HostResult<(Address, serde_json::Value)> {
         let created = client.create(false, None, [n; 32]).await?;
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
         let save = Save {
@@ -2396,6 +2397,16 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         let saved = client.send_save(&base, save).await?;
         assert_eq!(saved["status"], "committed", "{saved}");
         let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+        Ok((verb, saved))
+    }
+
+    async fn install_with_bindings(
+        client: &mut Client,
+        n: u8,
+        text: &str,
+        intersecting: bool,
+    ) -> HostResult<Address> {
+        let (verb, saved) = save_source(client, n, text).await?;
         let bindings = if intersecting {
             let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
             let input =
@@ -3117,6 +3128,33 @@ export const Book = pattern((s:PatternState<State>)=>({
         let warm = exchange(&mut socket, subscribe("headings", true, 2)).await;
         assert_eq!(titles(warm), ["Empty", "Empty"]);
         drop(held);
+        // A provider that another turn holds is busy, not missing. The same
+        // event creates the instance once the provider is free.
+        let (create, saved) = save_source(
+            &mut client,
+            60,
+            r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)=>({title:s.piece.title}));
+export default Page;
+"#,
+        )
+        .await?;
+        let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+        let input = lock.exports.active["input:entry#Page.piece"].to_string();
+        let args = json!({
+            "lineage": saved["lineage"], "bindings": {(input): note.to_string()}, "root": false
+        });
+        let held = shared.turn(shelf).await.unwrap();
+        client.set_busy_retry(None);
+        let reply = client
+            .call(&create, args, [63; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "busy", "{reply}");
+        drop(held);
+        client.set_busy_retry(Some(BusyRetry::default()));
+        let reply = client.replay([63; 32]).await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
         // XSPACE-59. At the hop limit the shelf's own edge is cut, with the
         // shelf's exports prepared or not. This view stays open when it is.
         let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
