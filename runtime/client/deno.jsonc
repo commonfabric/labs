@@ -1,7 +1,7 @@
 {
   "name": "@commonfabric/client",
   "imports": {
-    "playwright-core": "npm:playwright-core@1.56.1"
+    "playwright-core": "npm:playwright-core@1.66.1"
   },
   "exports": {
     ".": "./src/mod.ts",

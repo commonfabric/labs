@@ -5,7 +5,7 @@
 
 import { expect } from "@std/expect";
 // deno-lint-ignore no-external-import -- same browser driver as the row client
-import { chromium, type FrameLocator } from "npm:playwright-core@1.56.1";
+import { chromium, type FrameLocator } from "npm:playwright-core@1.66.1";
 
 import { describe, it } from "@commonfabric/test-support/test";
 

@@ -12,7 +12,6 @@ import {
   succeeds,
 } from "@commonfabric/ci/capabilities";
 import { cargoCapability } from "@commonfabric/ci/cargo";
-import { playwrightInstalled } from "../runtime/client/integration/playwright.ts";
 import {
   darwinLibfusePaths,
   LINUX_LIBFUSE_PATHS,
@@ -130,12 +129,14 @@ const webkit: LabsCapability = {
   id: "webkit",
   description: "Playwright's WebKit, at the version the client pins",
   preparesRunner: true,
-  missing() {
-    return Promise.resolve(
-      playwrightInstalled("webkit")
-        ? undefined
-        : "Playwright's WebKit is not installed",
+  async missing() {
+    // deno-lint-ignore cf-imports/no-inline-module-import -- loading Playwright reads the environment and the home directory, which every other use of the capabilities runs without
+    const { playwrightInstalled } = await import(
+      "../runtime/client/integration/playwright.ts"
     );
+    return playwrightInstalled("webkit")
+      ? undefined
+      : "Playwright's WebKit is not installed";
   },
   async open(context) {
     if (!context.dryRun) {

@@ -81,7 +81,7 @@
     "npm:marked@^18.0.6": "18.0.6",
     "npm:multiformats@^14.0.4": "14.0.4",
     "npm:phaser@4.2.1": "4.2.1",
-    "npm:playwright-core@1.56.1": "1.56.1",
+    "npm:playwright-core@1.66.1": "1.66.1",
     "npm:react-dom@19.2.8": "19.2.8_react@19.2.8",
     "npm:react@19.2.8": "19.2.8",
     "npm:typescript@6.0.3": "6.0.3",
@@ -1039,8 +1039,8 @@
         "eventemitter3"
       ]
     },
-    "playwright-core@1.56.1": {
-      "integrity": "sha512-hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==",
+    "playwright-core@1.66.1": {
+      "integrity": "sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==",
       "bin": true
     },
     "react-dom@19.2.8_react@19.2.8": {
@@ -1201,7 +1201,7 @@
       },
       "runtime/client": {
         "dependencies": [
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "runtime/deno-web-test": {
@@ -1211,7 +1211,7 @@
       },
       "runtime/harness-console": {
         "dependencies": [
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "runtime/state-inspector": {
@@ -1233,7 +1233,7 @@
           "npm:@viz-js/viz@3.26.0",
           "npm:htmlparser2@12",
           "npm:marked@^18.0.6",
-          "npm:playwright-core@1.56.1"
+          "npm:playwright-core@1.66.1"
         ]
       },
       "tasks": {
