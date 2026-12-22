@@ -452,6 +452,86 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
     );
 }
 
+/// The integrity a new row stores for its text and for the principal field,
+/// which declares `RepresentsCurrentUser`. Another person wrote the text.
+fn create_represented_row(origin: EventOrigin) -> [Vec<IntegrityAtom>; 2] {
+    let mut plan = attested_plan();
+    let represents = PolicyId(1);
+    let mut policy = plan.policies[&POLICY].clone();
+    let mut claim = policy.authorship.take().unwrap();
+    claim.kind = atom_kind::REPRESENTS_PRINCIPAL;
+    policy.represented_principal = Some(claim);
+    plan.policies.insert(represents, policy);
+    let column = plan
+        .relations
+        .get_mut(&RECORDS)
+        .unwrap()
+        .fields
+        .get_mut(&COUNT)
+        .unwrap();
+    column.floor = Some(represents);
+    column.write_ceiling = Some(represents);
+
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let mut labels = LabelDictionary::new();
+    let policy = BrowserPolicy {
+        bindings: [(POLICY, 0), (represents, 0)].into(),
+        ..Default::default()
+    };
+    let world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+    let viewer = session(&labels, "requester", 0);
+    let written = labels
+        .intern(Label {
+            integrity: vec![author("other")],
+            ..Default::default()
+        })
+        .unwrap();
+    let event = Value::Record(
+        [
+            (KEY.0, Datum::new(Value::Text("text".into()), written)),
+            (
+                COUNT.0,
+                Datum::new(Value::Principal("requester".into()), labels.public()),
+            ),
+        ]
+        .into(),
+    );
+    let trigger = labels.public();
+    let (bindings, authority) = (Default::default(), Default::default());
+    let mut evaluator =
+        Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    evaluator.origin = origin;
+    evaluator.trigger = Some(&trigger);
+    let event = Datum::new(event, labels.public());
+    let edits = evaluator
+        .handler(POST, vec![event], 1, &mut labels, 65536)
+        .unwrap();
+    let Change::Create(_, row) = &edits[0].change else {
+        panic!("expected a new row")
+    };
+    [KEY, COUNT].map(|field| {
+        labels
+            .resolve(&row.fields[&field].label)
+            .unwrap()
+            .integrity()
+            .to_vec()
+    })
+}
+
+#[test]
+fn only_a_sessions_own_event_attests_that_a_row_represents_its_principal() {
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: "requester".into(),
+    };
+    let [_, principal] = create_represented_row(EventOrigin::Session);
+    assert_eq!(principal, [represents]);
+
+    let [text, principal] = create_represented_row(EventOrigin::Engine);
+    assert_eq!(text, [author("other")]);
+    assert_eq!(principal, []);
+}
+
 #[test]
 fn an_event_no_session_sent_passes_on_the_authorship_of_unchanged_text() {
     let plan = attested_plan();

@@ -315,6 +315,7 @@ enum Scenario {
     PerUser,
     Fired,
     PassedOn,
+    Delegated,
 }
 
 #[tokio::test]
@@ -325,6 +326,11 @@ async fn a_rule_gives_another_persons_text_no_command() {
 #[tokio::test]
 async fn a_rule_passes_on_the_requesters_own_command() {
     run_stock(Scenario::PassedOn).await;
+}
+
+#[tokio::test]
+async fn text_an_agent_stored_for_the_requester_is_only_context() {
+    run_stock(Scenario::Delegated).await;
 }
 
 #[tokio::test]
@@ -493,6 +499,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
+                // The owner's later act on the topic issues the second request.
+                Scenario::Delegated => {
+                    r#",key:s.topic===""?0:1,ceiling:[]"#
+                }
                 _ => ",ceiling:[]",
             };
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
@@ -667,6 +677,11 @@ export const Work=pattern((s:PatternState<State>)=>{
             1.0
         };
         assert_eq!(fields(&copies)["0"], expected, "{copies}");
+    } else if scenario == Scenario::Delegated {
+        // The harness's tools send events through a session like this one.
+        let mut agent = connect(dir, addr, 2, 1, &[]).await;
+        let added = call(&mut agent, view("add"), json!({"text":"first"}), 20).await;
+        assert_eq!(added["status"], "committed", "{added}");
     } else {
         let added = call(&mut owner, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
@@ -721,7 +736,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed | Scenario::Fired | Scenario::Inputs => {
+        Scenario::Composed | Scenario::Fired | Scenario::Inputs | Scenario::Delegated => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
@@ -810,6 +825,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             | Scenario::Composed
             | Scenario::Fired
             | Scenario::PassedOn
+            | Scenario::Delegated
     );
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
