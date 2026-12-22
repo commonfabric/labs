@@ -2467,6 +2467,8 @@ impl Execution<'_> {
                         external.get(&id).copied(),
                         (&mut labels, &mut Default::default()),
                     )
+                    .transpose()
+                    .map_err(|_| ReasonClass::Invalid)?
                     .ok_or(ReasonClass::NotFound)?;
                 }
                 world = host.world;

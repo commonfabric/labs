@@ -993,6 +993,10 @@ impl<'a> Lower<'a, '_> {
         source: &'a Expression<'a>,
         count: i64,
     ) -> Result<Option<Value>> {
+        // A mounted child receives its array as a checked capture.
+        if !self.entry {
+            return Ok(None);
+        }
         let (source, filter) = if let Expression::CallExpression(call) =
             source.get_inner_expression()
         {

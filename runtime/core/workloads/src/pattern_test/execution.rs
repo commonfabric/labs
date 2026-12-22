@@ -1095,10 +1095,12 @@ impl Runner<'_> {
         row_type: TypeId,
         expr: &Expr,
     ) -> Result<Datum> {
-        let (row, member) = match expr {
-            Expr::Field(source, name) => (source.as_ref(), Some(name)),
-            _ => (expr, None),
-        };
+        let mut row = expr;
+        let mut path = Vec::new();
+        while let Expr::Field(source, name) = row {
+            path.push(name);
+            row = source;
+        }
         let Expr::Index(list, position) = row else {
             return Err("expected a row from read".into());
         };
@@ -1126,24 +1128,83 @@ impl Runner<'_> {
             .ok_or("missing export")?;
         // A keyed view can explicitly export a row handle alongside its
         // display columns. Only a delivered reference to this row type fits.
-        if let Some(name) = member {
-            let field = out.fields.values().find(|column| {
-                text(&column.name.current) == *name && matches!(
-                    plan.types[column.ty.ty.0 as usize],TypeDef::Reference {kind:RefKind::RowRef{row_type:ty}} if ty==row_type
-                )
-            }).ok_or("expected an exported row reference")?.field;
+        if !path.is_empty() {
+            let sequence = plan.interface.sequences.contains(&view);
+            let column = if sequence {
+                let name = path.pop().unwrap();
+                out.fields
+                    .values()
+                    .find(|column| text(&column.name.current) == *name)
+            } else {
+                out.fields
+                    .values()
+                    .find(|column| column.name.current == out.name.current)
+            }
+            .ok_or("expected an exported column")?;
+            let field = column.field;
+            let mut ty = column.ty.ty;
+            if !sequence {
+                let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+                    return Err("expected an array export".into());
+                };
+                ty = element;
+            }
+            let mut indices = Vec::new();
+            for name in path.into_iter().rev() {
+                let TypeDef::Record { fields } = &plan.types[ty.0 as usize] else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                let id = plan
+                    .interface
+                    .record_names
+                    .get(&ty)
+                    .and_then(|names| names.iter().position(|n| text(n) == *name))
+                    .ok_or("missing row reference field")? as u32;
+                indices.push(id);
+                ty = fields[&id].ty;
+            }
+            if !matches!(plan.types[ty.0 as usize], TypeDef::Reference {
+                kind: RefKind::RowRef{row_type:ty}
+            } if ty == row_type)
+            {
+                return Err("expected an exported row reference".into());
+            }
             let (output, _) = self.query(actor, index, view, params)?;
-            let row = output.rows.get(i).ok_or("missing row")?;
-            let mut value = row.field(field).map_err(debug)?.clone();
-            let membership = self
+            let row = output
+                .rows
+                .get(if sequence { i } else { 0 })
+                .ok_or("missing row")?;
+            let mut value = row.field(field).map_err(debug)?;
+            let mut membership = self
                 .labels
                 .join_ids(&output.existence, &row.record.label)
                 .map_err(debug)?;
-            value.label = self
+            if !sequence {
+                let Value::Array(items) = &*value.value else {
+                    return Err("expected an array export".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = items.get(i).ok_or("missing row")?;
+            }
+            for id in indices {
+                let Value::Record(fields) = &*value.value else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = fields.get(&id).ok_or("missing row reference field")?;
+            }
+            let mut reference = value.clone();
+            reference.label = self
                 .labels
-                .observe(&value.label, &membership)
+                .observe(&reference.label, &membership)
                 .map_err(debug)?;
-            return Ok(value);
+            return Ok(reference);
         }
         let view_def = &plan.views[&view];
         let scanned = (view_def.row_type == row_type).then(|| {

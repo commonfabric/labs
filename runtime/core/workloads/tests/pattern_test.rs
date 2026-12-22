@@ -162,7 +162,7 @@ export const arrays=test("preserves the order of the provider",t=>{
             entry: "main.test.ts".into(),
             modules: [
                 ("main.test.ts".into(), test.into()),
-                ("board.ts".into(), board.into()),
+                ("board.ts".into(), board),
                 ("app.ts".into(), app.into()),
             ]
             .into(),
@@ -410,6 +410,35 @@ fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test
 
 fn list_test(source: &str, tests: &str) -> commonfabric_core_workloads::pattern_test::Report {
     run_test_plan(&compile_list(source, tests), 42, None)
+}
+
+#[test]
+fn a_nested_export_preserves_the_selected_row_handle() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+interface Item { title:string }
+type State={items:PerSpace<Default<Item[],[]>>; chosen:PerSpace<Default<string,"">>};
+const add=handler<{title:string},State>((e,s)=>{s.items.push({title:e.title});});
+const choose=handler<{item:Item},State>((e,s)=>{
+  const current=s.items.find(r=>r===e.item);
+  if(current===undefined) throw new Error("Missing item");
+  s.chosen=current.title;
+});
+function entry(row:Item) {return {title:row.title,meta:{address:row}};}
+export const Board=pattern((s:PatternState<State>)=>({
+  add:add(s), choose:choose(s), chosen:s.chosen,
+  listing:s.items.map(r=>entry(r)).toSorted((a,b)=>a.title < b.title ? -1 : 1)
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {Board} from "./main.tsx";
+export const selection=test("passes a nested handle to a verb",t=>{
+    const ada=t.owner("Ada");
+    const board=Board({});
+    return [ada.sends(board.add,{title:"one"}),ada.sends(board.add,{title:"two"}),
+        ada.sends(board.choose,({read})=>({item:read(board.listing)[1].meta.address})),
+        ada.sees(board.chosen,"two")];
+});"#;
+    let report = list_test(main, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 #[test]

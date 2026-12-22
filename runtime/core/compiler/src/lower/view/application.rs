@@ -655,7 +655,39 @@ impl<'a> Lower<'a, '_> {
                     }
                     v
                 }
-                ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
+                ArgumentValue::Expression(e) => {
+                    if matches!(field.ty, Ty::Instance(_))
+                        && let Some(Binding::Field(source)) = self.binding(f, e)
+                        && let TypeDef::Reference {
+                            kind: RefKind::Instance { interface },
+                        } = self.plan.types[ty.0 as usize]
+                    {
+                        // A child has its own input namespace. A forwarded handle
+                        // supplies its projected arrays under the child's member IDs.
+                        for column in self.plan.interface.requires[&interface].outputs.values() {
+                            let inner = match self.plan.types[column.ty.ty.0 as usize] {
+                                TypeDef::Optional { value } => value,
+                                _ => column.ty.ty,
+                            };
+                            if !matches!(self.plan.types[inner.0 as usize], TypeDef::Array { .. }) {
+                                continue;
+                            }
+                            let label = String::from_utf16(&column.name.current.to_utf16())
+                                .map_err(|_| f.fail("invalid member name"))?;
+                            let Some(&input) =
+                                self.projections.get(&(source.clone(), label.clone()))
+                            else {
+                                continue;
+                            };
+                            let id = InputId(
+                                self.lock.exports.active
+                                    [&format!("member:{}.{}.{}", app.target, name, label)],
+                            );
+                            bindings.insert(id, Capture::Input { input });
+                        }
+                    }
+                    self.expected(f, e, ty)?
+                }
                 ArgumentValue::True => {
                     self.literal(f, TypeDef::Bool, Literal::Bool { value: true })
                 }

@@ -9,6 +9,7 @@ pub(crate) const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum UTF-8 length of one source module.
 pub const MAX_MODULE_BYTES: usize = 64 * 1024;
 
+pub(crate) const MAX_WORK: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const MAX_MODULE_MARKERS: usize = 2048;
 const MAX_CHAIN: usize = MAX_DEPTH * 2;
@@ -66,7 +67,7 @@ pub(crate) fn validate(request: &CompileRequest) -> Result<Budget, Diagnostic> {
         ));
     }
     let mut remaining = limits.max_total_bytes.min(4 * 1024 * 1024);
-    let mut budget = Budget(limits.work_budget.min(8 * 1024 * 1024));
+    let mut budget = Budget(limits.work_budget.min(MAX_WORK));
     let has_guest = request
         .modules
         .iter()

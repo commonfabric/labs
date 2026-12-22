@@ -54,7 +54,8 @@ pub fn translate(
         .map_err(|_| Refusal::Refused)
 }
 
-/// Rebuilds a value without carrying over aliases, cursors, or nested foreign IDs.
+/// Rebuilds a value without aliases, provider fields or nested foreign IDs.
+/// Only opaque occurrence IDs and their ordinal positions survive a transfer.
 pub fn transfer(
     value: &Datum,
     from: &LabelDictionary,
