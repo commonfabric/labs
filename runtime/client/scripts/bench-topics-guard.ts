@@ -23,7 +23,10 @@ its faster run counts.
 --limit is the slowdown, in percent, that fails the run. With --report-only a
 slowdown is printed and the run passes.`;
 
-const size = 4800, rtt = 50;
+/** The delay and rate at which opening a Topic takes as long as on Watershed. */
+const rtt = 28, mbps = 15;
+
+const size = 4800;
 
 /** Times of writes vary too much between runs to hold them to a limit. */
 const actions = {
@@ -71,7 +74,7 @@ export function compareRuns(
   }
   // Other work on the machine slows a run, so the fastest one is compared.
   const fastest = (runs: Run[], action: Action) => {
-    const key = `${rtt}ms.topics.scale.${size}.${action}`;
+    const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
     return minOf(runs.map((run) => {
       const timing = run.browser[key];
       if (!timing) throw new Error("Missing timing " + key);
@@ -121,6 +124,7 @@ async function measure(root: string, iterations: number, history: string) {
     "bench-row-demos",
     ...["--suite", "topics", "--only", "browser"],
     ...["--topics-sizes", String(size), "--rtt-ms", String(rtt)],
+    ...["--mbps", String(mbps)],
     ...["--iterations", String(iterations), "--history", history],
   ]);
   const lines = (await Deno.readTextFile(history)).trim().split("\n");

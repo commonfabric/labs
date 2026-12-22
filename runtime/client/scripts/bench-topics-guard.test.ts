@@ -7,7 +7,7 @@ import { compareRuns, type Run, table } from "./bench-topics-guard.ts";
 describe("bench-topics-guard", () => {
   /** A run in which each action takes the given time. */
   function timed(cold: number, search = 100, generated = "a"): Run {
-    const key = "50ms.topics.scale.4800.";
+    const key = "28ms-15mbps.topics.scale.4800.";
     return {
       gitSha: "0".repeat(40),
       snapshot: { generated },
@@ -53,7 +53,7 @@ describe("bench-topics-guard", () => {
     it("throws when a version has no runs or lacks a timing", () => {
       expect(() => compareRuns([], [timed(1)], 15)).toThrow("Missing runs");
       expect(() => compareRuns([timed(1)], [{ ...timed(1), browser: {} }], 15))
-        .toThrow("Missing timing 50ms.topics.scale.4800.cold");
+        .toThrow("Missing timing 28ms-15mbps.topics.scale.4800.cold");
     });
   });
 
