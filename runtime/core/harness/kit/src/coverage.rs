@@ -656,8 +656,7 @@ mod tests {
             );
         }
         let statement =
-            read(&checkout().join("docs/specs/runtime/conformance-statement.md"))
-                .unwrap();
+            read(&checkout().join("docs/specs/runtime/conformance-statement.md")).unwrap();
         let table = statement
             .split_once("## Deviations and retirement")
             .unwrap()
