@@ -195,6 +195,29 @@ const _: () = assert!(
 );
 
 impl Datum {
+    /// Gives the form that a `Map` key or a `Set` element is kept in.
+    pub(super) fn without_negative_zero(mut self) -> Self {
+        fn found(value: &Value) -> bool {
+            match value {
+                Value::Number(n) => n.bits() == (-0.0_f64).to_bits(),
+                Value::Some(inner) | Value::Union { payload: inner, .. } => found(&inner.value),
+                _ => false,
+            }
+        }
+        if !found(&self.value) {
+            return self;
+        }
+        self.value = Rc::new(match &*self.value {
+            Value::Some(inner) => Value::Some(inner.clone().without_negative_zero()),
+            Value::Union { tag, payload } => Value::Union {
+                tag: *tag,
+                payload: payload.clone().without_negative_zero(),
+            },
+            _ => Value::Number(Number::new(0.0)),
+        });
+        self
+    }
+
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
         let height = value

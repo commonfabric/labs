@@ -3,19 +3,13 @@
 import { utf8Compare } from "@commonfabric/text/utf8";
 
 import {
-  type Bytes,
-  FrameReader,
-  FrameWriter,
-  MAX_FRAME_BYTES,
-} from "../protocol/binary.ts";
-import {
   COSE_KEY_ITEM_LENGTH,
   coseRecord,
   coseRecordLength,
   coseSign1With,
   readCoseKeyItem,
   readCoseSign1With,
-} from "../protocol/cose.ts";
+} from "@commonfabric/identity/cose";
 import {
   parseDid,
   PUBLIC_KEY_LENGTH,
@@ -23,7 +17,14 @@ import {
   SigningKey,
   verifyCose,
   verifyEarlierSignature,
-} from "./principal.ts";
+} from "@commonfabric/identity/principal";
+
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+} from "../protocol/binary.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

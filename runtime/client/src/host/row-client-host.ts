@@ -165,7 +165,11 @@ export type PatternSaveResult =
 
 /** An authenticated installation survives a disconnect until its receipt is known. */
 type PendingSource =
-  & { readonly reject: (error: Error) => void }
+  & {
+    readonly bytes: Bytes;
+    readonly reject: (error: Error) => void;
+    cancelRetry?: () => void;
+  }
   & (
     | {
       readonly kind: "source";
@@ -174,7 +178,6 @@ type PendingSource =
     }
     | {
       readonly kind: "save";
-      readonly bytes: Bytes;
       readonly install?: {
         space: string;
         clientEventId: string;
@@ -182,7 +185,6 @@ type PendingSource =
         sentGeneration?: bigint;
       };
       readonly resolve: (result: PatternSaveResult) => void;
-      cancelRetry?: () => void;
     }
   );
 
@@ -425,7 +427,8 @@ export class RowClientHost {
 
   /**
    * Requests source by plan hash. Supply the space when there is no unique
-   * subscribed space. A disconnect or sequence gap rejects the request.
+   * subscribed space. A disconnect or sequence gap rejects the request. A
+   * request that finds the space busy waits and repeats.
    */
   async fetchSource(planHash: string, space?: string): Promise<SourceResult> {
     const requestId = this.#requestId();
@@ -439,6 +442,7 @@ export class RowClientHost {
     this.#sourceRequests.set(requestId, {
       kind: "source",
       planHash,
+      bytes,
       resolve,
       reject,
     });
@@ -1325,6 +1329,13 @@ export class RowClientHost {
       }
       return;
     }
+    if (
+      message.kind === "refusal" && message.subId === 0 &&
+      message.reason === "busy" && this.#sourceRequests.has(message.requestId)
+    ) {
+      this.#delaySource(message.requestId, message.retryAfterMs);
+      return;
+    }
     if (message.kind === "saved" || message.kind === "bundle") {
       this.#sourceReply(message);
       return;
@@ -1980,6 +1991,20 @@ export class RowClientHost {
     }
   }
 
+  /** Repeats a source request once the delay that the server named ends. */
+  #delaySource(id: number, retryAfterMs: number): void {
+    const pending = this.#sourceRequests.get(id);
+    if (!pending) return;
+    pending.cancelRetry?.();
+    pending.cancelRetry = this.#retryAt(
+      this.#clock.now() + retryAfterMs,
+      () => {
+        pending.cancelRetry = undefined;
+        this.#sendSource(id, pending.bytes);
+      },
+    );
+  }
+
   /** Consumes a session sequence number without consuming a core ordinal. */
   #sourceReply(message: SourceReply | SavePatternResult): void {
     const { requestId } = message;
@@ -1987,18 +2012,15 @@ export class RowClientHost {
     if (!pending) return;
     if (pending.kind === "save" && message.kind === "saved") {
       const result = message.result;
-      pending.cancelRetry?.();
       if (result.kind === "busy") {
-        const deadline = this.#clock.now() + result.retryAfterMs;
-        pending.cancelRetry = this.#retryAt(deadline, () => {
-          pending.cancelRetry = undefined;
-          this.#sendSource(requestId, pending.bytes);
-        });
+        this.#delaySource(requestId, result.retryAfterMs);
         return;
       }
+      pending.cancelRetry?.();
       this.#sourceRequests.delete(requestId);
       pending.resolve(result);
     } else if (pending.kind === "source" && message.kind === "bundle") {
+      pending.cancelRetry?.();
       this.#sourceRequests.delete(requestId);
       if (pending.planHash === message.result.planHash) {
         pending.resolve(message.result);
@@ -2013,14 +2035,12 @@ export class RowClientHost {
     for (const resolve of this.#reviews.values()) resolve();
     this.#reviews.clear();
     for (const [id, pending] of this.#sourceRequests) {
-      if (pending.kind === "save") {
-        pending.cancelRetry?.();
-        pending.cancelRetry = undefined;
-        if (
-          reconnecting && pending.install &&
-          this.#options.recoverSaves?.() !== false
-        ) continue;
-      }
+      pending.cancelRetry?.();
+      pending.cancelRetry = undefined;
+      if (
+        reconnecting && pending.kind === "save" && pending.install &&
+        this.#options.recoverSaves?.() !== false
+      ) continue;
       this.#sourceRequests.delete(id);
       pending.reject(new Error(reason));
     }

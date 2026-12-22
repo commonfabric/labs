@@ -367,12 +367,8 @@ defined once, here or in the module that owns it, and the module is named.
 - **Migration function.** A pure function that transforms rows from one
   version of a relation to the next.
 - **Transition.** The one move of the whole deployment from the Cell runtime
-  to this engine ([13](13-lifecycle-and-migration.md#the-transition)).
-- **Carry list, carry map.** The kinds of pattern whose data the transition
-  carries, and, for one kind, which source documents become which calls of
-  the rewritten pattern's verbs. Both belong to the transition tool.
-- **Transition principal.** The principal the transition tool acts as. It
-  is the issuer of everything the tool carries.
+  to this engine. It carries no data, no principals, and no identifiers
+  ([13](13-lifecycle-and-migration.md#the-transition)).
 - **History floor.** The oldest batch whose log record a space keeps.
 
 ## Measurement

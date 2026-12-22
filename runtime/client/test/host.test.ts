@@ -899,6 +899,43 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("repeats a read of a busy space after the delay the server names", async () => {
+      const f = fixture();
+      f.show();
+      const read = f.host.fetchSource(oldHash);
+      const original = f.transport.sent.at(-1);
+      if (original?.kind !== "source") throw new Error("Missing read");
+      const { requestId } = original;
+      const busy = (seq: bigint, requestId: number) =>
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId: 0,
+          requestId,
+          reason: "busy",
+          retryAfterMs: 100,
+        });
+      busy(2n, requestId);
+      f.scheduler.advance(99);
+      expect(f.transport.sent).toHaveLength(2);
+      f.scheduler.advance(1);
+      expect(f.transport.sent.slice(1)).toEqual([original, original]);
+      const result = {
+        kind: "refused",
+        reason: "refused",
+        planHash: oldHash,
+      } as const;
+      f.transport.receive({ kind: "bundle", seq: 3n, requestId, result });
+      expect(await read).toEqual(result);
+
+      const interrupted = f.host.fetchSource(oldHash);
+      busy(4n, requestId + 1);
+      f.transport.setConnected(false);
+      await expect(interrupted).rejects.toThrow("disconnected");
+      expect(f.scheduler.timers.size).toBe(0);
+      await f.host.close();
+    });
+
     it("cancels reads and delayed saves on disconnect without replay on reconnect", async () => {
       const f = fixture();
       f.show();

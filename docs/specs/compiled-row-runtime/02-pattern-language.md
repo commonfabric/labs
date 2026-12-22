@@ -379,7 +379,9 @@ or a handler's event type. The types are the CFC authoring types that the
 repository already defines in `base/api/cfc.ts`, with their existing
 meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
 `MaxConfidentiality`, `AuthoredByCurrentUser`, `RepresentsCurrentUser`,
-`AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
+`AnyOf`, and the atom constructors. The compiled field declarations
+support a subset of the authoring types. For example, the compiler rejects
+`ExactCopy` and `Reclassified` on stored fields. This module adds no policy
 semantics. What a declaration decides is the CFC specification's, and how it
 is represented and enforced is in
 [Labels and policy](08-labels-and-policy.md#policy-representation). The
@@ -446,7 +448,9 @@ states that the verb admits a principal whose role is `sender`, and
   alternative. Even when two controls bind the same handler, evidence
   for one action cannot satisfy the other. An ordinary export call,
   delegated session, guest event, rule, effect response or event that
-  another handler sends supplies no template gesture.
+  another handler sends supplies no template gesture. The gesture
+  establishes event integrity. The [confidentiality check](conformance-statement.md#reviewed-writes-and-confidentiality)
+  still applies to the values the handler writes.
 - **LANG-122.** The view independently declares the surface with
   `data-ui-pattern` and `data-ui-event-integrity` on the same element.
   The latter lists the required certification names in order, separated
@@ -587,7 +591,14 @@ ends.
   ([Data model](05-data-model.md#removal)). A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
   matches nothing, and an identifier is never minted twice, so nothing that
-  referred to a removed row comes to refer to a later one.
+  referred to a removed row comes to refer to a later one. A handler that
+  removes a row and then reads or writes one of its fields is a compile
+  error at that use. So is a loop that uses a field of each row it visits
+  and removes a different row of the same collection, because a later step
+  can visit the removed row. The handler reads the field into a `const`
+  before the removal, or collects the rows and removes them after the
+  loop. Where the compiler cannot tell that two names hold one row, the
+  read of a removed row refuses the event.
 
 ### Derived values
 
@@ -607,7 +618,10 @@ ends.
   separately (LANG-48). Code that needs a loop or a local `Map` is a
   function at module scope that the pattern function calls. It returns
   an array or a record, because a `Map` does not leave the function that
-  made it ([The standard library](#the-standard-library)). A count, a sum, a minimum, or a maximum for each
+  made it ([The standard library](#the-standard-library)). The function
+  may change its own locals. Each export is computed on its own, so a
+  call that changes an array or a `Map` which another export reads is a
+  compile error. A count, a sum, a minimum, or a maximum for each
   row of another collection is written inside the `map` over that
   collection, as `comments.filter((c) => c.topic === topic).length`,
   which the engine keeps as an aggregate. The same figures filled into
@@ -1652,7 +1666,9 @@ not in this table is a compile error that names the method.
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
 A `for ... of` loop over a local array reads its length before each step and
-visits elements appended during the loop. An `Array.from` mapper over a
+visits elements appended during the loop. A `for ... of` loop over a stored
+collection visits the rows the collection held when the loop started, so it
+does not visit a row that its body adds. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
