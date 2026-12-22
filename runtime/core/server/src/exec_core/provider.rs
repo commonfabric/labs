@@ -958,6 +958,9 @@ impl BrowserBindings {
                     interface,
                     mark,
                 );
+                reader
+                    .declaration()
+                    .input_arguments(name, id, interface, &mut parent.world)?;
                 continue;
             };
             let contract = &consumer.interface.requires[&interface];
@@ -1133,6 +1136,10 @@ impl BrowserBindings {
                     &caller,
                 )?);
             }
+            // Members withheld above still need their reasons.
+            reader
+                .declaration()
+                .input_arguments(name, id, interface, &mut parent.world)?;
         }
         Ok(arguments)
     }

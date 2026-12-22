@@ -2453,3 +2453,106 @@ async fn a_path_back_into_the_consumers_space_is_unavailable_at_once() {
     }
     server.stop().await;
 }
+
+const LEAF: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{items:{title:string}[],title:string}>)=>({
+    items:s.items.filter(r=>r.title===s.title).map(r=>({title:r.title})), title:s.title
+}));
+"#;
+
+const FORWARD: &str = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Leaf={title:string,items:{title:string}[]};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Leaf>}>)=>({
+    title:s.card.title, items:s.card.items.map(r=>({title:r.title})), own:"middle"
+}));
+"#;
+
+fn page(contract: &str, body: &str) -> String {
+    format!(
+        r#"
+import {{pattern,isUnavailable,type InstanceRef,type PatternState,UI}} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{{card:InstanceRef<{contract}>}}>)=>({{ [UI]: {body} }}));
+"#
+    )
+}
+
+/// Reads frames until one satisfies the test.
+async fn until(reader: &mut Socket, test: impl Fn(&FrameMessage, usize) -> bool) {
+    loop {
+        let bytes = receive(reader).await;
+        let (frame, ended) =
+            FrameMessage::decode_batch(&bytes).unwrap_or_else(|e| panic!("{e:?}: {bytes:?}"));
+        if test(&frame, ended.len()) {
+            return;
+        }
+    }
+}
+
+fn removes(delta: &[u8]) -> bool {
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    decode_projection(delta, true)
+        .unwrap()
+        .values()
+        .flatten()
+        .any(|e| matches!(e, Edit::Remove(_)))
+}
+
+// XSPACE-51. A revoked reader loses what it already sees, whatever the shape
+// of the view and however many spaces lie between.
+#[tokio::test]
+async fn revocation_withdraws_open_views_of_the_source() {
+    let (_dir, server, mut owner, [near, middle, far]) = three_spaces().await;
+    let leaf = pattern(&mut owner, far, LEAF, 1).await;
+    let bindings = [("title", text("old")), ("items", items(&leaf, "old"))];
+    let source = instance(&mut owner, far, &leaf, 2, &bindings).await;
+    let forward = pattern(&mut owner, middle, FORWARD, 3).await;
+    let bindings = [("card", address(&server, source))];
+    let through = instance(&mut owner, middle, &forward, 4, &bindings).await;
+    let list = page(
+        "{title:string,items:{title:string}[]}",
+        "<div>{s.card.items.map(r=><span>{r.title}</span>)}</div>",
+    );
+    let scalar = page("{title:string}", "<p>{s.card.title}</p>");
+    let mut pages = Vec::new();
+    for (n, (source, body)) in (10..).step_by(2).zip([
+        (source, &list),
+        (source, &scalar),
+        (through, &list),
+        (through, &scalar),
+    ]) {
+        let lock = pattern(&mut owner, near, body, n).await;
+        let bindings = [("card", address(&server, source))];
+        let app = instance(&mut owner, near, &lock, n + 1, &bindings).await;
+        pages.push((n, app, lock));
+    }
+    // An installation restarts the sessions in its space.
+    let mut readers = Vec::new();
+    for (n, app, lock) in pages {
+        let reader = watch(&server, 2, app, &lock, "old").await;
+        readers.push((n, app, lock, reader));
+    }
+    commit(&mut owner, far, 40, SpaceVerb::Revoke(person(2))).await;
+    for (n, app, lock, reader) in &mut readers {
+        let withdrawn = until(reader, |frame, ended| {
+            ended != 0 || frame.deltas.iter().any(|d| removes(&d.delta))
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(8), withdrawn)
+            .await
+            .unwrap_or_else(|_| panic!("view {n} kept its old value"));
+        assert!(
+            matches!(
+                open(&server, 2, *app, lock).await,
+                ServerMessage::Refusal(_)
+            ),
+            "view {n}"
+        );
+    }
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, far, 41, grant).await;
+    for (_, app, lock, _) in &readers {
+        shows(open(&server, 2, *app, lock).await, "old");
+    }
+    server.stop().await;
+}

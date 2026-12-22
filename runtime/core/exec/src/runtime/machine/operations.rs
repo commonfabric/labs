@@ -601,15 +601,18 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
-                    let mut value = world
-                        .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let slot = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // VIEW-83. The refusal carries the label of the reason.
+                        if let Some(reason) = world.member_unavailable.get(&slot) {
+                            self.use_read_label(&reason.label)?;
+                        }
+                        return Err(Failure::read_refused());
+                    };
                     self.use_read_label(&value.label)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self

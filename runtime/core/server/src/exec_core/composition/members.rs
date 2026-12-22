@@ -16,6 +16,32 @@ pub struct Projection {
     pub(crate) occurrence: Id,
 }
 
+/// A member's value, or the label of what withheld it (VIEW-83). The label is
+/// public when the reader may not learn the reason.
+pub type MemberOutcome<T> = Result<T, TimedLabel>;
+
+/// Moves an export, or the label of its reason, into the reader's dictionary.
+pub(crate) fn transfer_export(
+    export: MemberOutcome<Projection>,
+    source: &LabelDictionary,
+    labels: &mut LabelDictionary,
+    audience: &TimedLabel,
+) -> HostResult<MemberOutcome<Datum>> {
+    use commonfabric_core_exec::across::transfer_observing;
+    Ok(match export {
+        Ok(export) => Ok(checked(transfer_observing(
+            &export.datum,
+            source,
+            labels,
+            audience,
+        ))?),
+        Err(reason) => {
+            let reason = Datum::new(Value::Undefined, reason);
+            Err(checked(transfer_observing(&reason, source, labels, audience))?.label)
+        }
+    })
+}
+
 /// A spread can expose fields and methods from different providers.
 #[derive(Default)]
 pub struct MemberSelection {
@@ -119,7 +145,7 @@ impl Declaration<'_> {
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
-        let mut missing = BTreeSet::new();
+        let mut missing = BTreeMap::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
             let Some(&argument) = self
@@ -141,16 +167,31 @@ impl Declaration<'_> {
                 }
                 arguments.insert(input, value.clone());
             } else {
-                missing.insert(input);
+                // VIEW-80. A computation of this input reads the reason and
+                // its label (VIEW-83) in place of the value. An array read
+                // only through its window has neither.
+                let reason = world
+                    .member_unavailable
+                    .get(&(id, interface, Some(export)))
+                    .map(|mark| {
+                        let reason = Value::Reason(UnavailableReason::Refused);
+                        Datum::new(reason, mark.label.clone())
+                    });
+                missing.insert(input, reason);
             }
         }
         for (&q, query) in &self.plan.queries {
             for param in &query.parameters {
                 if let ParameterSource::Input { input } = param.source {
-                    if let Some(value) = arguments.get(&input) {
-                        world.query_parameters.insert((q, param.id), value.clone());
-                    } else if missing.contains(&input) {
-                        world.query_parameters.remove(&(q, param.id));
+                    let key = (q, param.id);
+                    match (arguments.get(&input), missing.get(&input)) {
+                        (Some(value), _) | (None, Some(Some(value))) => {
+                            world.query_parameters.insert(key, value.clone());
+                        }
+                        (None, Some(None)) => {
+                            world.query_parameters.remove(&key);
+                        }
+                        (None, None) => {}
                     }
                 }
             }
@@ -211,19 +252,9 @@ impl Frame {
             session,
             |name, _, shape, labels| {
                 if let Some((source, audience)) = source_labels.as_mut() {
-                    let Some(projection) =
-                        self.export_member(provider, identity, source, name, shape, &mut counters)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some(checked(
-                        commonfabric_core_exec::across::transfer_observing(
-                            &projection.datum,
-                            source,
-                            labels,
-                            audience,
-                        ),
-                    )?))
+                    let export =
+                        self.export_member(provider, identity, source, name, shape, &mut counters)?;
+                    transfer_export(export, source, labels, audience)
                 } else {
                     Ok(self
                         .export_member(provider, identity, labels, name, shape, &mut counters)?
@@ -267,7 +298,7 @@ impl Frame {
             &FieldType,
             Option<&MemberResult>,
             &mut LabelDictionary,
-        ) -> HostResult<Option<Datum>>,
+        ) -> HostResult<MemberOutcome<Datum>>,
     ) -> HostResult<()> {
         let ReferenceSite {
             selected,
@@ -312,7 +343,7 @@ impl Frame {
                     }
                 )
             }) {
-                projected.push((slot, Some(Datum::new(Value::Undefined, label.clone()))));
+                projected.push((slot, Ok(Datum::new(Value::Undefined, label.clone()))));
                 continue;
             }
             let output = provider
@@ -355,30 +386,31 @@ impl Frame {
                         }
                     })
                 } else if is_optional {
-                    Some(Datum::new(Value::Undefined, label.clone()))
+                    Ok(Datum::new(Value::Undefined, label.clone()))
                 } else if column.is_none() {
                     return Err("Missing export field".into());
                 } else {
                     return Err("Mismatched export".into());
                 }
             } else if is_optional {
-                Some(Datum::new(Value::Undefined, label.clone()))
+                Ok(Datum::new(Value::Undefined, label.clone()))
             } else {
                 return Err("Missing required export".into());
             };
-            let readable = match value {
-                Some(datum)
-                    if commonfabric_core_exec::cfc::readable(
+            let value = match value {
+                Ok(datum)
+                    if !commonfabric_core_exec::cfc::readable(
                         &datum,
                         session.clearance(),
                         labels,
                     )? =>
                 {
-                    Some(datum)
+                    Err(label.clone())
                 }
-                _ => None,
+                Ok(datum) => Ok(datum),
+                Err(reason) => Err(labels.join_ids(&label, &reason)?),
             };
-            projected.push((slot, readable));
+            projected.push((slot, value));
         }
         // A later field can still fail its contract. Install nothing until all
         // fields have been checked.
@@ -400,12 +432,16 @@ impl Frame {
             world.member_unavailable.remove(&slot);
         }
         for (slot, value) in projected {
-            let readable = value.is_some();
-            world.member_unavailable.insert(slot, flag(!readable));
-            if let Some(value) = value {
-                world.member_values.insert(slot, value);
-            } else {
-                world.member_values.remove(&slot);
+            match value {
+                Ok(value) => {
+                    world.member_unavailable.insert(slot, flag(false));
+                    world.member_values.insert(slot, value);
+                }
+                Err(reason) => {
+                    let missing = Datum::new(Value::Bool(true), reason);
+                    world.member_unavailable.insert(slot, missing);
+                    world.member_values.remove(&slot);
+                }
             }
         }
         Ok(())
@@ -447,12 +483,12 @@ impl Frame {
         counters: &mut EvalCounters,
     ) -> HostResult<Projection> {
         self.export_member(decl, identity, labels, name, None, counters)?
-            .ok_or_else(|| "Unavailable export".into())
+            .map_err(|_| "Unavailable export".into())
     }
 
     /// Resolve both representations of an array in the provider's dictionary.
-    /// Only an unavailable or unreadable source returns no projection. A failed
-    /// translation must abort the read before anything can be cached.
+    /// A provider that cannot compute the member withholds only that member.
+    /// A failed translation must abort the read before anything can be cached.
     pub fn export_member(
         &self,
         decl: &Declaration,
@@ -461,7 +497,7 @@ impl Frame {
         name: &str,
         shape: Option<&MemberResult>,
         counters: &mut EvalCounters,
-    ) -> HostResult<Option<Projection>> {
+    ) -> HostResult<MemberOutcome<Projection>> {
         let view = if let Some(shape) = shape {
             shape.view
         } else {
@@ -486,14 +522,7 @@ impl Frame {
             counters,
         ) {
             Ok(output) => output,
-            Err(unavailable) => {
-                if let commonfabric_core_exec::availability::Reason::Error { .. } =
-                    unavailable.reason
-                {
-                    return Err("Provider query failed".into());
-                }
-                return Ok(None);
-            }
+            Err(unavailable) => return Ok(Err(unavailable.label)),
         };
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
@@ -515,9 +544,9 @@ impl Frame {
                 &mut 16_777_216,
             ))?;
             if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
-                return Ok(None);
+                return Ok(Err(labels.public()));
             }
-            return Ok(Some(Projection {
+            return Ok(Ok(Projection {
                 view,
                 datum,
                 provider: self.hash,
@@ -579,9 +608,9 @@ impl Frame {
             datum.label = labels.intern(certified)?;
         }
         if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
-            return Ok(None);
+            return Ok(Err(labels.public()));
         }
-        Ok(Some(Projection {
+        Ok(Ok(Projection {
             view,
             datum,
             provider: self.hash,

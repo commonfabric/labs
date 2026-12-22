@@ -90,7 +90,8 @@ pub(super) struct Worker {
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
-    /// The edges the current read could not follow because of `held`.
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
