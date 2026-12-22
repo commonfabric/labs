@@ -58,18 +58,19 @@ impl ExecSpaceCore {
         hash: PlanHash,
         query: QueryId,
     ) -> binding::Result<Option<Site>> {
-        let bytes = directory_definition(plan.header.lineage, hash, query);
-        if let Some(ordinal) = snapshot.text_site(&bytes)? {
-            return Ok(Site::new(plan, &plan.queries[&query], ordinal));
-        }
-        let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? else {
+        let Some(mut site) = Site::new(plan, &plan.queries[&query], 0) else {
             return Ok(None);
         };
-        let mut site = Site::new(plan, &plan.queries[&query], ordinal);
-        if let Some(site) = &mut site {
+        let bytes = directory_definition(plan.header.lineage, hash, query);
+        if let Some(ordinal) = snapshot.text_site(&bytes)? {
+            site.index.id = ordinal;
+        } else if let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? {
+            site.index.id = ordinal;
             site.scan_only = true;
+        } else {
+            return Ok(None);
         }
-        Ok(site)
+        Ok(Some(site))
     }
 
     /// Installs missing sites before admitting a directory write. A new

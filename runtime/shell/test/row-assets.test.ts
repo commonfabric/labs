@@ -2237,6 +2237,73 @@ describe("row-assets", () => {
       await page.getByRole("heading", { name: /no root instance/i }).waitFor();
     }));
 
+  it("searches a large Topics board as the viewer types without including sibling boards", () =>
+    withPatterns(async ({ page, cli, open }) => {
+      const { address } = await cli("create");
+      const { lineage } = await cli(
+        "save",
+        address,
+        "patterns/apps/topics/ui.tsx",
+        "--first",
+      );
+      const { instance: board } = await cli("instantiate", address, lineage);
+      const { instance: sibling } = await cli("instantiate", address, lineage);
+      await cli(
+        "call",
+        sibling + "/file",
+        JSON.stringify({ rows: [{ 0: "Cal", 1: "Salad", 2: [], 3: "Lunch" }] }),
+      );
+      await cli(
+        "call",
+        board + "/file",
+        JSON.stringify({
+          rows: [
+            { 0: "Ada", 1: "Soup", 2: [], 3: "Lunch" },
+            { 0: "Ben", 1: "Salad", 2: [], 3: "Dinner" },
+          ],
+        }),
+      );
+      // Push both matches beyond the activity page and the 4,096-element
+      // array limit. The search must rank the whole collection.
+      const batch = JSON.stringify({
+        rows: Array(512).fill({ 0: "Ada", 1: "", 2: [], 3: "Other" }),
+      });
+      for (let i = 0; i < 8; i++) await cli("call", board + "/file", batch);
+      await open(board);
+      const search = input(page, "Search");
+      const topics = page.locator("aside li button");
+      await topics.nth(49).waitFor();
+      const activity = await topics.allTextContents();
+      await search.pressSequentially("lun");
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual(["#1 Lunch · 0 comments"]);
+      await search.fill("  SAL  ");
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual([
+        "#2 Dinner · 0 comments",
+      ]);
+      await page.getByRole("button", { name: "Activity" }).click();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual(activity);
+      await page.getByRole("button", { name: "Words" }).click();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual([
+        "#2 Dinner · 0 comments",
+      ]);
+      await search.fill("missing");
+      await settled(page);
+      expect(await topics.count()).toBe(0);
+      await search.clear();
+      await settled(page);
+      expect(await topics.allTextContents()).toEqual(activity);
+      expect(
+        await page.getByRole("button", {
+          name: "Activity",
+          pressed: true,
+        }).isVisible(),
+      ).toBe(true);
+    }));
+
   it("opens the designated root and renders both Battleship boards without renderer issues", () =>
     withPatterns(async ({ page, install, open }) => {
       const game = await install(
