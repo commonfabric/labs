@@ -21,14 +21,14 @@ export function* generatedPrograms(): Iterable<AdmittedFixture> {
             case "linear": return term.value * ${radix} + (${bias});
           }
         }
-        export function probe(values: number[]) {
+        export function probe() {
+          const values: number[] = ${JSON.stringify(cases)};
           const terms = values.map((value): Term => ({ kind: "linear", value }));
           const result = terms.map(evaluate).filter((n) => n >= 0);
           return result.reduce((total, n) => total + n, evaluate({ kind: "constant", value: 1 }));
         }
       `,
         sum + 1,
-        { probes: [{ name: "probe", inputs: () => ({ args: [[...cases]] }) }] },
       );
     }
   }

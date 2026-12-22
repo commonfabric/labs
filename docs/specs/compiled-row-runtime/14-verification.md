@@ -78,21 +78,19 @@ label, fault, and count is identical byte for byte.
   numbers at the edges of exact integers, negative zero, not-a-number, and
   resource exhaustion.
 
-**Plain evaluation.** Each derived value in a pattern's source is run as
-ordinary JavaScript over arrays of the rows a viewer may read, and compared
-with what the compiled plan returns to that viewer. The harness supplies
-the comparison of strings, by code point (LANG-75), because a JavaScript
-engine's own `<` orders a few pairs differently. The harness also supplies
-what a plain array cannot hold. Each row comes with a table of the labels
-of its fields, and the harness's `hasIntegrity` and the row modes of a
-read that requires integrity are answered from that table by the kernel's
-comparison. An input that is unavailable is a wrapper object with its
-reason: the harness's guards read it, and the harness skips a derived
-value whose unguarded input is a wrapper and gives it the reason VIEW-80
-ranks first. Nothing else of the engine is used.
+**Plain evaluation.** Generated programs are run as ordinary JavaScript and
+as compiled patterns, and their results are compared. One generator writes
+functions over scalars and arrays, and each function runs in a handler and in
+a live view. The other writes queries over a stored collection, and each is
+compared after every event of a generated sequence, over plain arrays that
+had the same changes. A fixed list of fixtures covers each construct and each
+library member with a stated value. String comparisons whose order differs by
+code point (LANG-75) are fixtures with a stated value, because a JavaScript
+engine's own `<` orders them differently.
 
-- **VERIFY-11.** Before the compiler exists, the test holds the hand-written
-  plans to the source. After, it holds the compiler.
+- **VERIFY-11.** The compiler refuses some of the fixtures. A committed list
+  names each one with its diagnostic, and the test fails when a refusal
+  appears or disappears without a change to the list.
 
 **A batch equals its events.** A batch of events gives the same rows,
 labels, refusals, and outcomes as the same events committed one at a time
@@ -183,7 +181,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 | Deep generation | The same properties with many more cases and larger sizes | On `main`, and before a gate |
 | Browser | The client's integration tests | Pull requests that touch the client or the protocol |
 | Two servers | The multi-server harness (two and four processes) | Pull requests that touch what crosses servers |
-| Parity | Each rewritten pattern against its original's tests | Pull requests that touch a pattern or the compiler |
+| Pattern tests | `cf test` over `patterns/` | Pull requests that touch a pattern or the compiler |
 | Results | The results script on the reference machine | Before each gate |
 
 ## Failure modes this design rules out

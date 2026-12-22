@@ -369,8 +369,6 @@ defined once, here or in the module that owns it, and the module is named.
 - **Transition.** The one move of the whole deployment from the Cell runtime
   to this engine. It carries no data, no principals, and no identifiers
   ([13](13-lifecycle-and-migration.md#the-transition)).
-- **Parity map.** For a rewritten pattern, which test of the original each
-  of its tests answers.
 - **History floor.** The oldest batch whose log record a space keeps.
 
 ## Measurement
