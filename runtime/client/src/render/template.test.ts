@@ -27,6 +27,10 @@ describe("template properties", () => {
       ["cf-badge", "color"],
       ["cf-message-input", "buttonText"],
       ["cf-image-input", "maxImages"],
+      ...["flex", "showScrollbar", "fadeEdges", "snapToBottom"].map((n) => [
+        "cf-vscroll",
+        n,
+      ]),
       ["cf-vstack", "gap"],
       ...["variant", "tone", "block", "truncate"].map((n) => ["cf-text", n]),
       ["cf-heading", "level"],
@@ -167,5 +171,50 @@ describe("T-CLIENT-25", () => {
       input.dispatch(new CustomEvent("cf-change", { detail: { value } }));
     }
     expect(events.map((e) => e.payload)).toEqual([{ value: did }]);
+  });
+
+  it("delivers only the declared cf-scroll measurements for cf-vscroll", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      components: componentBindings,
+      onEvent: (e) => events.push(e),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-vscroll",
+        children: [],
+        properties: new Map(),
+        events: new Map([["cf-scroll", {
+          ...binding(),
+          arguments: new Map([
+            [0, { kind: "Payload", name: "scrollTop" }],
+            [1, { kind: "Payload", name: "scrollHeight" }],
+            [2, { kind: "Payload", name: "clientHeight" }],
+            [3, { kind: "Payload", name: "scrollLeft" }],
+            [4, { kind: "Payload", name: "extra" }],
+          ]),
+        }]]),
+      }),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [scroller] = root.elements("cf-vscroll");
+    scroller.dispatch(
+      new CustomEvent("cf-scroll", {
+        detail: {
+          scrollTop: 120,
+          scrollHeight: 800,
+          clientHeight: 240,
+          scrollLeft: 15,
+          extra: "ignored",
+        },
+      }),
+    );
+    expect(events.map((e) => e.payload)).toEqual([{
+      scrollTop: 120,
+      scrollHeight: 800,
+      clientHeight: 240,
+    }]);
   });
 });

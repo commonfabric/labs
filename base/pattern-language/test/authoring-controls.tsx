@@ -83,6 +83,27 @@ const pressKey = handler<{ code: string; ctrl: boolean }, Picked>((
 const toggleOpen = handler<{ open: boolean }, Picked>((event, state) => {
   state.picked = String(event.open);
 });
+const trackScroll = handler<
+  { scrollTop: number; scrollHeight: number; clientHeight: number },
+  Picked
+>((event, state) => {
+  state.picked =
+    `${event.scrollTop}/${event.scrollHeight}/${event.clientHeight}`;
+});
+const peekScroll = handler<{ scrollTop?: number }, Picked>((event, state) => {
+  state.picked = String(event.scrollTop ?? 0);
+});
+const badScrollField = handler<{ scrollLeft: number }, Picked>(
+  (event, state) => {
+    state.picked = String(event.scrollLeft);
+  },
+);
+const badScrollType = handler<{ scrollTop: string }, Picked>((event, state) => {
+  state.picked = event.scrollTop;
+});
+const resetScroll = handler<void, Picked>((_, state) => {
+  state.picked = "";
+});
 
 const clearKey = handler<undefined, Picked>((_, state) => {
   state.picked = "";
@@ -104,6 +125,18 @@ export const layoutControls = (state: Picked) => (
       <cf-text slot="trigger">More</cf-text>
       Details
     </cf-collapsible>
+    <cf-vscroll
+      flex
+      showScrollbar
+      fadeEdges
+      snapToBottom
+      oncf-scroll={trackScroll(state)}
+    >
+      Scrollable content
+    </cf-vscroll>
+    <cf-vscroll oncf-scroll={peekScroll(state)} />
+    <cf-vscroll oncf-scroll={resetScroll(state)} />
+    <cf-vscroll oncf-scroll={clearKey(state)} />
     <cf-resizable-panel-group direction="horizontal" stackBelow={768}>
       <cf-resizable-panel defaultSize={28} minSize={20} maxSize={45}>
         A
@@ -119,6 +152,12 @@ export const layoutControls = (state: Picked) => (
     <cf-keybind code="KeyR" oncf-keybind={toggleOpen(state)} />
     {/* @ts-expect-error A collapsible's toggle carries no key code. */}
     <cf-collapsible oncf-toggle={pressKey(state)} />
+    {/* @ts-expect-error A vertical scroller reports no horizontal offset. */}
+    <cf-vscroll oncf-scroll={badScrollField(state)} />
+    {/* @ts-expect-error A vertical scroller reports numeric scroll offsets. */}
+    <cf-vscroll oncf-scroll={badScrollType(state)} />
+    {/* @ts-expect-error snapToBottom is a boolean flag. */}
+    <cf-vscroll snapToBottom={1} />
     {/* @ts-expect-error A panel's size is a number. */}
     <cf-resizable-panel defaultSize="28" />
   </div>

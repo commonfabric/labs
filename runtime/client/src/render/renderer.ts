@@ -87,6 +87,10 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
   ["cf-tabs", new Map([["cf-change", ["value"]]])],
   ["cf-textarea", TEXT_EVENTS],
+  [
+    "cf-vscroll",
+    new Map([["cf-scroll", ["scrollTop", "scrollHeight", "clientHeight"]]]),
+  ],
 ]);
 
 const EDITING_EVENTS = new Set([

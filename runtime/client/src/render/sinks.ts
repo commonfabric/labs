@@ -230,6 +230,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-theme", "theme".split(" ")],
+  ["cf-vscroll", "fadeEdges flex showScrollbar snapToBottom".split(" ")],
   [
     "cf-vstack",
     "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),

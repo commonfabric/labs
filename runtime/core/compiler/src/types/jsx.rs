@@ -650,6 +650,11 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         }
         ("cf-list-item", "oncf-expand") => T::record([("expanded", T::Bool)]),
         ("cf-collapsible", "oncf-toggle") => T::record([("open", T::Bool)]),
+        ("cf-vscroll", "oncf-scroll") => T::record([
+            ("scrollTop", T::Number),
+            ("scrollHeight", T::Number),
+            ("clientHeight", T::Number),
+        ]),
         ("cf-keybind", "oncf-keybind") => T::record([
             ("code", T::String),
             ("key", T::String),

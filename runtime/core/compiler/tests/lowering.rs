@@ -4065,6 +4065,85 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn cf_vscroll_properties_and_scroll_event_binding() {
+    let source = r#"import { Default, handler, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+type State = { top: Default<number, 0>; height: Default<number, 0>; view: Default<number, 0> };
+const onScroll = handler<{ scrollTop: number; scrollHeight: number; clientHeight: number }, State>((e, s) => {
+    s.top = e.scrollTop;
+    s.height = e.scrollHeight;
+    s.view = e.clientHeight;
+});
+const peek = handler<{ scrollTop?: number }, State>((e, s) => {
+    s.top = e.scrollTop ?? 0;
+});
+const badField = handler<{ scrollLeft: number }, State>((e, s) => {
+    s.top = e.scrollLeft;
+});
+const badType = handler<{ scrollTop: string }, State>((_, s) => {
+    s.top = 1;
+});
+const reset = handler<void, State>((_, s) => {
+    s.top = 0;
+});
+export default pattern((s: PatternState<State>) => ({
+    [UI]: (
+        <cf-vscroll flex showScrollbar fadeEdges snapToBottom oncf-scroll={onScroll(s)}>
+            <p>{s.top}</p>
+        </cf-vscroll>
+    ),
+}));"#;
+    let (_, plan) = accepted(&request(source));
+    let mut found = None;
+    for template in plan.templates.values() {
+        if let commonfabric_core_ir::plan::TemplateNode::Component {
+            component,
+            properties,
+            events,
+            ..
+        } = &template.root
+            && component.index_key() == b"cf-vscroll"
+        {
+            let props = properties
+                .keys()
+                .map(|k| String::from_utf8(k.index_key().to_vec()).unwrap())
+                .collect::<Vec<_>>();
+            let evs = events
+                .keys()
+                .map(|k| String::from_utf8(k.index_key().to_vec()).unwrap())
+                .collect::<Vec<_>>();
+            found = Some((props, evs));
+        }
+    }
+    let (mut props, evs) = found.expect("cf-vscroll component");
+    props.sort();
+    assert_eq!(
+        props,
+        vec!["fadeEdges", "flex", "showScrollbar", "snapToBottom"]
+    );
+    assert_eq!(evs, vec!["cf-scroll"]);
+
+    // Partial and void scroll handlers also compile cleanly.
+    accepted(&request(
+        &source.replace("oncf-scroll={onScroll(s)}", "oncf-scroll={peek(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-scroll={onScroll(s)}", "oncf-scroll={reset(s)}"),
+    ));
+
+    // Undeclared scroll payload fields and mistyped properties are refused.
+    for (accepted_part, replacement) in [
+        ("oncf-scroll={onScroll(s)}", "oncf-scroll={badField(s)}"),
+        ("oncf-scroll={onScroll(s)}", "oncf-scroll={badType(s)}"),
+        ("snapToBottom", "snapToBottom={1}"),
+    ] {
+        refused(
+            &request(&source.replace(accepted_part, replacement)),
+            "Type error",
+        );
+    }
+}
+
+#[test]
 fn connector_replies_reject_references_and_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",
