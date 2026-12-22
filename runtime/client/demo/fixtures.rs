@@ -265,11 +265,14 @@ fn facts(path: PathBuf) -> HostResult<Json> {
             kind: RefKind::Members { interface },
         } = plan.types[def.ty.0 as usize]
         {
-            let contract = plan.interface.requires.get(&interface);
-            let order = contract
-                .and_then(|contract| contract.outputs.keys().next())
-                .ok_or("Missing member ordering")?;
-            collections.push((id.0, order.0));
+            // A plan that also provides the interface lists it only there.
+            let contract = plan
+                .interface
+                .requires
+                .get(&interface)
+                .or_else(|| plan.interface.provides.get(&interface));
+            let order = contract.and_then(|contract| contract.outputs.keys().next());
+            collections.push((id.0, order.map(|order| order.0)));
         }
     }
     let inputs: Vec<_> = plan.inputs.keys().map(|id| id.0).collect();

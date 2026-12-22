@@ -164,7 +164,7 @@ export type PlanFacts = {
   inputs: number[];
 
   /** Each member collection's input and the field that orders its members. */
-  collections: [input: number, order: number][];
+  collections: [input: number, order: number | null][];
 
   fields: Record<string, number[]>;
 };
@@ -204,6 +204,7 @@ export async function bindPlans(
 
   const members: Record<number, unknown> = {};
   for (const [id, order] of plan.collections) {
+    if (order === null) throw new Error("Missing member ordering");
     members[id] = {
       order,
       collection: Array.from(

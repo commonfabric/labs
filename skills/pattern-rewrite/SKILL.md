@@ -45,11 +45,12 @@ unchecked escape.
   rendered controls and read what each viewer sees.
 - **Parity.** Write a pattern test for each behavior the original's tests check,
   or record the decision and reason for dropping it. Reach the behavior by a
-  send and by an activation of the rendered control, and include refusals.
-  `runtime/core/server/tests/gesture_delivery.rs` exercises a mounted listener
-  in a test DOM. For browser coverage see
-  `runtime/client/integration/rust-compiled.browser.test.ts`. See LIFE-39
-  through LIFE-44 and T-LIFE-9 in
+  send and, where a control sends it, by an activation of that control. Include
+  refusals. `runtime/core/server/tests/gesture_delivery.rs` exercises a mounted
+  listener in a test DOM. Behavior that needs a browser, such as a reload or the
+  frames a visitor receives, also needs a case in
+  `runtime/client/integration/parity-browser.test.ts`. See LIFE-39 through
+  LIFE-44 and T-LIFE-9 in
   `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and T-LANG-16
   in the language spec.
 
