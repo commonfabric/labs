@@ -18,6 +18,7 @@ describe("bench-topics-guard", () => {
       snapshot: { generated },
       browser: {
         [key + "cold"]: { medianMs: cold, payloadBytes },
+        [key + "reload"]: { medianMs: 300, payloadBytes },
         [key + "switchCold"]: { medianMs: 200, payloadBytes },
         [key + "switchNext"]: { medianMs: 100, payloadBytes },
         [key + "search"]: { medianMs: search, payloadBytes },
@@ -53,8 +54,8 @@ describe("bench-topics-guard", () => {
       const over = (bytes: number) =>
         compareRuns([timed(1000)], [timed(1000, 100, "a", bytes)], limits)
           .map((c) => [c.ms.over, c.bytes.over]);
-      expect(over(1020)).toEqual(Array(4).fill([false, false]));
-      expect(over(1021)).toEqual(Array(4).fill([false, true]));
+      expect(over(1020)).toEqual(Array(5).fill([false, false]));
+      expect(over(1021)).toEqual(Array(5).fill([false, true]));
     });
 
     it("throws when the versions generate different boards", () => {
@@ -79,7 +80,7 @@ describe("bench-topics-guard", () => {
       expect(text).toContain(
         "| Search, socket bytes | 1000 B | 1000 B | +0.0% |",
       );
-      expect(text.split("\n")).toHaveLength(10);
+      expect(text.split("\n")).toHaveLength(12);
     });
   });
 });

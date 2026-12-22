@@ -33,6 +33,7 @@ const size = 4800;
 /** Times of writes vary too much between runs to hold them to a limit. */
 const actions = {
   cold: "Open the board in a fresh browser",
+  reload: "Reload the board",
   switchCold: "Open the largest Topic in the list",
   switchNext: "Open the next largest Topic",
   search: "Search",
