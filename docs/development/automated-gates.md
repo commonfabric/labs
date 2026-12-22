@@ -85,8 +85,8 @@ Each of these gates fails CI on its own, and none of them run as part of
   file stopped writing its citation fails the same way
 - `deno task check-host-boundary` — a workload name or fixed slot reference in
   compiled row production sources, or code in a host adapter that interprets
-  plan instructions. The Compiled row core workflow runs this SERVER-6 check
-  on every pull request. It scans comments and string literals as well as code
+  plan instructions. The lanes run this SERVER-6 check on every pull request
+  it reaches. It scans comments and string literals as well as code
 - `deno task check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` —
   dependency declarations across the workspace
 - `deno task check-deno-tls` — a Deno whose TLS clients do not list the hybrid
@@ -104,8 +104,9 @@ Each of these gates fails CI on its own, and none of them run as part of
 - `deno task check-test-topology` checks each test surface against the lane
   suites and their explicit exclusions. `FROZEN_CELL_PACKAGES` in
   `tasks/test-topology/unit.ts` keeps Cell tests and measured sets out of
-  the lanes. The compiled row workflow runs the Rust harness kit, signed
-  deployment tests, native patterns and browser tests.
+  the lanes. The runtime's Rust tests, its native and pattern tests and its
+  checks are suites in `tasks/test-topology/cargo.ts` and
+  `tasks/test-topology/native.ts`.
 - `deno task check-action-pins` checks the release named beside each external
   action against its pinned commit.
 - `deno task check-ruling-markers` validates compiled row ruling markers.
