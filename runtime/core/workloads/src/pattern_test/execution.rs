@@ -2249,7 +2249,8 @@ fn both_engines_keep_a_negative_zero_key_as_zero() {
   const signed = [zero, ...map.values()].every(value => 1 / value < 0);
   const optional = new Set<number | undefined>();
   optional.add(zero);
-  const nested = [...optional].every(key => 1 / (key ?? -1) > 0);
+  const present = [...optional];
+  const nested = present.length === 1 && present.every(key => 1 / (key ?? -1) > 0);
   s.items.push({ titles: [kept && signed && nested ? "open" : "missing"] });"#,
     );
 }

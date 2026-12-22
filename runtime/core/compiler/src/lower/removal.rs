@@ -138,11 +138,16 @@ impl RowUses {
 
 impl Lower<'_, '_> {
     pub(super) fn is_row(&self, value: &Value) -> bool {
-        let ty = match self.plan.types[value.ty.0 as usize] {
+        self.row_relation(value.ty).is_some()
+    }
+
+    /// Finds the relation of a row, or of a row that can be absent.
+    fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
+        let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
-            _ => value.ty,
+            _ => ty,
         };
-        self.relation(ty).is_ok()
+        self.relation(ty).ok()
     }
 
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
@@ -207,7 +212,7 @@ impl Lower<'_, '_> {
     ) -> Result<()> {
         let len = entry.types.len();
         let item = RowPlace::Value(item);
-        let relation = self.relation(element).ok();
+        let relation = self.row_relation(element);
         for removal in &body.rows.removals[entry.rows.removals.len()..] {
             let outer = removal.place.as_ref().filter(|place| {
                 matches!(place, RowPlace::Value(id) if (id.0 as usize) < len)

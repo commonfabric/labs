@@ -345,7 +345,8 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Classifies an assignment. A name can hold a stored row, so a member
-    /// is local only when the name was declared with a literal record.
+    /// is local only when the name always holds the literal record it was
+    /// declared with.
     fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
         let (id, member) = match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
@@ -362,14 +363,15 @@ impl<'a> Checker<'a, '_> {
             Some((_, symbol))
                 if !source.module.contains(&symbol)
                     && (!member
-                        || matches!(
-                            source.decls.get(&symbol),
-                            Some(AstKind::VariableDeclarator(v))
-                                if matches!(
-                                    v.init.as_ref().map(|e| e.get_inner_expression()),
-                                    Some(Expression::ObjectExpression(_))
-                                )
-                        )) =>
+                        || source.stable.contains(&symbol)
+                            && matches!(
+                                source.decls.get(&symbol),
+                                Some(AstKind::VariableDeclarator(v))
+                                    if matches!(
+                                        v.init.as_ref().map(|e| e.get_inner_expression()),
+                                        Some(Expression::ObjectExpression(_))
+                                    )
+                            )) =>
             {
                 Effect::Local
             }

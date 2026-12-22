@@ -8002,6 +8002,18 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     ] {
         refused(&request(&source(add, body, output)), "LANG-116");
     }
+    // The query changes the array before it returns its rows.
+    let query = "found: ({ n }: { n: number }) => { const size = add(ns); return s.rows.filter((r) => r.n === n).map((r) => r.n); }";
+    accepted(&request(&source(add, rows, query)));
+    refused(
+        &request(&source(add, rows, &format!("{query}, count: ns.length"))),
+        "LANG-116",
+    );
+    // A parameter can receive a stored array.
+    let stored = source(add, "", "sizes: s.rows.map((r) => add(r.tags))")
+        .replace("n: number }[]", "n: number; tags: number[] }[]");
+    let d = refused(&request(&stored), "PLAN-61");
+    assert!(d.message.contains("local array"), "{d:?}");
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
     refused(
         &request(&source(
@@ -8077,11 +8089,16 @@ export default pattern((s: PatternState<State>) => ({{ h: h(s) }}));"#
     accepted(&source(
         "function use(item: Item): string { let text = ''; text += item.name; return text; }",
     ));
-    let d = refused(
-        &source("function use(item: Item): void { const same = item; same.note = undefined; }"),
-        "Type error",
-    );
-    assert_eq!(d.line, 9, "{d:?}");
+    for body in [
+        "const same = item; same.note = undefined;",
+        "let same: Item = { name: '' }; same = item; same.note = undefined;",
+    ] {
+        let d = refused(
+            &source(&format!("function use(item: Item): void {{ {body} }}")),
+            "Type error",
+        );
+        assert_eq!(d.line, 9, "{d:?}");
+    }
 }
 
 const REMOVAL: &str = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
@@ -8149,6 +8166,10 @@ fn a_loop_cannot_use_rows_that_an_earlier_step_removed() {
         (
             "for (const n of ['a', 'b']) {\nif (it.name === n) s.items.remove(it);\n}",
             9,
+        ),
+        (
+            "const rows: (Item | undefined)[] = [it, s.items.find((i) => i.group === name)];\nfor (const row of rows) {\nif (row !== undefined) {\ns.log.push({ text: row.name });\ns.items.remove(it);\n}\n}",
+            11,
         ),
     ] {
         let d = refused(&removal("", body), "LANG-44");

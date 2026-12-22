@@ -2146,6 +2146,7 @@ impl<'a> Lower<'a, '_> {
             } else if declared_text {
                 return Err(f.fail("a Text export requires a stored text field"));
             }
+            let start = f.callback_start();
             let caller = if let Some((arrow, param, v)) = queries.remove(&name) {
                 self.bind_value(&mut f, &param.pattern, v)?;
                 let body = Body::arrow(arrow);
@@ -2169,7 +2170,6 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let start = f.callback_start();
             let target = UiTarget::from_export(&name);
             let presentation = target.is_some() || name == "[UI]";
             let pipeline = if presentation {
