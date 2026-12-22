@@ -168,7 +168,8 @@ impl Parser<'_> {
                 0..=31 => return Err(Fault::Syntax.into()),
                 unit => unit,
             };
-            self.reserve(2, 1)?;
+            // The charge for the document covers one copy of its text.
+            self.reserve(2, 0)?;
             output.push(unit);
         }
     }
@@ -262,17 +263,17 @@ impl Parser<'_> {
                 }
             }
         }
-        enumerate(&mut fields, self.fuel)?;
+        order(&mut fields, self.fuel)?;
         Ok(Data::Record(fields))
     }
 }
 
 /// The comparisons that a sorted table of this length needs for one key.
-fn steps(length: usize) -> u64 {
+pub fn steps(length: usize) -> u64 {
     1 + u64::from(usize::BITS - length.leading_zeros())
 }
 
-fn enumerate(fields: &mut Vec<(Vec<u16>, Data)>, fuel: &mut Fuel) -> Result<()> {
+fn order(fields: &mut Vec<(Vec<u16>, Data)>, fuel: &mut Fuel) -> Result<()> {
     fuel.charge(fields.len() as u64 * steps(fields.len()))?;
     record::order(fields);
     Ok(())
@@ -356,7 +357,7 @@ fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
             ascii(out, "]", fuel)
         }
         Data::Record(mut fields) => {
-            enumerate(&mut fields, fuel)?;
+            order(&mut fields, fuel)?;
             ascii(out, "{", fuel)?;
             for (index, (key, value)) in fields
                 .into_iter()

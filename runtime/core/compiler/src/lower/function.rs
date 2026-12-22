@@ -2836,7 +2836,25 @@ impl<'a> Lower<'a, '_> {
                         let ty = self.scalar(&Ty::Record(fields.clone()))?;
                         Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
-                        Binding::Local(self.expr(f, e)?.into())
+                        let mut value = self.expr(f, e)?;
+                        if decl.type_annotation.is_some()
+                            && self.variants.contains_key(&value.ty)
+                            && let Some(id) = decl.id.get_binding_identifier()
+                            && let Some(id) = id.symbol_id.get()
+                            && let Some(declared) = self
+                                .graph
+                                .facts
+                                .bindings
+                                .get(&(f.file.clone(), id))
+                                .cloned()
+                        {
+                            let ty = self.scalar(&declared)?;
+                            let checked = self.graph.checked(&f.file, e.span())?.clone();
+                            if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
+                                value = narrowed;
+                            }
+                        }
+                        Binding::Local(value.into())
                     };
                     if let Binding::Local(value) = binding {
                         if matches!(decl.id, BindingPattern::ObjectPattern(_))

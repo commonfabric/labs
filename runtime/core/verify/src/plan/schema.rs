@@ -595,7 +595,7 @@ impl<'a> Schema<'a> {
             return Err(InvalidConstant);
         };
         // Many cases can name one record. The search compares the tag with at
-        // most 17 names.
+        // most 17 names, because a plan table holds at most 65,536 entries.
         self.charge(1 + tag.index_key().len() / 2)?;
         let slot = fields
             .binary_search_by(|field| field.name.cmp(tag))

@@ -1855,7 +1855,8 @@ fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
             r#"{"kind":"b","é.":["","z"]}"#,
             r#" at ["é."][1]: expected "x" or "y", found another string"#,
         ),
-        ("", ": the text is not valid JSON near character 1"),
+        ("", ": the text is not valid JSON near the end"),
+        (r#"{"kind":"#, ": the text is not valid JSON near the end"),
         ("[secret]", ": the text is not valid JSON near character 2"),
         ("[] []", ": the text is not valid JSON near character 4"),
     ] {
@@ -1865,6 +1866,7 @@ fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
     for source in [
         format!(r#"{{"kind":"a","list":[{}0]}}"#, "0,".repeat(4096)),
         "[".repeat(40),
+        " ".repeat(1_048_577),
     ] {
         assert!(refused(&source).contains(limit), "{}", refused(&source));
     }

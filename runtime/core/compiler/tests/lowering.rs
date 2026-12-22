@@ -78,6 +78,58 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn a_tagged_union_converts_to_a_record_only_after_a_guard() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Shape = {{ kind: "round"; size: number }} | {{ kind: "named"; name: string; size: number }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ shape: Shape }}, State>(({{ shape }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    let read =
+        "const plain: { kind: string; size: number } = shape; s.text = JSON.stringify(plain);";
+    let wide = refused(&source(read), "PLAN-61");
+    assert!(wide.message.starts_with("Incompatible values"), "{wide:?}");
+    let guarded = format!("if (shape.kind === 'round') {{ {read} }}");
+    let compiled = parity(&source(&guarded));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // Only the case with the same fields is the wider record.
+    let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
+    refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn json_names_the_way_to_declare_a_union_of_records() {
+    for ty in ["Round | Named", "Round | { kind: 'other' }"] {
+        let error = refused(
+            &request(&format!(
+                r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+interface Round {{ kind: "round"; size: number }}
+interface Named {{ kind: "named"; size: number }}
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const value: {ty} = JSON.parse(text);
+    s.text = [value].length === 1 ? "read" : "";
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+            )),
+            "PLAN-61",
+        );
+        assert!(
+            error.message.contains("Declare each record with `type`"),
+            "{ty}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn event_names_belong_to_the_verb_even_when_the_row_type_is_shared() {
     let mut req = request(
         r#"

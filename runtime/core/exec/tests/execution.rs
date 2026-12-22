@@ -7786,6 +7786,7 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     let mut plan = fixture();
     let string = plan_type(&mut plan, TypeDef::String);
     let number = plan_type(&mut plan, TypeDef::Number);
+    let flag = plan_type(&mut plan, TypeDef::Bool);
     let either = plan_type(
         &mut plan,
         TypeDef::Union {
@@ -7793,28 +7794,78 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         },
     );
     let list = plan_type(&mut plan, TypeDef::Array { element: either });
+    let maybe = plan_type(&mut plan, TypeDef::Optional { value: flag });
+    let word = plan_type(
+        &mut plan,
+        TypeDef::Enum {
+            cases: [(3, "x".into()), (5, "y".into())].into(),
+        },
+    );
+    let optional = |ty| FieldType {
+        optional: true,
+        ..field(ty)
+    };
+    let mut record = |fields: Vec<FieldType>| {
+        let fields = (0..).zip(fields).collect();
+        plan_type(&mut plan, TypeDef::Record { fields })
+    };
+    let pair = record(vec![field(maybe), field(word)]);
+    let round = record(vec![field(string), field(number)]);
+    let named = record(vec![field(string), optional(string)]);
+    let choice = plan_type(
+        &mut plan,
+        TypeDef::Union {
+            cases: [(0, round), (1, named)].into(),
+        },
+    );
+    let fields = [
+        field(list),
+        optional(number),
+        optional(pair),
+        optional(choice),
+        optional(number),
+    ];
     let record = plan_type(
         &mut plan,
         TypeDef::Record {
-            fields: [
-                (0, field(list)),
-                (
-                    1,
-                    FieldType {
-                        optional: true,
-                        ..field(number)
-                    },
-                ),
-            ]
-            .into(),
+            fields: (0..).zip(fields).collect(),
         },
     );
     let mut shape = |ty, shape| {
         plan.constants.push(Constant::Json { ty, shape });
         ConstantId(plan.constants.len() as u32 - 1)
     };
+    let fields = |fields: &[(&str, ConstantId)]| JsonShape::Record {
+        fields: fields
+            .iter()
+            .map(|&(name, shape)| JsonField {
+                name: name.into(),
+                shape,
+            })
+            .collect(),
+    };
+    let literal = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
     let text = shape(string, JsonShape::Scalar);
     let count = shape(number, JsonShape::Scalar);
+    let truth = shape(flag, JsonShape::Scalar);
+    let words = shape(word, JsonShape::Scalar);
+    let (circle, label) = (
+        shape(string, literal("round")),
+        shape(string, literal("named")),
+    );
+    let sizes = [10., 20.].map(|value| Literal::Number {
+        value: Number::new(value),
+    });
+    let size = shape(
+        number,
+        JsonShape::Literals {
+            values: sizes.into(),
+        },
+    );
     let part = shape(
         either,
         JsonShape::Union {
@@ -7822,20 +7873,31 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         },
     );
     let parts = shape(list, JsonShape::Array { element: part });
+    let maybe = shape(maybe, JsonShape::Optional { value: truth });
+    let pair = shape(
+        pair,
+        JsonShape::Tuple {
+            elements: vec![maybe, words],
+        },
+    );
+    let round = shape(round, fields(&[("kind", circle), ("size", count)]));
+    let named = shape(named, fields(&[("kind", label), ("name", text)]));
+    let choice = shape(
+        choice,
+        JsonShape::Tagged {
+            tag: "kind".into(),
+            cases: vec![round, named],
+        },
+    );
     let whole = shape(
         record,
-        JsonShape::Record {
-            fields: vec![
-                JsonField {
-                    name: "a".into(),
-                    shape: parts,
-                },
-                JsonField {
-                    name: "b".into(),
-                    shape: count,
-                },
-            ],
-        },
+        fields(&[
+            ("a", parts),
+            ("b", count),
+            ("c", pair),
+            ("d", choice),
+            ("e", size),
+        ]),
     );
     let mut body = PureBody::new(vec![string]);
     let convert = |op, value| Operation::Library {
@@ -7861,7 +7923,7 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     for (source, expected) in [
         (
-            r#"{"b":2,"a":[1,"x",-0.5],"c":null}"#,
+            r#"{"b":2,"a":[1,"x",-0.5],"z":null}"#,
             Ok(r#"{"a":[1,"x",-0.5],"b":2}"#),
         ),
         (r#"{"a":[]}"#, Ok(r#"{"a":[]}"#)),
@@ -7871,7 +7933,33 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         ),
         (
             "{",
-            Err("JSON.parse: the text is not valid JSON near character 2"),
+            Err("JSON.parse: the text is not valid JSON near the end"),
+        ),
+        (
+            r#"{"e":20,"d":{"size":-0,"kind":"round"},"c":[true,"y"],"a":[]}"#,
+            Ok(r#"{"a":[],"c":[true,"y"],"d":{"kind":"round","size":0},"e":20}"#),
+        ),
+        (
+            r#"{"d":{"name":"\ud800","kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named","name":"\ud800"}}"#),
+        ),
+        (
+            r#"{"d":{"kind":"named"},"a":[]}"#,
+            Ok(r#"{"a":[],"d":{"kind":"named"}}"#),
+        ),
+        (
+            r#"{"a":[],"c":[false,"z"]}"#,
+            Err(r#"JSON.parse at c[1]: expected "x" or "y", found another string"#),
+        ),
+        (
+            r#"{"a":[],"d":{"kind":"bent"}}"#,
+            Err(
+                r#"JSON.parse at d: expected an object with "kind" set to "round" or "named", found another object"#,
+            ),
+        ),
+        (
+            r#"{"a":[],"e":30}"#,
+            Err("JSON.parse at e: expected 10 or 20, found another number"),
         ),
     ] {
         for label in [labels.public(), private.clone()] {
