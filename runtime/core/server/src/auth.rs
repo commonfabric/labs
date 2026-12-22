@@ -423,7 +423,18 @@ pub(crate) fn scrub_log_text(text: &str) -> String {
 
 /// Logs an operational error to stderr with raw DIDs redacted.
 pub(crate) fn log_error(context: &str, error: impl std::fmt::Display) {
-    eprintln!("{context}: {}", scrub_log_text(&error.to_string()));
+    let line = format!("{context}: {}", scrub_log_text(&error.to_string()));
+    eprintln!("{line}");
+    #[cfg(test)]
+    LOGGED.with_borrow_mut(|lines| lines.push(line));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines that this thread has logged.
+    pub(crate) static LOGGED: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
 #[cfg(test)]

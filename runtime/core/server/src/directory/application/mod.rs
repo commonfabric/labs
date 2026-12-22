@@ -70,14 +70,14 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
-    /// The rules whose last trigger query failed for a writer, and why.
+    /// What the operator was told of each rule that last failed for a writer.
     pub(super) failed_triggers: BTreeMap<
         (
             [u8; 32],
             RuleId,
             commonfabric_core_store::events::PrincipalId,
         ),
-        commonfabric_core_exec::issues::Failure,
+        String,
     >,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.

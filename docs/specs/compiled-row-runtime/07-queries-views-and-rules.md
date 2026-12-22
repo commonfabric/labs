@@ -762,13 +762,16 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. A held firing is recorded and is visible to
   whoever installed the rule.
-- **VIEW-95.** A trigger query that is refused fires nothing, and the
-  evaluation is recorded as failed. The operator's instrumentation receives
-  the space, the plan, the rule, and the bound of CALL-29 that the query
-  passed or the kind of refusal. It is reported once for each writer until
-  the query succeeds or its cause changes. The bound a query passes can
-  depend on rows that a person may not read, so anyone else learns of the
-  failure only as LABEL-34 allows.
+- **VIEW-95.** Where the trigger query of a rule that runs as its writer
+  (VIEW-90) is refused, the rule fires nothing and the operator's
+  instrumentation receives the space, the plan, the rule, and the bound of
+  CALL-29 that the query passed or the kind of refusal. While the space is
+  loaded this is reported once for each rule and writer, until the query
+  succeeds or the plan or the cause changes. Where a commit of the same space
+  asked for the evaluation, the record of that request says that it failed.
+  An input without a value (VIEW-80) is not a failure: the rule waits for it.
+  The bound a query passes can depend on rows that a person may not read, so
+  anyone else learns of the failure only as LABEL-34 allows.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
@@ -938,8 +941,9 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   again only after access returns. A rule's write that the commit check
   refuses is refused. A budget used up by confidential firings does not
   delay a public one. A scheduled rule fires in a space parked on disk. A
-  trigger query past its fuel fires nothing, records the evaluation as
-  failed, and is reported once with the bound.
+  trigger query past its fuel fires nothing, and the record of the
+  evaluation says that it failed. Two such commits give one report, which
+  names the bound, and another rule of the same plan still fires.
 - **T-VIEW-16. Counts are real.** The counts a read reports equal those of
   instrumentation at the store's binding. A read after a wake counts every
   row it decoded.

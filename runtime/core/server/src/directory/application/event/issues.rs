@@ -18,7 +18,7 @@ struct LocalScan {
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
-    failed: bool,
+    failed: BTreeSet<u32>,
 }
 
 impl super::super::Subscription {
@@ -136,9 +136,12 @@ impl Live {
                     .as_ref()
                     .map(|s| s.targets.clone())
                     .unwrap_or_default(),
+                failed: retained
+                    .as_ref()
+                    .map(|s| s.failed.clone())
+                    .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
-                failed: false,
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -170,6 +173,11 @@ impl Live {
                 if !scan.unseen.is_empty() {
                     restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
                 }
+                outcome = if scan.failed.is_empty() {
+                    "delivered"
+                } else {
+                    "failed"
+                };
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
                         self.core.store().path(),
@@ -178,6 +186,7 @@ impl Live {
                             writer,
                             deadline,
                             targets: scan.deferred,
+                            failed: scan.failed,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -202,7 +211,6 @@ impl Live {
                 if deferred.is_some() {
                     continue;
                 }
-                outcome = if scan.failed { "failed" } else { "delivered" };
             }
             // A refusal settles the scan but cannot establish withdrawal.
             // Keep its source and writer pinned to the triggering event.
@@ -364,21 +372,16 @@ impl Live {
         Ok((live, changed))
     }
 
-    /// Tells the operator that a rule cannot fire (VIEW-95). Later commits
-    /// evaluate the same query, so only a new cause adds a line.
+    /// Tells the operator that a rule did not run for this writer (VIEW-95).
+    /// Later commits evaluate the same query, so only a new line is logged.
     fn report_trigger(
         &mut self,
         instance: [u8; 32],
         installed: &InstancePlan,
         rule: RuleId,
         actor: PrincipalId,
-        failure: Failure,
+        cause: impl std::fmt::Display,
     ) {
-        let reported = &mut self.application.failed_triggers;
-        let prior = reported.insert((instance, rule, actor), failure.clone());
-        if prior.as_ref() == Some(&failure) {
-            return;
-        }
         let site = installed
             .lock
             .as_deref()
@@ -388,16 +391,16 @@ impl Live {
                 paths.find_map(|(path, number)| (number == rule.0).then_some(path))
             })
             .unwrap_or_else(|| format!("rule {}", rule.0));
-        crate::auth::log_error(
-            &format!(
-                "Rule cannot fire in {}",
-                crate::auth::redacted_space(&self.core.space_id())
-            ),
-            format!(
-                "The trigger query of {site} in plan {} failed: {failure}",
-                crate::auth::hex(&installed.hash.0)
-            ),
+        let line = format!(
+            "The trigger query of {site} in plan {} failed: {cause}",
+            crate::auth::hex(&installed.hash.0)
         );
+        let reported = &mut self.application.failed_triggers;
+        let prior = reported.insert((instance, rule, actor), line.clone());
+        if prior.as_ref() != Some(&line) {
+            let space = crate::auth::redacted_space(&self.core.space_id());
+            crate::auth::log_error(&format!("Rule did not run for a writer in {space}"), line);
+        }
     }
 
     fn evaluate_issues(
@@ -440,19 +443,24 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let Some(mut projected) = (match peer {
+                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                    live.report_trigger(instance, installed, id, actor, cause);
+                    if let Some(scan) = local.as_mut() {
+                        scan.failed.insert(id.0);
+                    }
+                };
+                let projected = match peer {
                     Some(peer) => self.projection(peer, instance, installed, false),
                     None => self
                         .execution()
                         .project_for(actor, None, instance, installed, false),
-                }) else {
-                    continue;
                 };
-                let Ok((caller, _)) =
-                    projected
-                        .policy
-                        .session(&projected.session, 0, &projected.labels)
-                else {
+                let Some((mut projected, caller)) = projected.and_then(|p| {
+                    let session = p.policy.session(&p.session, 0, &p.labels);
+                    let (caller, _) = session.ok()?;
+                    Some((p, caller))
+                }) else {
+                    failed(&mut self, &"the rows could not be loaded for the writer");
                     continue;
                 };
                 let events = match issues::trigger(
@@ -464,17 +472,22 @@ impl Live {
                     &mut projected.labels,
                 ) {
                     Ok(events) => events,
+                    Err(Failure::Unavailable) => continue,
                     Err(failure) => {
-                        self.report_trigger(instance, installed, id, actor, failure);
-                        if let Some(scan) = local.as_mut() {
-                            scan.failed = true;
-                        }
+                        failed(&mut self, &failure);
                         continue;
                     }
                 };
                 self.application
                     .failed_triggers
                     .remove(&(instance, id, actor));
+                // A retry considers only the events it was kept for, so it
+                // does not make up for a query that failed in the first run.
+                if let Some(scan) = local.as_mut()
+                    && scan.retained.is_none()
+                {
+                    scan.failed.remove(&id.0);
+                }
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
@@ -508,8 +521,8 @@ impl Live {
                         handler: rule.handler.0,
                         owning_row: Some(marker),
                     };
-                    // A returned candidate remains present even if disclosure
-                    // or admission later prevents it from firing.
+                    // A returned candidate remains present even if admission
+                    // later prevents it from firing.
                     if let Some(scan) = local.as_mut()
                         && let Some(retained) = &scan.retained
                     {

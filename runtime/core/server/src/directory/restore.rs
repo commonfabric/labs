@@ -942,6 +942,9 @@ pub(super) struct DeferredScan {
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
     pub targets: std::collections::BTreeSet<Vec<u8>>,
+    /// The rules whose trigger query failed in this scan.
+    #[serde(default)]
+    pub failed: std::collections::BTreeSet<u32>,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
