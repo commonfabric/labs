@@ -192,11 +192,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
-/** Saves source and opens a new instance in a fresh space or beside the installed root. */
+/** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
   visit: (page: Page) => Promise<void>,
   standalone = false,
+  imports: readonly string[] = [],
 ) {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
@@ -220,7 +221,14 @@ async function exerciseInstance(
         const { result } = await driver.save(
           {
             entry,
-            modules: new Map([[entry, await Deno.readFile(source)]]),
+            modules: new Map([
+              [entry, await Deno.readFile(source)],
+              ...await Promise.all(
+                imports.map(async (name) =>
+                  [name, await Deno.readFile(new URL(name, source))] as const
+                ),
+              ),
+            ]),
           },
           "init",
           undefined,
@@ -403,8 +411,14 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.goto(page.url().replace("topic=2", "topic=nonsense"));
         await page.getByText("Select a topic to read the discussion.")
           .waitFor();
-        await page.waitForURL((url) => !url.hash);
+        // Nothing was displayed in its place, so the text stays until the
+        // next selection.
+        expect(fragment()).toBe("#topic=nonsense");
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/#topic=1$/);
       },
+      false,
+      ["audit.ts", "board.ts"],
     );
   });
 });

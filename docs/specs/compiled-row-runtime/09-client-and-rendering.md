@@ -809,9 +809,11 @@ the server and in the browser.
   with a letter. The shell keeps `panel`, `k`, and every name that begins
   with `cf-`. When the page opens with the parameter and the pattern shows
   another `value`, the host sends the control's `change` event once with the
-  text from the URL. After that the URL follows `value`, with no new entry
-  in the page's history, and an empty `value` removes the parameter. Copying
-  the URL therefore copies the state it names. A change of the fragment by
+  text from the URL. The text stays in the URL until `value` changes, so a
+  handler that refuses it leaves it there. After that the URL follows
+  `value`, with no new entry in the page's history, and an empty `value`
+  removes the parameter. Copying the URL therefore copies the state it
+  names. A change of the fragment by
   the person opens the page again.
   - A person can be led to open a link without choosing what it says, so
     the event counts as no gesture. A plan is refused unless the event is
