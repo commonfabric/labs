@@ -1402,6 +1402,10 @@ describe("how many lanes a run asks for", () => {
       expect((await counted("ci:own", "ci: 2x")).status).toBe(1);
     });
 
+    it("throws at a wrong own label even where the run has no labels", async () => {
+      await expect(countedOwning(["ci: full"])).rejects.toThrow("`ci: full`");
+    });
+
     it("stops before reading anything at a label it cannot read", async () => {
       for (const labels of [["ci: two"], ["ci: 2x", "ci: full"]]) {
         const refused = await counted(...labels);

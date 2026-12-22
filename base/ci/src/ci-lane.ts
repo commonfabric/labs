@@ -3751,10 +3751,12 @@ export async function main(
   if (options.laneCount) {
     // A pull request's labels decide whether it is the full run and how
     // much it spends on tests chosen by score. One this cannot read stops
-    // the run here, before any lane starts, and says why.
+    // the run here, before any lane starts, and says why. The repository's
+    // own labels are checked whether or not the run was given any.
+    const read = requestedRun(options.labels ?? [], repository.ownLabels);
     const requested = options.labels === undefined
       ? { ok: true as const, full: options.full, scale: options.scale ?? 1 }
-      : requestedRun(options.labels, repository.ownLabels);
+      : read;
     if (!requested.ok) {
       console.error(`::error::${requested.problem}`);
       return 1;
