@@ -5,10 +5,8 @@
 
 import type {
   AstraVerdict,
-  CheckRollup,
   DecisionRow,
   DecisionStatus,
-  DecisionValue,
   MilestoneTrack,
   PriorityLevel,
   StepStatus,
@@ -24,6 +22,11 @@ export type SemanticTone = "green" | "yellow" | "orange" | "red" | "neutral";
 
 const PILL_BASE =
   "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 9999px; font-family: system-ui, -apple-system, sans-serif; font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;";
+
+export const PILL_NEUTRAL =
+  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 9999px; font-family: system-ui, -apple-system, sans-serif; font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;background-color: #f1f5f9; color: #475569; border: 1px solid #cbd5e1;";
+export const PILL_GREEN =
+  "display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 9999px; font-family: system-ui, -apple-system, sans-serif; font-size: 0.85rem; font-weight: 600; line-height: 1.25; white-space: nowrap;background-color: rgba(33, 193, 123, 0.16); color: #166534; border: 1px solid #21c17b;";
 
 export function semanticPillStyle(tone: SemanticTone): string {
   if (tone === "green") {
@@ -69,15 +72,6 @@ export function stepStatusLabel(status: StepStatus): string {
   if (status === "local-branch") return "Local branch";
   if (status === "blocked") return "Blocked";
   return "Not started";
-}
-
-export function nextStatusInCycle(status: StepStatus): StepStatus {
-  if (status === "not-started") return "local-branch";
-  if (status === "local-branch") return "open-pr";
-  if (status === "open-pr") return "merged";
-  if (status === "merged") return "passing-live";
-  if (status === "passing-live") return "passing-live";
-  return "open-pr";
 }
 
 export function parseStepStatus(value: string): StepStatus | undefined {
@@ -130,13 +124,6 @@ export function stepStatusPillStyle(status: StepStatus): string {
   if (status === "merged") return semanticPillStyle("yellow");
   if (status === "open-pr") return semanticPillStyle("orange");
   if (status === "blocked") return semanticPillStyle("red");
-  return semanticPillStyle("neutral");
-}
-
-export function checkRollupPillStyle(rollup: CheckRollup): string {
-  if (rollup === "success") return semanticPillStyle("green");
-  if (rollup === "failure") return semanticPillStyle("red");
-  if (rollup === "pending") return semanticPillStyle("orange");
   return semanticPillStyle("neutral");
 }
 
@@ -262,47 +249,17 @@ export function decisionStatusRank(status: DecisionStatus): number {
   return 2;
 }
 
-export function sortDecisions(rows: readonly DecisionRow[]): DecisionValue[] {
-  return rows
-    .map((d) => ({
-      id: d.id,
-      title: d.title,
-      track: d.track,
-      context: d.context,
-      recommendation: d.recommendation,
-      status: d.status,
-      decisionNote: d.decisionNote,
-      relatedRef: d.relatedRef,
-      createdAt: d.createdAt,
-      updatedAt: d.updatedAt,
-    }))
-    .toSorted((a, b) => {
-      const ra = decisionStatusRank(a.status);
-      const rb = decisionStatusRank(b.status);
-      return ra !== rb ? ra - rb : b.updatedAt - a.updatedAt;
-    });
+export function sortDecisions(rows: readonly DecisionRow[]): DecisionRow[] {
+  return rows.toSorted((a, b) => {
+    const ra = decisionStatusRank(a.status);
+    const rb = decisionStatusRank(b.status);
+    return ra !== rb ? ra - rb : b.updatedAt - a.updatedAt;
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Formatting & Parsing
 // ---------------------------------------------------------------------------
-
-export function formatEpochDay(epochMs: number, utcDay: number): string {
-  if (epochMs <= 0) return "—";
-  const day = Math.floor(epochMs / 86_400_000);
-  const diffDays = utcDay - day;
-  if (diffDays === 0) return "today";
-  if (diffDays === 1) return "yesterday";
-  if (diffDays > 1 && diffDays < 14) return `${diffDays}d ago`;
-  return new Date(epochMs).toISOString().slice(0, 10);
-}
-
-export function formatIsoDay(iso: string, utcDay: number): string {
-  if (!iso) return "—";
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) return iso;
-  return formatEpochDay(parsed, utcDay);
-}
 
 export function truncateText(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -361,11 +318,4 @@ export function parsePrUrlOrKey(
     }
   }
   return undefined;
-}
-
-export function parseTopicNumber(raw: string): number | undefined {
-  const cleaned = raw.trim().replace(/^top\//i, "");
-  if (!/^\d+$/.test(cleaned)) return undefined;
-  const num = Number(cleaned);
-  return Number.isSafeInteger(num) && num > 0 ? num : undefined;
 }

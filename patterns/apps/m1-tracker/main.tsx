@@ -20,8 +20,8 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   buildTopicRollups,
-  parseDecisionStatus,
-  parsePriorityLevel,
+  PILL_GREEN,
+  PILL_NEUTRAL,
   semanticPillStyle,
   sortDecisions,
 } from "./helpers.ts";
@@ -41,11 +41,7 @@ import {
   toggleTopicQuestionHandler,
   updateDecisionHandler,
 } from "./mutations.ts";
-import {
-  countReadyPrs,
-  countUniquePrs,
-  mergePullRequests,
-} from "./pr-readiness.ts";
+import { countReadyPrs, mergePullRequests } from "./pr-readiness.ts";
 import type {
   GithubStorePr,
   M1TrackerState,
@@ -54,6 +50,7 @@ import type {
 } from "./types.ts";
 import {
   selectViewHandler,
+  setDraftIdHandler,
   setDraftNoteHandler,
   setDraftStatusHandler,
   setSearchQueryHandler,
@@ -65,6 +62,9 @@ import {
   editorWrapStyle,
   formatLiveStoreMarkdown,
   formatLiveTopicsMarkdown,
+  readGithubStoreLive,
+  readTopicsLive,
+  readTopicsRevision,
   tabVariant,
   viewerDisplayName,
 } from "./view-helpers.ts";
@@ -72,58 +72,49 @@ import { MatrixView } from "./view-matrix.tsx";
 import { PrPipelineView } from "./view-prs.tsx";
 import { TopicsView } from "./view-topics.tsx";
 
+function livePrsOf(store: M1TrackerState["githubStore"]): GithubStorePr[] {
+  const empty: GithubStorePr[] = [];
+  return readGithubStoreLive(store) && store !== undefined &&
+      !isUnavailable(store.pullRequestItems)
+    ? store.pullRequestItems
+    : empty;
+}
+
+function liveActOf(
+  board: M1TrackerState["topicsBoard"],
+): TopicsBoardActivityRow[] {
+  const empty: TopicsBoardActivityRow[] = [];
+  return (readTopicsLive(board) && board !== undefined &&
+      !isUnavailable(board.activity)
+    ? board.activity
+    : undefined) ?? empty;
+}
+
+function liveBodiesOf(
+  board: M1TrackerState["topicsBoard"],
+): TopicsBoardTopicRow[] {
+  const empty: TopicsBoardTopicRow[] = [];
+  return (readTopicsLive(board) && board !== undefined &&
+      !isUnavailable(board.topics)
+    ? board.topics
+    : undefined) ?? empty;
+}
+
 export const M1Tracker = pattern(
   (state: PatternState<M1TrackerState>, { viewer }) => {
-    const role = myRole();
-    const canEdit = role === "owner" || role === "writer";
-    const viewerName = viewerDisplayName(state.profile, viewer);
-
     const seedM1Defaults = seedM1DefaultsHandler(state);
     const setStepStatus = setStepStatusHandler(state);
+    const addWatchedPr = addWatchedPrHandler(state);
     const removeWatchedPr = removeWatchedPrHandler(state);
     const annotatePr = annotatePrHandler(state);
+    const addTopic = addTopicHandler(state);
     const removeTopic = removeTopicHandler(state);
+    const addTopicQuestion = addTopicQuestionHandler(state);
     const toggleTopicQuestion = toggleTopicQuestionHandler(state);
+    const addDecision = addDecisionHandler(state);
     const updateDecision = updateDecisionHandler(state);
     const selectView = selectViewHandler(state);
     const toggleEditor = toggleEditorHandler(state);
-
-    const topicsBoard = state.topicsBoard;
-    const topicsLive = topicsBoard !== undefined &&
-      !isUnavailable(topicsBoard.revision);
-    const topicsBoardRevision =
-      topicsBoard !== undefined && !isUnavailable(topicsBoard.revision)
-        ? topicsBoard.revision
-        : 0;
-    const emptyAct: TopicsBoardActivityRow[] = [];
-    const emptyTop: TopicsBoardTopicRow[] = [];
-    const liveTopicActivity = (
-      topicsBoard !== undefined && topicsLive &&
-        !isUnavailable(topicsBoard.activity)
-        ? topicsBoard.activity
-        : undefined
-    ) ?? emptyAct;
-    const liveTopicBodies = (
-      topicsBoard !== undefined && topicsLive &&
-        !isUnavailable(topicsBoard.topics)
-        ? topicsBoard.topics
-        : undefined
-    ) ?? emptyTop;
-
-    const githubStore = state.githubStore;
-    const githubStoreLive = githubStore !== undefined &&
-      !isUnavailable(githubStore.available) &&
-      githubStore.available === true &&
-      !isUnavailable(githubStore.pullRequestItems);
-    const emptyStorePrs: GithubStorePr[] = [];
-    const liveStorePrs = githubStore !== undefined && githubStoreLive &&
-        !isUnavailable(githubStore.pullRequestItems)
-      ? githubStore.pullRequestItems
-      : emptyStorePrs;
-
-    const needle = state.searchQuery.trim().toLowerCase();
-    const openDecisionCount =
-      state.decisions.filter((d) => d.status === "open").length;
 
     return {
       [TITLE]: state.title,
@@ -132,37 +123,44 @@ export const M1Tracker = pattern(
       activity: state.activity,
       steps: state.steps,
       runScorecards: state.runScorecards,
-      pullRequests: mergePullRequests(liveStorePrs, state.githubSnapshotPrs),
+      pullRequests: mergePullRequests(
+        livePrsOf(state.githubStore),
+        state.githubSnapshotPrs,
+      ),
       watchedPrs: state.watchedPrs,
       trackedTopics: state.trackedTopics,
       topicRollups: buildTopicRollups(
         state.trackedTopics,
-        liveTopicActivity,
-        liveTopicBodies,
+        liveActOf(state.topicsBoard),
+        liveBodiesOf(state.topicsBoard),
         state.topicsSnapshot,
       ),
       topicQuestions: state.topicQuestions,
       decisions: sortDecisions(state.decisions),
-      readyToMergeCount: countReadyPrs(liveStorePrs, state.githubSnapshotPrs),
-      openDecisionCount,
-      topicsLive,
-      topicsBoardRevision,
+      readyToMergeCount: countReadyPrs(
+        livePrsOf(state.githubStore),
+        state.githubSnapshotPrs,
+      ),
+      openDecisionCount:
+        state.decisions.filter((d) => d.status === "open").length,
+      topicsLive: readTopicsLive(state.topicsBoard),
+      topicsBoardRevision: readTopicsRevision(state.topicsBoard),
       topicsSnapshotRevision: state.topicsSnapshotRevision,
-      githubStoreLive,
+      githubStoreLive: readGithubStoreLive(state.githubStore),
       activeView: state.activeView,
       seedM1Defaults,
       setStepStatus,
       publishGitHubSnapshot: publishGitHubSnapshotHandler(state),
       publishTopicsSnapshot: publishTopicsSnapshotHandler(state),
       publishRunScorecard: publishRunScorecardHandler(state),
-      addWatchedPr: addWatchedPrHandler(state),
+      addWatchedPr,
       removeWatchedPr,
       annotatePr,
-      addTopic: addTopicHandler(state),
+      addTopic,
       removeTopic,
-      addTopicQuestion: addTopicQuestionHandler(state),
+      addTopicQuestion,
       toggleTopicQuestion,
-      addDecision: addDecisionHandler(state),
+      addDecision,
       updateDecision,
 
       [UI]: (
@@ -184,11 +182,18 @@ export const M1Tracker = pattern(
                       <cf-heading level={1} noMargin>{state.title}</cf-heading>
                       <cf-text variant="body-compact" tone="muted">
                         Compiled Row v2 · Watershed Topics &amp; cf-github-store
-                        {viewerName !== "" ? ` · ${viewerName}` : ""}
+                        {viewerDisplayName(state.profile, viewer) !== ""
+                          ? ` · ${viewerDisplayName(state.profile, viewer)}`
+                          : ""}
                       </cf-text>
                     </cf-vstack>
                     <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
-                      {!state.seeded && canEdit && (
+                      <div
+                        style={editorWrapStyle(
+                          !state.seeded &&
+                            (myRole() === "owner" || myRole() === "writer"),
+                        )}
+                      >
                         <cf-button
                           size="sm"
                           variant="solid"
@@ -198,22 +203,23 @@ export const M1Tracker = pattern(
                         >
                           Load M1 Catalog
                         </cf-button>
-                      )}
-                      <span style={semanticPillStyle("green")}>
-                        {state.steps.filter((s) => s.status === "passing-live")
-                          .length}/{state.steps.length} passing live
+                      </div>
+                      <span style={PILL_GREEN}>
+                        {state.steps.length} steps
                       </span>
-                      <span style={semanticPillStyle("neutral")}>
-                        {countUniquePrs(liveStorePrs, state.githubSnapshotPrs)}
-                        {" "}
-                        PRs
+                      <span style={PILL_NEUTRAL}>
+                        {state.githubSnapshotPrs.length} synced PRs
                       </span>
                       <span
                         style={semanticPillStyle(
-                          openDecisionCount > 0 ? "red" : "green",
+                          state.decisions.filter((d) => d.status === "open")
+                              .length > 0
+                            ? "red"
+                            : "green",
                         )}
                       >
-                        {openDecisionCount} open decisions
+                        {state.decisions.filter((d) => d.status === "open")
+                          .length} open decisions
                       </span>
                     </cf-hstack>
                   </cf-hstack>
@@ -284,7 +290,12 @@ export const M1Tracker = pattern(
                 </cf-vstack>
               </cf-card>
 
-              <div style={editorWrapStyle(canEdit && state.draftId !== "")}>
+              <div
+                style={editorWrapStyle(
+                  (myRole() === "owner" || myRole() === "writer") &&
+                    (state.activeView !== "matrix" || state.draftId !== ""),
+                )}
+              >
                 <cf-card>
                   <cf-hstack
                     gap="2"
@@ -292,27 +303,42 @@ export const M1Tracker = pattern(
                     style="padding:12px 14px;flex-wrap:wrap;"
                   >
                     <cf-text variant="body-compact" style="font-weight:700;">
-                      Edit {state.draftId}:
+                      {state.activeView === "matrix"
+                        ? `Edit ${state.draftId}:`
+                        : state.activeView === "prs"
+                        ? "PR Watch / Note:"
+                        : state.activeView === "topics"
+                        ? "Topic / Question:"
+                        : "Decision:"}
                     </cf-text>
+                    <div
+                      style={editorWrapStyle(state.activeView !== "matrix")}
+                    >
+                      <cf-input
+                        aria-label="Item ID or title"
+                        placeholder="PR key / Topic # / Title"
+                        value={state.draftId}
+                        oncf-input={setDraftIdHandler(state)}
+                        style="min-width:170px;"
+                      />
+                    </div>
                     <cf-input
                       aria-label="Status or priority"
-                      placeholder={state.activeView === "matrix"
-                        ? "passing-live | merged | open-pr | blocked"
-                        : state.activeView === "prs"
-                        ? "high | normal | low"
-                        : "open | decided | deferred"}
+                      placeholder="Status / priority / reason / label..."
                       value={state.draftStatus}
                       oncf-input={setDraftStatusHandler(state)}
                       style="min-width:190px;"
                     />
                     <cf-input
                       aria-label="Item note"
-                      placeholder="Note or rationale..."
+                      placeholder="Note, role, or recommendation..."
                       value={state.draftNote}
                       oncf-input={setDraftNoteHandler(state)}
                       style="flex:1;min-width:180px;"
                     />
-                    {state.activeView === "matrix" && (
+                    <div
+                      style={editorWrapStyle(state.activeView === "matrix")}
+                    >
                       <cf-button
                         size="sm"
                         variant="solid"
@@ -327,41 +353,104 @@ export const M1Tracker = pattern(
                       >
                         Save
                       </cf-button>
-                    )}
-                    {state.activeView === "prs" && (
-                      <cf-button
-                        size="sm"
-                        variant="solid"
-                        color="primary"
-                        aria-label="Save PR note"
-                        onClick={() =>
-                          annotatePr({
-                            key: state.draftId,
-                            priority: parsePriorityLevel(state.draftStatus) ??
-                              "normal",
-                            note: state.draftNote,
-                          })}
-                      >
-                        Save
-                      </cf-button>
-                    )}
-                    {state.activeView === "decisions" && (
-                      <cf-button
-                        size="sm"
-                        variant="solid"
-                        color="primary"
-                        aria-label="Save decision"
-                        onClick={() =>
-                          updateDecision({
-                            decisionId: state.draftId,
-                            status: parseDecisionStatus(state.draftStatus) ??
-                              "open",
-                            decisionNote: state.draftNote,
-                          })}
-                      >
-                        Save
-                      </cf-button>
-                    )}
+                    </div>
+                    <div style={editorWrapStyle(state.activeView === "prs")}>
+                      <cf-hstack gap="2" align="center">
+                        <cf-button
+                          size="sm"
+                          variant="solid"
+                          color="primary"
+                          aria-label="Add watched PR"
+                          onClick={() =>
+                            addWatchedPr({
+                              pr: state.draftId,
+                              track: "overlap",
+                              reason: state.draftStatus,
+                            })}
+                        >
+                          Watch PR
+                        </cf-button>
+                        <cf-button
+                          size="sm"
+                          variant="outline"
+                          aria-label="Save PR note"
+                          onClick={() =>
+                            annotatePr({
+                              key: state.draftId,
+                              priority: state.draftStatus || "normal",
+                              note: state.draftNote,
+                            })}
+                        >
+                          Save Note
+                        </cf-button>
+                      </cf-hstack>
+                    </div>
+                    <div style={editorWrapStyle(state.activeView === "topics")}>
+                      <cf-hstack gap="2" align="center">
+                        <cf-button
+                          size="sm"
+                          variant="solid"
+                          color="primary"
+                          aria-label="Add tracked topic"
+                          onClick={() =>
+                            addTopic({
+                              number: Number(state.draftId),
+                              label: state.draftStatus,
+                              role: state.draftNote,
+                            })}
+                        >
+                          Track Topic
+                        </cf-button>
+                        <cf-button
+                          size="sm"
+                          variant="outline"
+                          aria-label="Pin topic question"
+                          onClick={() =>
+                            addTopicQuestion({
+                              topicNumber: Number(state.draftId),
+                              question: state.draftStatus,
+                              note: state.draftNote,
+                            })}
+                        >
+                          Pin Question
+                        </cf-button>
+                      </cf-hstack>
+                    </div>
+                    <div
+                      style={editorWrapStyle(state.activeView === "decisions")}
+                    >
+                      <cf-hstack gap="2" align="center">
+                        <cf-button
+                          size="sm"
+                          variant="solid"
+                          color="primary"
+                          aria-label="Add decision"
+                          onClick={() =>
+                            addDecision({
+                              title: state.draftId,
+                              track: "overlap",
+                              context: state.draftStatus,
+                              recommendation: state.draftNote,
+                              relatedRef: "",
+                            })}
+                        >
+                          Add Decision
+                        </cf-button>
+                        <cf-button
+                          size="sm"
+                          variant="outline"
+                          aria-label="Save decision"
+                          onClick={() =>
+                            updateDecision({
+                              decisionId: state.draftId,
+                              status: state.draftStatus || "open",
+                              decisionNote: state.draftNote,
+                            })}
+                        >
+                          Save Decision
+                        </cf-button>
+                      </cf-hstack>
+                    </div>
                     <cf-button
                       size="sm"
                       variant="ghost"
@@ -373,71 +462,72 @@ export const M1Tracker = pattern(
                           note: "",
                         })}
                     >
-                      Close
+                      Clear
                     </cf-button>
                   </cf-hstack>
                 </cf-card>
               </div>
 
-              {state.activeView === "matrix" && (
+              <div style={editorWrapStyle(state.activeView === "matrix")}>
                 <MatrixView
                   steps={state.steps}
                   runScorecards={state.runScorecards}
-                  canEdit={canEdit}
+                  canEdit={myRole() === "owner" || myRole() === "writer"}
                   trackFilter={state.trackFilter}
-                  needle={needle}
+                  needle={state.searchQuery.trim().toLowerCase()}
                   editingStepId={state.draftId}
                   onToggleEditor={toggleEditor}
                 />
-              )}
+              </div>
 
-              {state.activeView === "prs" && (
+              <div style={editorWrapStyle(state.activeView === "prs")}>
                 <PrPipelineView
-                  githubStoreLive={githubStoreLive}
-                  liveStoreCount={liveStorePrs.length}
-                  liveStoreMarkdown={formatLiveStoreMarkdown(liveStorePrs)}
+                  githubStoreLive={readGithubStoreLive(state.githubStore)}
+                  liveStoreMarkdown={formatLiveStoreMarkdown(
+                    livePrsOf(state.githubStore),
+                  )}
                   githubSnapshotPrs={state.githubSnapshotPrs}
                   prAnnotations={state.prAnnotations}
                   watchedPrs={state.watchedPrs}
                   githubGeneratedAt={state.githubGeneratedAt}
                   githubSource={state.githubSource}
-                  canEdit={canEdit}
+                  canEdit={myRole() === "owner" || myRole() === "writer"}
                   trackFilter={state.trackFilter}
-                  needle={needle}
+                  needle={state.searchQuery.trim().toLowerCase()}
                   editingPrKey={state.draftId}
                   removeWatchedPr={removeWatchedPr}
                   onToggleAnnotator={toggleEditor}
                 />
-              )}
+              </div>
 
-              {state.activeView === "topics" && (
+              <div style={editorWrapStyle(state.activeView === "topics")}>
                 <TopicsView
-                  topicsLive={topicsLive}
-                  boardRevision={topicsBoardRevision}
+                  topicsLive={readTopicsLive(state.topicsBoard)}
+                  boardRevision={readTopicsRevision(state.topicsBoard)}
                   snapshotRevision={state.topicsSnapshotRevision}
                   liveTopicsMarkdown={formatLiveTopicsMarkdown(
-                    liveTopicActivity,
+                    liveActOf(state.topicsBoard),
                   )}
                   trackedTopics={state.trackedTopics}
                   topicsSnapshot={state.topicsSnapshot}
                   topicQuestions={state.topicQuestions}
-                  canEdit={canEdit}
-                  needle={needle}
+                  canEdit={myRole() === "owner" || myRole() === "writer"}
+                  needle={state.searchQuery.trim().toLowerCase()}
                   removeTopic={removeTopic}
                   toggleTopicQuestion={toggleTopicQuestion}
                 />
-              )}
+              </div>
 
-              {state.activeView === "decisions" && (
+              <div style={editorWrapStyle(state.activeView === "decisions")}>
                 <DecisionsView
                   decisions={state.decisions}
-                  canEdit={canEdit}
+                  canEdit={myRole() === "owner" || myRole() === "writer"}
                   trackFilter={state.trackFilter}
-                  needle={needle}
+                  needle={state.searchQuery.trim().toLowerCase()}
                   editingDecisionId={state.draftId}
                   onToggleEditor={toggleEditor}
                 />
-              )}
+              </div>
             </cf-vstack>
           </cf-screen>
         </cf-theme>

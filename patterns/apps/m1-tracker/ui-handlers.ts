@@ -20,10 +20,12 @@ export const selectViewHandler = handler<
     view === "matrix" || view === "prs" || view === "topics" ||
     view === "decisions"
   ) {
-    state.activeView = view;
-    state.draftId = "";
-    state.draftStatus = "";
-    state.draftNote = "";
+    if (state.activeView !== view) {
+      state.activeView = view;
+      state.draftId = "";
+      state.draftStatus = "";
+      state.draftNote = "";
+    }
   }
 });
 
@@ -48,6 +50,13 @@ export const toggleEditorHandler = handler<
   s.draftId = id;
   s.draftStatus = id === "" ? "" : status;
   s.draftNote = id === "" ? "" : note;
+});
+
+export const setDraftIdHandler = handler<
+  CfInputEvent,
+  Pick<M1TrackerState, "draftId">
+>(({ detail }, s) => {
+  s.draftId = detail.value;
 });
 
 export const setDraftStatusHandler = handler<

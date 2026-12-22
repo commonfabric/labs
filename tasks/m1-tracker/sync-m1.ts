@@ -187,6 +187,8 @@ const SUPPORTS_RE = new RegExp(
     /\bi\s+would\s+merge\b/.source,
     /\bready\s+to\s+merge\b/.source,
     /\bapprove(d)?\s+merging\b/.source,
+    /\bapproved\s+for\s+merge\b/.source,
+    /\blgtm\b/.source,
     /\blooks\s+good\s+to\s+merge\b/.source,
   ].join("|"),
   "i",
@@ -194,9 +196,11 @@ const SUPPORTS_RE = new RegExp(
 
 const NEGATED_SUPPORTS_RE = new RegExp(
   [
-    /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(support|recommend|approve|merge)\b/
+    /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(?:\S+\s+){0,2}((support|recommend|approve)\s+(merging|landing|this\s+pr|this\s+change|the\s+change|it)|merge)\b/
       .source,
-    /\b(doesn't|does\s+not|didn't|did\s+not)\s+(look\s+good\s+to\s+merge|support\s+(merging|landing))\b/
+    /\bi\s+(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't)\s+(?:\S+\s+){0,2}(support|recommend|approve)\b/
+      .source,
+    /\b(doesn't|does\s+not|didn't|did\s+not)\s+(?:\S+\s+)?(look\s+good\s+to\s+merge|support\s+(merging|landing))\b/
       .source,
     /\b(not|isn't|aren't|no\s+longer)\s+([a-z'-]+\s+){0,3}(ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/
       .source,
@@ -219,11 +223,27 @@ const HOLDS_RE = new RegExp(
   "i",
 );
 
-const RESOLVED_HISTORICAL_LINE_RE =
-  /\b(?:previously|previous|earlier|prior)\b.{0,60}\b(?:hold|finding|p[12]|blocker)\b.{0,60}\b(?:resolved|fixed|addressed|cleared)\b/i;
+const RESOLVED_HISTORICAL_CLAUSE_RE =
+  /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi;
+const HISTORICAL_SUPPORT_CLAUSE_RE =
+  /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|earlier|prior)\b[^.\n!?]*\b(?:support(?:ed)?|approv(?:ed|ing)|recommend(?:ed)?|lgtm)\b[^.\n!?]*/gi;
+const RETRACTED_CHANGES_RE = /\bno\s+longer\s+request(?:ing)?\s+changes\b/gi;
+const NEGATED_FINDINGS_RE =
+  /\b(?:no|zero|without|resolved)\s+(?:remaining\s+|open\s+|new\s+)?(?:p[12]\s+findings?|blocking\s+findings?)\b/gi;
 
-const matchesHoldOrNegation = (text: string): boolean =>
-  HOLDS_RE.test(text) || NEGATED_SUPPORTS_RE.test(text);
+const stripSafeClauses = (text: string): string =>
+  text
+    .replace(RESOLVED_HISTORICAL_CLAUSE_RE, "")
+    .replace(RETRACTED_CHANGES_RE, "")
+    .replace(NEGATED_FINDINGS_RE, "");
+
+const matchesHoldOrNegation = (text: string): boolean => {
+  const cleaned = stripSafeClauses(text);
+  return HOLDS_RE.test(cleaned) || NEGATED_SUPPORTS_RE.test(cleaned);
+};
+
+const matchesOpeningSupports = (opening: string): boolean =>
+  SUPPORTS_RE.test(opening.replace(HISTORICAL_SUPPORT_CLAUSE_RE, ""));
 
 const hasActiveHoldOrNegation = (body: string): boolean =>
   body
@@ -231,9 +251,7 @@ const hasActiveHoldOrNegation = (body: string): boolean =>
     .split(/\r?\n/)
     .some((rawLine) => {
       const line = stripMarkdownInline(rawLine);
-      return line.length > 0 &&
-        !RESOLVED_HISTORICAL_LINE_RE.test(line) &&
-        matchesHoldOrNegation(line);
+      return line.length > 0 && matchesHoldOrNegation(line);
     });
 
 const CUBIC_LOGINS = new Set(["cubic-dev-ai", "cubic-dev-ai[bot]"]);
@@ -305,6 +323,8 @@ const extractOpeningVerdictText = (body: string): string => {
   if (
     lines.length > 1 &&
     first.length < 48 &&
+    !first.endsWith(".") &&
+    !lines[1].startsWith(">") &&
     !SUPPORTS_RE.test(first) &&
     !matchesHoldOrNegation(first)
   ) {
@@ -468,7 +488,7 @@ export const classifyAstraFromNodes = (
     hasActiveHoldOrNegation(normalizedBody)
   ) {
     verdict = "holds";
-  } else if (SUPPORTS_RE.test(opening) || SUPPORTS_RE.test(normalizedBody)) {
+  } else if (matchesOpeningSupports(opening)) {
     verdict = "supports";
   } else if (latest.state === "APPROVED") {
     verdict = "supports";

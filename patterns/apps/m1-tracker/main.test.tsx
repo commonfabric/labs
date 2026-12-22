@@ -1,6 +1,6 @@
 /** Native Compiled Row Runtime v2 tests for the Artifacts M1 Project Tracker. */
 
-import { button, test } from "@commonfabric/pattern-language/test";
+import { button, field, test } from "@commonfabric/pattern-language/test";
 import { GithubStoreFixture } from "./github-store.fixture.ts";
 import { M1Tracker } from "./main.tsx";
 import { TopicsBoardFixture } from "./topics-board.fixture.ts";
@@ -276,9 +276,10 @@ export const decisionsWatchlistAndSnapshotOrdering = test(
         track: "s2",
         reason: "Shell directory session sharing",
       }),
-      // Omitting `track` preserves the existing "s2" track instead of resetting to "overlap".
+      // Passing empty `track` preserves the existing "s2" track instead of resetting to "overlap".
       owner.sends(app.addWatchedPr, {
         pr: "HTTPS://GITHUB.COM/commonfabric/labs/pull/10704",
+        track: "",
         reason: "Updated reason",
       }),
       owner.sees(app.watchedPrs, [
@@ -414,6 +415,76 @@ export const snapshotSyncAndAllViewsRender = test(
       owner.sees(app.activeView, "decisions"),
       owner.presses(button("Milestone Readiness", app)),
       owner.sees(app.activeView, "matrix"),
+    ];
+  },
+);
+
+export const browserCreationControlsAndSameTabGuard = test(
+  "exposes owner/writer creation controls in browser UI, preserves draft on active-tab click, and blocks readers",
+  (t) => {
+    const owner = t.owner("Gideon");
+    const reader = t.reader("Teammate");
+    const app = M1Tracker({});
+    return [
+      // 1. PR tab: owner adds watched PR via browser form controls; clicking active tab preserves draft.
+      owner.presses(button("PR Pipeline", app)),
+      owner.sees(app.activeView, "prs"),
+      owner.fills(field("Item ID or title", app), "commonfabric/cfs#13504"),
+      owner.fills(field("Status or priority", app), "Row GitHub store"),
+      owner.presses(button("PR Pipeline", app)),
+      owner.presses(button("Add watched PR", app)),
+      owner.sees(app.watchedPrs, [{
+        key: "commonfabric/cfs#13504",
+        reason: "Row GitHub store",
+      }]),
+      // 2. Topics tab: owner tracks a topic and pins a question.
+      owner.presses(button("Topics Pulse", app)),
+      owner.sees(app.activeView, "topics"),
+      owner.fills(field("Item ID or title", app), "4800"),
+      owner.fills(field("Status or priority", app), "Row Runtime Dogfooding"),
+      owner.fills(field("Item note", app), "Tracker cutover notes"),
+      owner.presses(button("Add tracked topic", app)),
+      owner.sees(app.trackedTopics, [{
+        number: 4800,
+        label: "Row Runtime Dogfooding",
+      }]),
+      owner.fills(field("Item ID or title", app), "4800"),
+      owner.fills(field("Status or priority", app), "Budget headroom OK?"),
+      owner.fills(field("Item note", app), "Verify with cf-github-store"),
+      owner.presses(button("Pin topic question", app)),
+      owner.sees(app.topicQuestions, [{
+        topicNumber: 4800,
+        question: "Budget headroom OK?",
+      }]),
+      // 3. Decisions tab: owner adds a decision via browser controls.
+      owner.presses(button("Decision Queue", app)),
+      owner.sees(app.activeView, "decisions"),
+      owner.fills(field("Item ID or title", app), "Ship M1 Tracker v2"),
+      owner.fills(field("Status or priority", app), "Ready for Watershed"),
+      owner.fills(field("Item note", app), "Upgrade root deploy"),
+      owner.presses(button("Add decision", app)),
+      owner.sees(app.openDecisionCount, 1),
+      owner.sees(app.decisions, [{ title: "Ship M1 Tracker v2" }]),
+      // 4. Reader cannot mutate via any of the creation verbs.
+      reader.sends(app.addWatchedPr, {
+        pr: "commonfabric/cfs#99999",
+        track: "",
+        reason: "",
+      }).refused("policy"),
+      reader.sends(app.addTopic, { number: 9999, label: "No", role: "No" })
+        .refused("policy"),
+      reader.sends(app.addTopicQuestion, {
+        topicNumber: 4800,
+        question: "No",
+        note: "",
+      }).refused("policy"),
+      reader.sends(app.addDecision, {
+        title: "Unauthorized",
+        track: "",
+        context: "",
+        recommendation: "",
+        relatedRef: "",
+      }).refused("policy"),
     ];
   },
 );

@@ -31,7 +31,6 @@ import type {
   DecisionStatus,
   M1TrackerState,
   MilestoneTrack,
-  PriorityLevel,
   PrState,
   StepStatus,
   TrackId,
@@ -108,8 +107,8 @@ export type PublishRunScorecardEvent = {
 
 export type AddWatchedPrEvent = {
   pr: string;
-  track?: TrackId;
-  reason?: string;
+  track: string;
+  reason: string;
 };
 
 export type RemoveWatchedPrEvent = {
@@ -118,7 +117,7 @@ export type RemoveWatchedPrEvent = {
 
 export type AnnotatePrEvent = {
   key: string;
-  priority: PriorityLevel;
+  priority: string;
   note: string;
 };
 
@@ -158,15 +157,15 @@ export type ToggleTopicQuestionEvent = {
 
 export type AddDecisionEvent = {
   title: string;
-  track?: TrackId;
-  context?: string;
-  recommendation?: string;
-  relatedRef?: string;
+  track: string;
+  context: string;
+  recommendation: string;
+  relatedRef: string;
 };
 
 export type UpdateDecisionEvent = {
   decisionId: string;
-  status: DecisionStatus;
+  status: string;
   decisionNote: string;
 };
 
@@ -481,13 +480,14 @@ export const addWatchedPrHandler = handler<
   if (parsed === undefined) {
     throw new Error("Enter a GitHub PR URL or shorthand like cfs#12852.");
   }
-  const parsedTrack = rawTrack !== undefined
-    ? parseTrackId(rawTrack)
+  const rawTrackTrimmed = rawTrack.trim();
+  const parsedTrack = rawTrackTrimmed !== ""
+    ? parseTrackId(rawTrackTrimmed)
     : undefined;
-  if (rawTrack !== undefined && parsedTrack === undefined) {
+  if (rawTrackTrimmed !== "" && parsedTrack === undefined) {
     throw new Error("Invalid track.");
   }
-  const reason = (rawReason ?? "").trim();
+  const reason = rawReason.trim();
   const existing = state.watchedPrs.find((w) => w.key === parsed.key);
   if (existing !== undefined) {
     if (parsedTrack !== undefined) existing.track = parsedTrack;
@@ -684,18 +684,18 @@ export const addDecisionHandler = handler<
   ) => {
     const title = rawTitle.trim();
     if (title === "") return;
-    const track = rawTrack !== undefined
-      ? (parseTrackId(rawTrack) ?? "overlap")
+    const track = rawTrack.trim() !== ""
+      ? (parseTrackId(rawTrack.trim()) ?? "overlap")
       : "overlap";
     state.decisions.push({
       id: mintId("dec", time, random()),
       title,
       track,
-      context: (context ?? "").trim(),
-      recommendation: (recommendation ?? "").trim(),
+      context: context.trim(),
+      recommendation: recommendation.trim(),
       status: "open",
       decisionNote: "",
-      relatedRef: (relatedRef ?? "").trim(),
+      relatedRef: relatedRef.trim(),
       createdAt: time,
       updatedAt: time,
     });

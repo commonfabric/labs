@@ -9,7 +9,7 @@ import {
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
-import { semanticPillStyle, type SemanticTone } from "./helpers.ts";
+import { PILL_NEUTRAL, semanticPillStyle } from "./helpers.ts";
 import type {
   RemoveTopicEvent,
   ToggleTopicQuestionEvent,
@@ -20,7 +20,11 @@ import {
   type TrackedTopicRow,
   WATERSHED_TOPICS_BOARD_ADDRESS,
 } from "./types.ts";
-import { matchesTopicQuestion } from "./view-helpers.ts";
+import {
+  editorWrapStyle,
+  filteredSectionHeading,
+  matchesTopicQuestion,
+} from "./view-helpers.ts";
 
 export interface TopicsViewInput {
   topicsLive: boolean;
@@ -36,29 +40,28 @@ export interface TopicsViewInput {
   toggleTopicQuestion: Verb<ToggleTopicQuestionEvent>;
 }
 
-function topicBadgeTone(
-  liveConnected: boolean,
-  snapshotAvailable: boolean,
-): SemanticTone {
-  if (liveConnected) return "green";
-  if (snapshotAvailable) return "yellow";
-  return "neutral";
-}
-
-function topicBadgeText(
-  liveConnected: boolean,
-  snapshotAvailable: boolean,
-  commentCount: number,
+function topicCardText(
+  num: number,
+  role: string,
+  liveMd: string,
+  snaps: readonly TopicSnapshotRow[],
 ): string {
-  if (liveConnected) return `live · ${commentCount} comments`;
-  if (snapshotAvailable) return `snapshot · ${commentCount} comments`;
-  return "pending sync";
+  const snap = snaps.find((r) => r.number === num);
+  const count = snap !== undefined ? snap.commentCount : 0;
+  const tag = liveMd.includes(`**top/${num}**`)
+    ? `live · ${count} comments`
+    : snap !== undefined
+    ? `snapshot · ${count} comments`
+    : "pending sync";
+  const detail = snap !== undefined
+    ? `${snap.title !== "" ? `${snap.title} — ` : ""}${role}${
+      snap.bodySnippet !== "" ? ` — ${snap.bodySnippet}` : ""
+    }`
+    : role;
+  return `[${tag}] ${detail}`;
 }
 
 export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
-  const hasLiveRows = s.liveTopicsMarkdown !== "";
-  const stale = s.topicsLive && s.boardRevision > s.snapshotRevision;
-
   return {
     [UI]: (
       <cf-vstack gap="4">
@@ -69,31 +72,27 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
             gap="3"
             style="padding:12px;flex-wrap:wrap;"
           >
-            <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
-              <span
-                style={semanticPillStyle(s.topicsLive ? "green" : "orange")}
-              >
-                {s.topicsLive
-                  ? `Live Watershed Topics board · rev ${s.boardRevision}`
-                  : "Watershed Topics board not bound yet"}
-              </span>
-              <span style={semanticPillStyle("neutral")}>
-                Synced snapshot · rev {s.snapshotRevision}
-              </span>
-              {!s.topicsLive && (
-                <cf-text variant="caption" tone="muted">
-                  Bind with {WATERSHED_TOPICS_BOARD_ADDRESS}
-                </cf-text>
-              )}
-            </cf-hstack>
+            <span
+              style={semanticPillStyle(s.topicsLive ? "green" : "orange")}
+            >
+              {s.topicsLive
+                ? `Live Watershed Topics board · rev ${s.boardRevision}`
+                : "Watershed Topics board not bound yet"}
+            </span>
+            <span style={PILL_NEUTRAL}>
+              Synced snapshot · rev {s.snapshotRevision}
+            </span>
             <cf-text variant="body-compact" tone="muted">
               {s.trackedTopics.length} tracked · {s.topicQuestions.length}{" "}
               questions
+              {!s.topicsLive
+                ? ` · Bind with ${WATERSHED_TOPICS_BOARD_ADDRESS}`
+                : ""}
             </cf-text>
           </cf-hstack>
         </cf-card>
 
-        {hasLiveRows && (
+        <div style={editorWrapStyle(s.liveTopicsMarkdown !== "")}>
           <cf-card>
             <cf-vstack gap="2" style="padding:14px;">
               <cf-heading level={2} noMargin>
@@ -102,9 +101,13 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
               <cf-markdown content={s.liveTopicsMarkdown} />
             </cf-vstack>
           </cf-card>
-        )}
+        </div>
 
-        {stale && (
+        <div
+          style={editorWrapStyle(
+            s.topicsLive && s.boardRevision > s.snapshotRevision,
+          )}
+        >
           <cf-card>
             <cf-text
               variant="body-compact"
@@ -115,7 +118,7 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
               {s.snapshotRevision}) — run sync-m1 to refresh thread details.
             </cf-text>
           </cf-card>
-        )}
+        </div>
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;">
           {s.trackedTopics
@@ -125,134 +128,85 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
                 .toLowerCase()
                 .includes(s.needle)
             )
-            .map((entry) => {
-              const snap = s.topicsSnapshot.find((r) =>
-                r.number === entry.number
-              );
-              const liveConnected = s.liveTopicsMarkdown.includes(
-                `**top/${entry.number}**`,
-              );
-              const snapAvailable = snap !== undefined;
-              const commentCount = snap !== undefined ? snap.commentCount : 0;
-              const titleText = snap !== undefined ? snap.title : "";
-              const snippetText = snap !== undefined ? snap.bodySnippet : "";
-              return (
-                <cf-card>
-                  <cf-vstack gap="2" style="padding:14px;">
-                    <cf-hstack
-                      justify="between"
-                      align="center"
-                      gap="2"
-                      style="flex-wrap:wrap;"
+            .map((entry) => (
+              <cf-card>
+                <cf-vstack gap="2" style="padding:14px;">
+                  <cf-hstack
+                    justify="between"
+                    align="center"
+                    gap="2"
+                    style="flex-wrap:wrap;"
+                  >
+                    <cf-text style="font-weight:700;">
+                      top/{entry.number} · {entry.label}
+                    </cf-text>
+                    <cf-button
+                      size="sm"
+                      variant="ghost"
+                      disabled={!s.canEdit}
+                      aria-label={`Remove top/${entry.number}`}
+                      onClick={() => s.removeTopic({ number: entry.number })}
                     >
-                      <cf-badge
-                        size="sm"
-                        color="primary"
-                        variant="outline"
-                        style="white-space:nowrap;"
-                      >
-                        top/{entry.number}
-                      </cf-badge>
-                      <cf-hstack gap="2" align="center">
-                        <span
-                          style={semanticPillStyle(
-                            topicBadgeTone(liveConnected, snapAvailable),
-                          )}
-                        >
-                          {topicBadgeText(
-                            liveConnected,
-                            snapAvailable,
-                            commentCount,
-                          )}
-                        </span>
-                        <cf-button
-                          size="sm"
-                          variant="ghost"
-                          disabled={!s.canEdit}
-                          aria-label={`Remove top/${entry.number}`}
-                          onClick={() =>
-                            s.removeTopic({ number: entry.number })}
-                        >
-                          Remove
-                        </cf-button>
-                      </cf-hstack>
-                    </cf-hstack>
-                    <cf-heading level={3} noMargin>
-                      {entry.label}
-                    </cf-heading>
-                    <cf-text variant="body-large" style="font-weight:600;">
-                      {titleText}
-                    </cf-text>
-                    <cf-text variant="body-compact" tone="muted">
-                      {entry.role}
-                    </cf-text>
-                    <cf-text variant="body-compact">
-                      {snippetText}
-                    </cf-text>
-                  </cf-vstack>
-                </cf-card>
-              );
-            })}
+                      Remove
+                    </cf-button>
+                  </cf-hstack>
+                  <cf-text variant="body-compact" tone="muted">
+                    {topicCardText(
+                      entry.number,
+                      entry.role,
+                      s.liveTopicsMarkdown,
+                      s.topicsSnapshot,
+                    )}
+                  </cf-text>
+                </cf-vstack>
+              </cf-card>
+            ))}
         </div>
 
         <cf-card>
-          <cf-vstack gap="3" style="padding:14px;">
+          <cf-vstack gap="2" style="padding:14px;">
             <cf-heading level={3} noMargin>
-              Pinned Cross-Team Questions ({s.topicQuestions.length})
-            </cf-heading>
-            {s.topicQuestions.length === 0
-              ? <cf-text tone="muted">No pinned questions yet.</cf-text>
-              : (
-                <cf-vstack gap="2">
-                  {s.topicQuestions
-                    .filter((q) => matchesTopicQuestion(q, s.needle))
-                    .map((q) => (
-                      <div style="padding:8px 10px;border-radius:6px;background-color:#f8fafc;border:1px solid #e5e7eb;">
-                        <cf-hstack justify="between" align="center" gap="2">
-                          <cf-vstack gap="1" style="flex:1;">
-                            <cf-hstack gap="2" align="center">
-                              <cf-badge
-                                size="sm"
-                                color="primary"
-                                variant="outline"
-                              >
-                                top/{q.topicNumber}
-                              </cf-badge>
-                              <cf-text
-                                variant="body-compact"
-                                style="font-weight:600;"
-                              >
-                                {q.question}
-                              </cf-text>
-                            </cf-hstack>
-                            <cf-text variant="caption" tone="muted">
-                              {q.note}
-                            </cf-text>
-                          </cf-vstack>
-                          <cf-hstack gap="2" align="center">
-                            <span
-                              style={semanticPillStyle(
-                                q.status === "open" ? "red" : "green",
-                              )}
-                            >
-                              {q.status}
-                            </span>
-                            <cf-button
-                              size="sm"
-                              variant="ghost"
-                              disabled={!s.canEdit}
-                              aria-label={`Toggle question ${q.id}`}
-                              onClick={() =>
-                                s.toggleTopicQuestion({ id: q.id })}
-                            >
-                              {q.status === "open" ? "Resolve" : "Reopen"}
-                            </cf-button>
-                          </cf-hstack>
-                        </cf-hstack>
-                      </div>
-                    ))}
-                </cf-vstack>
+              {filteredSectionHeading(
+                "Pinned Cross-Team Questions",
+                s.topicQuestions.filter((q) =>
+                  matchesTopicQuestion(q, s.needle)
+                ).length,
+                s.topicQuestions.length,
+                "No pinned questions yet.",
+                "No pinned questions match the current search.",
               )}
+            </cf-heading>
+            {s.topicQuestions
+              .filter((q) => matchesTopicQuestion(q, s.needle))
+              .map((q) => (
+                <cf-hstack
+                  justify="between"
+                  align="center"
+                  gap="2"
+                  style="padding:8px 10px;border-radius:6px;background-color:#f8fafc;border:1px solid #e5e7eb;flex-wrap:wrap;"
+                >
+                  <cf-text variant="body-compact" style="flex:1;">
+                    top/{q.topicNumber} · {q.question}
+                    {q.note !== "" ? ` — ${q.note}` : ""}
+                  </cf-text>
+                  <span
+                    style={semanticPillStyle(
+                      q.status === "open" ? "red" : "green",
+                    )}
+                  >
+                    {q.status}
+                  </span>
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!s.canEdit}
+                    aria-label={`Toggle question ${q.id}`}
+                    onClick={() => s.toggleTopicQuestion({ id: q.id })}
+                  >
+                    {q.status === "open" ? "Resolve" : "Reopen"}
+                  </cf-button>
+                </cf-hstack>
+              ))}
           </cf-vstack>
         </cf-card>
       </cf-vstack>

@@ -386,6 +386,71 @@ test("classifyAstraFromNodes handles negation, bodyless approvals, curly apostro
   const bodyless = classifyAstraFromNodes(bodylessPr, "mathpirate");
   assertEquals(bodyless.verdict, "supports");
   assertEquals(bodyless.commitId, "deadbeef01");
+
+  // Round-3 common regression fixtures (matched 1:1 in pr-readiness.test.tsx):
+  // 1. Intervening-word refusal must be holds, never supports.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["Review by Astra. I do not currently support merging."]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  // 2. Single-line resolved-historical clause followed by an active hold + historical support.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr([
+        "Previous issue fixed. I would hold for another blocker. Do not merge. Earlier I supported merging.",
+      ]),
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+  // 3. Historical past-tense support alone (without active current support) is reviewed, not supports.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["Previous issue fixed. Earlier I supported merging."]),
+      "mathpirate",
+    ).verdict,
+    "reviewed",
+  );
+  // 4. Quoted or later-paragraph LGTM with neutral opening is reviewed, not supports.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr([
+        "Review summary for this revision.\n\n> I support merging this once checks land.\n\nAnother paragraph mentioning LGTM.",
+      ]),
+      "mathpirate",
+    ).verdict,
+    "reviewed",
+  );
+  // 5. Retracted change request ("No longer requesting changes") on APPROVED is supports.
+  const retractedPr: RawGraphQlPr = {
+    ...makePr([]),
+    reviews: {
+      nodes: [{
+        author: { login: "mathpirate" },
+        createdAt: "2026-12-16T20:12:00Z",
+        url:
+          "https://github.com/commonfabric/cfs/pull/12817#pullrequestreview-10",
+        body: "No longer requesting changes. I support merging.",
+        state: "APPROVED",
+        commit: { oid: "deadbeef01" },
+      }],
+    },
+  };
+  assertEquals(
+    classifyAstraFromNodes(retractedPr, "mathpirate").verdict,
+    "supports",
+  );
+  // 6. Negated P1/P2 finding ("No P1 finding remains") is supports, not holds.
+  assertEquals(
+    classifyAstraFromNodes(
+      makePr(["No P1 finding remains. I support merging this revision."]),
+      "mathpirate",
+    ).verdict,
+    "supports",
+  );
 });
 
 test("normalizePrNode downgrades stale Astra approvals when head commit advances", () => {

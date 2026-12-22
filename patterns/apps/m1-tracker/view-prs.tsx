@@ -11,10 +11,9 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   astraVerdictLabel,
-  checkRollupPillStyle,
   isSafeHttpUrl,
+  PILL_NEUTRAL,
   semanticPillStyle,
-  type SemanticTone,
   trackShortLabel,
 } from "./helpers.ts";
 import type { RemoveWatchedPrEvent } from "./mutations.ts";
@@ -22,17 +21,17 @@ import {
   classifyPrBucketFromScalars,
   isAstraVerdictStale,
 } from "./pr-readiness.ts";
-import type {
-  PrAnnotationRow,
-  PriorityLevel,
-  SnapshotPrRow,
-  WatchedPrRow,
-} from "./types.ts";
-import { ciBadgeText, findAnnotation, prMetaText } from "./view-helpers.ts";
+import type { PrAnnotationRow, SnapshotPrRow, WatchedPrRow } from "./types.ts";
+import {
+  ciBadgeText,
+  editorWrapStyle,
+  filteredSectionHeading,
+  findAnnotation,
+  prMetaText,
+} from "./view-helpers.ts";
 
 export interface PrPipelineViewInput {
   githubStoreLive: boolean;
-  liveStoreCount: number;
   liveStoreMarkdown: string;
   githubSnapshotPrs: SnapshotPrRow[];
   prAnnotations: PrAnnotationRow[];
@@ -59,13 +58,42 @@ function rowMatchesFilter(
     .includes(needle);
 }
 
-function bucketBadgeLabel(
-  bucket: string,
-  mergeable: string,
-  priority: PriorityLevel,
+function snapshotStatusLine(
+  row: SnapshotPrRow,
+  liveOverridden: boolean,
+  annotations: readonly PrAnnotationRow[],
 ): string {
-  const c = mergeable === "CONFLICTING" ? `${bucket} · conflict` : bucket;
-  return priority === "high" ? `${c} · high` : c;
+  const stale = isAstraVerdictStale(
+    row.astraVerdict,
+    row.astraUpdatedAt,
+    row.astraCommitId,
+    row.headSha,
+    row.headCommittedAt,
+  );
+  const bucket = liveOverridden
+    ? "live (see above)"
+    : classifyPrBucketFromScalars(
+      row.state,
+      row.isDraft,
+      row.checkRollup,
+      row.astraVerdict,
+      stale,
+      row.cubicThreadsUnknown,
+      row.cubicUnresolvedThreads,
+      row.mergeable,
+    );
+  const ann = findAnnotation(annotations, row.key);
+  const conflict = row.mergeable === "CONFLICTING" ? " · conflict" : "";
+  const pri = ann.priority === "high" ? " · high" : "";
+  const noteStr = ann.note !== "" ? ` · Note: ${ann.note}` : "";
+  const ci = ciBadgeText(row.checkRollup, row.failedChecks.length);
+  const astra = astraVerdictLabel(row.astraVerdict, stale);
+  const cubic = row.cubicThreadsUnknown
+    ? "Cubic: unknown"
+    : `Cubic: ${row.cubicUnresolvedThreads} unresolved${
+      row.cubicSignedOff ? " · signed off" : ""
+    }`;
+  return `${bucket}${conflict}${pri} · ${ci} · ${astra} · ${cubic}${noteStr}`;
 }
 
 export const PrPipelineView = pattern(
@@ -80,31 +108,28 @@ export const PrPipelineView = pattern(
               gap="3"
               style="padding:12px;flex-wrap:wrap;"
             >
-              <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
-                <span
-                  style={semanticPillStyle(
-                    s.githubStoreLive ? "green" : "neutral",
-                  )}
-                >
-                  {s.githubStoreLive
-                    ? `Live cf-github-store bound (${s.liveStoreCount} PRs)`
-                    : "No live cf-github-store bound"}
-                </span>
-                {s.githubGeneratedAt !== "" && (
-                  <cf-text variant="body-compact" tone="muted">
-                    Snapshot: {s.githubSource || "sync-m1"} ·{" "}
-                    {s.githubGeneratedAt.slice(0, 10)}
-                  </cf-text>
+              <span
+                style={semanticPillStyle(
+                  s.githubStoreLive ? "green" : "neutral",
                 )}
-              </cf-hstack>
+              >
+                {s.githubStoreLive
+                  ? "Live cf-github-store bound"
+                  : "No live cf-github-store bound"}
+              </span>
               <cf-text variant="body-compact" tone="muted">
                 {s.githubSnapshotPrs.length} synced · {s.watchedPrs.length}{" "}
                 watched
+                {s.githubGeneratedAt !== ""
+                  ? ` · ${s.githubSource || "sync-m1"} ${
+                    s.githubGeneratedAt.slice(0, 10)
+                  }`
+                  : ""}
               </cf-text>
             </cf-hstack>
           </cf-card>
 
-          {s.githubStoreLive && (
+          <div style={editorWrapStyle(s.githubStoreLive)}>
             <cf-card>
               <cf-vstack gap="2" style="padding:14px;">
                 <cf-heading level={2} noMargin>
@@ -113,165 +138,84 @@ export const PrPipelineView = pattern(
                 <cf-markdown content={s.liveStoreMarkdown} />
               </cf-vstack>
             </cf-card>
-          )}
+          </div>
 
           <cf-card>
-            <cf-vstack gap="3" style="padding:14px;">
+            <cf-vstack gap="2" style="padding:14px;">
               <cf-heading level={2} noMargin>
-                Actionable PR Pipeline ({s.githubSnapshotPrs.length})
-              </cf-heading>
-              {s.githubSnapshotPrs.length === 0
-                ? (
-                  <cf-text tone="muted">
-                    No synced pull requests loaded yet.
-                  </cf-text>
-                )
-                : (
-                  <cf-vstack gap="2">
-                    {s.githubSnapshotPrs
-                      .filter((row) =>
-                        rowMatchesFilter(row, s.trackFilter, s.needle)
-                      )
-                      .map((row) => {
-                        const stale = isAstraVerdictStale(
-                          row.astraVerdict,
-                          row.astraUpdatedAt,
-                          row.astraCommitId,
-                          row.headSha,
-                          row.headCommittedAt,
-                        );
-                        const bucket = classifyPrBucketFromScalars(
-                          row.state,
-                          row.isDraft,
-                          row.checkRollup,
-                          row.astraVerdict,
-                          stale,
-                          row.cubicThreadsUnknown,
-                          row.cubicUnresolvedThreads,
-                          row.mergeable,
-                        );
-                        const bucketTone: SemanticTone =
-                          row.mergeable === "CONFLICTING"
-                            ? "red"
-                            : bucket === "ready"
-                            ? "green"
-                            : bucket === "in-review"
-                            ? "orange"
-                            : "neutral";
-                        const cubicText = row.cubicThreadsUnknown
-                          ? "Cubic: unknown"
-                          : `Cubic: ${row.cubicUnresolvedThreads} unresolved${
-                            row.cubicSignedOff ? " · signed off" : ""
-                          }`;
-                        const ann = findAnnotation(s.prAnnotations, row.key);
-                        return (
-                          <div style="padding:10px 12px;border:1px solid #e5e7eb;border-radius:6px;">
-                            <cf-vstack gap="2">
-                              <cf-hstack
-                                justify="between"
-                                align="center"
-                                gap="2"
-                                style="flex-wrap:wrap;"
-                              >
-                                <cf-hstack
-                                  gap="2"
-                                  align="center"
-                                  style="flex-wrap:wrap;min-width:0;flex:1;"
-                                >
-                                  <span style={semanticPillStyle(bucketTone)}>
-                                    {bucketBadgeLabel(
-                                      bucket,
-                                      row.mergeable,
-                                      ann.priority,
-                                    )}
-                                  </span>
-                                  <cf-badge
-                                    size="sm"
-                                    color="neutral"
-                                    variant="outline"
-                                  >
-                                    {trackShortLabel(row.track)}
-                                  </cf-badge>
-                                  <a
-                                    href={isSafeHttpUrl(row.url)
-                                      ? row.url
-                                      : "#"}
-                                    style="font-weight:700;color:inherit;"
-                                  >
-                                    {row.key}
-                                  </a>
-                                  <cf-text
-                                    variant="body-large"
-                                    style="font-weight:500;"
-                                  >
-                                    {row.title}
-                                  </cf-text>
-                                </cf-hstack>
-                                <cf-hstack gap="2" align="center">
-                                  <cf-text variant="caption" tone="muted">
-                                    {row.author} · {row.updatedAt.slice(0, 10)}
-                                  </cf-text>
-                                  <cf-button
-                                    size="sm"
-                                    variant="ghost"
-                                    disabled={!s.canEdit}
-                                    aria-label={`Annotate ${row.key}`}
-                                    onClick={() =>
-                                      s.onToggleAnnotator({
-                                        id: s.editingPrKey === row.key
-                                          ? ""
-                                          : row.key,
-                                        status: `${ann.priority}`,
-                                        note: ann.note,
-                                      })}
-                                  >
-                                    {s.editingPrKey === row.key
-                                      ? "Close"
-                                      : "Note"}
-                                  </cf-button>
-                                </cf-hstack>
-                              </cf-hstack>
-                              <cf-hstack
-                                gap="2"
-                                align="center"
-                                style="flex-wrap:wrap;"
-                              >
-                                <span
-                                  style={checkRollupPillStyle(row.checkRollup)}
-                                >
-                                  {ciBadgeText(
-                                    row.checkRollup,
-                                    row.failedChecks.length,
-                                  )}
-                                </span>
-                                <span style={semanticPillStyle("neutral")}>
-                                  {astraVerdictLabel(row.astraVerdict, stale)}
-                                </span>
-                                <span style={semanticPillStyle("neutral")}>
-                                  {cubicText}
-                                </span>
-                                <cf-text variant="caption" tone="muted">
-                                  {row.headRefName}
-                                </cf-text>
-                              </cf-hstack>
-                              <cf-text variant="caption" tone="muted">
-                                {prMetaText(
-                                  row.failedChecks,
-                                  row.astraSummary,
-                                  ann.note,
-                                )}
-                              </cf-text>
-                            </cf-vstack>
-                          </div>
-                        );
-                      })}
-                  </cf-vstack>
+                {filteredSectionHeading(
+                  "Actionable PR Pipeline",
+                  s.githubSnapshotPrs.filter((row) =>
+                    rowMatchesFilter(row, s.trackFilter, s.needle)
+                  ).length,
+                  s.githubSnapshotPrs.length,
+                  "No synced pull requests loaded yet.",
+                  "No pull requests match the current filter.",
                 )}
+              </cf-heading>
+              {s.githubSnapshotPrs
+                .filter((row) => rowMatchesFilter(row, s.trackFilter, s.needle))
+                .map((row) => (
+                  <div style="padding:10px 12px;border:1px solid #e5e7eb;border-radius:6px;">
+                    <cf-hstack
+                      justify="between"
+                      align="center"
+                      gap="2"
+                      style="flex-wrap:wrap;"
+                    >
+                      <cf-markdown
+                        content={isSafeHttpUrl(row.url)
+                          ? `[**${row.key}**](${row.url})`
+                          : `**${row.key}**`}
+                      />
+                      <cf-text
+                        variant="body-large"
+                        style="font-weight:500;flex:1;"
+                      >
+                        [{trackShortLabel(row.track)}] {row.title}
+                      </cf-text>
+                      <cf-button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!s.canEdit}
+                        aria-label={`Annotate ${row.key}`}
+                        onClick={() =>
+                          s.onToggleAnnotator({
+                            id: s.editingPrKey === row.key ? "" : row.key,
+                            status: `${
+                              findAnnotation(s.prAnnotations, row.key).priority
+                            }`,
+                            note: findAnnotation(s.prAnnotations, row.key).note,
+                          })}
+                      >
+                        {s.editingPrKey === row.key ? "Close" : "Note"}
+                      </cf-button>
+                    </cf-hstack>
+                    <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
+                      <span style={PILL_NEUTRAL}>
+                        {snapshotStatusLine(
+                          row,
+                          s.githubStoreLive && (
+                            s.liveStoreMarkdown.includes(`[${row.key}](`) ||
+                            s.liveStoreMarkdown.includes(`- ${row.key} `)
+                          ),
+                          s.prAnnotations,
+                        )}
+                      </span>
+                      <cf-text variant="caption" tone="muted">
+                        {row.author} · {row.headRefName}
+                      </cf-text>
+                    </cf-hstack>
+                    <cf-text variant="caption" tone="muted">
+                      {prMetaText(row.failedChecks, row.astraSummary, "")}
+                    </cf-text>
+                  </div>
+                ))}
             </cf-vstack>
           </cf-card>
 
           <cf-card>
-            <cf-vstack gap="3" style="padding:14px;">
+            <cf-vstack gap="2" style="padding:14px;">
               <cf-heading level={3} noMargin>
                 Watched Cross-Author / Overlapping PRs ({s.watchedPrs.length})
               </cf-heading>
@@ -280,17 +224,11 @@ export const PrPipelineView = pattern(
                   justify="between"
                   align="center"
                   gap="2"
-                  style="padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;flex-wrap:wrap;"
+                  style="padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;"
                 >
-                  <cf-hstack gap="2" align="center" style="flex-wrap:wrap;">
-                    <cf-badge size="sm" color="neutral" variant="outline">
-                      {trackShortLabel(w.track)}
-                    </cf-badge>
-                    <cf-text style="font-weight:600;">{w.key}</cf-text>
-                    <cf-text variant="caption" tone="muted">
-                      {w.reason}
-                    </cf-text>
-                  </cf-hstack>
+                  <cf-text variant="body-compact" style="flex:1;">
+                    [{trackShortLabel(w.track)}] {w.key} — {w.reason}
+                  </cf-text>
                   <cf-button
                     size="sm"
                     variant="ghost"

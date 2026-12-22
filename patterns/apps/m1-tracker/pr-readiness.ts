@@ -48,26 +48,49 @@ export function classifyPrBucketFromScalars(
   return "in-review";
 }
 
-function matchesHoldOrNegation(text: string): boolean {
-  const cleaned = text.replace(
-    /[^\n]*\b(?:previously|previous|earlier|prior)\b[^\n]*\b(?:resolved|fixed|addressed|cleared)\b[^\n]*/gi,
-    "",
-  );
-  return /\b(?:do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(?:support|recommend|approve|merge)\b/i
-    .test(cleaned) ||
-    /\b(?:doesn't|does\s+not|didn't|did\s+not)\s+(?:look\s+good\s+to\s+merge|support\s+(?:merging|landing))\b/i
-      .test(cleaned) ||
-    /\b(?:not|isn't|aren't|no\s+longer)\s+(?:\S+\s+)?(?:\S+\s+)?(?:ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/i
-      .test(cleaned) ||
-    /\b(?:would\s+(?:still\s+)?hold|hold\s+(?:for|merging|until)|blocking\s+finding|needs\s+fixes?\s+before\s+merge|p[12]\s+finding|request(?:ing)?\s+changes)\b/i
-      .test(cleaned);
+function normalizeBody(raw: string): string {
+  const noHtml = raw.includes("<!--")
+    ? raw.replace(/<!--[\s\S]*?-->/g, "")
+    : raw;
+  return noHtml.replace(/[‘’]/g, "'").trim();
 }
 
-function matchesSupports(text: string): boolean {
+function matchesHoldOrNegation(text: string): boolean {
+  const s1 = /(?:previous|earlier|prior)/i.test(text)
+    ? text.replace(
+      /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi,
+      "",
+    )
+    : text;
+  const s2 = s1
+    .replace(/\bno\s+longer\s+request(?:ing)?\s+changes\b/gi, "")
+    .replace(
+      /\b(?:no|zero|without|resolved)\s+(?:remaining\s+|open\s+|new\s+)?(?:p[12]|blocking)\s+findings?\b/gi,
+      "",
+    );
+  return /\b(?:do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(?:\S+\s+)?(?:\S+\s+)?(?:support|recommend|approve|merge)\b/i
+    .test(s2) ||
+    /\b(?:doesn't|does\s+not|didn't|did\s+not)\s+(?:\S+\s+)?(?:look\s+good\s+to\s+merge|support\s+(?:merging|landing))\b/i
+      .test(s2) ||
+    /\b(?:not|isn't|aren't|no\s+longer)\s+(?:\S+\s+)?(?:\S+\s+)?(?:ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/i
+      .test(s2) ||
+    /\b(?:would\s+(?:still\s+)?hold|hold\s+(?:for|merging|until)|blocking\s+finding|needs\s+fixes?\s+before\s+merge|p[12]\s+finding|request(?:ing)?\s+changes)\b/i
+      .test(s2) ||
+    /(?:^|\n)[^a-z0-9\n]*hold\s+(?:[0-9a-f]+\b|for\b|merging\b|until\b)/i
+      .test(s2);
+}
+
+function matchesSupports(opening: string): boolean {
+  const cleaned = /(?:previous|earlier|prior)/i.test(opening)
+    ? opening.replace(
+      /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|earlier|prior)\b[^.\n!?]*\b(?:support(?:ed)?|approv(?:ed|ing)|recommend(?:ed)?|lgtm)\b[^.\n!?]*/gi,
+      "",
+    )
+    : opening;
   return /\b(?:i\s+support(?:ed)?\s+(?:merging|landing|the\s+merged\s+revision|the\s+change|this\s+change)|and\s+support\s+the\s+change|support(?:ed)?\s+(?:merging|landing))\b/i
-    .test(text) ||
+    .test(cleaned) ||
     /\b(?:i\s+recommend\s+merging|i'd\s+merge|i\s+would\s+merge|ready\s+to\s+merge|approve(?:d)?\s+merging|approved\s+for\s+merge|lgtm|looks\s+good\s+to\s+merge)\b/i
-      .test(text);
+      .test(cleaned);
 }
 
 function isAstraCandidate(rev: GithubStoreReview): boolean {
@@ -117,8 +140,22 @@ export function isAstraVerdictStale(
 }
 
 function extractOpening(body: string): string {
-  const nl = body.indexOf("\n");
-  return (nl >= 0 ? body.slice(0, nl) : body).trim();
+  const nl1 = body.indexOf("\n");
+  if (nl1 < 0) return body;
+  const first = body.slice(0, nl1).trim();
+  const rest = body.slice(nl1 + 1).trim();
+  const nl2 = rest.indexOf("\n");
+  const second = (nl2 >= 0 ? rest.slice(0, nl2) : rest).trim();
+  if (first === "") return second;
+  if (
+    second !== "" &&
+    !second.startsWith(">") &&
+    first.length < 48 &&
+    !first.endsWith(".")
+  ) {
+    return `${first} ${second}`;
+  }
+  return first;
 }
 
 function classifyReviewVerdict(
@@ -127,12 +164,9 @@ function classifyReviewVerdict(
 ): AstraVerdict {
   const st = state.toUpperCase();
   if (st === "CHANGES_REQUESTED") return "holds";
-  const body = bodyExcerpt.replace(/<!--[\s\S]*?-->/g, "").replace(
-    /[‘’]/g,
-    "'",
-  ).trim();
+  const body = normalizeBody(bodyExcerpt);
   if (matchesHoldOrNegation(body)) return "holds";
-  if (matchesSupports(body)) return "supports";
+  if (matchesSupports(extractOpening(body))) return "supports";
   return st === "APPROVED" ? "supports" : "reviewed";
 }
 
@@ -186,7 +220,9 @@ function reviewSummaryText(
   login: string,
 ): string {
   const body = bodyExcerpt.replace(/[‘’]/g, "'").trim();
-  const text = truncateText(extractOpening(body) || body, 180);
+  const nl = body.indexOf("\n");
+  const line = (nl >= 0 ? body.slice(0, nl) : body).trim();
+  const text = truncateText(line || body, 180);
   if (text !== "") return text;
   if (verdict === "holds") return `Changes requested by ${login}`;
   if (verdict === "supports") return `Approved by ${login}`;
@@ -266,12 +302,6 @@ export function snapshotRowToReadiness(
   };
 }
 
-function decisionFromVerdict(verdict: AstraVerdict): string {
-  if (verdict === "holds") return "CHANGES_REQUESTED";
-  if (verdict === "supports") return "APPROVED";
-  return "";
-}
-
 function preferSnapAstra(
   snapVerdict: AstraVerdict,
   snapUpdatedAt: string,
@@ -279,42 +309,13 @@ function preferSnapAstra(
 ): boolean {
   if (snapVerdict === "none") return false;
   if (top === undefined) return true;
-  return snapUpdatedAt !== "" && snapUpdatedAt > top.submittedAt;
+  if (snapUpdatedAt !== "" && snapUpdatedAt > top.submittedAt) return true;
+  return snapUpdatedAt === top.submittedAt && snapVerdict === "holds";
 }
 
 function mergeTrack(headRef: string, snapTrack: TrackId): TrackId {
   const liveTrack = inferTrackFromBranch(headRef, "overlap");
   return liveTrack === "overlap" ? snapTrack : liveTrack;
-}
-
-function astraFromTop(
-  top: GithubStoreReview | undefined,
-  prUrl: string,
-  headSha: string,
-  headCommittedAt: string,
-  conflictNote: string,
-): PrAstraSummary {
-  if (top === undefined) {
-    return {
-      verdict: "none",
-      summary: conflictNote,
-      updatedAt: "",
-      url: "",
-      commitId: "",
-      stale: conflictNote !== "",
-    };
-  }
-  const raw = classifyReviewVerdict(top.state, top.bodyExcerpt);
-  return finalizeAstra(
-    raw,
-    reviewSummaryText(raw, top.bodyExcerpt, top.login),
-    top.submittedAt,
-    prUrl,
-    top.commitId,
-    headSha,
-    headCommittedAt,
-    conflictNote,
-  );
 }
 
 function snapNewer(row: GithubStorePr, snap: SnapshotPrRow): boolean {
@@ -326,8 +327,10 @@ function snapNewer(row: GithubStorePr, snap: SnapshotPrRow): boolean {
   return snap.updatedAt > row.updatedAt;
 }
 
-function preferNewerSnap(row: GithubStorePr, snap: SnapshotPrRow): boolean {
-  return !sameCommit(row.headSha, snap.headSha) && snapNewer(row, snap);
+function preferSnapRow(row: GithubStorePr, snap: SnapshotPrRow): boolean {
+  return !sameCommit(row.headSha, snap.headSha)
+    ? snapNewer(row, snap)
+    : snap.updatedAt > row.updatedAt;
 }
 
 function adaptLiveRow(
@@ -339,26 +342,51 @@ function adaptLiveRow(
   const snap = snapshotRows.find((s) => s.key === storePrKey(row));
   const hasConflict = snap !== undefined &&
     !sameCommit(row.headSha, snap.headSha);
-  const conflictNote = hasConflict ? "Source head mismatch" : "";
   const headSha = !hasConflict && snap !== undefined
     ? (row.headSha || snap.headSha)
     : row.headSha;
   const headCommittedAt = !hasConflict && snap !== undefined
     ? maxStr(row.headCommittedAt, snap.headCommittedAt)
     : row.headCommittedAt;
-  const astra = !hasConflict && snap !== undefined &&
-      preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top)
-    ? finalizeAstra(
-      snap.astraVerdict,
-      snap.astraSummary,
-      snap.astraUpdatedAt,
-      snap.astraUrl,
-      snap.astraCommitId,
-      headSha,
-      headCommittedAt,
-      "",
-    )
-    : astraFromTop(top, url, headSha, headCommittedAt, conflictNote);
+  const useSnapAstra = !hasConflict && snap !== undefined &&
+    preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top);
+  const rawVerdict: AstraVerdict = useSnapAstra && snap !== undefined
+    ? snap.astraVerdict
+    : top !== undefined
+    ? classifyReviewVerdict(top.state, top.bodyExcerpt)
+    : "none";
+  const astra = finalizeAstra(
+    rawVerdict,
+    useSnapAstra && snap !== undefined
+      ? snap.astraSummary
+      : top !== undefined
+      ? reviewSummaryText(rawVerdict, top.bodyExcerpt, top.login)
+      : "",
+    useSnapAstra && snap !== undefined
+      ? snap.astraUpdatedAt
+      : top !== undefined
+      ? top.submittedAt
+      : "",
+    useSnapAstra && snap !== undefined
+      ? snap.astraUrl
+      : top !== undefined
+      ? url
+      : "",
+    useSnapAstra && snap !== undefined
+      ? snap.astraCommitId
+      : top !== undefined
+      ? top.commitId
+      : "",
+    headSha,
+    headCommittedAt,
+    hasConflict ? "Source head mismatch" : snap !== undefined &&
+        (snap.updatedAt === row.updatedAt || snap.updatedAt === "") &&
+        (snap.state !== "open" || snap.isDraft ||
+          snap.checkRollup !== "success" ||
+          snap.cubicThreadsUnknown || snap.cubicUnresolvedThreads !== 0)
+      ? "Snapshot status disagrees"
+      : "",
+  );
   const repo = row.repo || "commonfabric/cfs";
   return {
     key: `${repo}#${row.number}`,
@@ -381,10 +409,10 @@ function adaptLiveRow(
     track: snap !== undefined
       ? mergeTrack(row.headRef, snap.track)
       : inferTrackFromBranch(row.headRef, "overlap"),
-    mergeable: snap !== undefined && snap.mergeable !== ""
+    mergeable: !hasConflict && snap !== undefined && snap.mergeable !== ""
       ? snap.mergeable
       : "UNKNOWN",
-    reviewDecision: decisionFromVerdict(astra.verdict),
+    reviewDecision: top !== undefined ? top.state.toUpperCase() : "",
     checks: {
       rollup: normalizeCheckRollup(row.checkRollup),
       total: row.checkTotal,
@@ -409,31 +437,26 @@ export function mergePullRequests(
   const mergedLive = storePrs
     .filter((row) => {
       const snap = snapshotRows.find((s) => s.key === storePrKey(row));
-      return snap === undefined || !preferNewerSnap(row, snap);
+      return snap === undefined || !preferSnapRow(row, snap);
     })
     .map((row) => adaptLiveRow(row, snapshotRows));
   const snapRows = snapshotRows
     .filter((snap) => {
       const live = storePrs.find((r) => storePrKey(r) === snap.key);
-      return live === undefined || preferNewerSnap(live, snap);
+      return live === undefined || preferSnapRow(live, snap);
     })
     .map((row) => {
-      const hasLive = storePrs.some((r) => storePrKey(r) === row.key);
-      return snapshotRowToReadiness(row, hasLive ? "Source head mismatch" : "");
+      const conflict = storePrs.some((r) =>
+        storePrKey(r) === row.key && !sameCommit(r.headSha, row.headSha)
+      );
+      return snapshotRowToReadiness(
+        row,
+        conflict ? "Source head mismatch" : "",
+      );
     });
   return mergedLive.concat(snapRows).toSorted((a, b) =>
     a.updatedAt > b.updatedAt ? -1 : a.updatedAt < b.updatedAt ? 1 : 0
   );
-}
-
-export function countUniquePrs(
-  storePrs: readonly GithubStorePr[],
-  snapshotRows: readonly SnapshotPrRow[],
-): number {
-  return storePrs.length +
-    snapshotRows.filter((snap) =>
-      !storePrs.some((r) => storePrKey(r) === snap.key)
-    ).length;
 }
 
 function isSnapReady(row: SnapshotPrRow): boolean {
@@ -469,11 +492,19 @@ function isLiveReady(
   }
   const snap = snapshotRows.find((s) => s.key === storePrKey(row));
   if (
-    snap !== undefined &&
-    (!sameCommit(row.headSha, snap.headSha) || snap.mergeable === "CONFLICTING")
+    snap !== undefined && (
+      !sameCommit(row.headSha, snap.headSha) ||
+      snap.mergeable === "CONFLICTING" ||
+      snap.updatedAt > row.updatedAt
+    )
   ) {
     return false;
   }
+  const snapBlocks = snap !== undefined &&
+    (snap.updatedAt === row.updatedAt || snap.updatedAt === "") &&
+    (snap.state !== "open" || snap.isDraft ||
+      snap.checkRollup !== "success" ||
+      snap.cubicThreadsUnknown || snap.cubicUnresolvedThreads !== 0);
   const top = latestAstraReview(row.reviews);
   const headSha = snap !== undefined
     ? (row.headSha || snap.headSha)
@@ -485,7 +516,7 @@ function isLiveReady(
     snap !== undefined &&
     preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top)
   ) {
-    return snap.astraVerdict === "supports" &&
+    return !snapBlocks && snap.astraVerdict === "supports" &&
       !isAstraVerdictStale(
         snap.astraVerdict,
         snap.astraUpdatedAt,
@@ -496,7 +527,7 @@ function isLiveReady(
   }
   if (top === undefined) return false;
   const verdict = classifyReviewVerdict(top.state, top.bodyExcerpt);
-  return verdict === "supports" &&
+  return !snapBlocks && verdict === "supports" &&
     !isAstraVerdictStale(
       verdict,
       top.submittedAt,
@@ -512,6 +543,10 @@ export function countReadyPrs(
 ): number {
   return storePrs.filter((row) => isLiveReady(row, snapshotRows)).length +
     snapshotRows.filter((snap) =>
-      isSnapReady(snap) && !storePrs.some((r) => storePrKey(r) === snap.key)
+      isSnapReady(snap) &&
+      !storePrs.some((r) =>
+        storePrKey(r) === snap.key &&
+        !(sameCommit(r.headSha, snap.headSha) && snap.updatedAt > r.updatedAt)
+      )
     ).length;
 }
