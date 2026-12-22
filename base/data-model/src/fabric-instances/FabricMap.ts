@@ -27,6 +27,10 @@ export class FabricMap
   constructor(map: Map<FabricValue, FabricValue>) {
     super();
     this.#map = map;
+
+    if (new.target === FabricMap) {
+      Object.seal(this);
+    }
   }
 
   /** The wrapped map. */
@@ -75,11 +79,6 @@ export class FabricMap
     return new Map(this.#map);
   }
 
-  static {
-    Object.freeze(this);
-    Object.freeze(this.prototype);
-  }
-
   static #codec = Object.freeze(
     new (class FabricMapCodec extends BaseNonterminalCodec {
       /** Constructs an instance. */
@@ -122,6 +121,11 @@ export class FabricMap
       }
     })(),
   );
+
+  static {
+    Object.freeze(this);
+    Object.freeze(this.prototype);
+  }
 
   /** The codec for instances of this class. */
   static get [CODEC](): NonterminalCodec {

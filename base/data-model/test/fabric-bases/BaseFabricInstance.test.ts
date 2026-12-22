@@ -24,6 +24,15 @@ import {
   IS_DEEP_FROZEN,
   SHALLOW_UNFROZEN_CLONE,
 } from "@/fabric-bases";
+import { ProblematicValue, UnknownValue } from "@/codec-common";
+import {
+  FabricError,
+  type FabricInstanceClassesByName,
+  FabricLink,
+  FabricMap,
+  FabricSet,
+} from "@/fabric-instances";
+import { FABRIC_INSTANCE_EXAMPLE_MAKERS_FOR_TESTING_ONLY } from "@/for-testing-only.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /**
@@ -134,6 +143,126 @@ class DeepProbe extends BaseFabricInstance {
 }
 
 /**
+ * Makers of an instance of a subclass of each concrete instance class, keyed
+ * the way `fabricInstanceClassesByName()` keys the classes. Each subclass adds
+ * a private field of its own, and seals the instance the way every concrete
+ * class does.
+ */
+const NOTED_SUBCLASS_MAKERS: {
+  readonly [Name in keyof FabricInstanceClassesByName]: () =>
+    & FabricInstanceClassesByName[Name]["prototype"]
+    & { readonly note: string };
+} = {
+  FabricError: () =>
+    new (class NotedError extends FabricError {
+      readonly #note = "a note";
+
+      constructor() {
+        super({
+          type: "Error",
+          name: "Error",
+          message: "boom",
+          stack: undefined,
+          cause: undefined,
+        });
+
+        if (new.target === NotedError) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+
+  FabricLink: () =>
+    new (class NotedLink extends FabricLink {
+      readonly #note = "a note";
+
+      constructor() {
+        super({ id: "of:fid1:aaa" });
+
+        if (new.target === NotedLink) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+
+  FabricMap: () =>
+    new (class NotedMap extends FabricMap {
+      readonly #note = "a note";
+
+      constructor() {
+        super(new Map());
+
+        if (new.target === NotedMap) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+
+  FabricSet: () =>
+    new (class NotedSet extends FabricSet {
+      readonly #note = "a note";
+
+      constructor() {
+        super(new Set());
+
+        if (new.target === NotedSet) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+
+  ProblematicValue: () =>
+    new (class NotedProblematicValue extends ProblematicValue {
+      readonly #note = "a note";
+
+      constructor() {
+        super("Example@1", "state-data", "boom");
+
+        if (new.target === NotedProblematicValue) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+
+  UnknownValue: () =>
+    new (class NotedUnknownValue extends UnknownValue {
+      readonly #note = "a note";
+
+      constructor() {
+        super("Example@1", "state-data");
+
+        if (new.target === NotedUnknownValue) {
+          Object.seal(this);
+        }
+      }
+
+      get note(): string {
+        return this.#note;
+      }
+    })(),
+};
+
+/**
  * A rogue direct subclass of `FabricInstance` that bypasses
  * `BaseFabricInstance` -- the shape the invariant forbids. Used only to witness
  * `isInstance()`'s enforcement throw; no production class is built this way.
@@ -158,46 +287,66 @@ describe("BaseFabricInstance", () => {
   });
 
   describe("constructor()", () => {
-    it("leaves the instance sealed and non-extensible", () => {
-      const probe = new Probe("t");
-      expect(Object.isSealed(probe)).toBe(true);
-      expect(Object.isExtensible(probe)).toBe(false);
-    });
+    for (
+      const [name, [make]] of Object.entries(
+        FABRIC_INSTANCE_EXAMPLE_MAKERS_FOR_TESTING_ONLY,
+      )
+    ) {
+      describe(`for \`${name}\``, () => {
+        it("leaves the instance sealed and non-extensible", () => {
+          const instance = make();
+          expect(Object.isSealed(instance)).toBe(true);
+          expect(Object.isExtensible(instance)).toBe(false);
+        });
 
-    it("refuses a new property, whichever way it is added", () => {
-      // Every path here is strict-mode, which is what a module is. Sloppy-mode
-      // assignment is the one path that fails silently instead of throwing.
-      const probe = new Probe("t") as unknown as Record<string, unknown>;
+        it("refuses a new property, whichever way it is added", () => {
+          // Every path here is strict-mode, which is what a module is.
+          // Sloppy-mode assignment is the one path that fails silently instead
+          // of throwing.
+          const instance = make() as unknown as Record<string, unknown>;
 
-      expect(() => {
-        probe.extra = 42;
-      }).toThrow(TypeError);
-      expect(() => Object.defineProperty(probe, "extra", { value: 42 }))
-        .toThrow(TypeError);
-      expect(() => Object.assign(probe, { extra: 42 })).toThrow(TypeError);
-      expect(Reflect.set(probe, "extra", 42)).toBe(false);
-      expect(Object.getOwnPropertyNames(probe)).toEqual([]);
-    });
+          expect(() => {
+            instance.extra = 42;
+          }).toThrow(TypeError);
+          expect(() => Object.defineProperty(instance, "extra", { value: 42 }))
+            .toThrow(TypeError);
+          expect(() => Object.assign(instance, { extra: 42 }))
+            .toThrow(TypeError);
+          expect(Reflect.set(instance, "extra", 42)).toBe(false);
+          expect(Object.getOwnPropertyNames(instance)).toEqual([]);
+        });
 
-    it("reports an unfrozen instance as not frozen", () => {
-      // Sealing an object that has no own properties would make this `true`,
-      // and every thaw would then short-circuit to identity.
-      const probe = new Probe("t");
-      expect(Object.isFrozen(probe)).toBe(false);
-    });
+        it("reports an unfrozen instance as not frozen", () => {
+          // Sealing an object that has no own properties would make this
+          // `true`, and every thaw would then short-circuit to identity.
+          expect(Object.isFrozen(make())).toBe(false);
+        });
 
-    it("reports a frozen instance as frozen", () => {
-      const probe = new Probe("t");
-      expect(Object.isFrozen(Object.freeze(probe))).toBe(true);
-    });
+        it("reports a frozen instance as frozen", () => {
+          expect(Object.isFrozen(Object.freeze(make()))).toBe(true);
+        });
 
-    it("keeps the instance absent from every structural view", () => {
-      const probe = new Probe("t");
-      expect(Object.getOwnPropertyNames(probe)).toEqual([]);
-      expect(Object.keys(probe)).toEqual([]);
-      expect({ ...probe }).toEqual({});
-      expect(JSON.stringify(probe)).toBe("{}");
-    });
+        it("keeps the instance absent from every structural view", () => {
+          const instance = make();
+          expect(Object.getOwnPropertyNames(instance)).toEqual([]);
+          expect(Object.keys(instance)).toEqual([]);
+          expect({ ...instance }).toEqual({});
+          expect(JSON.stringify(instance)).toBe("{}");
+        });
+      });
+    }
+
+    for (const [name, make] of Object.entries(NOTED_SUBCLASS_MAKERS)) {
+      it(`constructs a subclass of \`${name}\` that adds private fields`, () => {
+        // The concrete class seals only an instance of that class itself, so
+        // the subclass's private field still has an extensible object to land
+        // on. An object that is not extensible refuses a new private field.
+        const instance = make();
+
+        expect(instance.note).toBe("a note");
+        expect(Object.isFrozen(instance)).toBe(false);
+      });
+    }
   });
 
   describe("instance members", () => {

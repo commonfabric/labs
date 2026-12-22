@@ -28,7 +28,12 @@
       // `--allow-read` so that a test may start a `Worker`, which reads the
       // worker's module from disk. `codec-realm`'s round trips go through a
       // real one, that being the boundary the format exists for.
-      "command": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST --allow-read"
+      //
+      // `--js-nonextensible-applies-to-private` makes V8 refuse a new private
+      // field on an object that is not extensible, as the TC39 proposal
+      // "Nonextensible applies to private" specifies, so that a class here
+      // which freezes or seals too early fails.
+      "command": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST --allow-read --v8-flags=--js-nonextensible-applies-to-private"
     },
     "bench": {
       "description": "Run benchmarks",
