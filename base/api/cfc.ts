@@ -1055,8 +1055,9 @@ export type AuthoredByCurrentUser<T> = Cfc<T, {
  * `AuthoredByCurrentUser` where either is acceptable. A value the principal
  * wrote carries `authored-by`, which also meets a requirement for
  * `authored-for`. A value the agent wrote carries `authored-for`, which never
- * meets a requirement for `authored-by`. The position must name its writer, as
- * for `AuthoredByCurrentUser`.
+ * meets a requirement for `authored-by`, and only where the deployment records
+ * what agents write. Elsewhere it carries neither. The position must name its
+ * writer, as for `AuthoredByCurrentUser`.
  */
 export type AuthoredForCurrentUser<T> = Cfc<T, {
   addIntegrity: readonly [{
