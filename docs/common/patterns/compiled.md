@@ -309,7 +309,9 @@ confirmed result separate.
 - To let a person copy a link to what they have open, share a `PerSession`
   field with the page's URL. Put
   `<cf-url-param name="recipe" value={s.open} oncf-change={openLinked(s)} />`
-  directly inside the outermost element of the entry's `[UI]`. Opening
+  directly inside the outermost element of the entry's `[UI]`, as its last
+  child. Computing a private value can label everything the view computes
+  after it, and a button there could then no longer write a public field. Opening
   `#recipe=plum` calls the handler once, and from then on the URL follows
   `value`. An empty `value` removes the parameter. The handler takes
   `{ detail: { value: string } }`, checks the text and writes only

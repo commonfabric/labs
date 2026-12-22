@@ -203,11 +203,6 @@ export const Topics = pattern((state: PatternState<Board>) => {
     selectTopic: choose,
     [UI]: (
       <section style="max-width:1200px;margin:0 auto;padding:20px;color:#19334a">
-        <cf-url-param
-          name="topic"
-          value={selectedNumber === 0 ? "" : String(selectedNumber)}
-          oncf-change={openLinked(state)}
-        />
         <header style="display:flex;align-items:center;gap:12px">
           <h1>Topics</h1>
           <strong style="background-color:#e5f4ef;padding:6px;border-radius:8px">
@@ -558,6 +553,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
             </ol>
           </article>
         </div>
+        {/* Last, since its private branch labels everything computed after it. */}
+        <cf-url-param
+          name="topic"
+          value={selectedNumber === 0 ? "" : String(selectedNumber)}
+          oncf-change={openLinked(state)}
+        />
       </section>
     ),
   };
