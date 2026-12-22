@@ -63,6 +63,27 @@ impl ProjectedEditor {
     }
 }
 
+/// Returns true when any child plan in `children_plans` owns its own state
+/// (for example child-owned `PerUser`/`PerSession` relations or
+/// defaulted/scoped/wish inputs such as `FabriChatMessageRow`), which
+/// `mounts::application` does not materialize on the server projection path.
+/// Forwarding-only JSX handlers (`() => s.parentVerb(...)`) do not make a child
+/// stateful because `mounts::application` forwards `Capture::Verb` handles.
+fn has_stateful_child(children_plans: &BTreeSet<PlanHash>, assets: &PlanAssets) -> bool {
+    children_plans.iter().any(|hash| {
+        let Some(asset) = assets.entries.get(hash) else {
+            return false;
+        };
+        let child = asset.installed.verified().executable();
+        child.relations.values().any(|r| r.scope != Scope::PerSpace)
+            || child.inputs.values().any(|i| {
+                i.default.is_some()
+                    || matches!(i.scope, Some(Scope::PerUser | Scope::PerSession))
+                    || i.wish.is_some()
+            })
+    })
+}
+
 fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
@@ -242,6 +263,7 @@ impl Demand {
             .verified();
         let mut children_plans = BTreeSet::new();
         let mut captures = BTreeSet::new();
+        let mut withheld_child_capture = false;
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -351,8 +373,22 @@ impl Demand {
                             });
                         }
                         for binding in sub.bindings.values().chain(bindings.values()) {
-                            if let Binding::Collection { relation } = binding {
-                                captures.insert(*relation);
+                            match binding {
+                                Binding::Collection { relation } => {
+                                    captures.insert(*relation);
+                                    withheld_child_capture = true;
+                                }
+                                Binding::Compute { .. } => {
+                                    withheld_child_capture = true;
+                                }
+                                Binding::Input { input }
+                                    if policy.inputs.get(input).is_none_or(|f| {
+                                        plan.relations[&f.relation].scope != Scope::PerSession
+                                    }) =>
+                                {
+                                    withheld_child_capture = true;
+                                }
+                                _ => {}
                             }
                             if let Binding::Output { view, .. } = binding
                                 && plan.views.contains_key(view)
@@ -458,10 +494,17 @@ impl Demand {
             || columns::private(plan)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
-        // When the parent withholds raw relations (`projected_only`), the
-        // browser cannot evaluate mounted child sub-plans locally and needs
-        // server-projected `policy.mounts`.
-        if projected_only && !children_plans.is_empty() {
+        // When the parent withholds raw relations (`projected_only`) and passes
+        // withheld state (collections, non-session inputs, or computed captures)
+        // into stateless child sub-plans, the browser cannot evaluate those
+        // children locally and needs server-projected `policy.mounts`. Stateful
+        // children with their own handlers or viewer/session state (such as
+        // `FabriChatMessageRow`) stay on the browser composition path.
+        if projected_only
+            && withheld_child_capture
+            && !children_plans.is_empty()
+            && !has_stateful_child(&children_plans, assets)
+        {
             project_children = true;
         }
         if projected_only {

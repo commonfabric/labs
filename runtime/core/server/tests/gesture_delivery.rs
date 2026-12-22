@@ -2643,3 +2643,65 @@ export default pattern((s: PatternState<State>) => ({
     app.reload(0).await;
     assert_eq!(app.view(0).one("span").text, "M1 Tracker");
 }
+
+#[tokio::test]
+async fn projected_only_root_keeps_stateful_child_sub_plan_interactive() {
+    let source = r#"
+import { handler, pattern, TITLE, UI, type Default, type PatternState, type PerSpace, type PerUser } from "@commonfabric/pattern-language";
+
+interface ChildInput {
+  text: string;
+  open: PerUser<Default<boolean, false>>;
+}
+
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+
+const StatefulChild = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.text}:{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+    </div>
+  ),
+}));
+
+interface State {
+  title: PerSpace<Default<string, "Room">>;
+  items: PerSpace<Default<{ text: string }[], []>>;
+}
+
+const seed = handler<void, Pick<State, "items">>((_, s) => {
+  s.items.push({ text: "hello" });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const add = seed(s);
+  return {
+    [TITLE]: s.title,
+    seed: add,
+    [UI]: (
+      <div>
+        <button type="button" onClick={add}>Add</button>
+        {s.items.map((item) => <StatefulChild text={item.text} />)}
+      </div>
+    ),
+  };
+});
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    assert_eq!(app.view(0).one("span").text, "hello:closed");
+    assert_eq!(app.view(1).one("span").text, "hello:closed");
+    app.reload(0).await;
+    app.reload(1).await;
+    assert_eq!(app.view(0).one("span").text, "hello:closed");
+    assert_eq!(app.view(1).one("span").text, "hello:closed");
+    app.shutdown().await;
+}
