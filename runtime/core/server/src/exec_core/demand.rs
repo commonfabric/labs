@@ -65,7 +65,7 @@ impl ProjectedEditor {
 
 /// Returns true when any child plan in `children_plans` owns its own state
 /// (for example child-owned `PerUser`/`PerSession` relations or
-/// defaulted/scoped/wish inputs such as `FabriChatMessageRow`), which
+/// defaulted/scoped/wish inputs such as per-viewer interactive row state), which
 /// `mounts::application` does not materialize on the server projection path.
 /// Forwarding-only JSX handlers (`() => s.parentVerb(...)`) do not make a child
 /// stateful because `mounts::application` forwards `Capture::Verb` handles.
@@ -499,7 +499,7 @@ impl Demand {
         // into stateless child sub-plans, the browser cannot evaluate those
         // children locally and needs server-projected `policy.mounts`. Stateful
         // children with their own handlers or viewer/session state (such as
-        // `FabriChatMessageRow`) stay on the browser composition path.
+        // per-viewer interactive row components) stay on the browser composition path.
         if projected_only
             && withheld_child_capture
             && !children_plans.is_empty()
