@@ -607,7 +607,17 @@ impl Live {
         let contract = reader.interface.requires.get(&site.interface)?;
         let mut owners = BTreeMap::new();
         for (&field, required) in &contract.outputs {
-            let (owner, installed) = self.member_owner(peer, instance, &required.name).ok()??;
+            let Some((owner, installed)) =
+                self.member_owner(peer, instance, &required.name).ok()?
+            else {
+                let slot = (site.handle, site.interface, Some(field));
+                world.member_values.remove(&slot);
+                world.member_unavailable.insert(
+                    slot,
+                    commonfabric_core_exec::Datum::new(Value::Bool(true), site.label.clone()),
+                );
+                continue;
+            };
             if installed.existence != Default::default() {
                 return None;
             }
@@ -711,15 +721,7 @@ impl Live {
             LabelDictionary::new(),
             None,
         )?;
-        let previous = self.application.observed.take();
-        let busy = self.application.busy_sources.take();
-        let projection = self.compose_projection(peer, &target, true, current, 0);
-        let _ = self.application.observed.replace(previous);
-        let nested_busy = self.application.busy_sources.replace(busy);
-        if !nested_busy.is_empty() {
-            return None;
-        }
-        let mut nested = projection?;
+        let mut nested = self.compose_projection(peer, &target, true, current, 0)?;
         let frame = nested.frame(target.hash)?;
         let site = crate::exec_core::composition::ReferenceSite {
             selected: None,
@@ -730,9 +732,7 @@ impl Live {
             role,
         };
         if target.plan.interface.delegate.is_some() {
-            let previous = self.application.observed.take();
-            let busy = self.application.busy_sources.take();
-            let result = self.project_inherited(
+            self.project_inherited(
                 peer,
                 reader,
                 *address.instance.as_bytes(),
@@ -741,12 +741,7 @@ impl Live {
                 world,
                 session,
                 labels,
-            );
-            let _ = self.application.observed.replace(previous);
-            if !self.application.busy_sources.replace(busy).is_empty() {
-                return None;
-            }
-            result?;
+            )?;
         } else {
             frame
                 .project_reference(

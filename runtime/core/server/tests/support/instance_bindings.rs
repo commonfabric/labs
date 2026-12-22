@@ -1842,8 +1842,11 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
     )
     .await;
     let source = DIRECT
-        .replace("title:string", "title:string;local:string")
-        .replace("s.card.title", r#"s.card.local+" "+s.card.title"#);
+        .replace("title:string", "title:string;local:string;note?:string")
+        .replace(
+            "s.card.title",
+            r#"s.card.local+" "+s.card.title+(s.card.note??"")"#,
+        );
     let viewer = pattern(&mut owner, space, &source, 5).await;
     let address = text(&format!(
         "cf://{}/{}/cfrow1:{}",
@@ -1856,5 +1859,61 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string
     bind_title(&mut owner, other, leaf.1, &card, 7, text("new")).await;
     assert_value(&direct_delta(&mut reader).await, text("new here new"));
     shows(open(&server, 1, app, &viewer).await, "new here new");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_remote_spread_tracks_another_space_without_a_middle_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 3},
+        "sender_role": true,
+        "invitation_lifetime_ms": 60_000,
+        "invitation_by_secret": true
+    });
+    std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let middle = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let other = (id(12), create(&mut owner, &genesis(12, 1, 8)).await);
+    let address = |instance: Space| {
+        text(&format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&instance.0),
+            hex::encode(instance.1)
+        ))
+    };
+    let card = pattern(&mut owner, other, CARD, 1).await;
+    let leaf = instance(&mut owner, other, &card, 2, &[("title", text("old"))]).await;
+    let owner_source = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:s.card.title+" here"
+}));
+"#;
+    let wrapper = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({
+    ...page, extra:"wrapper"
+}));
+"#;
+    let first = pattern(&mut owner, middle, owner_source, 3).await;
+    let source = instance(&mut owner, middle, &first, 4, &[("card", address(leaf))]).await;
+    let second = pattern(&mut owner, middle, wrapper, 5).await;
+    let page = instance(
+        &mut owner,
+        middle,
+        &second,
+        6,
+        &[("page", Value::Ref(source.1))],
+    )
+    .await;
+    let viewer = pattern(&mut owner, target, DIRECT, 7).await;
+    let app = instance(&mut owner, target, &viewer, 8, &[("card", address(page))]).await;
+    let mut reader = watch(&server, 1, app, &viewer, "old here").await;
+    bind_title(&mut owner, other, leaf.1, &card, 9, text("new")).await;
+    assert_value(&direct_delta(&mut reader).await, text("new here"));
+    shows(open(&server, 1, app, &viewer).await, "new here");
     server.stop().await;
 }
