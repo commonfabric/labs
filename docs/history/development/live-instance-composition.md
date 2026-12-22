@@ -2,8 +2,7 @@
 status: historical
 created: 2026-12-22
 archived: 2026-12-22
-reason: "Acceptance run for the proposed Topic 4786 changes on a disposable local server."
-superseded-by: docs/history/development/tracker-provider-layouts.md
+reason: "Acceptance run for the proposed Topic 4786 changes on a disposable local server. Its account of the pullRequests export is wrong; tracker-provider-layouts.md corrects it."
 ---
 
 # Tracker composition acceptance
