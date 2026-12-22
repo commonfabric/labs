@@ -1,6 +1,5 @@
-/** Plain-evaluation reference implementations of text and vector search. */
+/** JavaScript reference implementations of text and vector search. */
 
-import { plainSearchNumbers } from "./plain-eval.ts";
 import { searchLog } from "./search-log.ts";
 import { type SearchToken, tokenize } from "./tokenizer.ts";
 
@@ -91,17 +90,7 @@ export function searchText<Row>(
   const results: TextSearchResult<Row>[] = [];
   const k1 = 1.2;
   const b = 0.75;
-  const entryNumbers = plainSearchNumbers(rows);
   const order = Array.from(frequencies.keys()).reverse();
-  if (entryNumbers) {
-    order.sort((a, b) =>
-      entryNumbers[b] > entryNumbers[a]
-        ? 1
-        : entryNumbers[b] < entryNumbers[a]
-        ? -1
-        : 0
-    );
-  }
   let recent = 0;
   const selected = new Set<number>();
   for (const position of order) {

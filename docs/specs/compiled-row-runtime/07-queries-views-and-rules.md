@@ -972,14 +972,13 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   record is present. A one-shot read that drops nothing wrote nothing.
 - **T-VIEW-24. Unavailable values.** For each of the five reasons, a
   computation that reads the value does not run and its consumers three
-  levels down are unavailable with the same reason, in the engine and in
-  plain evaluation. A guard on the first level runs and sees the reason.
-  With two unavailable inputs the result has the reason VIEW-80 ranks
-  first. A handler with an unavailable input is not run and writes
-  nothing. A row-set read over a refused field is refused when strict and
-  drops the row under `skip`, and over a pending field is pending. A
-  pending result writes nothing to the store. A reason whose label the
-  viewer may not read arrives as refused with no message.
+  levels down are unavailable with the same reason. A guard on the first
+  level runs and sees the reason. With two unavailable inputs the result has
+  the reason VIEW-80 ranks first. A handler with an unavailable input is not
+  run and writes nothing. A row-set read over a refused field is refused
+  when strict and drops the row under `skip`, and over a pending field is
+  pending. A pending result writes nothing to the store. A reason whose
+  label the viewer may not read arrives as refused with no message.
 - **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
   once for each row of a list, and the verb writes a field of the user scope.
   Two people each add a row, with no subscription open: each event has its
