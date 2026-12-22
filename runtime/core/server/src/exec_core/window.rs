@@ -573,7 +573,7 @@ impl DeliveryKind {
                 .flat_map(|t| t.holes.values())
                 .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
             && let Some(arguments) = commonfabric_core_abi::view_parameters(&request.parameters)
-            && let Some(named) = cursor::view(
+            && let Some((named, inputs)) = cursor::browser_view(
                 plan,
                 view,
                 &arguments,
@@ -581,8 +581,14 @@ impl DeliveryKind {
                 projected,
             )
             && named.window_relations().next().is_some()
-            && (single || named.independent_windows())
+            && (single || !inputs.provider && named.independent_windows())
         {
+            // A configured root gets the public singleton rows used for
+            // prediction from its queue. Directory instances keep their
+            // windowed projection under the same delivery contract.
+            if !single && inputs.predicts {
+                return Self::Directory;
+            }
             return Self::Indexed;
         }
         // Member views and row-embedded instance export reads without

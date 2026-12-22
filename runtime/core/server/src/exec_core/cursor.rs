@@ -182,6 +182,22 @@ pub(crate) fn mounted(
     root: ViewId,
     resolve_relations: bool,
 ) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
+    inspect(plan, root, resolve_relations, &mut BrowserInputs::default())
+}
+
+/// Browser state that a collection window alone cannot supply.
+#[derive(Default)]
+pub(super) struct BrowserInputs {
+    pub provider: bool,
+    pub predicts: bool,
+}
+
+fn inspect(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    resolve_relations: bool,
+    inputs: &mut BrowserInputs,
+) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
     let mut views = BTreeSet::new();
     let mut relations = BTreeSet::new();
     let mut pending = plan
@@ -203,6 +219,14 @@ pub(crate) fn mounted(
         }
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
+            if let TemplateNode::Element { events, .. }
+            | TemplateNode::Component { events, .. }
+            | TemplateNode::Guest { events, .. } = node
+            {
+                inputs.predicts |= events
+                    .values()
+                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }));
+            }
             match node {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
@@ -358,7 +382,20 @@ pub(crate) fn view(
     count: Option<u32>,
     projected: &BTreeMap<QueryId, SortedWindow>,
 ) -> Option<Named> {
-    let (views, mut relations) = mounted(plan, root, true)?;
+    Some(browser_view(plan, root, caller, count, projected)?.0)
+}
+
+/// Resolves the browser's input requirements during the same walk that
+/// identifies shared collections and their usable windows.
+pub(super) fn browser_view(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    caller: &[Literal],
+    count: Option<u32>,
+    projected: &BTreeMap<QueryId, SortedWindow>,
+) -> Option<(Named, BrowserInputs)> {
+    let mut browser = BrowserInputs::default();
+    let (views, mut relations) = inspect(plan, root, true, &mut browser)?;
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
@@ -368,6 +405,12 @@ pub(crate) fn view(
     for id in std::iter::once(root).chain(views) {
         let view = plan.views.get(&id)?;
         let query = plan.queries.get(&view.query)?;
+        // An array field and a scalar both name a binding. Only an
+        // input operator needs a provider to turn that field into rows.
+        browser.provider |= query
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::Input { .. }));
         // An item template can bind the response without naming its stored
         // relation. Keep that row available to the same join as a full load.
         relations.extend(super::window::response_relations(plan, id));
@@ -408,14 +451,15 @@ pub(crate) fn view(
         }
     }
     windows.retain(|r, _| !shared.contains(r));
-    Some(Named {
+    let named = Named {
         seeks: Default::default(),
         relations,
         windows,
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
-    })
+    };
+    Some((named, browser))
 }
 
 /// Only a bounded, locally stored window can supply keys for prediction.

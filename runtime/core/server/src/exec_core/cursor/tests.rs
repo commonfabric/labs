@@ -793,22 +793,11 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
     );
 }
 
-/// The lock names a presence relation by its storage, and not by the scope
-/// it shares with session fields (LANG-28).
-#[test]
-fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+fn compile(source: &str) -> (ExecutablePlan, PlanLock) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
 
-    let source = r#"
-        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
-        interface State { pointer:Presence<number> }
-        const move=handler<void,State>((_,s)=>{s.pointer=3;});
-        export const Board=pattern((s:PatternState<State>)=>({
-            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
-        }));
-    "#;
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -826,10 +815,57 @@ fn t_lang_28_a_presence_field_is_bound_to_its_input() {
     };
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    (plan, compiled.updated_lock)
+}
+
+#[test]
+fn scalar_bindings_load_separately_from_a_sorted_list() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, UI, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+interface State {
+  items: Default<{group: string; rank: number}[], []>;
+  filter: PerUser<Default<string, "all">>;
+}
+export const Feed = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <strong>{s.filter}</strong>
+    {s.items.filter(i => i.group === s.filter).toSorted((a,b) => b.rank-a.rank)
+      .slice(0,3).map(i => <p>{i.rank}</p>)}
+  </main>
+}));"#,
+    );
+    let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+    assert_eq!(named.relations, [items].into());
+    assert!(named.independent_windows());
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+    let scalars = singletons(&plan, &lock)
+        .map(|(_, _, id, _)| id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(scalars.len(), 1);
+    assert_eq!(load.scanned, scalars);
+    assert_eq!(load.windows[&items].rows, Some(3));
+}
+
+/// The lock names a presence relation by its storage, and not by the scope
+/// it shares with session fields (LANG-28).
+#[test]
+fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+    let source = r#"
+        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
+        interface State { pointer:Presence<number> }
+        const move=handler<void,State>((_,s)=>{s.pointer=3;});
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+        }));
+    "#;
+    let (plan, lock) = compile(source);
     let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
     crate::directory::application::bind_locked_inputs(
         &plan,
-        &compiled.updated_lock,
+        &lock,
         &mut policy,
         &Default::default(),
         &mut vec![],

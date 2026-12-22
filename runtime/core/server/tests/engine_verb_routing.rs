@@ -104,6 +104,21 @@ async fn expect_subscription_update(
     author: Option<u8>,
     text: &str,
 ) -> FrameMessage {
+    let frame = expect_frame(tab, subscriptions, author).await;
+    let written = frame
+        .deltas
+        .iter()
+        .find(|d| d.sub_id == subscriptions[0])
+        .unwrap();
+    assert!(contains(&written.delta, text), "{frame:?}");
+    frame
+}
+
+async fn expect_frame(
+    tab: &mut socket::Socket,
+    subscriptions: &[u32],
+    author: Option<u8>,
+) -> FrameMessage {
     let message = socket::receive(tab).await;
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
@@ -123,12 +138,6 @@ async fn expect_subscription_update(
     let mut ids = frame.deltas.iter().map(|d| d.sub_id).collect::<Vec<_>>();
     ids.sort_unstable();
     assert_eq!(ids, subscriptions, "{frame:?}");
-    let written = frame
-        .deltas
-        .iter()
-        .find(|d| d.sub_id == subscriptions[0])
-        .unwrap();
-    assert!(contains(&written.delta, text), "{frame:?}");
     frame
 }
 
@@ -834,18 +843,18 @@ export const Inbox = pattern((s:PatternState<State>)=>{
         view,
     )
     .await;
-    assert!(contains(&first.rows, "Head 63"));
-    assert!(contains(&first.rows, "Head 61"));
-    assert!(!contains(&first.rows, "Head 60"));
-    assert!(!contains(&first.rows, "Head 64"));
-    assert!(!contains(&first.rows, "Message 0"));
+    let heads = ViewId(lock.views.active["entry#Inbox.[UI]/list/0"]);
+    let messages = ViewId(lock.views.active["entry#Inbox.[UI]/list/1"]);
+    let initial = decode_projection(&first.rows, false).unwrap();
+    assert_titles(&initial, heads, &["Head 63", "Head 62", "Head 61"]);
+    assert_titles(&initial, messages, &[]);
     let mut select = socket::browser_event(&tab, 7, hash, &[9; 32]);
     select.handler = HandlerId(lock.handlers.active["entry#select"]);
     select.arguments.clear();
     send(&mut tab, &select).await;
-    let frame = expect_subscription_update(&mut tab, &[1], Some(9), "Message 0").await;
-    assert!(contains(&frame.deltas[0].delta, "Message 1"));
-    assert!(!contains(&frame.deltas[0].delta, "Message 2"));
+    let frame = expect_frame(&mut tab, &[1], Some(9)).await;
+    let updates = decode_projection(&frame.deltas[0].delta, true).unwrap();
+    assert_titles(&updates, messages, &["Message 0", "Message 1"]);
     deliver(first, frame);
     // The other writer's space membership does not release these rows.
     let mut other = socket::authenticate(addr, 7, 2).await;
@@ -862,6 +871,42 @@ export const Inbox = pattern((s:PatternState<State>)=>{
     drop((tab, other));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// Checks the row positions and exact text of a list populated from empty.
+fn assert_titles(changes: &Changes<Field>, list: ViewId, expected: &[&str]) {
+    use commonfabric_core_store::schema::Value as Stored;
+    let mut order = Vec::new();
+    let mut titles = std::collections::BTreeMap::new();
+    for ((view, _), edits) in changes {
+        if *view != list {
+            continue;
+        }
+        for edit in edits {
+            match edit {
+                Edit::Place { id, at } => order.insert(*at as usize, *id),
+                Edit::Update {
+                    id,
+                    fields,
+                    support: None,
+                    ..
+                } => {
+                    for field in fields.values().flatten() {
+                        if let Some(value @ Stored::Text(_)) = &field.value {
+                            assert!(titles.insert(*id, value).is_none());
+                        }
+                    }
+                }
+                Edit::Remove(_) => panic!("Unexpected removal from an empty list"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(order.len(), expected.len());
+    assert_eq!(titles.len(), expected.len());
+    for (id, &title) in order.iter().zip(expected) {
+        assert_eq!(titles[id], &Stored::text(&title.into()));
+    }
 }
 
 fn subscription(other: [u8; 32], view: u32, sub_id: u32, count: u32) -> Message {
