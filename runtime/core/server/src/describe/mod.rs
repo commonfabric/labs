@@ -36,9 +36,18 @@ fn label(expr: &LabelExpr) -> String {
 struct Schema<'a> {
     plan: &'a ExecutablePlan,
     remaining: usize,
+    name_bytes: usize,
 }
 
-impl Schema<'_> {
+impl<'a> Schema<'a> {
+    fn new(plan: &'a ExecutablePlan) -> Self {
+        Self {
+            plan,
+            remaining: 65536,
+            name_bytes: commonfabric_core_protocol::MAX_FRAME_BYTES,
+        }
+    }
+
     fn field(&mut self, id: u32, ty: &FieldType, depth: usize) -> Option<Field> {
         Some(Field {
             id,
@@ -67,7 +76,15 @@ impl Schema<'_> {
             TypeDef::Record { fields } => Type::Record(
                 fields
                     .iter()
-                    .map(|(i, f)| self.field(*i, f, next))
+                    .map(|(i, f)| {
+                        let mut field = self.field(*i, f, next)?;
+                        if let Some(names) = self.plan.interface.record_names.get(&id) {
+                            let key = names.get(*i as usize)?;
+                            self.name_bytes = self.name_bytes.checked_sub(key.index_key().len())?;
+                            field.name = name(key)?;
+                        }
+                        Some(field)
+                    })
                     .collect::<Option<_>>()?,
             ),
             TypeDef::Union { cases } => Type::Union(
@@ -88,6 +105,8 @@ impl Schema<'_> {
                 cases
                     .iter()
                     .map(|(&id, n)| {
+                        self.remaining = self.remaining.checked_sub(1)?;
+                        self.name_bytes = self.name_bytes.checked_sub(n.index_key().len())?;
                         Some(Field {
                             id,
                             name: name(n)?,
@@ -307,10 +326,7 @@ pub(crate) fn describe_plan(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
 ) -> Option<Described> {
-    let mut schema = Schema {
-        plan,
-        remaining: 65536,
-    };
+    let mut schema = Schema::new(plan);
     let caller = |schema: &mut Schema, parameters: &[Parameter]| {
         parameters
             .iter()

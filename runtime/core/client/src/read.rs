@@ -18,7 +18,7 @@ use commonfabric_core_protocol::protocol::{
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
-    describe::{Describe, Described, Export, ExportKind, row_binding},
+    describe::{Describe, Described, Export, ExportKind, Type, row_binding},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 
@@ -358,6 +358,15 @@ impl Client {
         Ok(self.read_labeled(address, options).await?.json)
     }
 
+    /// Reads a window using declared field names and literal union values.
+    pub async fn read_named(&self, address: &Address, options: Read) -> Result<Json> {
+        let mut handle = self
+            .outage(BusyKind::Read)
+            .retrying(|| self.read_handle(address, options.clone(), true))
+            .await?;
+        handle.next_named().await
+    }
+
     /// Reads a single window with decoded kernel labels. Waits out `busy`
     /// replies as the busy retry policy allows.
     pub async fn read_labeled(&mut self, address: &Address, options: Read) -> Result<Delivery> {
@@ -572,10 +581,28 @@ impl Client {
         address: &Address,
         options: Read,
     ) -> ClientResult<FollowHandle> {
+        self.open_follow(address, options)
+            .await
+            .map_err(ClientError::classify)
+    }
+
+    async fn open_follow(&self, address: &Address, options: Read) -> Result<FollowHandle> {
         self.outage(BusyKind::Follow)
             .retrying(|| self.read_handle(address, options.clone(), false))
             .await
-            .map_err(ClientError::classify)
+    }
+
+    /// Streams the same edits as follow, using the subscription's field names.
+    pub async fn follow_named(
+        self,
+        address: &Address,
+        options: Read,
+        mut emit: impl FnMut(Json) -> Result<()>,
+    ) -> Result<()> {
+        let mut stream = self.open_follow(address, options).await?;
+        loop {
+            emit(stream.next_named().await?)?;
+        }
     }
 
     /// Streams the baseline and all subsequent changes to a JSON callback.
@@ -596,10 +623,7 @@ impl Client {
         options: Read,
         mut emit: impl FnMut(Delivery) -> Result<()>,
     ) -> Result<()> {
-        let mut stream = self
-            .outage(BusyKind::Follow)
-            .retrying(|| self.read_handle(address, options.clone(), false))
-            .await?;
+        let mut stream = self.open_follow(address, options).await?;
         loop {
             emit(stream.labeled().await?)?;
         }
@@ -629,6 +653,27 @@ impl FollowHandle {
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
         let packet = self.packet().await.map_err(ClientError::classify)?;
+        let export = self.packet_export(&packet)?;
+        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+    }
+
+    /// Renders a baseline or delta using the interface of this subscription.
+    async fn next_named(&mut self) -> Result<Json> {
+        let packet = self.packet().await?;
+        // A directory row lookup returns the owning instance's columns
+        // and plan. The opaque record placeholder describes none of them.
+        let export = if matches!(self.export.as_ref().and_then(|e| e.rows.as_ref()), Some(Type::Record(fields))
+            if matches!(fields.as_slice(),[field] if matches!(&field.ty,Type::Scalar(kind) if kind=="record")))
+        {
+            None
+        } else {
+            self.packet_export(&packet)
+                .map_err(|_| Failure(json!({"status":"plan-changed"})))?
+        };
+        Ok(delivery(&self.address, self.id, &packet, export)?.json)
+    }
+
+    fn packet_export(&self, packet: &Packet) -> ClientResult<Option<&Export>> {
         // A plan can change between resolution and subscription, or while
         // following. Never name a field using a different plan's interface.
         if let Some(plan) = self.plan
@@ -641,11 +686,10 @@ impl FollowHandle {
                 message: "Plan changed. Reopen the subscription.".into(),
             });
         }
-        let export = self
+        Ok(self
             .export
             .as_ref()
-            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
-        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id)))
     }
 
     /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.
@@ -658,15 +702,7 @@ impl FollowHandle {
 
     async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
-        delivery(
-            &self.address,
-            self.id,
-            &packet.rows,
-            packet.delta,
-            packet.positions,
-            packet.generation,
-            &packet.dictionaries,
-        )
+        delivery(&self.address, self.id, &packet, None)
     }
 
     /// The next delivery. When the deployment ends the subscription as
@@ -809,28 +845,52 @@ fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
 }
 
 /// Keeps the order of placements, removals and partial field updates on the wire.
-fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
+fn edits(
+    address: &Address,
+    changes: &Changes<Field>,
+    export: Option<&Export>,
+) -> Result<Vec<Json>> {
     let mut edits = Vec::new();
+    let mut names = values::NameBudget::default();
     for ((view, slot), changes) in changes {
         for change in changes {
             let (id, mut item) = match change {
                 Edit::Existence(_) => continue,
                 Edit::Remove(id) => (id, json!({"op":"remove"})),
                 Edit::Place { id, at } => (id, json!({"op":"place","at":at})),
-                Edit::Update { id, fields, .. } => {
+                Edit::Update {
+                    id,
+                    fields,
+                    support,
+                    ..
+                } => {
+                    let schema = if support.is_none() {
+                        crate::typed::row_schema(export, view.0, *slot)
+                    } else {
+                        None
+                    };
                     let mut decoded = serde_json::Map::new();
                     let mut removed = Vec::new();
+                    let mut seen = BTreeSet::new();
                     for (key, field) in fields {
+                        let (name, ty) = names.column(schema, *key)?;
+                        if schema.is_some() && !seen.insert(name.clone()) {
+                            return Err("Ambiguous field name".into());
+                        }
                         if let Some(field) = field {
                             let value = field
                                 .value
                                 .as_ref()
-                                .map(|v| values::output(v, address))
+                                .map(|v| names.output_as(v, address, ty))
                                 .transpose()?
                                 .unwrap_or_default();
-                            decoded.insert(key.to_string(), value);
+                            decoded.insert(name, value);
                         } else {
-                            removed.push(key);
+                            removed.push(if ty.is_some() {
+                                json!(name)
+                            } else {
+                                json!(key)
+                            });
                         }
                     }
                     (
@@ -851,12 +911,14 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
 fn delivery(
     address: &Address,
     sub_id: u32,
-    bytes: &[u8],
-    delta: bool,
-    positions: commonfabric_core_protocol::protocol::Positions,
-    generation: Option<u64>,
-    dictionaries: &Dictionaries,
+    packet: &Packet,
+    export: Option<&Export>,
 ) -> Result<Delivery> {
+    let bytes = &packet.rows;
+    let delta = packet.delta;
+    let positions = &packet.positions;
+    let generation = packet.generation;
+    let dictionaries = &packet.dictionaries;
     let changes = decode_projection(bytes, delta).ok_or("Invalid view projection")?;
     let mut seen = BTreeSet::new();
     let rows = released_rows(bytes, delta)
@@ -870,7 +932,7 @@ fn delivery(
         "sub_id": sub_id,
         "address": address.to_string(), "position": positions.space,
         "user_position": positions.user, "generation": generation, "rows": rows,
-        "edits": edits(address, &changes)?,
+        "edits": edits(address, &changes, export)?,
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
     });

@@ -207,11 +207,7 @@ impl Resolver<'_> {
                 fields.insert(id.0, (value.clone(), label));
             }
         }
-        let ty = Schema {
-            plan: &plan,
-            remaining: 65536,
-        }
-        .ty(def.row_type, 0)?;
+        let ty = Schema::new(&plan).ty(def.row_type, 0)?;
         Some(ReferencedRow {
             plan_hash: hash,
             ty,

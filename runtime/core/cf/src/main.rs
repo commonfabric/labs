@@ -115,6 +115,30 @@ fn view(v: &View) -> Result<Read> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn read_view(client: &mut Client, v: &View) -> Result<Value> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.read_named(&target, view(v)?).await
+    } else {
+        client.read(&target, view(v)?).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn follow_view(
+    client: Client,
+    v: &View,
+    emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.follow_named(&target, view(v)?, emit).await
+    } else {
+        client.follow(&target, view(v)?, emit).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn confirm(terms: &Value, allow_redirected_prompt: bool) -> Result<bool> {
     if !io::stdin().is_terminal() || (!allow_redirected_prompt && !io::stderr().is_terminal()) {
         return Ok(false);
@@ -242,7 +266,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
-        Read(v) => client.read(&address(&v.address)?, view(v)?).await,
+        Read(v) => read_view(&mut client, v).await,
         Session => {
             tokio::task::LocalSet::new()
                 .run_until(session::run(client))
@@ -253,13 +277,12 @@ async fn run(cli: Cli) -> Result<Value> {
                 return Err(usage("Provide a lineage or --standing for release settings").into());
             }
             let v = &f.view;
-            client
-                .follow(&address(&v.address)?, view(v)?, |value| {
-                    writeln!(io::stdout(), "{value}")?;
-                    io::stdout().flush()?;
-                    Ok(())
-                })
-                .await?;
+            follow_view(client, v, |value| {
+                writeln!(io::stdout(), "{value}")?;
+                io::stdout().flush()?;
+                Ok(())
+            })
+            .await?;
             Ok(Value::Null)
         }
         Publish { .. }
