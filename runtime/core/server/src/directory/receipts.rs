@@ -742,6 +742,14 @@ impl Live {
                     AdminError::Save(r) => r.class(),
                     _ => ReasonClass::Guard,
                 };
+                // Nothing is recorded for a busy provider, so the client can
+                // send the same event again.
+                if class == ReasonClass::Unavailable
+                    && !self.application.busy_sources.borrow().is_empty()
+                {
+                    let retry_after_ms = peer.limits.retry_after_ms;
+                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));

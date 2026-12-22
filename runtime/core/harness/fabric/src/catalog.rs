@@ -305,7 +305,7 @@ impl Catalog {
             let schema = &mut item.descriptor.input_schema;
             let pointer = match e.name.as_str() {
                 "bind" => {
-                    schema["properties"]["reference"] = json!({"type":"string","description":"An instance handle, in place of binding"});
+                    schema["properties"]["reference"] = json!({"type":"string","description":"An instance handle. Pass exactly one of binding and reference"});
                     schema["required"] = json!(["instance", "input"]);
                     "/reference"
                 }
