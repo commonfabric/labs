@@ -59,19 +59,47 @@ function pathsOf(entry: string): string[] {
 }
 
 /**
+ * What `CHECKOUT_DIFF` printed, file by file: each file's part, keyed by its
+ * header line, `diff --git a/<path> b/<path>`.
+ */
+function diffParts(diff: string): Map<string, string> {
+  const parts = new Map<string, string>();
+  for (const part of diff.split(/^(?=diff --git )/m)) {
+    if (part.startsWith("diff --git ")) parts.set(part.split("\n")[0]!, part);
+  }
+  return parts;
+}
+
+/**
  * The tracked files a lane changed, from the checkout's state before its
  * batches and after them: those whose status entry appeared, went or
- * changed, or, where the statuses agree and what the files hold does not,
- * every file the status names. Empty when the lane changed nothing.
+ * changed, and those whose part of the diff changed. Empty when the lane
+ * changed nothing. A part of the diff whose header names no file of either
+ * status names every file the status names after the lane.
  */
 export function changedSince(
   before: CheckoutState,
   after: CheckoutState,
 ): string[] {
   if (before.status === after.status && before.diff === after.diff) return [];
-  const was = new Set(statusEntries(before.status));
-  const is = new Set(statusEntries(after.status));
-  const moved = [...was.symmetricDifference(is)];
-  const paths = (moved.length > 0 ? moved : [...is]).flatMap(pathsOf);
-  return [...new Set(paths)].sort();
+  const was = statusEntries(before.status);
+  const is = statusEntries(after.status);
+  const paths = new Set(
+    [...new Set(was).symmetricDifference(new Set(is))].flatMap(pathsOf),
+  );
+  const named = [...was, ...is].flatMap(pathsOf);
+  const then = diffParts(before.diff);
+  const now = diffParts(after.diff);
+  for (const header of new Set([...then.keys(), ...now.keys()])) {
+    if (then.get(header) === now.get(header)) continue;
+    const owners = named.filter((path) => header.endsWith(` b/${path}`));
+    for (const path of owners.length > 0 ? owners : is.flatMap(pathsOf)) {
+      paths.add(path);
+    }
+  }
+  // What the files hold moved, in a diff that has no part per file.
+  if (paths.size === 0) {
+    for (const path of is.flatMap(pathsOf)) paths.add(path);
+  }
+  return [...paths].sort();
 }

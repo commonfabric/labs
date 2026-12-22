@@ -3449,6 +3449,10 @@ export async function runLane(
       const changed = changedSince(found, left);
       if (changed.length > 0) {
         ok = false;
+        // The note is clipped to one line of the summary, so the log holds
+        // every file.
+        console.log("ci-lane: the lane changed these tracked files:");
+        for (const file of changed) console.log(`  ${file}`);
         notes.push(
           clipped(
             `The lane changed ${changed.length} tracked file(s), which a ` +

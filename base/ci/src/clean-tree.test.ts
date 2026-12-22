@@ -36,6 +36,36 @@ describe("clean-tree", () => {
     ).toEqual(["deno.lock"]);
   });
 
+  it("names a file changed again beside one whose status changed", () => {
+    const part = (file: string, line: string) =>
+      `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n${line}\n`;
+    expect(
+      changedSince(
+        {
+          status: " M a.ts\0 M b.ts\0",
+          diff: part("a.ts", "+one") + part("b.ts", "+same"),
+        },
+        {
+          status: " M a.ts\0 M b.ts\0 M c.ts\0",
+          diff: part("a.ts", "+two") + part("b.ts", "+same") +
+            part("c.ts", "+new"),
+        },
+      ),
+    ).toEqual(["a.ts", "c.ts"]);
+  });
+
+  it("names every file the status names for a part of the diff it cannot place", () => {
+    // Git quotes a path holding unusual characters in a diff's header.
+    const part = (line: string) =>
+      `diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"\n${line}\n`;
+    expect(
+      changedSince(
+        { status: " M café.ts\0 M b.ts\0", diff: part("+one") },
+        { status: " M café.ts\0 M b.ts\0", diff: part("+two") },
+      ),
+    ).toEqual(["b.ts", "café.ts"]);
+  });
+
   it("names every changed file when only what they hold moved", () => {
     expect(
       changedSince(

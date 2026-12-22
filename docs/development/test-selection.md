@@ -404,7 +404,7 @@ workflow. A run's lanes come from two jobs.
   have closed (`base/ci/src/clean-tree.ts`). A test run reads the checkout
   and writes nothing into it, so a tracked file the batches changed, such
   as a lockfile a program was not told to hold, fails the lane, which names
-  each file. It compares with what it found rather than with the commit,
+  each file in its log. It compares with what it found rather than with the commit,
   so a checkout changed before the lane began is no failure of its own.
   Untracked files are build output and caches, and are not asked about.
   Nothing can ask a lane to run this, so it records nothing
