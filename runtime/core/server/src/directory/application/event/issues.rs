@@ -5,7 +5,11 @@ use crate::directory::{
     restore::{self, DeferredScan},
     routing::RuleWriter,
 };
-use commonfabric_core_exec::{issues::Candidates, outbox::idempotency_key};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::{
+    issues::{self, Failure},
+    outbox::idempotency_key,
+};
 use commonfabric_core_store::schema::Value as Stored;
 use std::collections::BTreeSet;
 
@@ -14,6 +18,7 @@ struct LocalScan {
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
+    failed: bool,
 }
 
 impl super::super::Subscription {
@@ -133,6 +138,7 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
+                failed: false,
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -196,7 +202,7 @@ impl Live {
                 if deferred.is_some() {
                     continue;
                 }
-                outcome = "delivered";
+                outcome = if scan.failed { "failed" } else { "delivered" };
             }
             // A refusal settles the scan but cannot establish withdrawal.
             // Keep its source and writer pinned to the triggering event.
@@ -358,6 +364,42 @@ impl Live {
         Ok((live, changed))
     }
 
+    /// Tells the operator that a rule cannot fire (VIEW-95). Later commits
+    /// evaluate the same query, so only a new cause adds a line.
+    fn report_trigger(
+        &mut self,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        rule: RuleId,
+        actor: PrincipalId,
+        failure: Failure,
+    ) {
+        let reported = &mut self.application.failed_triggers;
+        let prior = reported.insert((instance, rule, actor), failure.clone());
+        if prior.as_ref() == Some(&failure) {
+            return;
+        }
+        let site = installed
+            .lock
+            .as_deref()
+            .and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok())
+            .and_then(|lock| {
+                let mut paths = lock.relations.active.into_iter();
+                paths.find_map(|(path, number)| (number == rule.0).then_some(path))
+            })
+            .unwrap_or_else(|| format!("rule {}", rule.0));
+        crate::auth::log_error(
+            &format!(
+                "Rule cannot fire in {}",
+                crate::auth::redacted_space(&self.core.space_id())
+            ),
+            format!(
+                "The trigger query of {site} in plan {} failed: {failure}",
+                crate::auth::hex(&installed.hash.0)
+            ),
+        );
+    }
+
     fn evaluate_issues(
         mut self,
         peer: Option<&Peer>,
@@ -413,25 +455,26 @@ impl Live {
                 else {
                     continue;
                 };
-                let candidates = Candidates::new(id);
-                projected.world.issues = Some(candidates.clone());
-                let Ok(result) = Evaluator::new(
+                let events = match issues::trigger(
                     &verified,
-                    &projected.world,
+                    &mut projected.world,
                     &caller,
                     &self.application.identity,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .query(
-                    rule.query,
-                    &[],
+                    id,
                     &mut projected.labels,
-                    rule.budget.fuel,
-                    &mut Default::default(),
-                ) else {
-                    continue;
+                ) {
+                    Ok(events) => events,
+                    Err(failure) => {
+                        self.report_trigger(instance, installed, id, actor, failure);
+                        if let Some(scan) = local.as_mut() {
+                            scan.failed = true;
+                        }
+                        continue;
+                    }
                 };
+                self.application
+                    .failed_triggers
+                    .remove(&(instance, id, actor));
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
@@ -457,8 +500,9 @@ impl Live {
                     }
                 }
                 let mut unmarked = Vec::new();
-                for (key, (row_owner, mut arg)) in candidates.events.take() {
-                    let marker = *key.as_bytes();
+                for event in events {
+                    let marker = *event.marker.as_bytes();
+                    let mut arg = event.value;
                     let target = EventTarget {
                         instance,
                         handler: rule.handler.0,
@@ -483,13 +527,6 @@ impl Live {
                     {
                         continue;
                     }
-                    let Some(label) = commonfabric_core_exec::outbox::native::disclosure(
-                        &arg,
-                        &mut projected.labels,
-                    ) else {
-                        continue;
-                    };
-                    arg.label = projected.labels.join_ids(&result.existence, &label)?;
                     // RULING-PENDING(IDENT-26) Account for the same floor on
                     // the trigger, the marker and the handler invocation.
                     if let Some(floor) = peer.and_then(|p| p.verified.write_bound()) {
@@ -497,7 +534,7 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, row_owner, arg, shape));
+                    unmarked.push((target, marker, event.owner, arg, shape));
                 }
                 if unmarked.is_empty() {
                     continue;

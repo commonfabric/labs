@@ -12690,11 +12690,23 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 [ingress],
                 |r| r.get(0),
             )?;
+            let failed = |turn: &Turn| {
+                let live = turn.slot.live.as_ref().unwrap();
+                live.application.failed_triggers.clone()
+            };
             if matches!(case, LocalRetry::ExhaustFuel) {
-                assert_eq!(outcome, b"delivered");
+                assert_eq!(outcome, b"failed");
+                let reported = failed(&turn);
+                let [((instance, rule, writer), cause)] = &Vec::from_iter(&reported)[..] else {
+                    panic!("{reported:?}")
+                };
+                assert_eq!((*instance, rule.0), (target, markers.relation.0));
+                assert_eq!(*writer, first.session.principal);
+                assert_eq!(cause.to_string(), "it reached the fuel limit of 256");
                 resize(&mut turn, false)?;
             } else {
                 assert_eq!(outcome, b"refused");
+                assert!(failed(&turn).is_empty());
             }
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let live = turn.slot.live.as_ref().unwrap();
@@ -12718,6 +12730,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 rmp_serde::from_slice::<RuleWriter>(&writer)?.actor,
                 first.session.principal
             );
+            if matches!(case, LocalRetry::ExhaustFuel) {
+                submit(&mut turn, 4, &first, "seed")?;
+                assert!(
+                    failed(&turn).is_empty(),
+                    "A query that succeeds should clear the report"
+                );
+            }
             return Ok(());
         }
         if matches!(case, LocalRetry::Withdraw) {
