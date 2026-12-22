@@ -59,8 +59,8 @@ Run a local demo client and wire smoke test with
 `deno task bench-row-demos --suite topics --quick --no-record`. For a
 comparison, pass the same public export with `--topics-snapshot FILE` and
 record the dataset counts. Use `--with-rtt` to include a 50 ms browser run.
-`--mbps 15` limits the browser's download rate, so that the size of a message
-costs time. Keep loopback, simulated latency and measurements on the deployed
+`--mbps 15` limits the download rate of the page's socket, so that the size of a
+message costs time. Keep loopback, simulated latency and measurements on the deployed
 site separate.
 
 ## Report the measured boundary

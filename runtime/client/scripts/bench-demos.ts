@@ -46,8 +46,8 @@ Allow 15 minutes or more. --rebuild also builds the binaries independently.
 Quick mode uses two demo samples, Gate A smoke and up to 100 local topics.
 An explicit snapshot always uses the entire board. One demo warmup is discarded.
 --with-rtt measures both 0 and 50 ms in separate browser contexts. --mbps
-limits the browser's download rate in megabits a second, for the page's files
-and its socket. Without it, the size of a message costs almost no time.`;
+limits the download rate of the page's socket in megabits a second. Its files
+are not limited. Without it, the size of a message costs almost no time.`;
 
 /** Validates mode, sample counts and the dedicated loopback port before spawning. */
 function options() {

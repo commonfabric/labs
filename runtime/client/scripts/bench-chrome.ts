@@ -24,31 +24,48 @@ declare global {
 }
 
 /**
- * Applies one-way delays to actual socket messages. CDP limits their download
- * rate and leaves their latency alone.
+ * Applies one-way delays and the download rate to actual socket messages. The
+ * messages share one link, so each waits for the bytes ahead of it. A zero
+ * leaves that condition out.
  */
-function transport(rtt: number) {
+function transport({ rtt, mbps }: { rtt: number; mbps: number }) {
   document.rowBench ??= { received: [], paint: Promise.resolve(0), start: 0 };
   const { received } = document.rowBench;
   const now = () => performance.timeOrigin + performance.now();
-  const schedule = (task: () => void) => {
-    if (!rtt) return task();
+  const schedule = (task: () => void, transfer = 0) => {
+    if (!rtt && !transfer) return task();
     const scheduler = Reflect.get(globalThis, "scheduler");
-    scheduler.postTask(task, { delay: rtt / 2 });
+    scheduler.postTask(task, { delay: Math.ceil(rtt / 2 + transfer) });
+  };
+  let idleAt = 0;
+  /** Returns the time until the link has carried this message. */
+  const carry = (data: ArrayBuffer | Blob | string) => {
+    if (!mbps) return 0;
+    const bytes = typeof data === "string"
+      ? new TextEncoder().encode(data).length
+      : data instanceof Blob
+      ? data.size
+      : data.byteLength;
+    const start = performance.now();
+    idleAt = Math.max(idleAt, start) + bytes * 8 / (mbps * 1000);
+    return idleAt - start;
   };
   globalThis.WebSocket = class extends WebSocket {
+    /** Deliveries in order of arrival, since timers round their delays. */
+    readonly #waiting: (() => void)[] = [];
+
     constructor(...args: ConstructorParameters<typeof WebSocket>) {
       super(...args);
       this.addEventListener("message", (event) => {
         if (!event.isTrusted) return;
         const delivered = Promise.withResolvers<number>();
         received.push(delivered.promise);
-        if (!rtt) {
+        if (!rtt && !mbps) {
           delivered.resolve(now());
           return;
         }
         event.stopImmediatePropagation();
-        schedule(() => {
+        this.#waiting.push(() => {
           delivered.resolve(now());
           this.dispatchEvent(
             new MessageEvent("message", {
@@ -57,6 +74,7 @@ function transport(rtt: number) {
             }),
           );
         });
+        schedule(() => this.#waiting.shift()!(), carry(event.data));
       });
     }
     override send(data: Parameters<WebSocket["send"]>[0]) {
@@ -65,15 +83,15 @@ function transport(rtt: number) {
   };
 }
 
-/** Sets HTTP latency and download rate on the actual Chrome target. */
-async function network(page: Page, rtt: number, mbps: number) {
-  if (!rtt && !mbps) return;
+/** Sets HTTP latency on the actual Chrome target. */
+async function network(page: Page, rtt: number) {
+  if (!rtt) return;
   const session = await page.context().newCDPSession(page);
   await session.send("Network.enable");
   await session.send("Network.emulateNetworkConditions", {
     offline: false,
     latency: rtt,
-    downloadThroughput: mbps ? mbps * 125000 : -1,
+    downloadThroughput: -1,
     uploadThroughput: -1,
   });
 }
@@ -104,7 +122,7 @@ export async function calibrate(
   try {
     const page = await browser.newPage();
     try {
-      await network(page, rtt, mbps);
+      await network(page, rtt);
       await page.goto("http://127.0.0.1:" + port);
       const echo = (bytes = 0) =>
         page.evaluate((bytes) =>
@@ -123,15 +141,17 @@ export async function calibrate(
           }), bytes);
       const nativeMs = await echo();
       const delay = rtt && nativeMs < rtt * 0.8 ? rtt : 0;
-      await page.evaluate(transport, delay);
+      await page.evaluate(transport, { rtt: delay, mbps });
       const measuredMs = await echo();
       if (measuredMs < rtt * 0.95) {
         throw new Error("WebSocket RTT below configured latency");
       }
-      const size = 1_000_000;
+      const size = 1_000_000, expectedMs = mbps && size * 8 / (mbps * 1000);
       const transferMs = mbps && await echo(size) - measuredMs;
-      if (mbps && transferMs < size * 8 / (mbps * 1000) * 0.95) {
-        throw new Error("WebSocket transfer above the configured rate");
+      if (transferMs < expectedMs * 0.95 || transferMs > expectedMs * 1.25) {
+        throw new Error(
+          `WebSocket took ${transferMs} ms for a transfer of ${expectedMs} ms`,
+        );
       }
       return { rtt, mbps, delay, nativeMs, measuredMs, transferMs };
     } finally {
@@ -320,8 +340,8 @@ async function viewer(
       fail(new Error(msg.text()));
     }
   });
-  await network(page, net.rtt, net.mbps);
-  await page.addInitScript(transport, net.delay);
+  await network(page, net.rtt);
+  await page.addInitScript(transport, { rtt: net.delay, mbps: net.mbps });
   await bindFixture(page, url, await demo.credentials(viewer));
   const ready: Record<string, Parameters<typeof arm>[0]> = {
     home: { selector: 'cf-tab[value="favorites"] button' },
