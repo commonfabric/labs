@@ -234,7 +234,8 @@ impl Files {
         })
     }
 
-    /// Writes both files, or neither where the home holds one of them.
+    /// Writes both files, or neither where the home holds one of them or a
+    /// write fails.
     pub(crate) fn write(&self, home: &Home) -> Result<(), String> {
         let paths = [home.profiles_file(), home.configuration_file()];
         for path in &paths {
@@ -259,17 +260,11 @@ impl Files {
         let text = |value: Value| format!("{value:#}\n").into_bytes();
         let profiles = serde_json::to_value(&self.profiles).map_err(|error| error.to_string())?;
         let [profiles_file, configuration_file] = &paths;
-        private::create(profiles_file, &text(profiles))?;
-        private::create(configuration_file, &text(self.configuration.clone())).map_err(|problem| {
-            // Only this command's own file is removed: `create` made it.
-            match std::fs::remove_file(profiles_file) {
-                Ok(()) => problem,
-                Err(error) => format!(
-                    "{problem} The file {} was written and cannot be removed: {error}.",
-                    profiles_file.display()
-                ),
-            }
-        })
+        let written = private::create(profiles_file, &text(profiles))?;
+        match private::create(configuration_file, &text(self.configuration.clone())) {
+            Ok(_) => Ok(()),
+            Err(problem) => Err(written.undo(problem)),
+        }
     }
 
     /// The commands that lead from the files to a first run. `home` is the
