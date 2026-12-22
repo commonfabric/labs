@@ -1,3 +1,9 @@
+/**
+ * Playwright's own answers about its browsers. Importing this loads
+ * Playwright, which reads the environment and the home directory, so a module
+ * a unit test imports loads Playwright where it launches a browser instead.
+ */
+
 import * as playwright from "playwright-core";
 
 import { browserInstalled } from "./installed.ts";

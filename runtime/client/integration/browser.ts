@@ -4,7 +4,6 @@ import { fromFileUrl, join } from "@std/path";
 import type { Page } from "playwright-core";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { localSessions } from "../demo/session.ts";
-export { playwrightInstalled } from "./playwright.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";
 
 export type { Page, WebSocketRoute } from "playwright-core";
