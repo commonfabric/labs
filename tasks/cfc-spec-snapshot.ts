@@ -112,8 +112,9 @@ const FENCE_OPEN = /^\s*(`{3,}|~{3,})(.*)$/;
 /** An info string naming the pseudocode language. */
 const PSEUDOCODE_INFO = /^(typescript|ts|rust)(?:\s|$)/;
 
-/** The Rust pilot uses free functions with the name and opening parenthesis on one line. */
-const RUST_FUNCTION = /^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)\s*\(/;
+/** Boundary callers can be async. Borrowed results can require explicit lifetimes. */
+const RUST_FUNCTION =
+  /^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<\s*'[A-Za-z_]\w*(?:\s*,\s*'[A-Za-z_]\w*)*\s*,?\s*>)?\s*\(/;
 
 /**
  * A function declaration at the start of a line, allowing `export` and

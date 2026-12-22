@@ -3,7 +3,7 @@
 use super::{Atom, IntegrityAtom, Label};
 
 /// The complete matched claim is the key for an unscoped transformation.
-/// @spec 08-10-validation-at-boundaries.md §8.10.3 witnessKeyForRequiredMatch sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
+/// @spec 08-10-validation-at-boundaries.md §8.10.3 witness_key_for_required_match sha256:30722690b56544653cdbf962482325c1ca483116cf2d3d4e8149b86c9115d1d6
 pub fn witness_key_for_required_match<'a>(
     required: &[super::super::Operation],
     atom: &'a IntegrityAtom,
@@ -18,7 +18,7 @@ pub fn witness_key_for_required_match<'a>(
 }
 
 /// Retains each transformation common to every confidential input, one claim per chain.
-/// @spec 08-09-runtime-label-propagation.md §8.9.3 deriveTransformedLabel sha256:da3a425e6bdf2177c224fe5ebfe2c8827e891f96d1bd9b9e4b7baecbdcb10edb
+/// @spec 08-09-runtime-label-propagation.md §8.9.3 derive_transformed_label sha256:d8706ce08c3b56a3ccccce20a330440f57da4cb8058e53fb003abb09f0ac985a
 pub fn derive_transformed_label(inputs: &[Label], identity: &super::super::Operation) -> Label {
     let mut result = Label::default();
     if let Some((first, rest)) = inputs.split_first() {
@@ -61,7 +61,7 @@ pub fn derive_transformed_label(inputs: &[Label], identity: &super::super::Opera
 }
 
 /// Each binding is one postcondition for the exact policy alternative being examined.
-/// @spec 04-label-representation.md §4.3.4 matchRuleWithBindings sha256:d015b959d7f330ea04bbea6d70b01a2f4a588ced64ac96749650927b81e377d2
+/// @spec 04-label-representation.md §4.3.4 match_rule_with_bindings sha256:cdb2b106f651165d4c4cfea41c817ec2bcde806914c7081537ee3a5e9ca8fa61
 fn match_rule_with_bindings(
     rule: &super::super::ExchangeRule,
     reference: &super::super::PolicyRef,
@@ -183,7 +183,7 @@ pub fn evaluate_exchange_rules(
 }
 
 /// The closed operation grammar permits no extra integrity preservation.
-/// @spec 08-07-transformation-rules.md §8.7.2 verifyEndorsedTransformation sha256:a4aa6826803f4fd409bc9280a8f841d71b7bef3f787ba89832a80084704a2da7
+/// @spec 08-07-transformation-rules.md §8.7.2 verify_endorsed_transformation sha256:44729ae3f12fe25ee3cd0d06f337620c7c2213af92a3ac19d7a2af91ee13da80
 pub fn verify_endorsed_transformation(
     registry: &[[u8; 32]],
     measured: &[u8; 32],

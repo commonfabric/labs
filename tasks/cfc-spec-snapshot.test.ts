@@ -194,6 +194,51 @@ describe("cfc-spec-snapshot", () => {
       }
     });
 
+    it("keeps the Rust name when the return borrows from one input", () => {
+      const lines = [
+        "pub fn select<'a>(left: &'a str, _right: &str) -> &'a str { left }",
+        "fn pair<'a, 'b,>(",
+        "    a: &'a str, b: &'b str,",
+        ") -> (&'a str, &'b str) { (a, b) }",
+      ];
+      const entries = functionsOf(
+        "03.md",
+        [
+          "## 3.5 Values",
+          "```rust",
+          ...lines,
+          "```",
+        ].join("\n"),
+      );
+      expect(entries.map(({ name }) => name)).toEqual(["select", "pair"]);
+      expect(entries.map(({ sha256 }) => sha256)).toEqual(
+        Array(2).fill(sha256Hex(normalizeBlock(lines))),
+      );
+    });
+
+    it("records async callers and nested Rust declarations in source order", () => {
+      const entries = functionsOf(
+        "03.md",
+        [
+          "## 3.5 Values",
+          "```rust",
+          "pub async fn outer() {",
+          "    fn inner() {}",
+          "    inner();",
+          "}",
+          "impl Example {",
+          "    async fn later(&self) {}",
+          "}",
+          "```",
+        ].join("\n"),
+      );
+      expect(entries.map(({ name }) => name)).toEqual([
+        "outer",
+        "inner",
+        "later",
+      ]);
+    });
+
     it("gives a block the same hash at any indentation, as inside a list", () => {
       const [flat] = functionsOf(
         "x.md",
