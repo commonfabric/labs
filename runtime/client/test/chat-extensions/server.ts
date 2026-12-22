@@ -7,9 +7,14 @@ import { Transform } from "node:stream";
 
 import { delay } from "@std/async/delay";
 import { expect } from "@std/expect";
-import { dirname, join, resolve } from "@std/path";
+import { join, resolve } from "@std/path";
 
-import { run, withServer } from "../../integration/browser.ts";
+import {
+  cliBinary,
+  packagedAssets,
+  run,
+  withServer,
+} from "../../integration/browser.ts";
 import { SigningKey } from "../../src/identity/mod.ts";
 import { spaceAddress } from "./catalog.ts";
 
@@ -128,7 +133,11 @@ async function grant(
   expect(JSON.parse(reply).status).toBe("committed");
 }
 
-/** Runs a prebuilt server with no build fallback with the requested deployment settings. */
+/**
+ * Runs a server with the requested deployment settings: the prebuilt one
+ * `CF_TEST_BIN_DIR` or `CF_RELEASE_DIR` names, or else one built from this
+ * checkout, with shell assets packaged for the run.
+ */
 export async function deployment(
   enabled: boolean,
   visit: (
@@ -139,19 +148,22 @@ export async function deployment(
     wasm: string,
   ) => Promise<void>,
 ) {
-  const bin = Deno.env.get("CF_TEST_BIN_DIR");
-  const release = resolve(
-    bin ?? Deno.env.get("CF_RELEASE_DIR") ??
-      resolve(
-        import.meta.dirname!,
-        "../../../core/target/debug",
-      ),
-  );
-  const cli = join(release, "cf");
-  const assets = join(bin ?? dirname(release), "row-assets");
   await using resources = new AsyncDisposableStack();
   const dir = await Deno.makeTempDir();
   resources.defer(() => Deno.remove(dir, { recursive: true }));
+  const bin = Deno.env.get("CF_TEST_BIN_DIR");
+  // A release directory holds `cf`, and its parent the shell's assets.
+  const release = bin === undefined
+    ? Deno.env.get("CF_RELEASE_DIR")
+    : undefined;
+  const cli = release === undefined
+    ? await cliBinary()
+    : resolve(release, "cf");
+  const assets = bin !== undefined
+    ? join(bin, "row-assets")
+    : release !== undefined
+    ? resolve(release, "../row-assets")
+    : await packagedAssets(join(dir, "assets"));
   const actors: Person[] = [];
   for (const index of people.keys()) actors.push(await proxy(resources, index));
   const owner = join(dir, "owner.key");

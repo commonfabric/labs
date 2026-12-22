@@ -80,13 +80,6 @@ fn literals(text: &str) -> Vec<String> {
     found
 }
 
-/// Whether `text` has the form of a tool's name.
-fn tool_name_form(text: &str) -> bool {
-    let mut bytes = text.bytes();
-    bytes.next().is_some_and(|first| first.is_ascii_lowercase())
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
 #[test]
 fn t_agent_1_the_manifest_lists_the_records_the_store_and_the_kernel_and_no_provider() {
     let manifest =
@@ -161,6 +154,20 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "null",
         "number",
         "integer",
+        "additionalProperties",
+        "minProperties",
+        "maxProperties",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "readOnly",
+        "writeOnly",
     ];
     // The fields of a profile, of a request to open a session, and of a
     // snapshot that a refusal names (AGENT-39, RUN-14, RUN-25).
@@ -191,7 +198,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     let mut found: Vec<String> = Vec::new();
     for (_, text) in sources("loop") {
         for literal in literals(code(&text)) {
-            if tool_name_form(&literal) && !found.contains(&literal) {
+            if harness_records::ToolName::matches(&literal) && !found.contains(&literal) {
                 found.push(literal);
             }
         }

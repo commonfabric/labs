@@ -68,7 +68,7 @@ interface Visit {
   votes: { voter: Participant; name: string; option: string; color: Color }[];
 }
 
-interface Poll {
+export interface Poll {
   question: Default<string, "Where should we eat?">;
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   host?: PerSpace<Participant>;
@@ -375,6 +375,17 @@ function pendingTally(
     red - (current === "red" ? 1 : 0) + (next === "red" ? 1 : 0),
   );
 }
+
+// Tests bind these handlers without the controls that lead to them.
+export {
+  addOption,
+  cast,
+  claimHost,
+  join,
+  logOption,
+  renameOption,
+  selectOption,
+};
 
 /** Renders member controls in option order and a separate shared ranking. */
 export const LunchPoll = pattern(

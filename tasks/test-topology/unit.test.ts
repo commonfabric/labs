@@ -80,11 +80,10 @@ describe("the workspace unit suites", () => {
       "./base/pattern-language": {
         tasks: { test: "deno test" },
         files: [
-          "parity/harness.test.ts",
-          "parity/parity.test.ts",
-          "test/harness/plain-eval.test.ts",
-          "test/harness/plan-codec.test.ts",
-          "test/harness/topics.test.ts",
+          "test/harness/compare.test.ts",
+          "test/harness/harness.test.ts",
+          "test/search.test.ts",
+          "test/table-parity.test.ts",
         ],
       },
       "./runtime/shell": {
@@ -99,7 +98,7 @@ describe("the workspace unit suites", () => {
     });
     const suite = workspaceUnit(await loadUnitSuites(root));
     expect(suite.units).toEqual([
-      "base/pattern-language/parity/harness.test.ts",
+      "base/pattern-language/test/search.test.ts",
       "runtime/shell/test/navigation.test.ts",
     ]);
   });

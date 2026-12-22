@@ -46,21 +46,42 @@ impl Lengths {
     }
 }
 
-// Nodes contain a UTF-16 unit, the first child index and a property mask.
-// The next node's first child is the exclusive end of this node's children.
+// Nodes contain a UTF-16 unit, the first child index and a property mask,
+// stored as one column per byte. The next node's first child is the exclusive
+// end of this node's children.
+const EMOJI: &[u8; 30_705] = include_bytes!("../../../emoji.bin");
+
+fn emoji_byte(column: usize, node: usize) -> u8 {
+    EMOJI[column * (EMOJI.len() / 5) + node]
+}
+
+fn emoji_unit(node: usize) -> u16 {
+    u16::from_le_bytes([emoji_byte(0, node), emoji_byte(1, node)])
+}
+
+fn emoji_children(node: usize) -> std::ops::Range<usize> {
+    let start = |node| u16::from_le_bytes([emoji_byte(2, node), emoji_byte(3, node)]);
+    start(node).into()..start(node + 1).into()
+}
+
 fn emoji(input: &[u16], mask: u8) -> Lengths {
-    let (nodes, _) = include_bytes!("../../../emoji.bin").as_chunks::<5>();
-    let start = |i: usize| usize::from(u16::from_le_bytes([nodes[i][2], nodes[i][3]]));
     let mut lengths = Lengths::default();
     let mut node = 0;
     for (i, unit) in input.iter().enumerate() {
-        let children = &nodes[start(node)..start(node + 1)];
-        let Ok(child) = children.binary_search_by_key(unit, |n| u16::from_le_bytes([n[0], n[1]]))
-        else {
+        let mut children = emoji_children(node);
+        while children.len() > 1 {
+            let middle = children.start.midpoint(children.end);
+            if *unit < emoji_unit(middle) {
+                children.end = middle;
+            } else {
+                children.start = middle;
+            }
+        }
+        if children.is_empty() || emoji_unit(children.start) != *unit {
             break;
-        };
-        node = start(node) + child;
-        if nodes[node][4] & mask != 0 {
+        }
+        node = children.start;
+        if emoji_byte(4, node) & mask != 0 {
             lengths.combine(Lengths::one(i + 1), SetOp::Union);
         }
     }
@@ -469,4 +490,42 @@ fn line(character: u32) -> bool {
 
 fn word_character(point: u32) -> bool {
     matches!(point, 48..=57 | 65..=90 | 97..=122 | 95)
+}
+
+#[test]
+fn every_emoji_sequence_has_its_length_and_property() {
+    let mut counts = [0; 6];
+    let mut nodes = vec![(0, Vec::new())];
+    while let Some((node, units)) = nodes.pop() {
+        let property = emoji_byte(4, node);
+        for (index, count) in counts.iter_mut().enumerate() {
+            let found = property == 1 << index;
+            *count += usize::from(found);
+            // A shorter sequence can have the same property.
+            let longest = emoji(&units, 1 << index).longest();
+            assert_eq!(longest == Some(units.len()), found, "{units:x?}");
+        }
+        let children = emoji_children(node);
+        let known: Vec<_> = children.clone().map(emoji_unit).collect();
+        // A unit that no child has ends the match. For a node without children,
+        // the first of these belongs to a child of another node.
+        let near = known.iter().flat_map(|unit| [unit - 1, unit + 1]);
+        for unit in near.chain([emoji_unit(children.start)]) {
+            if !known.contains(&unit) {
+                let longer = [&units[..], &[unit]].concat();
+                assert_eq!(
+                    emoji(&longer, 63).longest(),
+                    emoji(&units, 63).longest(),
+                    "{longer:x?}"
+                );
+            }
+        }
+        for child in children {
+            let mut units = units.clone();
+            units.push(emoji_unit(child));
+            nodes.push((child, units));
+        }
+    }
+    // The numbers of sequences that Unicode 17.0 lists for each property.
+    assert_eq!(counts, [1400, 12, 665, 259, 3, 1614]);
 }
