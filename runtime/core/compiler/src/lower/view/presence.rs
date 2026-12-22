@@ -58,7 +58,7 @@ impl Lower<'_, '_> {
 
         self.graph.budget.charge(
             &f.file,
-            64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
+            64 * (1 + f.types.len() + f.block.instructions.len()),
         )?;
         let mut local = f.clone_with_budget(self.graph.budget)?;
         let mut predicate = condition.id;

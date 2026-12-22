@@ -184,7 +184,9 @@ impl<'a> Lower<'a, '_> {
             && let Some(entry) = self.loop_assignments.get_or_insert_default().get(&key)
             && !inner.branch.is_empty()
         {
-            for binding in inner.env.values_mut() {
+            for binding in
+                Frame::writable(&mut inner.env, &inner.file, self.graph.budget)?.values_mut()
+            {
                 if let Binding::Mutable(id, value, _) = binding
                     && entry.contains(id)
                 {
@@ -251,7 +253,7 @@ impl<'a> Lower<'a, '_> {
             }
             self.graph
                 .budget
-                .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
+                .charge(&f.file, 64 * (1 + body.types.len()))?;
             grew = true;
             // A body can emit rules and handlers that refer to new
             // functions. Restore them together. Interned types keep their
@@ -498,14 +500,14 @@ impl<'a> Lower<'a, '_> {
             // Comparators accept only scalar literal captures. Preserve the
             // mapper diagnostic for a reference to its protected source.
             if !caller.array_from_sources.is_empty() {
-                for (key, binding) in &caller.env {
+                for (key, binding) in caller.env.iter() {
                     match binding {
                         Binding::Local(v) | Binding::Mutable(_, v, _)
                             if !v.allocations.ids.is_disjoint(&caller.array_from_sources) => {}
                         Binding::ProtectedComparatorCapture => {}
                         _ => continue,
                     }
-                    f.env
+                    Frame::writable(&mut f.env, &f.file, self.graph.budget)?
                         .insert(key.clone(), Binding::ProtectedComparatorCapture);
                 }
             }

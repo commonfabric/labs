@@ -705,7 +705,7 @@ impl<'a> Lower<'a, '_> {
             }
             Ok(())
         } else {
-            f.bind(p, Binding::Local(v.into()))
+            f.bind(p, Binding::Local(v.into()), self.graph.budget)
         }
     }
 

@@ -1675,7 +1675,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<ComputedBound> {
         self.graph.budget.charge(
             &f.file,
-            64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
+            64 * (1 + f.types.len() + f.block.instructions.len()),
         )?;
         self.fork_projection(&mut f);
         let start = f.callback_start();
@@ -1910,13 +1910,13 @@ impl<'a> Lower<'a, '_> {
             if param.initializer.is_some() {
                 return Err(f.fail("use declared defaults"));
             }
-            f.bind(&param.pattern, Binding::State)?;
+            f.bind(&param.pattern, Binding::State, self.graph.budget)?;
         }
         if let Some(param) = body.params.items.get(1) {
             if param.initializer.is_some() {
                 return Err(f.fail("use the supplied pattern context"));
             }
-            f.bind(&param.pattern, Binding::Context)?;
+            f.bind(&param.pattern, Binding::Context, self.graph.budget)?;
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
@@ -2186,10 +2186,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.graph.budget.charge(
                 file,
-                64 * (1
-                    + projection_base.block.instructions.len()
-                    + projection_base.env.len()
-                    + projection_base.slots.len()),
+                64 * (1 + projection_base.block.instructions.len() + projection_base.slots.len()),
             )?;
             let mut f = projection_base.clone_with_budget(self.graph.budget)?;
             if !first {

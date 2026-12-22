@@ -281,7 +281,11 @@ impl<'a> Lower<'a, '_> {
                     return Err(stage.fail("use a fixed row parameter"));
                 }
                 let row = stage.param(row_type);
-                stage.bind(&p.pattern, Binding::Row(relation, row.id))?;
+                stage.bind(
+                    &p.pattern,
+                    Binding::Row(relation, row.id),
+                    self.graph.budget,
+                )?;
             }
             let result = body
                 .returned()

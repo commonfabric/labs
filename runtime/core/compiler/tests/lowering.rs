@@ -10241,3 +10241,23 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         assert!(verify_plan(&altered).is_err());
     }
 }
+
+#[test]
+fn read_only_branches_share_the_surrounding_bindings() {
+    let mut source = String::from(
+        r#"import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{n:number}>)=>{
+    const k0 = s.n + 1;
+"#,
+    );
+    for i in 1..210 {
+        source.push_str(&format!("    const k{i} = k{} + 1;\n", i - 1));
+    }
+    source.push_str("    return { total: k209, rows: [");
+    for i in 0..120 {
+        source.push_str(&format!("s.n > {i} ? k{i} : s.n,"));
+    }
+    source.push_str("]};\n});");
+    let (_, plan) = accepted(&request(&source));
+    assert_eq!(plan.interface.outputs.len(), 2);
+}

@@ -251,8 +251,8 @@ export default pattern((s: PatternState<{ n: number }>) => {
         modules.insert("main.test.ts".into(), test);
         compile_test_sources("main.test.ts".into(), modules)
     };
-    scenario(2, 90).unwrap();
-    for errors in [scenario(1, 200).unwrap_err(), scenario(4, 90).unwrap_err()] {
+    scenario(2, 135).unwrap();
+    for errors in [scenario(1, 280).unwrap_err(), scenario(4, 135).unwrap_err()] {
         assert_eq!(errors[0].message, "work budget exhausted");
     }
 }
