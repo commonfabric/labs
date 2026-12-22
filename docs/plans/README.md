@@ -51,6 +51,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
   tools, candidate tool descriptors trusted only inside an accepted registry
   snapshot, and labeled text. Review unlocks trust, not use, and lowering a
   tool into pattern code is rewriting one handler.
+- [Trusted declassifier kernels on the compiled row runtime](trusted-declassifier-kernels.md)
+  proposes how an endorsed function releases a result computed from data
+  nobody may read: it runs in the handler that writes the result, the
+  clearance check for the reads that feed it moves to the call's exit, and
+  it runs on a fixed grant. Who trusts a kernel is assumed.
 - [Reviewed skills: trusting a skill's text, not what it reads](reviewed-skills.md)
   lets a skill that a trusted party reviewed work under CFC enforcement. A
   review is a trust statement over the skill's exact bytes, accepted the way a

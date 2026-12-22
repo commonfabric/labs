@@ -1,10 +1,10 @@
 # Trusted declassifier kernels on the compiled row runtime
 
-Status: a proposal for Berni's review. Nothing here is built and nothing in it
-is ruled. Spec citations are to `commonfabric/specs` `cfc/` on `main`. "The
-10-07 record" is `cfc/proposals/owner-trusted-declassifiers.md` on the specs
-branch `alex/owner-trusted-declassifiers`, which records the CFC owner's
-answers of 2026-10-07 and is not merged.
+Status: a proposal. Nothing here is built and nothing in it is ruled. Each
+rule it describes is a semantic gap under
+[the correspondence procedure](../development/cfc-spec-correspondence.md), so
+the next act is a pull request to `commonfabric/specs`, for which this plan is
+the material. Spec citations are to `commonfabric/specs` `cfc/` on `main`.
 
 ## Why
 
@@ -17,276 +17,272 @@ may read. Two cases drive this plan.
 - **A release to a chosen audience.** A person's data is sealed, and one
   function releases a reduced form of it to an audience the person controls.
 
-The CFC owner's description of this shape is "I trust this pattern to behave
-correctly; this pattern can declassify this data to this user." A pattern
-declares an exchange rule guarded by `TransformedBy` of one exported function,
-called the _kernel_ here. Data sealed under that policy leaves only as that
-function's output.
+In both, a pattern declares an exchange rule guarded by `TransformedBy` of one
+exported function, called the _kernel_ here, and data sealed under that policy
+leaves only as that function's output. The label shapes used below are this
+plan's own.
 
 The compiled language accepts the declaration
 ([module exchange declarations](../../runtime/core/compiler/README.md#module-exchange-declarations)),
-and the engine mints the witness and applies the rule for an endorsed
-operation. A kernel still releases nothing from a pattern, for a reason that
-is separate from who trusts it: the executor checks clearance at a stored
-read and tracks the read's effect on control and work, and a later call
-cannot authorize that read or erase those dependencies. The sealed rows are
-refused before the kernel runs.
+and for an endorsed operation the engine mints the witness and applies the
+rule. A kernel still releases nothing from a pattern, for a reason separate
+from who trusts it. The executor checks clearance at a stored read and tracks
+the read's effect on control and work, and a later call cannot authorize that
+read or erase those dependencies. The sealed data is refused in the caller
+before the kernel is entered.
 
-This plan is about that second problem: what happens inside a kernel. It
-states the smallest exception that would let the two cases run, where the
-exception stops, and what each part gives away. It is written to be corrected.
+This plan is about that problem: what a kernel's execution is. It proposes
+one exception, says where it stops, and says what it gives away.
 
 ## What this plan assumes about trust
 
 Which kernels a person trusts, and on whose word, is not designed here. The
-plan assumes the host is told, by configuration, a list of kernels it may
-endorse, each named by its executable's plan hash and its operation's
-measurement, which is what
-[`endorse_operations`](../../runtime/core/verify/src/plan.rs) already takes.
-The statement behind an entry is "this kernel may release data sealed under
-its own policy". How that list comes to exist, per person or per deployment,
-with what signatures and what delegation, is left to the design of CFC §4.8
-trust on this runtime.
+plan assumes the host is told, by configuration, which operations it may
+endorse, each named by its executable's plan hash together with the
+operation's measurement. Both are needed: the measurement covers one
+function's compiled body and names the functions it calls only by their
+position in that executable
+([`transformation_binding`](../../runtime/core/ir/src/plan/codec.rs)). This
+is what [`endorse_operations`](../../runtime/core/verify/src/plan.rs) takes.
 
-A test names the kernels it endorses in the test itself. There is no switch
-that endorses everything.
+A test names the operations it endorses in the test itself. There is no
+switch that endorses everything.
 
 ## What stays as it is
 
-- A kernel is one exported, effect-free function of the module that declares
-  the policy, taking immutable arguments with no aliases.
+- A kernel is one exported function of the module that declares the policy.
+  It has no effects and performs no stored reads of its own, and it takes
+  immutable arguments with no aliases. The executor requires all of this
+  before it mints a witness.
 - A kernel rewrites only its own policy's clause (CFC §5.3.2). Every other
   clause on its inputs is on its output.
-- A kernel does not clear its caller. The caller's control label is joined
-  onto the kernel's result, and the caller's own work stays labeled by what
-  the caller read.
-- Outside a kernel's call, a stored read is checked against the session's
-  clearance, as today.
-- The rule forms are the two that compile: drop the policy's alternative, or
-  add the custody seal.
+- Outside a region, every stored read is checked against the session's
+  clearance where it happens.
+- The rule form is the one that drops the policy's alternative. The form that
+  adds the custody seal is not used here.
+- A reader's view is evaluated exactly as today. This plan changes nothing in
+  the query evaluator, the client replica, or result sharing.
 
-## The proposal: a kernel's call is a sealed region
+## The proposal
 
-Today the call
-`count: tally(s.votes)` fails in the view, at the read of `s.votes`, before
-`tally` is entered. The proposal is that an endorsed kernel's call, together
-with the reads that feed it, forms a region with three rules of its own. The
-region begins at the reads and ends when the call returns.
+### A kernel runs where its result is written
 
-### 1. What a kernel may read
+A kernel is called from a handler, and the handler writes the result to an
+ordinary field whose label is what the rule leaves: public for the threshold,
+the audience's clause for the audience case. Readers read that field. They
+never run the kernel, and no reader's session needs an exception.
 
-**Inside the region, a stored read is admitted if the session could read this
-kernel's transformation of that value.**
+For the threshold, the handler is the one that files a signal: it adds the
+sender's row and then writes the new result. For the audience case, it is the
+owner's handler that updates the data.
 
-The executor already computes that label for a kernel's result: it stamps
-`TransformedBy` of the operation over the input and applies the policy's
-rules ([`transformed`](../../runtime/core/kernel/src/dictionary.rs)). The
-proposal asks the same question at the read, of the one value being read. If
-the rule would release the kernel's output over that value to this session,
-the kernel may read it. If any other clause would still refuse the session,
-the read is refused as it is now.
+Calling a kernel from a view, so that each reader's session runs it, is not
+proposed. It would need the same exception in a second executor, a rule for
+per-session admission, and an answer for work a reader observes per view.
 
-This is narrower than "the kernel may read anything sealed under its policy".
+### The region
 
-- A rule with an `inputWitness` requirement admits only values that carry the
-  witness.
-- A value with a second clause the session does not satisfy, such as a role,
-  is refused. In the audience case that is the whole mechanism: the data
-  carries the policy's clause and the audience's clause, the kernel removes
-  the first, and a session outside the audience is refused at the read.
-- A value sealed under another policy is refused.
+Because a kernel performs no reads, the reads that matter are the caller's.
+The proposal attributes some of them to the kernel.
 
-It is CFC §5.3's evaluation of exchange "when a value is observed into a
-computation", with the observing computation's identity as the evidence.
-Whether that reading of §5.3 is right is [question 1](#for-berni).
+**A region is one call of an endorsed kernel together with the reads that
+produce its sealed argument.** The
+[plan verifier](../../runtime/core/verify/src/plan.rs) decides which reads
+those are from the shape of the handler, as it classifies a speculative setter
+today. A read belongs to a region only when all of these hold.
 
-### 2. What a kernel is given
+- It reads one whole stored collection, with no filter, order, limit or
+  projection of the caller's, and its only use is as that argument.
+- The collection belongs to the instance's own state, or to a row named by a
+  public value that the kernel also receives as an argument.
+- The field is not scoped to a person or a session.
 
-**A sealed argument of a kernel is a stored field, passed whole, and the
-verifier checks this at every call site.**
+Anything else the caller reads, it reads under its own clearance, as today. A
+sealed value can therefore not reach a kernel through a value the caller
+computed, which is how a caller would otherwise feed it one person's row or a
+stand-in built from one victim's value.
 
-A rule that names only the kernel releases whatever the kernel is fed. If a
-caller could build the argument, it could pass one person's row, or a
-stand-in array derived from one victim's value, and read a bit of it from the
-result. The region rule above would not prevent that by itself, because a
-derived value keeps its policy clause.
+### The one exception: the check moves to the region's exit
 
-So the reads that begin the region are restricted. For each call of a kernel,
-the [plan verifier](../../runtime/core/verify/src/plan.rs) classifies each
-argument as one of:
+**Inside a region the clearance check is deferred.** The executor records the
+label of everything the region reads, including the declared label, row
+existence and order, exactly as it records an endorsed handler's inputs today.
+The region has its own control label and its own work label. When the call
+returns:
 
-- a direct read of a stored field, with nothing between the read and the
-  call; or
-- a value the caller computed, which is passed as an ordinary argument.
+1. the region's control label is joined onto the result;
+2. the result is stamped with the kernel's `TransformedBy` over the recorded
+   inputs and exchanged, as an endorsed call's result is today;
+3. the session's clearance is checked once, against that exchanged label;
+4. the handler's own control label, as it stood before the region, is joined
+   onto the result.
 
-Only the first kind is read inside the region. A computed value was read by
-the caller, under the caller's clearance, so a sealed value never reaches a
-kernel through one. The verifier already classifies handlers by the shape of
-their operations in this way, for example to decide that a field is supplied
-by a text control.
+If the check fails, the event is refused as a read above clearance is refused
+today. If it passes, nothing the region read remains on the handler's control
+or work labels.
+
+This is an exception to "a later call cannot authorize that read or erase
+those dependencies", for these reads and these dependencies only. It is also
+a change to what the executor joins onto an endorsed result: today that is
+everything observed so far, the kernel's argument included. It is stated here
+as an exception because that is what it is.
+
+It has the same form as a row mode that drops withheld rows (LABEL-40): the
+evaluator saves and restores its observation around what it leaves out, and
+the mode is declared by a schema, permitted by policy, and audited. A region
+is declared by the policy's rule, permitted by the host's endorsement, and
+each use is recorded with the kernel, the fields read and the label released.
+
+### The rule names who wrote the data
+
+A release guarded only by the kernel's identity covers whatever the kernel is
+handed. The verifier's classification says the kernel saw a stored field. It
+does not say who wrote it.
+
+So a rule that licenses a region names an input witness: the `TransformedBy`
+of the one handler that writes the sealed field. The engine already stamps an
+endorsed handler's writes with that witness, and already refuses to release a
+result when a planted input lacks it. The handler that seals and the kernel
+that releases are endorsed together.
 
 A kernel may take public arguments, such as the entry whose signals it
-counts. What each one selects is part of what is reviewed.
+counts. It has to be safe for every value of each, because a session supplies
+them. CFC §3.8.4's requirement that control be in a trusted scope applies to
+the handler as written.
 
-This gives the input integrity that specs#51 and
-[argument input requirements](cfc-argument-input-requirements.md) ask for, in
-the one form a static plan can check: the kernel saw the field, not a value
-somebody made. It does not say who wrote the field. That is the field's own
-write restriction, as today, and a kernel that counts distinct people depends
-on the field accepting writes from one handler that records the sender.
+### Work, bounds and faults
 
-### 3. What leaves the region
+For a threshold the number of rows is the secret below the floor, and reading
+_n_ rows costs _n_. Fuel is not the only budget: allocation, call depth and
+element limits are shared with the caller, and a fault names the bound it hit.
 
-**The control and work labels accumulated inside the region are exchanged
-with the result. What remains joins the caller's.**
+**A region runs on its own grant for every bound**, fixed by the kernel's
+declaration and independent of what the handler has used. It is charged the
+whole grant whatever it does. A fault inside it, of any kind, becomes the
+kernel's declared void result. The region's work label is then public.
 
-Today a read joins the machine's one control label and its one work label,
-and neither is ever narrowed. A kernel that branches on a sealed value, as
-any threshold does, leaves the sealed label on both, and the caller's result
-and the run's work are refused.
+This changes LABEL-34 for a region: fuel and work are not returned to a
+caller who could not read everything the run read, and here the handler's
+session could not. The alternatives are to release the true work with the
+result, which reveals the row count, or to leave the work sealed, which
+refuses the event today. CFC §14.3.6 names run limits fixed by profile, and
+not by anything the run read, as a direction.
 
-Inside the region the executor keeps a control label and a work label for the
-region alone. When the call returns:
+### How sealed data is stored
 
-1. the region's control label is joined onto the result, since the result
-   depends on every branch the kernel took;
-2. the result is stamped and exchanged, as today;
-3. the region's work label is stamped and exchanged in the same way;
-4. the caller's control label is restored and joined onto the result, as
-   today, and the exchanged work label is joined onto the run's.
+The sealed data lives in a relation of its own, one row for each sender and
+entry, keyed by both so that a repeated signal replaces the sender's row
+without reading it.
 
-A kernel has no effects, so its result and its work are the only things its
-internal control flow can influence.
+- A writer who cannot read a prior value cannot replace it today, because
+  commit joins the prior label into what the event observed. Creating a row
+  is blind. An upsert keyed by the sender has to be blind too; whether it is
+  needs checking against the executor.
+- One row for each sender bounds what a single member can add. Without that,
+  a member appends until the kernel's result or their own write fails at a
+  limit, and reads the prior count from how many appends it took.
+- A row's existence and order carry the policy's clause, and are read only in
+  a region.
+- A separate relation keeps the sealed label off the change triggers of the
+  row that readers subscribe to. A write that leaves the result unchanged
+  must send a reader nothing.
 
-Step 3 is the part that gives something away. It releases how much work the
-kernel did, to whoever the result is released to. For a threshold, the number
-of rows is the secret below the floor, and reading _n_ rows costs _n_. The
-choices are these.
-
-- **Release the work with the result**, and require of a reviewed kernel that
-  its work depends only on public values and its result. That is not
-  achievable for a count over a sealed set.
-- **Charge a kernel a fixed amount**, set by its declaration and independent
-  of its input, drawn from its own grant and not from what the caller has
-  left. Its work label is then public. A kernel that would exceed the amount
-  returns its declared void value.
-- **Leave the work sealed**, so the run's work label keeps the policy clause.
-  Whether a view whose work is sealed and whose result is not can be
-  delivered is a question about the work label's purpose.
-
-The plan recommends the fixed charge. Which is right is
-[question 3](#for-berni), and it is the question on which the threshold case
-depends most.
-
-### Existence and order
-
-A set of rows also reveals how many rows there are and in what order they
-arrived. Under this proposal a sealed set is one stored field whose value is
-the collection, so its length and order are inside the sealed value and are
-read only in the region. A relation whose rows are sealed individually would
-need its existence and order labels sealed under the same policy and admitted
-by rule 1; that is not proposed here.
+Two things in the executor do not fit this yet and are part of the work: a
+scan of a relation is passed as an alias, which disqualifies the transform,
+and an array value holds at most 4096 elements.
 
 ## What each case looks like
 
-**The threshold.** A field holds the signals, sealed under the policy alone,
-and accepts writes from one handler that appends the sender and the entry. A
-writer appends without reading. The view calls the kernel on the field. The
-kernel returns a void value below three distinct senders for the entry, and a
-bucket at or above it. Every reader of the space sees the result; nobody
-reads the field.
+**The threshold.** A relation holds one sealed row for each sender and entry,
+written only by the filing handler, which records the sender. That handler
+then runs the kernel over the entry's rows and writes the result to a public
+field. The kernel returns the void value below three distinct senders and a
+bucket at or above it. Every reader of the space reads the public field;
+nobody reads a row.
 
-**The audience.** A field holds the data under two clauses: the policy, and a
-role the owner grants. The view calls the kernel on the field. A session with
-the role passes rule 1 and sees the reduced value. A session without it is
-refused at the read. Nobody reads the field directly, the owner included. An
-owner who should read their own data keeps it in a second field of their own;
-a rule that adds an alternative for the owner is outside the two forms that
-compile.
+**The audience.** The owner's data carries two clauses: the policy, and a
+role the owner grants. The owner's handler runs the kernel and writes the
+reduced value to a field that carries the role's clause alone. A session with
+the role reads it. Nobody reads the sealed data directly, the owner included;
+an owner who should read their own data keeps a second field of their own.
 
 ## What this does not protect
 
-These hold whatever is ruled, and a pattern that uses a kernel says so to the
-people whose data it holds.
+A pattern that uses a kernel says these to the people whose data it holds.
 
 - **Whoever controls membership defeats a floor.** Two planted senders make a
   threshold of three fire exactly when one real person files. A floor protects
-  members from one another and from readers. It does not protect them from a
-  space's owner.
-- **A result that changes names the change.** A reader who sees the released
-  value move when a write lands learns what that write did. A kernel returns
-  coarse values, and a pattern that needs more separation releases on a
-  schedule through a handler. A fixed threshold is used, as the 10-07 record
-  has it.
-- **Two kernels over one set can be combined.** The recombination of CFC
-  §14.3.2 applies. A policy's rule set names one kernel.
-- **Wall-clock time** is outside the work label, as it is for every other
-  computation.
+  members from one another and from readers, not from a space's owner.
+- **A result that changes names the change.** The public field moves when a
+  signal crosses a bucket, and the filing that moved it is an event others can
+  see. A kernel returns coarse values. A pattern that needs more separation
+  releases from a scheduled handler.
+- **The member who files runs the kernel.** Their session learns nothing the
+  field does not show, but it is their event that carries the release.
+- **Two kernels over one set can be combined** (CFC §14.3.2). A policy's rule
+  set names one kernel.
+- **Wall-clock time** is outside the work label, as for every computation.
 
 ## What a reviewer of a kernel checks
 
-Because trust is assumed, this is the content of that assumption: what the
-statement "this kernel may release" has to mean for the rules above to be
-safe.
+Trust is assumed, and this is the content of the assumption: what "this
+kernel may release" has to mean for the rules above to be safe.
 
-1. The policy's rule set contains only rules guarded by this kernel.
-2. The kernel is total and deterministic: no failure that depends on its
-   input, and no dependence on order or time.
-3. It returns one value from a small closed set, the same for every viewer.
-4. What each public argument selects, and that no sequence of calls with
-   different arguments reveals more than the policy intends.
+1. The policy's rule set contains only the rule guarded by this kernel and
+   its writer's witness.
+2. The kernel is deterministic, with no dependence on order or time. Its
+   result when its grant runs out is its void value.
+3. It returns one value from a small closed set.
+4. It is safe for every value of each public argument, and no sequence of
+   calls with different arguments reveals more than the policy intends.
 5. It enforces its own floor, and counts distinct senders, not rows.
-6. Every field in the executable sealed under the policy is one it is meant
-   to release, and each accepts writes only from the handlers the kernel's
-   counting assumes.
-7. The fixed work it declares is enough for the sizes it is meant to handle.
+6. The writer records the sender from the event and writes nothing else into
+   the sealed row that the kernel trusts.
+7. Every field in the executable sealed under the policy is one the kernel is
+   meant to release.
 
-The measurement covers the kernel's own compiled body. Functions it calls are
-pinned by the plan hash, so the review covers its call graph in that
-executable.
+The review covers the kernel's call graph in that executable.
 
 ## Classification
 
-Under [the correspondence procedure](../development/cfc-spec-correspondence.md)
-each of the three rules changes what CFC decides and is a semantic gap. Each
-goes to `commonfabric/specs` as a ruling, with its proof, before code. This
-plan is the material for those rulings. It states no rule with MUST force of
-its own.
-
 | Item | Kind |
 | --- | --- |
-| Supplying measurements from configuration; naming them in a test | Host arrangement |
-| Rule 1, a read admitted by the kernel's own rule | Ruling |
-| Rule 2, the verifier's classification of a kernel's arguments | Ruling, then a verifier check |
-| Rule 3, region-scoped control and work, and the fixed charge | Ruling |
+| Supplying endorsed operations from configuration; naming them in a test | Host arrangement |
+| The region and the deferred check | Ruling |
+| The verifier's classification of region reads | Ruling, then a verifier check |
+| A region's own grant, its void result on a fault, and public work | Ruling, changing LABEL-34 for a region |
+| A record of each region's use | Ruling |
+| A blind keyed upsert; a kernel over a relation scan | Engine work, after the rulings |
 
 ## Acceptance
 
-Each is a `cf test` from pattern source, with the kernel named in the test.
+Each is a `cf test` from pattern source, with the operations named in the
+test.
 
-- Threshold: three writers append; a reader sees the bucket; with two, the
-  void value. No principal, the owner included, reads the field or its length.
+- Threshold: three writers file; a reader sees the bucket; with two, the void
+  value. No principal, the owner included, reads a row or the row count.
+- A member who files the same signal many times changes nothing and learns
+  nothing from whether a filing succeeds.
 - Audience: a session with the role sees the reduced value; one without is
-  refused; neither reads the field.
-- A view that passes the kernel a filtered, mapped or sliced form of the field
-  is refused.
-- A view that calls the kernel under control flow that depends on a sealed
-  value releases nothing.
-- A kernel that reads a value sealed under another policy is refused.
-- The same tests with the kernel not named: every release refused, as today.
+  refused; neither reads the sealed data.
+- A handler that passes the kernel a filtered, mapped or sliced form of the
+  relation is refused.
+- A row written by any other handler is not released.
+- A kernel that exhausts its grant yields its void value, and the event
+  reports the same work as one that did not.
+- A write that leaves the result unchanged sends a reader nothing.
+- The same tests with the operations not named: every release refused.
 
-## For Berni
+## Questions
 
-1. Is a read inside an endorsed kernel's call, admitted when the kernel's own
-   rule would release its output over that value to the session, an
-   acceptable exception to clearance at a stored read? Is it the observation
-   case of CFC §5.3, or something new?
-2. Is a verifier check that a kernel's sealed arguments are stored fields
-   passed whole the right form of input integrity for this runtime, or should
-   the engine mint a witness the rule names?
-3. For the work a kernel does over sealed input: a fixed charge, release with
-   the result, or left sealed?
-4. May the control label accumulated inside the call be exchanged with the
-   result, given that the kernel has no effects?
-5. Is a sealed set held as one field's value the right shape, or should
-   individually sealed rows, with sealed existence and order, be supported?
+1. Is deferring the clearance check to the exit of a region, for reads the
+   verifier attributes to an endorsed kernel, an acceptable exception to
+   clearance at a stored read?
+2. Is the region's own grant with a void result the right treatment of work
+   and faults, given LABEL-34?
+3. Should a kernel run only where its result is written, as proposed, or also
+   in a reader's view?
+4. Is naming the writer's witness in the rule, with the verifier's
+   classification for "whole", the right input requirement?
+5. Is a relation with sealed existence and order, keyed by sender, the right
+   storage for a threshold?
