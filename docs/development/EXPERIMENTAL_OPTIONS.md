@@ -25,10 +25,11 @@ The compiled-row server owns `record_delegate_authors` in `creation.json`.
 The default is `false`. An agent's session acts for a person, and what it
 writes never carries that person's `AuthoredBy`. Set the flag to `true` to
 store an `AuthoredFor` claim that names the person and the agent on fields
-that declare authorship. A field declared `AuthoredForCurrentUser` accepts
-either claim, and with the flag off accepts only the person's own writing.
-Turning the flag off again leaves stored claims in place. The flag waits for
-the ruling on
+that declare authorship. The flag decides only whether a new write stores
+that claim. A requirement for `authored-for` a person accepts `AuthoredBy`
+that person or a stored `AuthoredFor`, whatever the flag says. Turning the
+flag off again leaves stored claims in place, and they still meet such a
+requirement. The flag waits for the ruling on
 [LABEL-112](../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 Remove it when that is ruled.
 

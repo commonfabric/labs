@@ -90,6 +90,18 @@ impl PolicyDef {
 }
 
 impl PolicyAtom {
+    /// Whether evidence that meets this requirement also meets `required`.
+    /// RULING-PENDING(LABEL-112) Requiring that a principal wrote a value is
+    /// stricter than also accepting what a delegate wrote for them.
+    pub fn implies(&self, required: &Self) -> bool {
+        self == required
+            || self.kind == atom_kind::AUTHORED_BY
+                && required.kind == atom_kind::AUTHORED_FOR
+                && self.parameters == required.parameters
+                && self.guards == required.guards
+                && self.evidence == required.evidence
+    }
+
     /// Decodes the exact UiAction parameter schema, including tuple order.
     pub fn ui_contract(&self) -> Option<UiContract> {
         if self.kind != atom_kind::UI_ACTION || !self.guards.is_empty() || !self.evidence.is_empty()

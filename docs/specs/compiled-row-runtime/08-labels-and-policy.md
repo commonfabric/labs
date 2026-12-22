@@ -326,7 +326,9 @@ Checks run in four places:
   requirement for `authored-for` a principal is met by `AuthoredFor` that
   principal and by `AuthoredBy` that principal, so direct authorship ranks
   above writing for someone. A requirement for `authored-by` is never met by
-  `AuthoredFor`. A delegate that sends the principal's own words again is
+  `AuthoredFor`. Replacing a requirement for `authored-for` a principal with
+  one for `authored-by` the same principal raises the floor (LABEL-53), and
+  the reverse is refused. A delegate that sends the principal's own words again is
   still their writer. No sink's configured integrity may hold either atom. A
   branch refuses a write to a relation that declares authorship, whoever
   sends it. Every reader of the field can read the delegate's identifier in

@@ -41,6 +41,10 @@ const CLAIM: ConsumedClaim = ConsumedClaim {
 };
 
 fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
+    claim(readers, atom_kind::AUTHORED_BY, author)
+}
+
+fn claim(readers: &[&str], kind: u32, author: Option<&str>) -> PolicyDef {
     let atom = |kind, name: &str| PolicyAtom {
         kind,
         parameters: vec![AtomParameter::Principal {
@@ -59,7 +63,7 @@ fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
                 .collect(),
         },
         integrity: author.map_or(IntegrityExpr::None, |name| IntegrityExpr::Atom {
-            atom: atom(atom_kind::AUTHORED_BY, name),
+            atom: atom(kind, name),
         }),
         authorship: None,
         represented_principal: None,
@@ -793,6 +797,26 @@ fn merge_rechecks_both_floors() {
     ));
     assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], stronger);
     assert!(batch(&s, 2).is_none());
+}
+
+#[test]
+fn a_branch_can_raise_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    let written_for = |name| claim(&["a"], atom_kind::AUTHORED_FOR, Some(name));
+    b.tighten(&mut s, OWNER, P, written_for("owner")).unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("member"))),
+        Err(Error::PolicyLoosening(P))
+    ));
+    b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("owner")))
+        .unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, written_for("owner")),
+        Err(Error::PolicyLoosening(P))
+    ));
 }
 
 #[test]
