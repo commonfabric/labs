@@ -518,6 +518,7 @@ pub(crate) struct Facts<'a> {
     pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
+    pub instance_writes: Map<(String, u32), String>,
 }
 
 struct Checker<'a, 'b> {
