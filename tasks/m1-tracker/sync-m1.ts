@@ -196,10 +196,11 @@ const SUPPORTS_RE = new RegExp(
 
 const NEGATED_SUPPORTS_RE = new RegExp(
   [
-    /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(?:\S+\s+){0,2}((support|recommend|approve)\s+(merging|landing|this\s+pr|this\s+change|the\s+change|it)|merge)\b/
+    /\b(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never|no\s+longer)\s+(?:\S+\s+){0,2}((support|recommend|approve)\s+(merging|landing|this\s+pr|this\s+change|the\s+change|it)|merge)\b/
       .source,
-    /\bi\s+(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't)\s+(?:\S+\s+){0,2}(support|recommend|approve)\b/
+    /\bi\s+(do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|no\s+longer)\s+(?:\S+\s+){0,2}(support|recommend|approve)\b/
       .source,
+    /\bwithdraw(?:ing)?\s+(?:my\s+)?support\b/.source,
     /\b(doesn't|does\s+not|didn't|did\s+not)\s+(?:\S+\s+)?(look\s+good\s+to\s+merge|support\s+(merging|landing))\b/
       .source,
     /\b(not|isn't|aren't|no\s+longer)\s+([a-z'-]+\s+){0,3}(ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/
@@ -224,7 +225,7 @@ const HOLDS_RE = new RegExp(
 );
 
 const RESOLVED_HISTORICAL_CLAUSE_RE =
-  /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi;
+  /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*?\b(?:resolved|fixed|addressed|cleared)\b/gi;
 const HISTORICAL_SUPPORT_CLAUSE_RE =
   /(?:^|[.\n!?])[^.\n!?]*\b(?:previously|earlier|prior)\b[^.\n!?]*\b(?:support(?:ed)?|approv(?:ed|ing)|recommend(?:ed)?|lgtm)\b[^.\n!?]*/gi;
 const RETRACTED_CHANGES_RE = /\bno\s+longer\s+request(?:ing)?\s+changes\b/gi;
@@ -454,7 +455,11 @@ export const classifyAstraFromNodes = (
     const body = (r.body ?? "").trim();
     const state = r.state ?? undefined;
     if (body === "") {
-      if (state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+      if (
+        state !== "APPROVED" &&
+        state !== "CHANGES_REQUESTED" &&
+        state !== "DISMISSED"
+      ) continue;
     } else if (isSessionSelfNote(body)) {
       continue;
     }
@@ -483,7 +488,9 @@ export const classifyAstraFromNodes = (
   const opening = extractOpeningVerdictText(normalizedBody);
 
   let verdict: AstraVerdict = "reviewed";
-  if (
+  if (latest.state === "DISMISSED") {
+    verdict = "reviewed";
+  } else if (
     latest.state === "CHANGES_REQUESTED" ||
     hasActiveHoldOrNegation(normalizedBody)
   ) {

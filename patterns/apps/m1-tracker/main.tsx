@@ -22,7 +22,6 @@ import {
   buildTopicRollups,
   PILL_GREEN,
   PILL_NEUTRAL,
-  semanticPillStyle,
   sortDecisions,
 } from "./helpers.ts";
 import {
@@ -46,7 +45,6 @@ import type {
   GithubStorePr,
   M1TrackerState,
   TopicsBoardActivityRow,
-  TopicsBoardTopicRow,
 } from "./types.ts";
 import {
   selectViewHandler,
@@ -74,30 +72,20 @@ import { TopicsView } from "./view-topics.tsx";
 
 function livePrsOf(store: M1TrackerState["githubStore"]): GithubStorePr[] {
   const empty: GithubStorePr[] = [];
-  return readGithubStoreLive(store) && store !== undefined &&
-      !isUnavailable(store.pullRequestItems)
-    ? store.pullRequestItems
-    : empty;
+  if (store === undefined) return empty;
+  const avail = store.available;
+  if (isUnavailable(avail) || avail !== true) return empty;
+  const items = store.pullRequestItems;
+  return isUnavailable(items) ? empty : items;
 }
 
 function liveActOf(
   board: M1TrackerState["topicsBoard"],
 ): TopicsBoardActivityRow[] {
   const empty: TopicsBoardActivityRow[] = [];
-  return (readTopicsLive(board) && board !== undefined &&
-      !isUnavailable(board.activity)
-    ? board.activity
-    : undefined) ?? empty;
-}
-
-function liveBodiesOf(
-  board: M1TrackerState["topicsBoard"],
-): TopicsBoardTopicRow[] {
-  const empty: TopicsBoardTopicRow[] = [];
-  return (readTopicsLive(board) && board !== undefined &&
-      !isUnavailable(board.topics)
-    ? board.topics
-    : undefined) ?? empty;
+  if (board === undefined || isUnavailable(board.revision)) return empty;
+  const act = board.activity;
+  return (isUnavailable(act) ? undefined : act) ?? empty;
 }
 
 export const M1Tracker = pattern(
@@ -132,7 +120,6 @@ export const M1Tracker = pattern(
       topicRollups: buildTopicRollups(
         state.trackedTopics,
         liveActOf(state.topicsBoard),
-        liveBodiesOf(state.topicsBoard),
         state.topicsSnapshot,
       ),
       topicQuestions: state.topicQuestions,
@@ -210,14 +197,7 @@ export const M1Tracker = pattern(
                       <span style={PILL_NEUTRAL}>
                         {state.githubSnapshotPrs.length} synced PRs
                       </span>
-                      <span
-                        style={semanticPillStyle(
-                          state.decisions.filter((d) => d.status === "open")
-                              .length > 0
-                            ? "red"
-                            : "green",
-                        )}
-                      >
+                      <span style={PILL_NEUTRAL}>
                         {state.decisions.filter((d) => d.status === "open")
                           .length} open decisions
                       </span>

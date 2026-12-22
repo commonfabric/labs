@@ -58,21 +58,31 @@ function normalizeBody(raw: string): string {
 function matchesHoldOrNegation(text: string): boolean {
   const s1 = /(?:previous|earlier|prior)/i.test(text)
     ? text.replace(
-      /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*\b(?:resolved|fixed|addressed|cleared)\b[^.\n!?]*/gi,
+      /(?:^|[.\n!?])\s*(?:(?:the|all|both|my)\s+)?(?:previously|previous|earlier|prior)\b[^.\n!?]*?\b(?:resolved|fixed|addressed|cleared)\b/gi,
       "",
     )
     : text;
-  const s2 = s1
-    .replace(/\bno\s+longer\s+request(?:ing)?\s+changes\b/gi, "")
-    .replace(
+  const s1b = /no\s+longer/i.test(s1)
+    ? s1.replace(/\bno\s+longer\s+request(?:ing)?\s+changes\b/gi, "")
+    : s1;
+  const s2 = /(?:p[12]|blocking)/i.test(s1b)
+    ? s1b.replace(
       /\b(?:no|zero|without|resolved)\s+(?:remaining\s+|open\s+|new\s+)?(?:p[12]|blocking)\s+findings?\b/gi,
       "",
-    );
+    )
+    : s1b;
+  if (
+    /(?:no\s+longer|withdraw)/i.test(s2) &&
+    /\b(?:no\s+longer\s+(?:\S+\s+)?(?:support|recommend|approve|merge|ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)|withdraw(?:ing)?\s+(?:my\s+)?support)\b/i
+      .test(s2)
+  ) {
+    return true;
+  }
   return /\b(?:do\s+not|don't|cannot|can't|will\s+not|won't|would\s+not|wouldn't|never)\s+(?:\S+\s+)?(?:\S+\s+)?(?:support|recommend|approve|merge)\b/i
     .test(s2) ||
     /\b(?:doesn't|does\s+not|didn't|did\s+not)\s+(?:\S+\s+)?(?:look\s+good\s+to\s+merge|support\s+(?:merging|landing))\b/i
       .test(s2) ||
-    /\b(?:not|isn't|aren't|no\s+longer)\s+(?:\S+\s+)?(?:\S+\s+)?(?:ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/i
+    /\b(?:not|isn't|aren't)\s+(?:\S+\s+)?(?:\S+\s+)?(?:ready\s+to\s+merge|approved\s+for\s+merge|lgtm|good\s+to\s+merge|merge-ready)\b/i
       .test(s2) ||
     /\b(?:would\s+(?:still\s+)?hold|hold\s+(?:for|merging|until)|blocking\s+finding|needs\s+fixes?\s+before\s+merge|p[12]\s+finding|request(?:ing)?\s+changes)\b/i
       .test(s2) ||
@@ -98,11 +108,12 @@ function isAstraCandidate(rev: GithubStoreReview): boolean {
     return false;
   }
   const st = rev.state.toUpperCase();
-  if (st === "DISMISSED") return false;
   if (rev.bodyExcerpt.toLowerCase().includes("<!-- session-note -->")) {
     return false;
   }
-  if (st === "APPROVED" || st === "CHANGES_REQUESTED") return true;
+  if (st === "APPROVED" || st === "CHANGES_REQUESTED" || st === "DISMISSED") {
+    return true;
+  }
   return rev.bodyExcerpt.replace(/<!--[\s\S]*?-->/g, "").trim() !== "";
 }
 
@@ -164,6 +175,7 @@ function classifyReviewVerdict(
 ): AstraVerdict {
   const st = state.toUpperCase();
   if (st === "CHANGES_REQUESTED") return "holds";
+  if (st === "DISMISSED") return "reviewed";
   const body = normalizeBody(bodyExcerpt);
   if (matchesHoldOrNegation(body)) return "holds";
   if (matchesSupports(extractOpening(body))) return "supports";
@@ -348,35 +360,23 @@ function adaptLiveRow(
   const headCommittedAt = !hasConflict && snap !== undefined
     ? maxStr(row.headCommittedAt, snap.headCommittedAt)
     : row.headCommittedAt;
-  const useSnapAstra = !hasConflict && snap !== undefined &&
-    preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top);
-  const rawVerdict: AstraVerdict = useSnapAstra && snap !== undefined
-    ? snap.astraVerdict
-    : top !== undefined
-    ? classifyReviewVerdict(top.state, top.bodyExcerpt)
-    : "none";
+  const sa = !hasConflict && snap !== undefined &&
+      preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top)
+    ? snap
+    : undefined;
+  const rawVerdict: AstraVerdict = sa?.astraVerdict ??
+    (top !== undefined
+      ? classifyReviewVerdict(top.state, top.bodyExcerpt)
+      : "none");
   const astra = finalizeAstra(
     rawVerdict,
-    useSnapAstra && snap !== undefined
-      ? snap.astraSummary
-      : top !== undefined
-      ? reviewSummaryText(rawVerdict, top.bodyExcerpt, top.login)
-      : "",
-    useSnapAstra && snap !== undefined
-      ? snap.astraUpdatedAt
-      : top !== undefined
-      ? top.submittedAt
-      : "",
-    useSnapAstra && snap !== undefined
-      ? snap.astraUrl
-      : top !== undefined
-      ? url
-      : "",
-    useSnapAstra && snap !== undefined
-      ? snap.astraCommitId
-      : top !== undefined
-      ? top.commitId
-      : "",
+    sa?.astraSummary ??
+      (top !== undefined
+        ? reviewSummaryText(rawVerdict, top.bodyExcerpt, top.login)
+        : ""),
+    sa?.astraUpdatedAt ?? top?.submittedAt ?? "",
+    sa?.astraUrl ?? (top !== undefined ? url : ""),
+    sa?.astraCommitId ?? top?.commitId ?? "",
     headSha,
     headCommittedAt,
     hasConflict ? "Source head mismatch" : snap !== undefined &&
@@ -512,29 +512,23 @@ function isLiveReady(
   const headCommittedAt = snap !== undefined
     ? maxStr(row.headCommittedAt, snap.headCommittedAt)
     : row.headCommittedAt;
-  if (
-    snap !== undefined &&
-    preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top)
-  ) {
-    return !snapBlocks && snap.astraVerdict === "supports" &&
-      !isAstraVerdictStale(
-        snap.astraVerdict,
-        snap.astraUpdatedAt,
-        snap.astraCommitId,
-        headSha,
-        headCommittedAt,
-      );
-  }
-  if (top === undefined) return false;
-  const verdict = classifyReviewVerdict(top.state, top.bodyExcerpt);
-  return !snapBlocks && verdict === "supports" &&
-    !isAstraVerdictStale(
-      verdict,
-      top.submittedAt,
-      top.commitId,
-      headSha,
-      headCommittedAt,
-    );
+  if (snapBlocks) return false;
+  const sa = snap !== undefined &&
+      preferSnapAstra(snap.astraVerdict, snap.astraUpdatedAt, top)
+    ? snap
+    : undefined;
+  const verdict: AstraVerdict = sa?.astraVerdict ??
+    (top !== undefined
+      ? classifyReviewVerdict(top.state, top.bodyExcerpt)
+      : "none");
+  if (verdict !== "supports") return false;
+  return !isAstraVerdictStale(
+    verdict,
+    sa?.astraUpdatedAt ?? top?.submittedAt ?? "",
+    sa?.astraCommitId ?? top?.commitId ?? "",
+    headSha,
+    headCommittedAt,
+  );
 }
 
 export function countReadyPrs(

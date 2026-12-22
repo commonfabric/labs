@@ -25,7 +25,6 @@ import type { PrAnnotationRow, SnapshotPrRow, WatchedPrRow } from "./types.ts";
 import {
   ciBadgeText,
   editorWrapStyle,
-  filteredSectionHeading,
   findAnnotation,
   prMetaText,
 } from "./view-helpers.ts";
@@ -60,7 +59,6 @@ function rowMatchesFilter(
 
 function snapshotStatusLine(
   row: SnapshotPrRow,
-  liveOverridden: boolean,
   annotations: readonly PrAnnotationRow[],
 ): string {
   const stale = isAstraVerdictStale(
@@ -70,18 +68,16 @@ function snapshotStatusLine(
     row.headSha,
     row.headCommittedAt,
   );
-  const bucket = liveOverridden
-    ? "live (see above)"
-    : classifyPrBucketFromScalars(
-      row.state,
-      row.isDraft,
-      row.checkRollup,
-      row.astraVerdict,
-      stale,
-      row.cubicThreadsUnknown,
-      row.cubicUnresolvedThreads,
-      row.mergeable,
-    );
+  const bucket = classifyPrBucketFromScalars(
+    row.state,
+    row.isDraft,
+    row.checkRollup,
+    row.astraVerdict,
+    stale,
+    row.cubicThreadsUnknown,
+    row.cubicUnresolvedThreads,
+    row.mergeable,
+  );
   const ann = findAnnotation(annotations, row.key);
   const conflict = row.mergeable === "CONFLICTING" ? " · conflict" : "";
   const pri = ann.priority === "high" ? " · high" : "";
@@ -143,15 +139,7 @@ export const PrPipelineView = pattern(
           <cf-card>
             <cf-vstack gap="2" style="padding:14px;">
               <cf-heading level={2} noMargin>
-                {filteredSectionHeading(
-                  "Actionable PR Pipeline",
-                  s.githubSnapshotPrs.filter((row) =>
-                    rowMatchesFilter(row, s.trackFilter, s.needle)
-                  ).length,
-                  s.githubSnapshotPrs.length,
-                  "No synced pull requests loaded yet.",
-                  "No pull requests match the current filter.",
-                )}
+                Actionable PR Pipeline ({s.githubSnapshotPrs.length})
               </cf-heading>
               {s.githubSnapshotPrs
                 .filter((row) => rowMatchesFilter(row, s.trackFilter, s.needle))
@@ -182,10 +170,8 @@ export const PrPipelineView = pattern(
                         onClick={() =>
                           s.onToggleAnnotator({
                             id: s.editingPrKey === row.key ? "" : row.key,
-                            status: `${
-                              findAnnotation(s.prAnnotations, row.key).priority
-                            }`,
-                            note: findAnnotation(s.prAnnotations, row.key).note,
+                            status: "normal",
+                            note: "",
                           })}
                       >
                         {s.editingPrKey === row.key ? "Close" : "Note"}
@@ -195,10 +181,6 @@ export const PrPipelineView = pattern(
                       <span style={PILL_NEUTRAL}>
                         {snapshotStatusLine(
                           row,
-                          s.githubStoreLive && (
-                            s.liveStoreMarkdown.includes(`[${row.key}](`) ||
-                            s.liveStoreMarkdown.includes(`- ${row.key} `)
-                          ),
                           s.prAnnotations,
                         )}
                       </span>

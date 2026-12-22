@@ -20,20 +20,6 @@ import type {
   TopicQuestionRow,
 } from "./types.ts";
 
-export function filteredSectionHeading(
-  label: string,
-  shown: number,
-  total: number,
-  emptyMsg: string,
-  noMatchMsg: string,
-): string {
-  if (total === 0) return `${label} (0) — ${emptyMsg}`;
-  if (shown === 0) return `${label} (0 of ${total}) — ${noMatchMsg}`;
-  return shown !== total
-    ? `${label} (${shown} of ${total})`
-    : `${label} (${total})`;
-}
-
 export function editorWrapStyle(open: boolean): string {
   return open ? "display:block;" : "display:none;";
 }
@@ -100,9 +86,7 @@ export function matchesDecision(
 }
 
 export function escapeMarkdownText(text: string): string {
-  return text
-    .replace(/[\\`*_\[\]\{\}\(\)#+.!\|>~\-]/g, "\\$&")
-    .replace(/\r?\n/g, " ");
+  return text.replace(/[\\`*_\[\]\(\)\r\n]/g, " ");
 }
 
 export function formatLiveTopicsMarkdown(
@@ -171,25 +155,21 @@ export function formatLiveStoreMarkdown(
   if (rows.length === 0) return "No PRs currently in `cf-github-store`.";
   return rows.map((r) => {
     const key = `${r.repo || "commonfabric/cfs"}#${r.number}`;
-    const ref = isSafeHttpUrl(r.htmlUrl) ? `[${key}](${r.htmlUrl})` : key;
+    const ref = isSafeHttpUrl(r.htmlUrl)
+      ? `[**${key}**](${r.htmlUrl})`
+      : `**${key}**`;
     const state = r.merged
       ? "merged"
-      : r.state.toLowerCase() === "closed"
-      ? "closed"
       : r.draft
       ? "draft"
-      : "open";
-    const sha = r.headSha !== "" ? r.headSha.slice(0, 7) : "unknown";
-    const cubic = r.cubicThreadsUnknown
-      ? "unknown"
-      : r.cubicUnresolvedThreads > 0
-      ? `${r.cubicUnresolvedThreads} unresolved`
-      : r.cubicSignedOff
-      ? "signed off"
-      : "0 unresolved";
-    return `- ${ref} (\`${sha}\`) — ${
+      : r.state.toLowerCase();
+    return `- ${ref} — ${
       escapeMarkdownText(r.title)
-    } · state: \`${state}\` · CI: \`${r.checkRollup.toLowerCase()}\` · Cubic: ${cubic}`;
+    } · \`${state}\` · CI: \`${r.checkRollup.toLowerCase()}\` · Cubic: ${
+      r.cubicThreadsUnknown
+        ? "unknown"
+        : `${r.cubicUnresolvedThreads} unresolved`
+    }`;
   }).join("\n");
 }
 
@@ -202,16 +182,16 @@ export function readTopicsLive(
 export function readTopicsRevision(
   board: M1TrackerState["topicsBoard"],
 ): number {
-  return board !== undefined && !isUnavailable(board.revision)
-    ? board.revision
-    : 0;
+  if (board === undefined) return 0;
+  const rev = board.revision;
+  return isUnavailable(rev) ? 0 : rev;
 }
 
 export function readGithubStoreLive(
   store: M1TrackerState["githubStore"],
 ): boolean {
-  return store !== undefined &&
-    !isUnavailable(store.available) &&
-    store.available === true &&
+  if (store === undefined) return false;
+  const avail = store.available;
+  return !isUnavailable(avail) && avail === true &&
     !isUnavailable(store.pullRequestItems);
 }

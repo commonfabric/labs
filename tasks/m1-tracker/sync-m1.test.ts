@@ -858,3 +858,116 @@ test("extractWindowSingletonValue and extractWindowRecordArray decode Watershed 
     { "6": "top/4554", "7": 4554 },
   ]);
 });
+
+test("classifyAstraFromNodes blocks retracted support, comma-separated prohibitions, and dismissed approvals", () => {
+  const basePr: RawGraphQlPr = {
+    number: 13504,
+    title: "Round 4 regression PR",
+    url: "https://github.com/commonfabric/cfs/pull/13504",
+    state: "OPEN",
+    isDraft: false,
+    createdAt: "2026-12-22T09:00:00Z",
+    updatedAt: "2026-12-22T10:05:00Z",
+    headRefName: "neon/row-github-store",
+    baseRefName: "main",
+  };
+
+  assertEquals(
+    classifyAstraFromNodes(
+      {
+        ...basePr,
+        comments: {
+          nodes: [{
+            author: { login: "mathpirate" },
+            createdAt: "2026-12-22T10:04:00Z",
+            url:
+              "https://github.com/commonfabric/cfs/pull/13504#issuecomment-1",
+            body: "Review by Astra. I no longer support merging this PR.",
+          }],
+        },
+      },
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+
+  assertEquals(
+    classifyAstraFromNodes(
+      {
+        ...basePr,
+        comments: {
+          nodes: [{
+            author: { login: "mathpirate" },
+            createdAt: "2026-12-22T10:04:00Z",
+            url:
+              "https://github.com/commonfabric/cfs/pull/13504#issuecomment-2",
+            body:
+              "Review by Astra. I support merging. Previous blockers are fixed, but do not merge until the new regression is fixed.",
+          }],
+        },
+      },
+      "mathpirate",
+    ).verdict,
+    "holds",
+  );
+
+  assertEquals(
+    classifyAstraFromNodes(
+      {
+        ...basePr,
+        reviews: {
+          nodes: [
+            {
+              author: { login: "mathpirate" },
+              createdAt: "2026-12-22T10:01:00Z",
+              url:
+                "https://github.com/commonfabric/cfs/pull/13504#pullrequestreview-1",
+              body: "Review by Astra. I support merging.",
+              state: "APPROVED",
+            },
+            {
+              author: { login: "mathpirate" },
+              createdAt: "2026-12-22T10:02:00Z",
+              url:
+                "https://github.com/commonfabric/cfs/pull/13504#pullrequestreview-2",
+              body: "Review by Astra. I support merging.",
+              state: "DISMISSED",
+            },
+          ],
+        },
+      },
+      "mathpirate",
+    ).verdict,
+    "reviewed",
+  );
+
+  assertEquals(
+    classifyAstraFromNodes(
+      {
+        ...basePr,
+        reviews: {
+          nodes: [
+            {
+              author: { login: "mathpirate" },
+              createdAt: "2026-12-22T10:01:00Z",
+              url:
+                "https://github.com/commonfabric/cfs/pull/13504#pullrequestreview-3",
+              body: "I support merging.",
+              state: "APPROVED",
+            },
+            {
+              author: { login: "mathpirate" },
+              createdAt: "2026-12-22T10:02:00Z",
+              url:
+                "https://github.com/commonfabric/cfs/pull/13504#pullrequestreview-4",
+              body: "",
+              state: "DISMISSED",
+            },
+          ],
+        },
+      },
+      "mathpirate",
+    ).verdict,
+    "reviewed",
+  );
+});

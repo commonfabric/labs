@@ -12,7 +12,6 @@ import type {
   StepStatus,
   TopicRollupRow,
   TopicsBoardActivityRow,
-  TopicsBoardTopicRow,
   TopicSnapshotRow,
   TrackedTopicRow,
   TrackId,
@@ -145,8 +144,7 @@ export function decisionStatusPillStyle(status: DecisionStatus): string {
 }
 
 export function isSafeHttpUrl(value: string): boolean {
-  const trimmed = value.trim();
-  return /^https?:\/\/\S+$/i.test(trimmed);
+  return /^https?:\/\/\S+$/i.test(value.trim());
 }
 
 export function inferTrackFromBranch(
@@ -154,13 +152,16 @@ export function inferTrackFromBranch(
   fallback: TrackId,
 ): TrackId {
   const lower = headRefName.toLowerCase();
-  if (/m1-s1-/.test(lower) || /row-s1/.test(lower)) return "s1";
-  if (/m1-s2-/.test(lower) || /row-s2/.test(lower)) return "s2";
+  if (lower.includes("m1-s1-") || lower.includes("row-s1")) return "s1";
+  if (lower.includes("m1-s2-") || lower.includes("row-s2")) return "s2";
   if (
-    /m1-s3-/.test(lower) || /row-s3/.test(lower) ||
-    /row-github-store/.test(lower)
+    lower.includes("m1-s3-") || lower.includes("row-s3") ||
+    lower.includes("row-github-store")
   ) return "s3";
-  if (/(^|\/)m0-/.test(lower) || /row-m0/.test(lower)) return "m0";
+  if (
+    lower.startsWith("m0-") || lower.includes("/m0-") ||
+    lower.includes("row-m0")
+  ) return "m0";
   return fallback;
 }
 
@@ -173,74 +174,29 @@ export function normalizeEpochMs(raw: number): number {
   return raw < 100_000_000_000 ? raw * 1000 : raw;
 }
 
-function firstNonEmpty(
-  a: string,
-  b: string,
-  c: string,
-  fallback: string,
-): string {
-  if (a !== "") return a;
-  if (b !== "") return b;
-  if (c !== "") return c;
-  return fallback;
-}
-
-export function buildSingleTopicRollup(
-  entry: TrackedTopicRow,
-  activityRows: readonly TopicsBoardActivityRow[],
-  topicRows: readonly TopicsBoardTopicRow[],
-  snapshotRows: readonly TopicSnapshotRow[],
-): TopicRollupRow {
-  const act = activityRows.find((r) => r.number === entry.number);
-  const topic = topicRows.find((r) => r.number === entry.number);
-  const snap = snapshotRows.find((r) => r.number === entry.number);
-  const actTitle = act !== undefined ? act.title : "";
-  const actAuthor = act !== undefined ? act.author : "";
-  const topTitle = topic !== undefined ? topic.title : "";
-  const topAuthor = topic !== undefined ? topic.author : "";
-  const topBody = topic !== undefined
-    ? truncateText(topic.body + topic.continuation.join(""), 220)
-    : "";
-  const snapTitle = snap !== undefined ? snap.title : "";
-  const snapAuthor = snap !== undefined ? snap.author : "";
-  const snapSnippet = snap !== undefined ? snap.bodySnippet : "";
-  return {
-    number: entry.number,
-    label: entry.label,
-    role: entry.role,
-    liveConnected: act !== undefined || topic !== undefined,
-    snapshotAvailable: snap !== undefined,
-    liveTitle: firstNonEmpty(
-      actTitle,
-      topTitle,
-      snapTitle,
-      `top/${entry.number}`,
-    ),
-    liveAuthor: firstNonEmpty(actAuthor, topAuthor, snapAuthor, ""),
-    commentCount: act !== undefined
-      ? act.count
-      : (snap !== undefined ? snap.commentCount : 0),
-    lastActivityMs: act !== undefined
-      ? normalizeEpochMs(act.activity)
-      : (snap !== undefined ? normalizeEpochMs(snap.lastActivityMs) : 0),
-    bodySnippet: topBody !== "" ? topBody : snapSnippet,
-  };
-}
-
 export function buildTopicRollups(
   tracked: readonly TrackedTopicRow[],
   activityRows: readonly TopicsBoardActivityRow[],
-  topicRows: readonly TopicsBoardTopicRow[],
   snapshotRows: readonly TopicSnapshotRow[],
 ): TopicRollupRow[] {
-  return tracked.map((entry) =>
-    buildSingleTopicRollup(
-      entry,
-      activityRows,
-      topicRows,
-      snapshotRows,
-    )
-  );
+  return tracked.map((entry) => {
+    const act = activityRows.find((r) => r.number === entry.number);
+    const snap = snapshotRows.find((r) => r.number === entry.number);
+    return {
+      number: entry.number,
+      label: entry.label,
+      role: entry.role,
+      liveConnected: act !== undefined,
+      snapshotAvailable: snap !== undefined,
+      liveTitle: (act?.title || snap?.title) || `top/${entry.number}`,
+      liveAuthor: act?.author || snap?.author || "",
+      commentCount: act?.count ?? snap?.commentCount ?? 0,
+      lastActivityMs: normalizeEpochMs(
+        act?.activity ?? snap?.lastActivityMs ?? 0,
+      ),
+      bodySnippet: snap?.bodySnippet ?? "",
+    };
+  });
 }
 
 export function decisionStatusRank(status: DecisionStatus): number {

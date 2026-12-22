@@ -20,11 +20,7 @@ import {
   type TrackedTopicRow,
   WATERSHED_TOPICS_BOARD_ADDRESS,
 } from "./types.ts";
-import {
-  editorWrapStyle,
-  filteredSectionHeading,
-  matchesTopicQuestion,
-} from "./view-helpers.ts";
+import { editorWrapStyle, matchesTopicQuestion } from "./view-helpers.ts";
 
 export interface TopicsViewInput {
   topicsLive: boolean;
@@ -43,15 +39,15 @@ export interface TopicsViewInput {
 function topicCardText(
   num: number,
   role: string,
-  liveMd: string,
+  topicsLive: boolean,
   snaps: readonly TopicSnapshotRow[],
 ): string {
   const snap = snaps.find((r) => r.number === num);
   const count = snap !== undefined ? snap.commentCount : 0;
-  const tag = liveMd.includes(`**top/${num}**`)
-    ? `live · ${count} comments`
-    : snap !== undefined
+  const tag = snap !== undefined
     ? `snapshot · ${count} comments`
+    : topicsLive
+    ? "board bound"
     : "pending sync";
   const detail = snap !== undefined
     ? `${snap.title !== "" ? `${snap.title} — ` : ""}${role}${
@@ -154,7 +150,7 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
                     {topicCardText(
                       entry.number,
                       entry.role,
-                      s.liveTopicsMarkdown,
+                      s.topicsLive,
                       s.topicsSnapshot,
                     )}
                   </cf-text>
@@ -166,15 +162,7 @@ export const TopicsView = pattern((s: PatternState<TopicsViewInput>) => {
         <cf-card>
           <cf-vstack gap="2" style="padding:14px;">
             <cf-heading level={3} noMargin>
-              {filteredSectionHeading(
-                "Pinned Cross-Team Questions",
-                s.topicQuestions.filter((q) =>
-                  matchesTopicQuestion(q, s.needle)
-                ).length,
-                s.topicQuestions.length,
-                "No pinned questions yet.",
-                "No pinned questions match the current search.",
-              )}
+              Pinned Cross-Team Questions ({s.topicQuestions.length})
             </cf-heading>
             {s.topicQuestions
               .filter((q) => matchesTopicQuestion(q, s.needle))
