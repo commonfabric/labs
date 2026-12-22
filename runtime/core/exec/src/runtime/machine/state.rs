@@ -459,6 +459,7 @@ impl Machine<'_, '_, '_> {
                         check.interface,
                         Some(check.export),
                     ))
+                    .filter(|member| member.reason().is_none())
                     .ok_or_else(Failure::read_refused)?;
                 self.use_read_label(&member.label)?;
                 self.check_integrity(Some(check.policy), &member.label)?;

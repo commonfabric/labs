@@ -2001,9 +2001,9 @@ const first = (code: string): string => {
   return code.slice(0, 1);
 };
 export default pattern((s: PatternState<State>) => ({
-  open: s.open.slice(0, 1),
   code: first(s.code),
   state: isUnavailable(first(s.code)) ? "failed" : "fine",
+  open: s.open.slice(0, 1),
 }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import App from "./main.tsx";
@@ -2019,6 +2019,8 @@ export const check = test("read a code", t => {
     sam.sees(fine.code, "a"),
     lin.sees(failed.code, "a"),
     lin.sees(fine.code, "a"),
+    lin.sees(failed.open, "x"),
+    lin.sees(fine.open, "x"),
   ];
 });"#,
     );
@@ -2031,6 +2033,9 @@ export const check = test("read a code", t => {
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
     assert_eq!(refused, ["query refused: Refused"; 2]);
+    let [beside_failed, beside_fine] =
+        [5, 6].map(|step| runner.step(&test.steps[step].action).map(|_| ()));
+    assert_eq!(beside_failed, beside_fine);
     let mut read = |index: usize| {
         let decl = runner.instances[index].declaration(0).unwrap();
         let view = decl.output("code").unwrap();

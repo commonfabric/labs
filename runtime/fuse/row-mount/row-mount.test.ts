@@ -105,7 +105,13 @@ function ids(sub: SubscribeMessage, more = false) {
 }
 
 /** A packet-scoped label class is defined once and reused by every column. */
-function rows(values: string[], delta = false, reference = false, row = first) {
+/** Encodes one title per row. A null title is one whose computation failed. */
+function rows(
+  values: (string | null)[],
+  delta = false,
+  reference = false,
+  row = first,
+) {
   const w = new FrameWriter("payload");
   w.u32(delta ? 1 : 0);
   if (delta) w.u8(3);
@@ -122,12 +128,16 @@ function rows(values: string[], delta = false, reference = false, row = first) {
     w.u32(1);
     w.u32(1);
     w.bool(true);
-    w.bool(false);
-    w.bool(true);
+    if (text === null) {
+      w.bytes(Uint8Array.of(2, 3));
+    } else {
+      w.bool(false);
+      w.bool(true);
+    }
     if (reference) {
       w.u8(6);
       w.bytes(Uint8Array.fromHex(second));
-    } else {
+    } else if (text !== null) {
       w.u8(4);
       w.text(text);
     }
@@ -371,7 +381,7 @@ function setup(
       }),
     );
   }
-  function update(replacement = false) {
+  function update(replacement = false, title: string | null = "changed") {
     const sub = subscriptions.get(2)!;
     const shared = {
       seq: ++seq,
@@ -398,7 +408,7 @@ function setup(
             deltas: [{
               subId: sub.subId,
               positions,
-              delta: rows(["changed"], true),
+              delta: rows([title], true),
             }],
           },
       ),
@@ -666,6 +676,23 @@ describe("RowMountVfs", () => {
     update(true);
     expect(await mount.readdir(view)).toEqual(["cfrow1:" + first]);
     expect(await mount.read(row)).toBe('{"title":"fresh"}');
+  });
+
+  it("states why a field has no value beside its label", async () => {
+    const { mount, update } = setup();
+    await mount.readdir(view);
+    update(false, null);
+    expect(await mount.read(row)).toBe("{}");
+    expect(JSON.parse(await mount.getxattr(row, "user.cf.label"))).toEqual({
+      row: "ab",
+      fields: {
+        title: {
+          declared: "policy(7)",
+          classes: ["ab"],
+          unavailable: "error",
+        },
+      },
+    });
   });
 
   it("withholds even a cached row and its label after access is lost", async () => {

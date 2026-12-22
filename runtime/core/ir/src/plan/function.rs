@@ -164,52 +164,17 @@ impl Operation {
         false
     }
 
-    /// The operands whose collection this instruction, or a block or function
-    /// that it runs, can change.
-    pub fn changes(&self) -> Vec<ValueId> {
-        match self {
-            Self::Block { arm } => arm.arguments.clone(),
-            Self::If { yes, no, .. } => [&yes.arguments[..], &no.arguments].concat(),
-            Self::Switch { arms, default, .. } => arms
-                .values()
-                .chain(default.iter().map(Box::as_ref))
-                .flat_map(|arm| arm.arguments.iter().copied())
-                .collect(),
-            Self::Loop { initial, .. } => initial.clone(),
-            Self::Call { arguments, .. } => arguments.clone(),
-            Self::ArraySort {
-                array, captures, ..
-            } => [std::slice::from_ref(array), captures].concat(),
-            Self::ArrayPush { array: id, .. }
-            | Self::ArraySet { array: id, .. }
-            | Self::ArrayPop { array: id }
-            | Self::ArrayShift { array: id }
-            | Self::ArraySplice { array: id, .. }
-            | Self::ArrayReverse { array: id }
-            | Self::ArrayFill { array: id, .. }
-            | Self::MapSet { map: id, .. }
-            | Self::MapDelete { map: id, .. }
-            | Self::MapClear { map: id }
-            | Self::SetAdd { set: id, .. }
-            | Self::SetDelete { set: id, .. }
-            | Self::SetClear { set: id } => vec![*id],
-            _ => Vec::new(),
-        }
-    }
-
-    /// The variables that a block of this instruction reads or, where the flag
-    /// is set, assigns.
-    pub fn locals(&self) -> Vec<(LocalId, bool)> {
+    /// The variables that a block of this instruction can assign.
+    pub fn assigned_locals(&self) -> Vec<LocalId> {
         let mut pending = Vec::new();
         self.push_blocks(&mut pending);
         let mut locals = Vec::new();
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {
-                match instruction.operation {
-                    Self::LocalGet { local } => locals.push((local, false)),
-                    Self::LocalSet { local, .. } => locals.push((local, true)),
-                    ref operation => operation.push_blocks(&mut pending),
+                if let Self::LocalSet { local, .. } = instruction.operation {
+                    locals.push(local);
                 }
+                instruction.operation.push_blocks(&mut pending);
             }
         }
         locals

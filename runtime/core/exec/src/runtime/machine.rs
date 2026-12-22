@@ -15,6 +15,7 @@ use super::{Datum, FaultObservation, Limit, PolicyError, Run, RunFault, Value};
 use super::value::{LocalCollection, ScanRows};
 mod collaborative;
 mod collections;
+mod isolation;
 mod operations;
 mod seek;
 use crate::eval::{EvalCounters, Evaluator};
@@ -68,6 +69,11 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn read_refused() -> Self {
         RunFault::ReadRefused.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unavailable(reason: Datum) -> Self {
+        Self(Box::new(FailureKind::Unavailable(reason)))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -267,35 +273,6 @@ impl InputFuel {
         self.used += paid;
         paid
     }
-}
-
-/// Reports whether the current instruction makes a row of the query's result:
-/// a record that every enclosing block returns, alone or in an array literal.
-fn builds_row(stack: &[Frame<'_>]) -> bool {
-    use Operation::*;
-    let returned = |frame: &Frame<'_>| {
-        let mut value = ValueId(frame.slots.len() as u32);
-        if let Some(next) = frame.block.instructions.get(frame.next)
-            && matches!(&next.operation, ArrayNew { elements } if elements.contains(&value))
-        {
-            value.0 += 1;
-        }
-        matches!(
-            frame.block.exit,
-            Exit::Return { value: Some(id) } | Exit::Yield { value: Some(id) } if id == value
-        )
-    };
-    stack.last().is_some_and(|frame| {
-        frame.next.checked_sub(1).is_some_and(|at| {
-            matches!(
-                frame.block.instructions.get(at),
-                Some(Instruction {
-                    operation: RecordNew { .. } | RecordWith { .. },
-                    ..
-                })
-            )
-        })
-    }) && stack.iter().all(returned)
 }
 
 struct Machine<'p, 'e, 'k> {
@@ -623,7 +600,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// Stops a computation whose input is unavailable (VIEW-80).
     fn available(&self, value: Datum) -> Step<Datum> {
         if self.isolated && matches!(*value.value, Value::Reason(_)) {
-            return Err(Failure(Box::new(FailureKind::Unavailable(value))));
+            return Err(Failure::unavailable(value));
         }
         Ok(value)
     }
@@ -653,7 +630,14 @@ impl<'p> Machine<'p, '_, '_> {
         } else {
             self.without_authorship(value)?
         };
-        self.freeze(value, 0)
+        let mutable = value.has_aliases();
+        let value = self.freeze(value, 0)?;
+        // A collection inside this value can have become unavailable since the
+        // value was made.
+        if self.isolated && mutable && value.reason().is_some() {
+            self.inspect(&value, false)?;
+        }
+        Ok(value)
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -716,7 +700,7 @@ impl<'p> Machine<'p, '_, '_> {
             let selected = inherited || value.selected;
             self.branch_on()?;
             if self.isolated && matches!(*value.value, Value::Reason(_)) {
-                return Err(Failure(Box::new(FailureKind::Unavailable(value.clone()))));
+                return Err(Failure::unavailable(value.clone()));
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -821,6 +805,10 @@ impl<'p> Machine<'p, '_, '_> {
             value = self.datum(&Slot::selected(value))?;
             self.branch_on()?;
             self.charge(1)?;
+            // A failed instruction leaves a reason in place of a collection.
+            if matches!(*value.value, Value::Reason(_)) {
+                return Ok(Datum::new((*value.value).clone(), value.label));
+            }
             None
         } else if value.pending_selection {
             Some((Rc::as_ptr(&value.value), value.selected))
@@ -1053,93 +1041,6 @@ impl<'p> Machine<'p, '_, '_> {
                 step => return step,
             }
         }
-    }
-
-    /// Makes the failed instruction's result unavailable (VIEW-79), and with
-    /// it every collection and variable that the instruction could have
-    /// changed. The failure passes to the enclosing instruction where this one
-    /// could have left its block, since what follows may then not run, and
-    /// where it has nothing to make unavailable, as a call of a function that
-    /// only checks its arguments does. Such a failure ends at a result.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn isolate(
-        &mut self,
-        stack: &mut Vec<Frame<'_>>,
-        mut failure: Failure,
-        calls: usize,
-    ) -> Step<()> {
-        if matches!(*failure.0, FailureKind::Unavailable(_)) && builds_row(stack) {
-            let frame = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
-            let instruction = &frame.block.instructions[frame.next - 1];
-            self.operands = None;
-            self.row = true;
-            let record = self.operation(frame, instruction, calls + 1);
-            self.row = false;
-            match record {
-                Ok(record) => return self.publish(frame, record),
-                Err(next) => failure = next,
-            }
-        }
-        let reason = match &*failure.0 {
-            FailureKind::Unavailable(datum) => (*datum.value).clone(),
-            FailureKind::Run(fault) if fault.is_computation() => {
-                Value::Reason(UnavailableReason::Error)
-            }
-            _ => return Err(failure),
-        };
-        // What follows in this function depends on where the work stopped.
-        self.branch_on()?;
-        let result = self.result(reason, false)?;
-        let mut checked = false;
-        while let Some(frame) = stack.last_mut() {
-            let failed = frame
-                .next
-                .checked_sub(1)
-                .and_then(|at| frame.block.instructions.get(at))
-                .filter(|instruction| !instruction.operation.may_leave_block());
-            if let Some(instruction) = failed {
-                let mut changed = false;
-                for id in instruction.operation.changes() {
-                    changed |= self.spoil(frame.slot(id)?, &result.datum)?;
-                }
-                for (local, assigned) in instruction.operation.locals() {
-                    let mut locals = frame.locals.borrow_mut();
-                    let local = &mut locals[local.0 as usize];
-                    if let Some(slot) = local {
-                        changed |= self.spoil(slot, &result.datum)?;
-                    }
-                    if assigned {
-                        *local = Some(result.clone());
-                        changed = true;
-                    }
-                }
-                if instruction.result.is_some() || (changed && !checked) {
-                    return self.publish(frame, Some(result));
-                }
-                checked = true;
-            } else if frame.next > frame.block.instructions.len() {
-                checked |= matches!(frame.block.exit, Exit::Fault { .. });
-            }
-            stack.pop();
-        }
-        Err(failure)
-    }
-
-    /// Replaces a collection, and each collection it holds, by a reason.
-    /// Reports whether the slot holds one.
-    fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<bool> {
-        let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
-        while let Some(cell) = cells.pop() {
-            let spoiled = LocalCollection::new(reason.clone());
-            let before = cell.replace(spoiled).datum;
-            let mut held = vec![&before];
-            while let Some(datum) = held.pop() {
-                self.charge(1)?;
-                cells.extend(datum.alias.as_ref().and_then(std::rc::Weak::upgrade));
-                held.extend(datum.value.children());
-            }
-        }
-        Ok(slot.mutable.is_some())
     }
 
     /// Runs until the function returns or an instruction fails.
@@ -1397,11 +1298,10 @@ impl<'p> Machine<'p, '_, '_> {
             self.operand(&label)?;
             self.branch_on()?;
         }
-        if let Some(outcome) = counters.unavailable
-            && self.isolated
+        if self.isolated
+            && let Some(reason) = counters.take_failure()
         {
-            let reason = Datum::new(Value::Reason(outcome.reason.kind()), outcome.label);
-            return Err(Failure(Box::new(FailureKind::Unavailable(reason))));
+            return Err(Failure::unavailable(reason));
         }
         let output = result.map_err(|e| match e {
             crate::Refusal::Limit => match counters.limit {

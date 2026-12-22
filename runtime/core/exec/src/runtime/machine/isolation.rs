@@ -1,0 +1,325 @@
+//! Keeps a failure within the expression of a view that caused it.
+
+use super::*;
+
+/// Reports whether the current instruction makes a row of the query's result:
+/// a record that every enclosing block returns, alone or in an array literal.
+fn builds_row(stack: &[Frame<'_>]) -> bool {
+    use Operation::*;
+    let returned = |frame: &Frame<'_>| {
+        let mut value = ValueId(frame.slots.len() as u32);
+        if let Some(next) = frame.block.instructions.get(frame.next)
+            && matches!(&next.operation, ArrayNew { elements } if elements.contains(&value))
+        {
+            value.0 += 1;
+        }
+        matches!(
+            frame.block.exit,
+            Exit::Return { value: Some(id) } | Exit::Yield { value: Some(id) } if id == value
+        )
+    };
+    stack.last().is_some_and(|frame| {
+        frame.next.checked_sub(1).is_some_and(|at| {
+            matches!(
+                frame.block.instructions.get(at),
+                Some(Instruction {
+                    operation: RecordNew { .. } | RecordWith { .. },
+                    ..
+                })
+            )
+        })
+    }) && stack.iter().all(returned)
+}
+
+impl Machine<'_, '_, '_> {
+    /// Makes the failed instruction's result unavailable (VIEW-79), and with
+    /// it every collection and variable that the instruction could have
+    /// changed. The failure passes to the enclosing instruction where this one
+    /// could have left its block, since what follows may then not run, and
+    /// where it has nothing to make unavailable, as a call of a function that
+    /// only checks its arguments does. Such a failure ends at a result.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn isolate(
+        &mut self,
+        stack: &mut Vec<Frame<'_>>,
+        mut failure: Failure,
+        calls: usize,
+    ) -> Step<()> {
+        if matches!(*failure.0, FailureKind::Unavailable(_)) && builds_row(stack) {
+            let frame = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
+            let instruction = &frame.block.instructions[frame.next - 1];
+            self.operands = None;
+            self.row = true;
+            let record = self.operation(frame, instruction, calls + 1);
+            self.row = false;
+            match record {
+                Ok(record) => return self.publish(frame, record),
+                Err(next) => failure = next,
+            }
+        }
+        let reason = match &*failure.0 {
+            FailureKind::Unavailable(datum) => (*datum.value).clone(),
+            FailureKind::Run(fault) if fault.is_computation() => {
+                Value::Reason(UnavailableReason::Error)
+            }
+            _ => return Err(failure),
+        };
+        // What follows in this function depends on where the work stopped.
+        self.branch_on()?;
+        let result = self.result(reason, false)?;
+        let mut checked = false;
+        while let Some(frame) = stack.last_mut() {
+            let failed = frame
+                .next
+                .checked_sub(1)
+                .and_then(|at| frame.block.instructions.get(at))
+                .filter(|instruction| !instruction.operation.may_leave_block());
+            if let Some(instruction) = failed {
+                let changed = self.spoil_changes(frame, &instruction.operation, &result)?;
+                if instruction.result.is_some() || (changed && !checked) {
+                    return self.publish(frame, Some(result));
+                }
+                checked = true;
+            } else if frame.next > frame.block.instructions.len() {
+                checked |= matches!(frame.block.exit, Exit::Fault { .. });
+            }
+            stack.pop();
+        }
+        Err(failure)
+    }
+
+    /// Makes each collection and variable unavailable that the instruction
+    /// could have changed. Reports whether there was one.
+    fn spoil_changes(
+        &mut self,
+        frame: &Frame<'_>,
+        operation: &Operation,
+        reason: &Slot,
+    ) -> Step<bool> {
+        let mut changes = Changes::new(self.plan);
+        let mut held = vec![false; frame.slots.len()];
+        let mut found = Vec::new();
+        for (index, slot) in frame.slots.iter().enumerate() {
+            if slot.has_collections() {
+                held[index] = true;
+                if changes.operation(operation, &held, None) {
+                    found.push(slot.clone());
+                }
+                held[index] = false;
+            }
+        }
+        let mut locals = frame.locals.borrow_mut();
+        for (index, local) in locals.iter().enumerate() {
+            if let Some(slot) = local
+                && slot.has_collections()
+                && changes.operation(operation, &held, Some(LocalId(index as u32)))
+            {
+                found.push(slot.clone());
+            }
+        }
+        let assigned = operation.assigned_locals();
+        for local in &assigned {
+            locals[local.0 as usize] = Some(reason.clone());
+        }
+        drop(locals);
+        self.charge(changes.steps)?;
+        for slot in &found {
+            self.spoil(slot, &reason.datum)?;
+        }
+        Ok(!found.is_empty() || !assigned.is_empty())
+    }
+
+    /// Replaces each collection that the slot holds by a reason.
+    fn spoil(&mut self, slot: &Slot, reason: &Datum) -> Step<()> {
+        let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
+        let mut held = vec![slot.datum.clone()];
+        loop {
+            while let Some(datum) = held.pop() {
+                self.charge(1)?;
+                if datum.has_aliases() {
+                    cells.extend(datum.alias.as_ref().and_then(std::rc::Weak::upgrade));
+                    held.extend(datum.children().cloned());
+                }
+            }
+            let Some(cell) = cells.pop() else {
+                return Ok(());
+            };
+            let spoiled = LocalCollection::new(reason.clone());
+            held.push(cell.replace(spoiled).datum);
+        }
+    }
+}
+
+impl Slot {
+    /// Reports whether a mutable collection can be reached from this slot.
+    fn has_collections(&self) -> bool {
+        self.mutable.is_some() || self.datum.has_aliases()
+    }
+}
+
+/// Bounds the analysis of one failure. A larger one counts as a change.
+const MAX_STEPS: u64 = 10_000;
+
+/// Finds out whether code can change a collection that a value or a variable
+/// holds. What it does not follow, such as a value stored in a variable or in
+/// another collection, counts as a change.
+struct Changes<'p> {
+    plan: &'p ExecutablePlan,
+    /// The parameters of each enclosing block that hold the collection.
+    blocks: Vec<Vec<bool>>,
+    calls: Vec<FunctionId>,
+    steps: u64,
+}
+
+impl<'p> Changes<'p> {
+    fn new(plan: &'p ExecutablePlan) -> Self {
+        Self {
+            plan,
+            blocks: Vec::new(),
+            calls: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    /// `held` marks the values of the current block that hold the collection.
+    fn operation(&mut self, operation: &Operation, held: &[bool], local: Option<LocalId>) -> bool {
+        use Operation::*;
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return true;
+        }
+        let at = |id: &ValueId| held.get(id.0 as usize).copied().unwrap_or(true);
+        let passed = |ids: &[ValueId]| ids.iter().map(at).collect::<Vec<_>>();
+        match operation {
+            Block { arm } => self.block(&arm.body, passed(&arm.arguments), local),
+            If { yes, no, .. } => {
+                self.block(&yes.body, passed(&yes.arguments), local)
+                    || self.block(&no.body, passed(&no.arguments), local)
+            }
+            Switch { arms, default, .. } => arms
+                .values()
+                .chain(default.as_deref())
+                .any(|arm| self.block(&arm.body, passed(&arm.arguments), local)),
+            Loop { initial, body } => self.block(body, passed(initial), local),
+            Call {
+                function,
+                arguments,
+            } => self.call(*function, passed(arguments)),
+            LocalSet { value: id, .. }
+            | ArrayPop { array: id }
+            | ArrayShift { array: id }
+            | ArrayReverse { array: id }
+            | MapDelete { map: id, .. }
+            | MapClear { map: id }
+            | SetDelete { set: id, .. }
+            | SetClear { set: id } => at(id),
+            ArrayPush { array: to, value }
+            | ArraySet {
+                array: to, value, ..
+            }
+            | ArrayFill {
+                array: to, value, ..
+            }
+            | SetAdd { set: to, value } => at(to) || at(value),
+            MapSet { map, key, value } => at(map) || at(key) || at(value),
+            ArraySplice { array, insert, .. } => at(array) || insert.iter().any(at),
+            ArraySort {
+                array, captures, ..
+            } => at(array) || captures.iter().any(at),
+            _ => false,
+        }
+    }
+
+    fn call(&mut self, id: FunctionId, held: Vec<bool>) -> bool {
+        if !held.contains(&true) {
+            return false;
+        }
+        if self.calls.contains(&id) {
+            return true;
+        }
+        self.calls.push(id);
+        let blocks = std::mem::take(&mut self.blocks);
+        let body = &self.plan.functions[id.0 as usize].body;
+        let changed = self.block(body, held, None);
+        self.blocks = blocks;
+        self.calls.pop();
+        changed
+    }
+
+    fn block(&mut self, block: &Block, held: Vec<bool>, local: Option<LocalId>) -> bool {
+        self.blocks.push(held.clone());
+        let changed = self.instructions(block, held, local);
+        self.blocks.pop();
+        changed
+    }
+
+    fn instructions(&mut self, block: &Block, mut held: Vec<bool>, local: Option<LocalId>) -> bool {
+        for Instruction { operation, result } in &block.instructions {
+            if self.operation(operation, &held, local) {
+                return true;
+            }
+            if let Some(ty) = *result {
+                let reached = held.contains(&true) || local.is_some() && operation.merges_values();
+                held.push(match operation {
+                    Operation::LocalGet { local: id } => local == Some(*id),
+                    _ => reached && self.passes(operation, ty),
+                });
+            }
+        }
+        // A loop starts again with the arguments of its branch.
+        let moves = |branch: &Branch| {
+            branch.kind == BranchKind::Continue
+                && branch.arguments.iter().enumerate().any(|(index, id)| {
+                    let before = self.blocks.iter().rev().nth(branch.depth as usize);
+                    held.get(id.0 as usize) != Some(&false)
+                        && before.and_then(|held| held.get(index)) != Some(&true)
+                })
+        };
+        match &block.exit {
+            Exit::Branch { target } => moves(target),
+            Exit::BranchIf { yes, no, .. } => moves(yes) || moves(no),
+            _ => false,
+        }
+    }
+
+    /// Reports whether the result of an operation can hold a collection that
+    /// one of its operands holds. A new collection holds only its elements.
+    fn passes(&mut self, operation: &Operation, ty: TypeId) -> bool {
+        use Operation::*;
+        let new = matches!(
+            operation,
+            ArrayNew { .. }
+                | ArrayConcat { .. }
+                | ArraySlice { .. }
+                | MapNew { .. }
+                | MapEntries { .. }
+                | SetNew { .. }
+                | SetValues { .. }
+        );
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Array { element } | TypeDef::Set { element } if new => self.holds(element),
+            TypeDef::Map { key, value } if new => self.holds(key) || self.holds(value),
+            _ => self.holds(ty),
+        }
+    }
+
+    fn holds(&mut self, ty: TypeId) -> bool {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return true;
+        }
+        match &self.plan.types[ty.0 as usize] {
+            TypeDef::Array { .. }
+            | TypeDef::Map { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            } => true,
+            TypeDef::Record { fields } => fields.values().any(|field| self.holds(field.ty)),
+            TypeDef::Row { fields } => fields.values().any(|field| self.holds(field.ty)),
+            TypeDef::Union { cases } => cases.values().any(|ty| self.holds(*ty)),
+            TypeDef::Optional { value } | TypeDef::Available { value } => self.holds(*value),
+            _ => false,
+        }
+    }
+}

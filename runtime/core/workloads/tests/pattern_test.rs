@@ -526,6 +526,108 @@ fn a_failed_value_of_one_row_leaves_the_other_rows() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// A failure makes unavailable what the failed computation could have changed,
+/// and nothing that it only read.
+#[test]
+fn a_failed_value_takes_along_only_what_it_could_have_changed() {
+    let report = list_test(
+        r#"import {type Default, handler, isUnavailable, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { tags: Default<string[], []>; orders: Default<Order[], []>; title: Default<string, "x"> };
+const first = (tag: string): string => {
+  if (tag === "") throw new Error("empty");
+  return tag.slice(0, 1);
+};
+const price = (order: Order): number => {
+  if (order.loaves < 0) throw new Error("negative");
+  return order.loaves * 3;
+};
+const fill = (box: { list: string[] }, title: string): number => {
+  const list = box.list;
+  list.push("draft");
+  first(title);
+  list.push(title);
+  return list.length;
+};
+const store = (box: { list: string[] }, title: string): string => {
+  box.list.push(title);
+  return first(title);
+};
+const total = (orders: Order[]): number => {
+  let sum = 0;
+  for (const order of orders) sum += price(order);
+  return sum;
+};
+const initials = (tags: string[]): string => {
+  const out: string[] = [];
+  for (const tag of tags) out.push(first(tag));
+  return out.join("");
+};
+const kind = (tags: string[]): string => {
+  for (const tag of tags) {
+    if (first(tag) === "z") return "last";
+  }
+  return "other";
+};
+const add = handler<Order, State>((order, s) => { s.orders.push(order); });
+const tag = handler<{ text: string }, State>(({ text }, s) => { s.tags = [...s.tags, text]; });
+const name = handler<{ title: string }, State>(({ title }, s) => { s.title = title; });
+export default pattern((s: PatternState<State>) => {
+  const list = s.tags.map((t) => t);
+  const filled = fill({ list }, s.title);
+  const box = { list: s.tags.map((t) => t) };
+  const stored = store(box, s.title);
+  const open = s.orders.filter((o) => o.name !== "");
+  const kept = s.tags.filter((t) => t !== "-");
+  let mode = "plain";
+  if (s.tags.length > 0) mode = first(s.tags[0] ?? "");
+  return { add: add(s), tag: tag(s), name: name(s), count: s.tags.length, firsts: s.tags.map((t) => first(t)), [UI]: <main>
+    <p role="status" aria-label="Filled">{filled}</p>
+    <p role="status" aria-label="List">{list.length}</p>
+    <p role="status" aria-label="Stored">{stored}</p>
+    <p role="status" aria-label="Boxed">{box.list.join(",")}</p>
+    <p role="status" aria-label="Box">{isUnavailable(box) ? "unknown" : "known"}</p>
+    <p role="status" aria-label="Total">{total(open)}</p>
+    <p role="status" aria-label="Open">{open.length}</p>
+    <p role="status" aria-label="Initials">{initials(kept)}</p>
+    <p role="status" aria-label="Kept">{kept.length}</p>
+    <p role="status" aria-label="Kind">{kind(s.tags)}</p>
+    <p role="status" aria-label="Mode">{mode}</p>
+    <p role="status" aria-label="Count">{s.tags.length}</p>
+    <ul>{s.orders.map((o) => ({ name: o.name, cost: price(o) })).filter((r) => r.name !== "x").map((r) => <li>
+      <b role="status" aria-label={`Name ${r.name}`}>{r.name}</b>
+      <i role="status" aria-label={`Cost ${r.name}`}>{r.cost}</i>
+    </li>)}</ul>
+  </main> };
+});"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+const shows = (name: string) => control("status", name).textContent;
+export const good = test("good", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "zed" }), a.sends(p.add, { name: "Rye", loaves: 2 }),
+  a.sees(shows("Filled"), "3"), a.sees(shows("List"), "3"), a.sees(shows("Stored"), "x"), a.sees(shows("Boxed"), "zed,x"), a.sees(shows("Box"), "known"),
+  a.sees(shows("Total"), "6"), a.sees(shows("Open"), "1"),
+  a.sees(shows("Initials"), "z"), a.sees(shows("Kept"), "1"), a.sees(shows("Kind"), "last"), a.sees(shows("Mode"), "z"),
+  a.sees(p.firsts, ["z"]), a.sees(shows("Cost Rye"), "6") ]; });
+export const partial = test("partial", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "zed" }), a.sends(p.name, { title: "" }),
+  a.sees(shows("Count"), "1"), a.sees(shows("Filled"), ""), a.sees(shows("List"), ""),
+  a.sees(shows("Stored"), ""), a.sees(shows("Boxed"), ""), a.sees(shows("Box"), "unknown") ]; });
+export const read = test("read", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(shows("Total"), ""), a.sees(shows("Open"), "2") ]; });
+export const lists = test("lists", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.tag, { text: "fig" }), a.sends(p.tag, { text: "" }),
+  a.sees(p.count, 2), a.sees(shows("Initials"), ""), a.sees(shows("Kept"), "2"), a.sees(shows("Kind"), ""), a.sees(shows("Mode"), "f") ]; });
+export const mode = test("mode", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sees(shows("Mode"), "plain"), a.sends(p.tag, { text: "" }), a.sees(shows("Mode"), ""), a.sees(shows("Count"), "1") ]; });
+export const stages = test("stages", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(shows("Cost Rye"), "6"), a.sees(shows("Name Oat"), "Oat"), a.sees(shows("Cost Oat"), "") ]; });"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn a_failed_check_refuses_the_view() {
     let report = failures(

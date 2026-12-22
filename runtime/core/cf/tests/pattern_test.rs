@@ -1655,42 +1655,51 @@ fn handler_creates_a_linked_child_with_its_inputs() {
 }
 
 #[test]
-fn a_failed_export_of_a_child_leaves_its_other_exports() {
+fn a_failed_value_of_a_child_leaves_the_rest_of_the_view() {
     let dir = scenario(
-        r#"import {
-            handler, isUnavailable, pattern, UI, type JSX, type Default, type InstanceRef,
-            type PatternState
-        } from "@commonfabric/pattern-language";
-        interface Order {name: string; price: number}
-        type OrderState = {name: string; loaves: number};
-        const priced = (loaves: number): number => {
-            if (loaves < 0) throw new Error("negative");
-            return loaves * 3;
-        };
-        export const Bread = pattern((s: PatternState<OrderState>): {
-            name: string; price: number; [UI]: JSX.Element;
-        } => ({name: s.name, price: priced(s.loaves), [UI]: <p>{s.name}</p>}));
-        type State = {orders: Default<{item: InstanceRef<Order>}[], []>};
-        const add = handler<OrderState, State>(({name, loaves}, s) => {
-            const item: InstanceRef<Order> = Bread({name, loaves});
-            s.orders.push({item});
-        });
-        export default pattern((s: PatternState<State>) => ({
-            add: add(s), names: s.orders.map(o => o.item.name),
-            prices: s.orders.map(o => isUnavailable(o.item.price) ? "?" : `${o.item.price}`)
-        }));"#,
-        r#"import {test} from "@commonfabric/pattern-language/test";
-        import Board from "./main.tsx";
-        export const failed = test("failed", t => {
-            const ada = t.owner("Ada");
-            const board = Board({});
-            return [
-                ada.sends(board.add, {name: "Rye", loaves: 2}),
-                ada.sends(board.add, {name: "Oat", loaves: -1}),
-                ada.sees(board.names, ["Rye", "Oat"]),
-                ada.sees(board.prices, ["6", "?"])
-            ];
-        });"#,
+        r#"import {handler, isUnavailable, pattern, UI, type JSX, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+interface Order {name: string; price: number}
+type OrderState = {name: string; loaves: number};
+const priced = (loaves: number): number => {
+  if (loaves < 0) throw new Error("negative");
+  return loaves * 3;
+};
+export const Bread = pattern((s: PatternState<OrderState>): {name: string; price: number; [UI]: JSX.Element} => ({
+  name: s.name, price: priced(s.loaves), [UI]: <p>{s.name}</p>,
+}));
+const Card = pattern((s: PatternState<{name: string; total: number}>) => ({
+  [UI]: <b role="status" aria-label={`Card ${s.name}`}>{s.total}</b>,
+}));
+type State = {orders: Default<{item: InstanceRef<Order>}[], []>; loaves: Default<number[], []>};
+const add = handler<OrderState, State>(({name, loaves}, s) => {
+  const item: InstanceRef<Order> = Bread({name, loaves});
+  s.orders.push({item});
+  s.loaves = [...s.loaves, loaves];
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), names: s.orders.map((o) => o.item.name),
+  prices: s.orders.map((o) => isUnavailable(o.item.price) ? "?" : `${o.item.price}`),
+  [UI]: <main>
+    <p role="status" aria-label="Count">{s.orders.length}</p>
+    <ul>{s.orders.map((o) => <li>
+      <b role="status" aria-label={`Name ${o.item.name}`}>{o.item.name}</b>
+      <i role="status" aria-label={`Price ${o.item.name}`}>{o.item.price}</i>
+    </li>)}</ul>
+    <ul>{s.loaves.map((n) => <li><Card name={`n${n}`} total={priced(n)} /></li>)}</ul>
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+const shows = (name: string) => control("status", name).textContent;
+export const guarded = test("guarded", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(p.names, ["Rye", "Oat"]), a.sees(p.prices, ["6", "?"]) ]; });
+export const plain = test("plain", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(shows("Count"), "2"), a.sees(shows("Price Rye"), "6"), a.sees(shows("Name Oat"), "Oat"), a.sees(shows("Price Oat"), "") ]; });
+export const input = test("input", (t) => { const a = t.owner("Ada"); const p = P({}); return [
+  a.sends(p.add, { name: "Rye", loaves: 2 }), a.sends(p.add, { name: "Oat", loaves: -1 }),
+  a.sees(shows("Card n2"), "6"), a.lacks(control("status", "Card n-1")) ]; });"#,
     );
     run(dir.path(), &["main.test.ts"], 0);
 }

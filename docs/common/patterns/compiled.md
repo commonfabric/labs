@@ -50,7 +50,10 @@ Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
 place, as in `{isUnavailable(total) ? "Check the amounts" : total}`. A control
-that would send the failed value is refused. A list whose filter, order or
+that would send the failed value is refused, and a child that would receive it
+is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
+row's value is missing. An array that holds a failed element, such as
+`orders.map(price)`, is unavailable as a whole. A list whose filter, order or
 number of rows cannot be computed makes the whole view unavailable. So does a
 statement that only checks something, such as `check(state.total)`.
 

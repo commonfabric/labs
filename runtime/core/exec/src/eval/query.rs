@@ -1618,13 +1618,10 @@ impl Read<'_, '_> {
                 Operator::Map {
                     function, sub_key, ..
                 } => {
-                    let (record, _) = self.call_observed(
-                        *function,
-                        vec![row.record.clone()],
-                        &[],
-                        inputs.clone(),
-                    )?;
+                    let (record, _) =
+                        self.call_row(*function, vec![row.record.clone()], &[], inputs.clone())?;
                     if let Some(key) = sub_key {
+                        self.known(&record)?;
                         let items = self.array_items(&record)?;
                         for (index, item) in items.iter().enumerate() {
                             let value = self.unary(key.key, item)?;
@@ -1683,8 +1680,9 @@ impl Read<'_, '_> {
         self.charge(args.len() + 1)?;
         let mut bound = args.to_vec();
         bound.push(row.record.clone());
-        let (result, _) = self.call_observed(function, bound, guarded, inputs)?;
+        let (result, _) = self.call_row(function, bound, guarded, inputs)?;
         let record = if filter {
+            self.known(&result)?;
             self.observe(&result.label)?;
             match *result.value {
                 Value::Bool(false) => return Ok(None),
@@ -1760,6 +1758,7 @@ impl Read<'_, '_> {
                         element,
                         &row.record,
                         Some(self.evaluator.world),
+                        false,
                     )?;
                     Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
                 })?;
@@ -2279,6 +2278,31 @@ impl Read<'_, '_> {
         id: FunctionId,
         args: Vec<Datum>,
         guarded: &[usize],
+        inputs: QueryInputs,
+    ) -> Result<(Datum, Option<FunctionId>), Refusal> {
+        let result = self.call_row(id, args, guarded, inputs)?;
+        self.known(&result.0)?;
+        Ok(result)
+    }
+
+    /// Refuses the query where it cannot place a row, or tell whether it has
+    /// one, without this value.
+    fn known(&mut self, value: &Datum) -> Result<(), Refusal> {
+        if self.evaluator.isolated
+            && let Some(outcome) = crate::availability::Unavailable::from_datum(value)
+        {
+            self.counts.unavailable = Some(outcome);
+            return Err(Refusal::Refused);
+        }
+        Ok(())
+    }
+
+    /// Calls a function whose result can be the unavailable value of a row.
+    fn call_row(
+        &mut self,
+        id: FunctionId,
+        args: Vec<Datum>,
+        guarded: &[usize],
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
@@ -2364,13 +2388,6 @@ impl Read<'_, '_> {
             }
             cfc::query_fault(fault.fault)
         })?;
-        // No query can place a row, or tell whether it has one, without this result.
-        if self.evaluator.isolated
-            && let Some(outcome) = crate::availability::Unavailable::from_datum(&value)
-        {
-            self.counts.unavailable = Some(outcome);
-            return Err(Refusal::Refused);
-        }
         Ok((value, shared))
     }
 

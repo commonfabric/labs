@@ -303,14 +303,19 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
-                    let Some(world) =
-                        application(eval, &child, &row, &captures, &configured, labels)
+                    let Some((values, relations)) =
+                        captured(eval, &child, &row, &captures, configured, labels)
                     else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
                         }
                         return None;
                     };
+                    // A position whose child has a failed input shows nothing (LANG-92).
+                    if values.values().any(|value| value.reason().is_some()) {
+                        continue;
+                    }
+                    let world = application(eval, &child, (values, relations));
                     let view = if host.interface.ref_outputs.contains_key(sub_plan) {
                         let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
                             continue;
@@ -507,17 +512,22 @@ fn window(
     Ok(image)
 }
 
-fn application(
+type Captured = (
+    BTreeMap<InputId, Datum>,
+    std::collections::BTreeSet<RelationId>,
+);
+
+/// Reads the values and the relations that a row gives to its mounted child.
+fn captured(
     eval: &Evaluator,
     child: &VerifiedPlan,
     row: &OutputRow,
     captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
-    configured: &BTreeMap<InputId, Datum>,
+    mut values: BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
-) -> Option<World> {
+) -> Option<Captured> {
     use commonfabric_core_ir::plan::Binding as Capture;
     let mut relations = std::collections::BTreeSet::new();
-    let mut values = configured.clone();
     for (&id, binding) in captures {
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
@@ -561,6 +571,10 @@ fn application(
             return None;
         }
     }
+    Some((values, relations))
+}
+
+fn application(eval: &Evaluator, child: &VerifiedPlan, (values, mut relations): Captured) -> World {
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
@@ -577,7 +591,7 @@ fn application(
     relations.retain(|id| child.relations.contains_key(id));
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
-    Some(world)
+    world
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and

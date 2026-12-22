@@ -320,6 +320,20 @@ impl Datum {
         self.value.children()
     }
 
+    /// Joins the labels of this value and of every value that it holds.
+    pub fn joined_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
+        let mut label = self.label.clone();
+        let mut parts: Vec<_> = self.children().collect();
+        while let Some(part) = parts.pop() {
+            label = labels.join_ids(&label, &part.label)?;
+            parts.extend(part.children());
+        }
+        Ok(label)
+    }
+
     /// Gives the first-ranked reason that this value, or one that it holds, is
     /// unavailable (VIEW-80).
     pub fn reason(&self) -> Option<UnavailableReason> {

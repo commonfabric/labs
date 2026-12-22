@@ -7,17 +7,20 @@ use crate::{Datum, Reference, Refusal, Value};
 pub(super) const MAX_INPUT_NODES: usize = 65_536;
 
 pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<(), Refusal> {
-    check_bound(plan, ty, value, None)
+    check_bound(plan, ty, value, None, false)
 }
 
+/// With `isolated`, a reason passes in place of a value of any type. Only the
+/// read of a view may set it, since each use of the reason then gives a reason.
 pub(super) fn check_bound(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: &Datum,
     world: Option<&crate::World>,
+    isolated: bool,
 ) -> Result<(), Refusal> {
     let mut nodes = MAX_INPUT_NODES;
-    if matches(plan, ty, value, 0, &mut nodes, world) {
+    if matches(plan, ty, value, 0, &mut nodes, world, isolated) {
         Ok(())
     } else {
         Err(Refusal::InvalidInput)
@@ -31,11 +34,15 @@ fn matches(
     depth: usize,
     nodes: &mut usize,
     world: Option<&crate::World>,
+    isolated: bool,
 ) -> bool {
     if depth >= 32 || *nodes == 0 {
         return false;
     }
     *nodes -= 1;
+    if isolated && matches!(*value.value, Value::Reason(_)) {
+        return true;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(*value.value, Value::Reason(UnavailableReason::Refused))
         && world.is_some_and(|w| {
@@ -49,7 +56,7 @@ fn matches(
     let Some(ty) = plan.types.get(ty.0 as usize) else {
         return false;
     };
-    let mut child = |ty, value: &Datum| matches(plan, ty, value, depth + 1, nodes, world);
+    let mut child = |ty, value: &Datum| matches(plan, ty, value, depth + 1, nodes, world, isolated);
     let mut field = |ty: &FieldType, datum: Option<&Datum>| match datum {
         Some(value) if *value.value != Value::Undefined => child(ty.ty, value),
         Some(value) => ty.optional || child(ty.ty, value),

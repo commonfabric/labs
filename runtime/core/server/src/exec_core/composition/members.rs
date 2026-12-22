@@ -92,6 +92,8 @@ impl Declaration<'_> {
                 }
             }
         }
+        // Only the read of a view goes on without a value (VIEW-84).
+        arguments.retain(|_, value| value.reason().is_none());
         Ok(arguments)
     }
 }
@@ -256,7 +258,12 @@ impl Frame {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     let datum = lookup(&name, &column.ty, labels);
                     datum.map(|d| {
-                        if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
+                        if wrap_some
+                            && !matches!(
+                                *d.value,
+                                Value::Undefined | Value::Some(_) | Value::Reason(_)
+                            )
+                        {
                             let l = d.label.clone();
                             Datum::new(Value::Some(d), l)
                         } else {
@@ -297,9 +304,8 @@ impl Frame {
                 commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
             });
             let status = unavailable(value.as_ref(), &label, labels)?;
-            let readable = *status.value == Value::Bool(false);
             world.member_unavailable.insert(slot, status);
-            if readable && let Some(value) = value {
+            if let Some(value) = value {
                 world.member_values.insert(slot, value);
             } else {
                 world.member_values.remove(&slot);
@@ -344,7 +350,20 @@ impl Frame {
         counters: &mut EvalCounters,
     ) -> HostResult<Projection> {
         let view = decl.output(name)?;
-        let output = self.read_view(decl, identity, labels, view, counters)?;
+        counters.take_failure();
+        let output = match self.read_view(decl, identity, labels, view, counters) {
+            Ok(output) => output,
+            Err(error) => {
+                // The label says what the failure of the whole view depends on.
+                let mut datum = counters.take_failure().ok_or(error)?;
+                if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
+                    let floor = self.world.policies.get(&policy);
+                    let floor = floor.ok_or("Missing export policy")?;
+                    datum.label = labels.join_ids(&datum.label, floor)?;
+                }
+                return self.projection(view, datum, labels);
+            }
+        };
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
         };
@@ -369,8 +388,9 @@ impl Frame {
         }
         // A direct singleton copy carries the original field's evidence. Comparing
         // the resulting words alone cannot distinguish a copy from a computation.
-        if let Some(input) =
-            commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
+        if datum.reason().is_none()
+            && let Some(input) =
+                commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
             && let Some((row, field)) = self.world.inputs.get(&input)
         {
             let source = self
@@ -393,6 +413,15 @@ impl Frame {
             )?;
             datum.label = labels.intern(certified)?;
         }
+        self.projection(view, datum, labels)
+    }
+
+    fn projection(
+        &self,
+        view: ViewId,
+        datum: Datum,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Projection> {
         if !commonfabric_core_exec::cfc::readable(&datum, self.session.clearance(), labels)? {
             return Err("Unavailable export".into());
         }
@@ -495,7 +524,7 @@ impl Frame {
         let availability = labels.join_ids(&row.existence, &source.label)?;
         let value = Some(&projected.datum).filter(|_| readable);
         let status = unavailable(value, &availability, labels)?;
-        let readable = *status.value == Value::Bool(false);
+        let available = *status.value == Value::Bool(false);
         self.world.member_unavailable.insert(slot, status);
         if readable {
             self.world
@@ -504,7 +533,7 @@ impl Frame {
         } else {
             self.world.member_values.remove(&slot);
         }
-        Ok(readable)
+        Ok(available)
     }
 
     /// Resolves a latest-N listing at the verified slice, after existence filtering.
@@ -619,21 +648,19 @@ impl Frame {
 }
 
 /// Whether a reader finds an export unavailable. `value` is absent if the
-/// reader may not read it. A reader who may learn that its computation failed
-/// learns something about the values it read, so the answer has their label.
+/// reader may not read it. The computation of a value that the reader may read
+/// could have failed or not, so either answer has the label of the value.
 fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> HostResult<Datum> {
     let mut label = label.clone();
-    let failed = value.filter(|v| v.reason().is_some());
-    let mut read: Vec<_> = failed.into_iter().collect();
-    while let Some(part) = read.pop() {
-        label = labels.join_ids(&label, &part.label)?;
-        read.extend(part.children());
+    if let Some(value) = value {
+        let read = value.joined_label(labels)?;
+        label = labels.join_ids(&label, &read)?;
     }
-    let available = value.is_some() && failed.is_none();
+    let available = value.is_some_and(|value| value.reason().is_none());
     Ok(Datum::new(Value::Bool(!available), label))
 }
 
@@ -1052,7 +1079,7 @@ impl Frame {
 }
 
 #[test]
-fn a_reader_who_learns_of_a_failure_gets_the_label_of_what_it_read() {
+fn a_reader_learns_whether_a_value_failed_under_the_label_of_the_value() {
     use commonfabric_core_ir::plan::UnavailableReason;
     use commonfabric_core_kernel::Atom;
     let mut labels = LabelDictionary::new();
@@ -1069,7 +1096,7 @@ fn a_reader_who_learns_of_a_failure_gets_the_label_of_what_it_read() {
     let both = labels.join_ids(&handle, &secret).unwrap();
     let cases = [
         (Some(&failed), true, &both),
-        (Some(&read), false, &handle),
+        (Some(&read), false, &both),
         // A reader who may not read the value gets one answer for both.
         (None, true, &handle),
     ];

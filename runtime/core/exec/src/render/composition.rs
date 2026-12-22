@@ -442,6 +442,11 @@ impl Frame<'_> {
             }
         };
         let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
+        // A position whose child has a failed input shows nothing (LANG-92).
+        if inputs.values().any(|value| value.reason().is_some()) {
+            self.clear(&address, old);
+            return Ok(());
+        }
         let child = match self.snapshot.child(&key, &inputs) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
                 self.slot_error(&address, old);
@@ -727,11 +732,22 @@ impl Evaluator<'_> {
                     })?,
             );
         }
-        let run = self
+        if let Some(reason) = args.iter().find_map(Datum::reason) {
+            let label = args[0].joined_label(labels);
+            let label = label.map_err(|_| Refusal::Refused)?;
+            return Ok((Datum::new(Value::Reason(reason), label), 0));
+        }
+        let mut run = self
             .function(function, args, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;
+        if let Err(fault) = &run.result
+            && fault.fault.is_computation()
+        {
+            let reason = Value::Reason(UnavailableReason::Error);
+            run.result = Ok(Datum::new(reason, fault.label.clone()));
+        }
         cfc::event_admitted(&run, self.session.clearance(), labels)?;
         let value = run.result.map_err(|_| Refusal::Refused)?;
         if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {

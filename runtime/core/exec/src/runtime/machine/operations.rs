@@ -539,7 +539,16 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
                 }
-                let arguments = self.frozen_args(frame, arguments)?;
+                let arguments = match self.frozen_args(frame, arguments) {
+                    Err(Failure(kind))
+                        if *op == LibraryOpId::UNAVAILABLE
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
+                    {
+                        self.branch_on()?;
+                        return self.immutable_result(Value::Bool(true));
+                    }
+                    arguments => arguments?,
+                };
                 self.branch_on()?;
                 if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
                     self.parses(text);
@@ -614,16 +623,28 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
-                    let mut value = world
-                        .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let slot = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // The view goes on without a value the reader may not have.
+                        let status = world.member_unavailable.get(&slot);
+                        return Err(match status {
+                            Some(status) if self.isolated && *status.value == Value::Bool(true) => {
+                                self.use_read_label(&status.label)?;
+                                let reason = Value::Reason(UnavailableReason::Refused);
+                                Failure::unavailable(Datum::new(reason, status.label.clone()))
+                            }
+                            _ => Failure::read_refused(),
+                        });
+                    };
                     self.use_read_label(&value.label)?;
+                    if matches!(*value.value, Value::Reason(_)) {
+                        self.available(value)?;
+                        return Err(Failure::read_refused());
+                    }
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
                             .plan

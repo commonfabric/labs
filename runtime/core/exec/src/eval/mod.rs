@@ -73,6 +73,17 @@ pub struct EvalCounters {
     pub(crate) query_fault_label: Option<TimedLabel>,
 }
 
+impl EvalCounters {
+    /// Takes the reason, with its label, why a view had no result.
+    pub fn take_failure(&mut self) -> Option<Datum> {
+        let outcome = self.unavailable.take()?;
+        Some(Datum::new(
+            Value::Reason(outcome.reason.kind()),
+            outcome.label,
+        ))
+    }
+}
+
 /// One row's version and the label of the writes that advanced it.
 pub struct RowVersion {
     pub version: i64,
@@ -719,7 +730,7 @@ impl<'a> Evaluator<'a> {
             .enumerate()
             .filter_map(|(index, pair)| guarded.binary_search(&index).is_err().then_some(pair))
             .try_for_each(|(ty, value)| {
-                types::check_bound(self.plan(), *ty, value, Some(self.world))
+                types::check_bound(self.plan(), *ty, value, Some(self.world), self.isolated)
             })
     }
 
