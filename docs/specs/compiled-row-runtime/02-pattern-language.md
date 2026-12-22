@@ -590,7 +590,14 @@ ends.
   ([Data model](05-data-model.md#removal)). A handler does not list the
   dependents. A statement about a removed row stays with its issuer and
   matches nothing, and an identifier is never minted twice, so nothing that
-  referred to a removed row comes to refer to a later one.
+  referred to a removed row comes to refer to a later one. A handler that
+  removes a row and then reads or writes one of its fields is a compile
+  error at that use. So is a loop that uses a field of each row it visits
+  and removes a different row of the same collection, because a later step
+  can visit the removed row. The handler reads the field into a `const`
+  before the removal, or collects the rows and removes them after the
+  loop. Where the compiler cannot tell that two names hold one row, the
+  read of a removed row refuses the event.
 
 ### Derived values
 

@@ -8061,6 +8061,122 @@ export default pattern((s: PatternState<State>) => ({{ h: h(s) }}));"#
     assert_eq!(d.line, 9, "{d:?}");
 }
 
+const REMOVAL: &str = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+interface Item { name: string; group: string }
+type State = { items: Item[]; log: { text: string }[] };
+HELPER
+const h = handler<{ name: string }, State>(({ name }, s) => {
+  const it = s.items.find((i) => i.name === name);
+  if (it === undefined) return;
+BODY
+});
+export default pattern((s: PatternState<State>) => ({ h: h(s) }));"#;
+
+fn removal(helper: &str, body: &str) -> CompileRequest {
+    request(&REMOVAL.replace("HELPER", helper).replace("BODY", body))
+}
+
+#[test]
+fn a_handler_cannot_use_a_row_after_removing_it() {
+    let drop = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): void { s.items.remove(item); }";
+    let label = "function label(item: Item): string { return item.name; }";
+    for (helper, body, line) in [
+        ("", "s.items.remove(it);\ns.log.push({ text: it.name });", 9),
+        ("", "s.items.remove(it);\nit.name = 'b';", 9),
+        (
+            "",
+            "s.items.remove(it);\nconst { group } = it;\ns.log.push({ text: group });",
+            9,
+        ),
+        (
+            "",
+            "const other = it;\ns.items.remove(other);\ns.log.push({ text: it.name });",
+            10,
+        ),
+        (
+            "",
+            "if (name === 'a') {\ns.items.remove(it);\n}\ns.log.push({ text: it.name });",
+            11,
+        ),
+        (drop, "drop(s, it);\ns.log.push({ text: it.name });", 9),
+        (
+            label,
+            "s.items.remove(it);\ns.log.push({ text: label(it) });",
+            4,
+        ),
+    ] {
+        let d = refused(&removal(helper, body), "LANG-44");
+        assert_eq!(d.line, line, "{body} {d:?}");
+        assert!(d.message.contains("removed this row on line"), "{d:?}");
+        assert!(d.message.contains("before the removal"), "{d:?}");
+    }
+}
+
+#[test]
+fn a_loop_cannot_use_rows_that_an_earlier_step_removed() {
+    for (body, line) in [
+        (
+            "for (const row of s.items) {\nconst first = s.items.find((i) => i.group === name);\nif (first !== undefined) s.items.remove(first);\ns.log.push({ text: row.name });\n}",
+            11,
+        ),
+        (
+            "for (const row of s.items) {\nfor (const other of s.items) {\nif (other.group === row.group) s.items.remove(other);\n}\n}",
+            10,
+        ),
+        (
+            "for (const n of ['a', 'b']) {\nif (it.name === n) s.items.remove(it);\n}",
+            9,
+        ),
+    ] {
+        let d = refused(&removal("", body), "LANG-44");
+        assert_eq!(d.line, line, "{body} {d:?}");
+        assert!(d.message.contains("after the loop"), "{d:?}");
+    }
+}
+
+#[test]
+fn a_removal_leaves_other_rows_and_paths_usable() {
+    for body in [
+        "const old = it.name;\ns.items.remove(it);\ns.log.push({ text: old });",
+        "if (name === 'a') {\ns.items.remove(it);\nreturn;\n}\ns.log.push({ text: it.name });",
+        "if (name === 'a') {\ns.items.remove(it);\n} else {\ns.log.push({ text: it.name });\n}",
+        "for (const row of s.items) {\nif (row.name === name) s.items.remove(row);\n}",
+        "const gone: Item[] = [];\nfor (const row of s.items) {\nif (row.group === it.group) gone.push(row);\n}\nfor (const row of gone) s.items.remove(row);",
+        "for (const n of ['a', 'b']) {\nconst row = s.items.find((i) => i.name === n);\nif (row !== undefined) {\ns.log.push({ text: row.name });\ns.items.remove(row);\n}\n}",
+    ] {
+        accepted(&removal("", body));
+    }
+    let take = "function take(s: PatternState<Pick<State, 'items'>>, item: Item): string { const old = item.name; s.items.remove(item); return old; }";
+    accepted(&removal(
+        take,
+        "const text = name === 'a' ? take(s, it) : it.name;\ns.log.push({ text });",
+    ));
+}
+
+#[test]
+fn a_switch_case_starts_with_the_rows_from_before_the_switch() {
+    let source = |after: &str| {
+        format!(
+            r#"import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+interface Item {{ name: string }}
+interface Entry {{ text: string }}
+type Action = {{ kind: 'remove' }} | {{ kind: 'note'; text: string }};
+interface State {{ items: Item[]; log: Entry[] }}
+const act = handler<{{ it: Item; action: Action }}, State>(({{ it, action }}, s) => {{
+switch (action.kind) {{
+case 'remove': s.items.remove(it); break;
+case 'note': s.log.push({{ text: it.name }}); break;
+}}
+{after}
+}});
+export default pattern((s: PatternState<State>) => ({{ act: act(s) }}));"#
+        )
+    };
+    accepted(&request(&source("")));
+    let d = refused(&request(&source("it.name = 'b';")), "LANG-44");
+    assert_eq!(d.line, 11);
+}
+
 #[test]
 fn identifies_the_computed_local_at_the_callback_capture() {
     let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';

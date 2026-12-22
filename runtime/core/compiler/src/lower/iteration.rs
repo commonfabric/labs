@@ -197,6 +197,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        let row = item.id;
         let plan = replay.then(|| self.plan.clone());
         let sinks = self.sinks.len();
         let notices = self.notices.len();
@@ -207,6 +208,7 @@ impl<'a> Lower<'a, '_> {
                 flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
             )?;
             let mut body = inner.clone_with_budget(self.graph.budget)?;
+            body.rows = f.rows.step();
             let mut item = item.clone();
             // Appended scalars carry their influences on the array itself.
             if live_length {
@@ -219,6 +221,9 @@ impl<'a> Lower<'a, '_> {
                 body.refresh(acc);
             }
             let (reads, update) = step(self, &mut body, item, index, carried.as_ref())?;
+            if !body.pure && matches!(body.block.exit, Exit::Yield { .. }) {
+                self.check_loop_rows(f, &body, row, element)?;
+            }
             if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
                 return Err(body.fail("use a conditional expression inside the loop"));
             }

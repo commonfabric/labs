@@ -613,6 +613,9 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
+        if self.is_row(&value) {
+            self.use_row(f, links[0].object(), links[0].span())?;
+        }
         for link in links {
             let (_, name) = link
                 .static_property_info()
@@ -1291,6 +1294,7 @@ impl<'a> Lower<'a, '_> {
             })?;
         let mut arms = Map::new();
         let mut trace = union.trace.clone();
+        let rows = f.rows.clone();
         for (index, case) in sw.cases.iter().enumerate() {
             let Some(Expression::StringLiteral(s)) = &case.test else {
                 return Err(self.plan_error(&f.file, case.span, "use literal cases"));
@@ -1303,6 +1307,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
                 as u32;
             let mut arm = self.branch_frame(f, tag)?;
+            arm.rows = rows.clone();
             arm.branch.extend(union.trace.clone());
             arm.returns = result;
             let terminated = self.case_body(&mut arm, &case.consequent)?;
