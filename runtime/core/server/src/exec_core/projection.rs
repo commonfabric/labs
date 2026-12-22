@@ -522,6 +522,12 @@ impl Read<'_> {
             let restrict_index = !plan.interface.field_scopes.is_empty() || selection.scoped();
             let mut counters = EvalCounters::default();
             let walk = self.store.read_accounted(|snapshot| {
+                // Input singletons can have synthetic defaults or reference
+                // values that supersede the stored columns in this projection.
+                let stored_collection = |relation| {
+                    !projection.expired.contains(&relation)
+                        && !self.policy.inputs.values().any(|f| f.relation == relation)
+                };
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
@@ -550,6 +556,7 @@ impl Read<'_> {
                         let source = &plan.relations[&relation];
                         if matches!(source.source, RelationSource::Stored)
                             && !source.allow_skip
+                            && stored_collection(relation)
                             && cursor::local_fields(plan, relation)
                             && !directory.borrowed.contains_key(&relation)
                             && (projection.loaded.contains(&relation)
@@ -662,16 +669,10 @@ impl Read<'_> {
                                     |r| {
                                         // Hydration checks reference types against all
                                         // visible headers, including expired targets.
-                                        // Singletons can have synthetic default rows.
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && !projection.expired.contains(&r)
-                                            && !self
-                                                .policy
-                                                .inputs
-                                                .values()
-                                                .any(|f| f.relation == r))
+                                            && stored_collection(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
