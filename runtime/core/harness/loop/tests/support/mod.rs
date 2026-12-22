@@ -693,6 +693,7 @@ impl Destinations for Config {
 /// A clock a test moves.
 pub struct TestClock {
     now: watch::Sender<u64>,
+    active: watch::Sender<u64>,
     /// How far each reading moves the clock.
     pub tick: AtomicU64,
 }
@@ -700,6 +701,18 @@ pub struct TestClock {
 impl TestClock {
     pub fn advance(&self, by: u64) {
         self.now.send_modify(|now| *now += by);
+        self.active.send_modify(|active| *active += by);
+    }
+
+    /// Advances only wall-clock time, simulating OS sleep where monotonic
+    /// active uptime pauses.
+    pub fn advance_wall(&self, by: u64) {
+        self.now.send_modify(|now| *now += by);
+    }
+
+    /// Advances only monotonic active time.
+    pub fn advance_active(&self, by: u64) {
+        self.active.send_modify(|active| *active += by);
     }
 }
 
@@ -708,6 +721,7 @@ impl Clock for TestClock {
         let tick = self.tick.load(Ordering::SeqCst);
         if tick > 0 {
             self.now.send_modify(|now| *now += tick);
+            self.active.send_modify(|active| *active += tick);
         }
         Timestamp(*self.now.borrow())
     }
@@ -717,6 +731,17 @@ impl Clock for TestClock {
         Box::pin(async move {
             // The sender lives as long as the test's world.
             let _ = now.wait_for(|now| *now >= time.0).await;
+        })
+    }
+
+    fn active_ms(&self) -> u64 {
+        *self.active.borrow()
+    }
+
+    fn at_active(&self, at_ms: u64) -> BoxFuture<'static, ()> {
+        let mut active = self.active.subscribe();
+        Box::pin(async move {
+            let _ = active.wait_for(|now| *now >= at_ms).await;
         })
     }
 }
@@ -1000,6 +1025,7 @@ impl World {
         let config = Arc::new(config);
         let clock = Arc::new(TestClock {
             now: watch::channel(1_000).0,
+            active: watch::channel(1_000).0,
             tick: AtomicU64::new(0),
         });
         let notices = Arc::new(Collected::default());

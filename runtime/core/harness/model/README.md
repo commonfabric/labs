@@ -206,7 +206,7 @@ cannot be read fails the attempt before any request.
 
 A request that is open across a sleep ends when the gateway has sent nothing for
 the entry's `bounds.idle_ms`, counted in time the machine is awake, as a failure
-that may be sent again. The default of `idle_ms` is ten minutes. The binary
+that may be sent again. The default of `idle_ms` is two minutes. The binary
 decides whether to add a watch, or to state a shorter `idle_ms` for a harness
 that runs on a machine that sleeps.
 

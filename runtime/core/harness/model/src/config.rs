@@ -219,7 +219,7 @@ impl Default for Bounds {
         Self {
             response_bytes: 32 * 1024 * 1024,
             connect_ms: 30_000,
-            idle_ms: 600_000,
+            idle_ms: 120_000,
             retry_delay_ms: 1_000,
         }
     }

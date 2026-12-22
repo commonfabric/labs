@@ -4828,3 +4828,74 @@ async fn an_oversized_view_without_raw_content_is_stored_as_sorted_json() {
     assert!(file.digest.as_str().starts_with("894bd68d"));
     assert_eq!(file.digest, Digest::of(&bytes));
 }
+
+#[tokio::test]
+async fn wall_clock_sleep_jump_does_not_expire_active_elapsed_limit() {
+    use harness_records::Timestamp;
+
+    let mut prof = profile();
+    prof.limits.elapsed_ms = 500;
+    let seen_deadlines = Arc::new(std::sync::Mutex::new(Vec::<Timestamp>::new()));
+    let clock_slot: Arc<std::sync::Mutex<Option<Arc<TestClock>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let deadlines_ref = Arc::clone(&seen_deadlines);
+    let clock_ref = Arc::clone(&clock_slot);
+    let sleep_tool = tool_with(descriptor("look", ToolEffect::Read), move |call| {
+        let mut seen = deadlines_ref.lock().unwrap();
+        seen.push(call.context.deadline);
+        if seen.len() == 1 {
+            // Simulate a 20-minute laptop sleep (far past elapsed_ms = 500)
+            // with only 50 ms of active execution time elapsed.
+            let clock = clock_ref.lock().unwrap().clone().unwrap();
+            clock.advance_wall(1_200_000);
+            clock.advance_active(50);
+        }
+        Ok(outcome("ok", Some(Label::default())))
+    });
+
+    let world = World::new(prof.clone(), vec![sleep_tool]);
+    *clock_slot.lock().unwrap() = Some(Arc::clone(&world.clock));
+    world.script.push([
+        calls(&[("look", json!({}))]),
+        calls(&[("look", json!({}))]),
+        says("awake and finished"),
+    ]);
+    let session = world.open("sleep-survive").await;
+    let report = world.turn(&session, vec![command("continue")]).await;
+    assert!(
+        matches!(report.outcome, RunOutcome::Completed { .. }),
+        "unexpected outcome: {:?}",
+        report.outcome
+    );
+
+    let deadlines = seen_deadlines.lock().unwrap().clone();
+    assert_eq!(deadlines.len(), 2);
+    // Pre-sleep call received start(1_000) + 500 = 1_500; post-sleep call
+    // received post-sleep wall(1_201_000) + remaining active(450) = 1_201_450.
+    assert_eq!(deadlines[0], Timestamp(1_500));
+    assert_eq!(deadlines[1], Timestamp(1_201_450));
+
+    // Genuine active elapsed time reaching elapsed_ms still stops the run.
+    let expire_clock_slot: Arc<std::sync::Mutex<Option<Arc<TestClock>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let expire_clock_ref = Arc::clone(&expire_clock_slot);
+    let slow_tool = tool_with(descriptor("look", ToolEffect::Read), move |_| {
+        let clock = expire_clock_ref.lock().unwrap().clone().unwrap();
+        clock.advance_active(500);
+        Ok(outcome("ok", Some(Label::default())))
+    });
+    let world_expire = World::new(prof, vec![slow_tool]);
+    *expire_clock_slot.lock().unwrap() = Some(Arc::clone(&world_expire.clock));
+    world_expire
+        .script
+        .push([calls(&[("look", json!({}))]), says("too late")]);
+    let session_expire = world_expire.open("active-expire").await;
+    let expired = world_expire
+        .turn(&session_expire, vec![command("run slow")])
+        .await;
+    assert_eq!(
+        failure_of(&expired.outcome).limit,
+        Some(LimitName::ElapsedTime)
+    );
+}
