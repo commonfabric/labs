@@ -193,12 +193,12 @@ the domains listed there. A passing run covers only the selected revision,
 cases and projections. The public correspondence check reads the committed
 snapshot and never needs the private checkout.
 
-A separate Lean package in that repository checks the extracted native
-functions for atom order, CNF order, store updates, integrity join and label
-join at its pinned revision. The last three exclude pending claims. Label
-join also bounds the combined clause count. These results rely on the
-translation and standard library models. They cover the simple decisions
-and make no claim about host inputs or compiled machine code.
+A separate Lean package in that repository checks extracted native
+decisions against the model at its pinned revision. Its coverage table
+lists the theorem for each result, the build and the input conditions.
+Some results describe only a local step or a projection of a decision.
+They rely on the translation and standard library models. They make no
+claim about host inputs or compiled machine code.
 
 ## Failure modes this design rules out
 
