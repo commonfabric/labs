@@ -42,7 +42,6 @@ const MAX_TITLE_CHARS = 200;
 export const BROWSING_TOOL_ERROR_CODES = [
   "invalid_input",
   "not_allowed",
-  "host_unavailable",
   "command_failed",
   "stale_ref",
   "owner_only_field",
@@ -307,8 +306,8 @@ const READS: ReadonlySet<BrowserHostPageOperation["action"]> = new Set([
  * subagent owes, records what the result reported, which is what that answer
  * may name.
  *
- * The call waits for the host however long it takes, since a hand-off waits
- * for the person, and ends early only when the run's signal aborts.
+ * The call waits for the host or the run's abort signal. A failed callback
+ * throws because the host may already have performed the operation.
  */
 export const performOnSession = async (
   context: HarnessToolContext,
@@ -358,16 +357,11 @@ export const performOnSession = async (
       context.toolInputCfcLabel?.confidentiality ?? [],
     );
   }
-  let result;
-  try {
-    result = await sessions.perform(session.name, operation, context.signal);
-  } catch (error) {
-    context.signal?.throwIfAborted();
-    return errorOutput(
-      "host_unavailable",
-      `the browser host could not be reached: ${describeFailure(error)}`,
-    );
-  }
+  const result = await sessions.perform(
+    session.name,
+    operation,
+    context.signal,
+  );
   const current = sessions.session(session.name) ?? session;
   if (result.status !== "ok") {
     // The host's words may quote the page, and its address, so they carry the

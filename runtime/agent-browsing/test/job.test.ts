@@ -27,6 +27,13 @@ const start = {
   input: { request: true },
 };
 const site = "https://bakery.example";
+const stockNeed = {
+  what: "loaves",
+  level: "exact",
+  schema: { type: "boolean" },
+  why: "Check stock",
+  to: "task",
+};
 const research = {
   action: "open",
   kind: "read-only",
@@ -292,6 +299,198 @@ describe("Weaver browsing jobs", () => {
     expect(last?.content).toContain("Do not repeat");
   });
 
+  it("keeps the previous run's count and pending site values when a fresh reading run is interrupted", async () => {
+    const reading = Promise.withResolvers<void>();
+    const supplied = { ...stockNeed, value: true };
+    const original = { ...supplied, what: "original", to: { site } };
+    const { job, receipts } = fixture(async (spec, call, signal) => {
+      if (spec.role === "reading") {
+        reading.resolve();
+        return await new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        });
+      }
+      if (spec.role === "consent-checker") {
+        await call("answer", { value: "request 1" });
+        return;
+      }
+      expect(spec.role).toBe("main");
+      if (!spec.history) return "first";
+      const opened = await call("browser_sessions", {
+        ...research,
+        kind: "locked-down",
+        purpose: "Check stock",
+      });
+      expect(opened.view.released).toMatchObject([{ what: "original" }]);
+      return "continued";
+    });
+    const first = await job.start({
+      ...start,
+      input: {
+        request: true,
+        needs: [
+          original,
+          ...Array.from(
+            { length: 8 },
+            () => ({ ...stockNeed, value: "invalid" }),
+          ),
+        ],
+      },
+    });
+    expect(first.checkpoint?.needs).toBe(8);
+    const next = job.start({
+      ...start,
+      call: "fresh",
+      input: {
+        request: true,
+        needs: [{ ...original, what: "abandoned" }, { ...stockNeed, at: site }],
+      },
+    });
+    await reading.promise;
+    job.interrupt();
+    const interrupted = await next;
+    expect(interrupted.view.status).toBe("interrupted");
+    expect(interrupted.checkpoint?.history).toEqual(first.checkpoint?.history);
+    expect(interrupted.checkpoint?.needs).toBe(8);
+    const continued = await job.start({
+      ...start,
+      call: "continue",
+      input: { request: true, continues: true, needs: [supplied] },
+    });
+    expect(continued.view).toMatchObject({
+      answer: "continued",
+      needs: ["none"],
+    });
+    expect(receipts.filter((r) => r.type === "need").at(-1)).toMatchObject({
+      outcome: "refused",
+      reason: "count",
+    });
+  });
+
+  it("fails the job without a checkpoint when a research browser callback rejects", async () => {
+    const { host, browser } = fixture(async (spec, call) => {
+      if (spec.role === "research") {
+        await call("browse", { action: "snapshot" });
+        return;
+      }
+      const opened = await call("browser_sessions", research);
+      await call("ask_agent", {
+        role: "research",
+        session: session(opened.view.session),
+        question: "Open?",
+        answer: { type: "boolean" },
+      });
+    });
+    const job = new BrowsingJob(open, {
+      ...host,
+      browser: {
+        perform: (request, signal) => {
+          if (request.operation.action === "snapshot") {
+            throw new Error("Invalid browser response");
+          }
+          return browser.perform(request, signal);
+        },
+      },
+    });
+    await expect(job.start(start)).rejects.toThrow("Invalid browser response");
+    expect(job.checkpoint()).toBeNull();
+  });
+
+  it("returns an ordinary browser refusal to the researcher with its page label", async () => {
+    const { job, browser } = fixture(async (spec, call) => {
+      if (spec.role === "research") {
+        browser.refuseNext("snapshot", {
+          status: "failed",
+          message: "Could not read",
+          page: { url: site + "/", title: "Shop", site, sites: [site] },
+        });
+        const refused = await call("browse", { action: "snapshot" });
+        expect(refused.view.status).toBe("error");
+        expect(refused.label.confidentiality).toContainEqual(
+          expect.objectContaining({ type: CFC_ATOM_TYPE.Caveat }),
+        );
+        return;
+      }
+      const opened = await call("browser_sessions", research);
+      const answer = await call("ask_agent", {
+        role: "research",
+        session: session(opened.view.session),
+        question: "Open?",
+        answer: { type: "boolean" },
+      });
+      expect(answer.view.status).toBe("no-answer");
+      return "No answer";
+    });
+    const result = await job.start(start);
+    expect(result.view.status).toBe("answered");
+    expect(result.checkpoint).not.toBeNull();
+  });
+
+  it("records each need refused by the start's consent check", async () => {
+    const { job, receipts } = fixture((spec) => {
+      expect(spec.role).toBe("consent-checker");
+      return Promise.resolve(undefined);
+    }, { ...open, givenMore: true });
+    const needs = ["bread", "milk"].map((what) => ({
+      ...stockNeed,
+      what,
+      value: true,
+    }));
+    const result = await job.start({
+      ...start,
+      input: { request: true, needs },
+    });
+    expect(result.view).toMatchObject({ code: "refused" });
+    const checker = receipts.find((r) => r.type === "subagent");
+    expect(checker?.label?.confidentiality).toContainEqual(
+      expect.objectContaining({ type: CFC_ATOM_TYPE.Caveat }),
+    );
+    expect(receipts.filter((r) => r.type === "need")).toMatchObject(
+      needs.map(({ what }) => ({
+        need: { what },
+        outcome: "refused",
+        reason: "no-basis",
+        label: checker?.label,
+      })),
+    );
+    expect(receipts.filter((r) => r.type === "answer")).toMatchObject([{
+      subagent: checker?.id,
+      status: "no-answer",
+      label: checker?.label,
+    }]);
+  });
+
+  it("records refused needs once when the starter lacks a valid label or consent", async () => {
+    const needs = [{ ...stockNeed, value: true }];
+    const unexpected = () => Promise.reject(new Error("Unexpected model call"));
+    const { job, receipts } = fixture(unexpected, {
+      ...open,
+      authorizedBy: undefined,
+      grant: { want: "w", text: open.task },
+    });
+    const input = { request: true, needs };
+    const label = {
+      confidentiality: [{
+        type: CFC_ATOM_TYPE.User,
+        subject: "did:key:another",
+      }],
+    };
+    expect((await job.start({ ...start, input, label })).view).toMatchObject({
+      code: "not_allowed",
+    });
+    job.revoke(false);
+    expect((await job.start({ ...start, call: "revoked", input })).view)
+      .toMatchObject({
+        code: "refused",
+      });
+    expect(receipts.filter((r) => r.type === "need")).toMatchObject([
+      { outcome: "refused", reason: "label", label },
+      { outcome: "refused", reason: "consent-ended", label },
+    ]);
+  });
+
   it("records a failed reading model as a failed need and closes its temporary scope", async () => {
     const { job, browser, receipts } = fixture((spec) => {
       if (spec.role === "reading") throw new ModelFailure();
@@ -301,14 +500,7 @@ describe("Weaver browsing jobs", () => {
       ...start,
       input: {
         request: true,
-        needs: [{
-          what: "loaves",
-          level: "exact",
-          schema: { type: "boolean" },
-          why: "Check stock",
-          to: "task",
-          at: site,
-        }],
+        needs: [{ ...stockNeed, at: site }],
       },
     });
     expect(result.view.status).toBe("answered");
@@ -329,14 +521,7 @@ describe("Weaver browsing jobs", () => {
         ...start,
         input: {
           request: true,
-          needs: [{
-            what: "loaves",
-            level: "exact",
-            schema: { type: "boolean" },
-            why: "Check stock",
-            to: "task",
-            at: site,
-          }],
+          needs: [{ ...stockNeed, at: site }],
         },
       }),
     ).rejects.toThrow();
@@ -349,7 +534,7 @@ describe("Weaver browsing jobs", () => {
 
   it("checks a sign-in before exposing the session to a logged-in agent", async () => {
     const checks: string[] = [];
-    const { job, browser } = fixture(async (spec, call) => {
+    const { job, browser, receipts } = fixture(async (spec, call) => {
       switch (spec.role) {
         case "consent-checker":
           await call("answer", { value: "request 1" });
@@ -413,6 +598,18 @@ describe("Weaver browsing jobs", () => {
     });
     expect((await job.start(start)).view.status).toBe("answered");
     expect(checks.length).toBeGreaterThanOrEqual(3);
+    const launches = receipts.filter((r) => r.type === "subagent");
+    const answers = receipts.filter((r) => r.type === "answer");
+    expect(answers).toHaveLength(launches.length);
+    for (const launch of launches) {
+      const answer = answers.find((a) => a.subagent === launch.id);
+      expect(answer).toMatchObject({ status: "answered", run: launch.run });
+      if (launch.role === "checker" || launch.role === "consent-checker") {
+        expect(answer).not.toHaveProperty("value");
+      } else {
+        expect(answer?.value).toBe(true);
+      }
+    }
     expect(browser.requests.filter((r) => r.operation.action === "sign-in"))
       .toHaveLength(1);
   });
@@ -448,14 +645,7 @@ describe("Weaver browsing jobs", () => {
       ...start,
       input: {
         request: true,
-        needs: [{
-          what: "loaves",
-          level: "exact",
-          schema: { type: "boolean" },
-          why: "Check stock",
-          to: "task",
-          at: site,
-        }],
+        needs: [{ ...stockNeed, at: site }],
       },
     });
     expect(result.view.status).toBe("answered");
@@ -513,6 +703,15 @@ describe("Weaver browsing jobs", () => {
     });
     job.message("Use my work postal code only", "intent-2");
     expect((await job.start(start)).view.status).toBe("answered");
+    const finder = receipts.find((r) => r.type === "subagent");
+    expect(finder?.role).toBe("finder");
+    const answers = receipts.filter((r) => r.type === "answer");
+    expect(answers).toMatchObject([{
+      subagent: finder?.id,
+      status: "answered",
+      label: finder?.label,
+    }]);
+    expect(answers[0]).not.toHaveProperty("value");
     expect(receipts.find((r) => r.type === "need")).toMatchObject({
       evidence: expect.arrayContaining([
         expect.objectContaining({ intentId: "intent-2" }),

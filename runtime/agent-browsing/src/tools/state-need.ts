@@ -362,7 +362,7 @@ export const stateNeedTool: HarnessToolDefinition<
     // A need read at a site has a basis whatever its destination.
     let counted: number | undefined;
     if (site === null || "read" in answering) {
-      if (site === null && sessions.taskNeeds >= MAX_TASK_RELEASES) {
+      if (site === null && sessions.needs.taskNeeds >= MAX_TASK_RELEASES) {
         return uncounted();
       }
       basis = needBasisOf(pc);
@@ -397,7 +397,7 @@ export const stateNeedTool: HarnessToolDefinition<
     }
     if (site === null) {
       // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
-      counted = sessions.claimTaskNeed();
+      counted = sessions.needs.claimTaskNeed();
       if (counted === undefined) return uncounted();
     }
     // A need keeps its count once its search reaches anything that depends
@@ -747,7 +747,7 @@ export const stateNeedTool: HarnessToolDefinition<
       }
       return holding(released);
     } finally {
-      if (counted !== undefined && !reached) sessions.releaseTaskNeed();
+      if (counted !== undefined && !reached) sessions.needs.releaseTaskNeed();
     }
   },
 };

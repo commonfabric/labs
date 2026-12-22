@@ -275,6 +275,39 @@ describe("Browsing on private pipes", () => {
     channel.close();
   });
 
+  it("retains the sites of a failed console navigation on later calls", async () => {
+    const { channel, next } = pipes();
+    channel.receive({ id: "one", method: "openConsole", params: { person } });
+    await next();
+    const sites = ["https://bakery.example", "https://frame.example"];
+    const label = { confidentiality: browsingResultConfidentiality(sites, []) };
+    channel.receive({
+      id: "open",
+      method: "browser",
+      params: { ...verified, input: { action: "open", url: page.url } },
+    });
+    const open = await next();
+    expect(open.method).toBe("browser");
+    channel.receive({
+      id: open.id,
+      result: {
+        status: "failed",
+        message: "Navigation failed",
+        page: { ...page, site: sites[0], sites },
+      },
+    });
+    expect((await next()).result).toMatchObject({ label });
+    channel.receive({
+      id: "again",
+      method: "browser",
+      params: { ...verified, input: { action: "snapshot" } },
+    });
+    const snapshot = await next();
+    channel.receive({ id: snapshot.id, result: { status: "ok", page } });
+    expect((await next()).result).toMatchObject({ label });
+    channel.close();
+  });
+
   it("allows only public handles on an unnamed page and stops reading at handoff", async () => {
     const { channel, next } = pipes();
     channel.receive({ id: "one", method: "openConsole", params: { person } });

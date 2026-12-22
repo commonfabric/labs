@@ -123,18 +123,20 @@ export class ConsoleBrowser {
     this.#busy = true;
     try {
       const result = await this.#host.perform({ operation }, this.#stop.signal);
+      const origin = result.page && httpOriginOf(result.page.url);
+      if (result.page) {
+        joinClauses(
+          this.#held,
+          browsingResultConfidentiality(
+            result.page.sites ?? (origin ? [origin] : []),
+            [],
+          ),
+        );
+      }
       if (result.status !== "ok") {
         return failure("Browser operation refused (" + result.status + ")");
       }
       if (operation.action === "handoff") this.#handedOff = true;
-      const origin = httpOriginOf(result.page.url);
-      joinClauses(
-        this.#held,
-        browsingResultConfidentiality(
-          result.page.sites ?? (origin ? [origin] : []),
-          [],
-        ),
-      );
       const label = { confidentiality: [...this.#held] };
       if (this.#handedOff) {
         return {

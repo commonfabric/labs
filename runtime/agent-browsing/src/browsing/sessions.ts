@@ -305,6 +305,69 @@ export const BROWSING_SCOPE_ENDED = "the browsing scope has ended";
 export const BROWSING_GRANT_ENDED =
   "the standing grant this rested on has ended";
 
+/** The task allowance and undelivered site values of one main run. */
+class RunNeeds {
+  /** How many needs to its task this run has counted. */
+  #taskNeeds = 0;
+
+  /** The values the run's starter released to each site, until delivered. */
+  #heldForSites = new Map<string, BrowsingHeldValue[]>();
+
+  /** Constructs an instance with the previous run's needs on continuation. */
+  constructor(previous?: RunNeeds) {
+    if (previous) {
+      this.#taskNeeds = previous.#taskNeeds;
+      // Each addition replaces the entire array for its site.
+      this.#heldForSites = new Map(previous.#heldForSites);
+    }
+  }
+
+  /**
+   * How many needs to its task this run has counted: each that has an
+   * outcome, a value or none, and each whose search is still under way.
+   */
+  get taskNeeds(): number {
+    return this.#taskNeeds;
+  }
+
+  /**
+   * Counts one more need to the task, before anything is searched for it, and
+   * returns how many were counted before it, or `undefined` when the run can
+   * count no more (CFC §13.13.19.13). It does not wait, so needs stated at
+   * once are counted one at a time.
+   */
+  claimTaskNeed(): number | undefined {
+    if (this.#taskNeeds >= MAX_TASK_RELEASES) {
+      return undefined;
+    }
+    return this.#taskNeeds++;
+  }
+
+  /** Gives back the count of a need whose search came to no outcome. */
+  releaseTaskNeed(): void {
+    if (this.#taskNeeds > 0) this.#taskNeeds--;
+  }
+
+  /**
+   * Holds `value`, a reference to a value the run's starter released to
+   * `site`, until the main agent opens a locked-down session bound to that
+   * site: a main agent that holds a released value opens no session.
+   */
+  holdForSite(site: string, value: BrowsingHeldValue): void {
+    this.#heldForSites.set(site, [
+      ...this.#heldForSites.get(site) ?? [],
+      value,
+    ]);
+  }
+
+  /** Takes the values held for `site`, which are then held no longer. */
+  takeHeldForSite(site: string): BrowsingHeldValue[] {
+    const held = this.#heldForSites.get(site) ?? [];
+    this.#heldForSites.delete(site);
+    return held;
+  }
+}
+
 /** The harness's record of a browsing scope; see the module header. */
 export class BrowsingSessions {
   #host: HarnessBrowserHost;
@@ -333,11 +396,7 @@ export class BrowsingSessions {
   #declined = new Map<string, readonly CfcConfClause[]>();
   #task: BrowsingTask;
 
-  /** How many needs to its task this run has counted. */
-  #taskNeeds = 0;
-
-  /** The values the run's starter released to each site, until delivered. */
-  #heldForSites = new Map<string, BrowsingHeldValue[]>();
+  #needs = new RunNeeds();
 
   /**
    * The sessions that an agent of the run ran a script in, gave input or
@@ -732,7 +791,10 @@ export class BrowsingSessions {
       this.#written.delete(session);
       return result;
     }
-    if ("session" in result) {
+    if (
+      operation.action === "session-open" && result.status === "ok" &&
+      "session" in result
+    ) {
       const { kind, site } = result.session;
       this.#sessions.set(session, newRecord(session, kind, site));
       if (kind === "locked-down" && site !== null) {
@@ -994,60 +1056,23 @@ export class BrowsingSessions {
     return this.#declined.get(`${kind} ${site}`);
   }
 
-  /**
-   * How many needs to its task this run has counted: each that has an
-   * outcome, a value or none, and each whose search is still under way.
-   */
-  get taskNeeds(): number {
-    return this.#taskNeeds;
+  /** The needs belonging to the latest main run. */
+  get needs(): RunNeeds {
+    return this.#needs;
   }
 
   /**
-   * Counts one more need to the task, before anything is searched for it, and
-   * returns how many were counted before it, or `undefined` when the run can
-   * count no more (CFC §13.13.19.13). It does not wait, so needs stated at
-   * once are counted one at a time.
+   * Stages a start's needs until its main run takes over the history. An
+   * interrupted reading run leaves the previous main run continuable.
    */
-  claimTaskNeed(): number | undefined {
-    if (this.#taskNeeds >= MAX_TASK_RELEASES) {
-      return undefined;
-    }
-    return this.#taskNeeds++;
-  }
-
-  /** Gives back the count of a need whose search came to no outcome. */
-  releaseTaskNeed(): void {
-    if (this.#taskNeeds > 0) this.#taskNeeds--;
-  }
-
-  /**
-   * Starts another run in the scope, whose starter's job these sessions are
-   * (CFC BD33): it has counted no need to its task, and nothing is held for
-   * its sites. What the person declined in the job's earlier runs stays
-   * declined.
-   */
-  startRun(): void {
-    this.#taskNeeds = 0;
-    this.#heldForSites.clear();
-  }
-
-  /**
-   * Holds `value`, a reference to a value the run's starter released to
-   * `site`, until the main agent opens a locked-down session bound to that
-   * site: a main agent that holds a released value opens no session.
-   */
-  holdForSite(site: string, value: BrowsingHeldValue): void {
-    this.#heldForSites.set(site, [
-      ...this.#heldForSites.get(site) ?? [],
-      value,
-    ]);
-  }
-
-  /** Takes the values held for `site`, which are then held no longer. */
-  takeHeldForSite(site: string): BrowsingHeldValue[] {
-    const held = this.#heldForSites.get(site) ?? [];
-    this.#heldForSites.delete(site);
-    return held;
+  prepareRun(continues: boolean) {
+    const needs = new RunNeeds(continues ? this.#needs : undefined);
+    return {
+      needs,
+      commit: () => {
+        this.#needs = needs;
+      },
+    };
   }
 
   /** Records `receipt` for the person to inspect. */

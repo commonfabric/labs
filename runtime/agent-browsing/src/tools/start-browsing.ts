@@ -59,7 +59,6 @@ import {
   validateNeedValue,
   withoutCardNumbers,
 } from "../browsing/needs.ts";
-import type { ReadingRunOutcome } from "../browsing/reading.ts";
 import {
   BROWSING_CONSENT_ENDED,
   BROWSING_GRANT_ENDED,
@@ -244,9 +243,6 @@ export const startBrowsingTool: HarnessToolDefinition<
     // standing grant it may rest on that ends before the start starts nothing.
     let grant = sessions.standingGrantEnds;
     const grantEnded = () => grant?.aborted === true;
-    if (!sessions.consented) {
-      return fail("refused", BROWSING_CONSENT_ENDED);
-    }
     const request = input.request === true;
     const own = input.task;
     if (request === (own !== undefined)) {
@@ -323,6 +319,7 @@ export const startBrowsingTool: HarnessToolDefinition<
       const taskText = request
         ? continues ? starter.latestWords : starter.words.join("\n\n")
         : withoutCardNumbersIn(own ?? "");
+      const startLabel = "refused" in release ? held : release.confidentiality;
       const record = (
         outcome: BrowsingStartReceipt["outcome"],
         basis: BrowsingStartReceipt["basis"],
@@ -339,21 +336,39 @@ export const startBrowsingTool: HarnessToolDefinition<
           basis,
           ...(evidence !== undefined ? { evidence: [...evidence] } : {}),
           outcome,
-          label: {
-            confidentiality: [
-              ...("refused" in release ? held : release.confidentiality),
-            ],
-          },
+          label: { confidentiality: [...startLabel] },
         });
-      if ("refused" in release) {
+      /** Records a refusal before the starter has evaluated any need. */
+      const refuseStart = async (
+        reason: "label" | "no-basis" | "consent-ended",
+      ) => {
         await record("refused", "none");
+        for (const { need } of needs) {
+          await sessions.receipt({
+            type: "need",
+            at: new Date().toISOString(),
+            run: context.runId,
+            need,
+            outcome: "refused",
+            reason,
+            label: { confidentiality: [...startLabel] },
+          });
+        }
+      };
+
+      if (!sessions.consented) {
+        await refuseStart("consent-ended");
+        return fail("refused", BROWSING_CONSENT_ENDED);
+      }
+      if ("refused" in release) {
+        await refuseStart("label");
         return fail("not_allowed", release.refused, held);
       }
       if (
         release.rule === "need" && !request &&
         browsingHoldsMaterialRisk(release.confidentiality)
       ) {
-        await record("refused", "none");
+        await refuseStart("no-basis");
         return fail(
           "refused",
           "you have read what someone other than the person wrote, so the run's task is the person's own words: give request: true, and what the task needs of theirs as needs",
@@ -363,7 +378,7 @@ export const startBrowsingTool: HarnessToolDefinition<
       // R-need releases the task text as a value of the start's schema, which
       // the person's words copied as the task may outgrow.
       if (release.rule === "need" && taskText.length > MAX_TASK_TEXT_LENGTH) {
-        await record("refused", "none");
+        await refuseStart("no-basis");
         return fail(
           "refused",
           `the person's words run past the ${MAX_TASK_TEXT_LENGTH} characters a task may hold once you have read anything but them`,
@@ -372,7 +387,7 @@ export const startBrowsingTool: HarnessToolDefinition<
       }
       const earlier = continues ? await start.continuation() : undefined;
       if (continues && earlier === undefined) {
-        await record("refused", "none");
+        await refuseStart("no-basis");
         return fail(
           "invalid_input",
           "there is no earlier browsing run of this conversation to go on from",
@@ -413,7 +428,7 @@ export const startBrowsingTool: HarnessToolDefinition<
           if (!verdict.consent.grant) grant = undefined;
         }
         if (assessor === undefined) {
-          await record("refused", "none");
+          await refuseStart(grantEnded() ? "consent-ended" : "no-basis");
           return fail(
             "refused",
             "you hold what pages or other people wrote, and the consent checker did not find this run within what the person asked for",
@@ -423,11 +438,11 @@ export const startBrowsingTool: HarnessToolDefinition<
         basis = needConsented(START_NEED, intentId, assessor);
       }
       if (grantEnded()) {
-        await record("refused", "none");
+        await refuseStart("consent-ended");
         return fail("refused", BROWSING_GRANT_ENDED, release.confidentiality);
       }
       // A run gone on from keeps its count and what is held for its sites.
-      if (!continues) sessions.startRun();
+      const prepared = sessions.prepareRun(continues);
       // A starter holding site data may supply no need, even for that site.
       // The start retains its scope but grants no separate release (BD33).
       const confidentiality = release.held;
@@ -450,7 +465,9 @@ export const startBrowsingTool: HarnessToolDefinition<
         // Every need to the task counts, whatever its outcome, and one the run
         // can no longer count is refused. The agent learns only that no value
         // was released, and the receipt why.
-        const counted = site === null ? sessions.claimTaskNeed() : undefined;
+        const counted = site === null
+          ? prepared.needs.claimTaskNeed()
+          : undefined;
         if (site === null && counted === undefined) {
           await sessions.receipt({
             type: "need",
@@ -490,26 +507,18 @@ export const startBrowsingTool: HarnessToolDefinition<
             (release.held.every(caveatsAlone) ? [...release.held] : undefined);
           const reads = taskLabel !== undefined && sessions.readsInScopes &&
             !grantEnded();
-          let reading: ReadingRunOutcome | undefined;
-          try {
-            reading = reads
-              ? await start.read({
-                need: { ...need, at: { site: at } },
-                schema,
-                taskLabel,
-                evidence: needDecided(at, intentId, digestOfValue(need)),
-                intentId,
-                ...(grant !== undefined ? { consentEnds: grant } : {}),
-              }, context.signal)
-              : undefined;
-          } catch (error) {
-            // A reading run that threw comes to no outcome, and so is not
-            // counted.
-            if (site === null) sessions.releaseTaskNeed();
-            throw error;
-          }
+          const reading = reads
+            ? await start.read({
+              need: { ...need, at: { site: at } },
+              schema,
+              taskLabel,
+              evidence: needDecided(at, intentId, digestOfValue(need)),
+              intentId,
+              ...(grant !== undefined ? { consentEnds: grant } : {}),
+            }, context.signal)
+            : undefined;
           if (reading === undefined) {
-            if (site === null) sessions.releaseTaskNeed();
+            if (site === null) prepared.needs.releaseTaskNeed();
             await sessions.receipt({
               type: "need",
               at: new Date().toISOString(),
@@ -539,7 +548,7 @@ export const startBrowsingTool: HarnessToolDefinition<
           // which then has no outcome: it is not counted, and nothing is held
           // for its site.
           if (reading.status === "failed") {
-            if (site === null) sessions.releaseTaskNeed();
+            if (site === null) prepared.needs.releaseTaskNeed();
             await sessions.receipt({
               type: "need",
               at: new Date().toISOString(),
@@ -625,7 +634,7 @@ export const startBrowsingTool: HarnessToolDefinition<
         }
         if (decided === undefined) {
           if (observed !== undefined && site !== null) {
-            sessions.holdForSite(site, {
+            prepared.needs.holdForSite(site, {
               ...(described ? { what: need.what } : {}),
               value: null,
               confidentiality: observed,
@@ -666,7 +675,7 @@ export const startBrowsingTool: HarnessToolDefinition<
           released.push({ ...what, value: shown });
           joinClauses(label, withObserved(decided.confidentiality));
         } else {
-          sessions.holdForSite(site, {
+          prepared.needs.holdForSite(site, {
             ...what,
             value: shown,
             confidentiality: withObserved(decided.confidentiality),
@@ -695,6 +704,8 @@ export const startBrowsingTool: HarnessToolDefinition<
           ),
         ],
       );
+      context.signal?.throwIfAborted();
+      prepared.commit();
       const outcome = await start.runMain({
         task: released.length === 0 ? taskText : [
           taskText,

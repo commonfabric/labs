@@ -219,11 +219,6 @@ export class Runs {
       schema,
       label: { confidentiality: [...held] },
     });
-    const empty = {
-      id: run,
-      status: "no-answer" as const,
-      confidentiality: held,
-    };
     await this.#run(access, site, held, {
       run,
       role,
@@ -233,12 +228,31 @@ export class Runs {
       model: "model" in spec ? spec.model : undefined,
     }, signal);
 
-    return answer.answer === undefined ? empty : {
-      id: run,
-      status: "answered",
-      value: answer.answer.value,
-      confidentiality: held,
-    };
+    const outcome: BrowsingAgentOutcome = answer.answer === undefined
+      ? { id: run, status: "no-answer", confidentiality: held }
+      : {
+        id: run,
+        status: "answered",
+        value: answer.answer.value,
+        confidentiality: held,
+      };
+    // Only answers to the main agent's questions may include a value.
+    // A finder sees private candidates and checkers see private instructions.
+    const visible =
+      (role === "research" || role === "logged-in" || role === "reader") &&
+      sessions.admits(browsingCeilingOf("main"), held);
+    await sessions.receipt({
+      type: "answer",
+      at: now(),
+      run: parent,
+      subagent: run,
+      status: outcome.status,
+      ...(visible && outcome.status === "answered"
+        ? { value: outcome.value }
+        : {}),
+      label: { confidentiality: [...held] },
+    });
+    return outcome;
   }
 
   /** Only the labeled main history may continue in this browsing scope. */

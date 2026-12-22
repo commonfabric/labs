@@ -307,7 +307,7 @@ export const browserSessionsTool: HarnessToolDefinition<
         // from sets code checked, and every other string is a reference.
         const { site } = outcome.session;
         const held = kind === "locked-down" && site !== null
-          ? sessions.takeHeldForSite(site)
+          ? sessions.needs.takeHeldForSite(site)
           : [];
         const inert = browsingInertLabel(
           held.flatMap((value) => value.confidentiality),

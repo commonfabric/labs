@@ -190,7 +190,7 @@ export class BrowsingJob {
         count > MAX_TASK_RELEASES ||
         !sessions.admits(browsingCeilingOf("main"), held)
       ) throw new Error("Cannot continue this browsing run");
-      for (let i = 0; i < count; i++) sessions.claimTaskNeed();
+      for (let i = 0; i < count; i++) sessions.needs.claimTaskNeed();
       previous = continuableRun({
         runState: {
           browses: sessions.task,
@@ -238,7 +238,7 @@ export class BrowsingJob {
       })),
       history: previous?.transcript,
       historyLabel: previous?.modelContext.label,
-      needs: sessions.taskNeeds,
+      needs: sessions.needs.taskNeeds,
     };
   }
 

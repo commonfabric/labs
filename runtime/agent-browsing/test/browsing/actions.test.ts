@@ -210,6 +210,39 @@ describe("actions", () => {
     host.setElement(shop, "@e4", EMAIL_FIELD);
   });
 
+  describe("session registration", () => {
+    it("ignores session metadata echoed with a failed open", async () => {
+      const reply = {
+        status: "failed" as const,
+        message: "Could not open",
+        session: { kind: "locked-down", site: SHOP },
+      };
+      host.refuseNext("session-open", reply);
+      const name = await open("locked-down", SHOP);
+      expect(sessions.session(name)).toBeUndefined();
+    });
+
+    it("keeps the original session binding when a page reply includes session metadata", async () => {
+      const reply = {
+        status: "ok" as const,
+        page: {
+          url: SHOP,
+          title: "Shop",
+          site: SHOP,
+          sites: [SHOP],
+          tls: true,
+        },
+        session: { kind: "read-only" as const, site: null },
+      };
+      host.refuseNext("snapshot", reply);
+      await sessions.perform(shop, { action: "snapshot", interactive: true });
+      expect(sessions.session(shop)).toMatchObject({
+        kind: "locked-down",
+        site: SHOP,
+      });
+    });
+  });
+
   describe("performBlindAction()", () => {
     it("describes the target, runs every checker of an elevated action on different families, and performs it", async () => {
       const outcome = await performBlindAction(deps(), {

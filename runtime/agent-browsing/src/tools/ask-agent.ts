@@ -322,19 +322,6 @@ export const askAgentTool: HarnessToolDefinition<
     }
     const outcome = await context.runBrowsingAgent(spec, context.signal);
     const fits = sessions.admits(MAIN_CEILING, outcome.confidentiality);
-    // The receipt is the person's own record; an answer the main agent's
-    // ceiling does not admit is recorded without its value.
-    await sessions.receipt({
-      type: "answer",
-      at: new Date().toISOString(),
-      run: context.runId,
-      subagent: outcome.id,
-      status: outcome.status,
-      ...(outcome.status === "answered" && fits
-        ? { value: outcome.value }
-        : {}),
-      label: { confidentiality: [...outcome.confidentiality] },
-    });
     if (!fits) {
       return {
         ...refuse(
