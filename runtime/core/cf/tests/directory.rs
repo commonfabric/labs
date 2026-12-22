@@ -555,7 +555,10 @@ fn edit_handler(server: &Server, copy: &str, body: &str) {
     fs::create_dir_all(&dir).unwrap();
     let source = MAIN
         .replace("./api", "@commonfabric/pattern-language")
-        .replace("push({title})", &format!("push({{title:title+\"{body}\"}})"));
+        .replace(
+            "push({title})",
+            &format!("push({{title:title+\"{body}\"}})"),
+        );
     fs::write(dir.join("main.tsx"), source).unwrap();
 }
 
@@ -4041,7 +4044,10 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         let text = fs::read_to_string(directory.join(file)).unwrap();
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }
-    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    // The deployment installed the bundled source in its catalog at startup.
+    let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
+    assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
+    let next = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
     assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);

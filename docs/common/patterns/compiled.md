@@ -410,7 +410,9 @@ app=$(cf instantiate "$space" "$lineage" | jq -er .instance)
 cf read "$app/count"
 ```
 
-Keep `root.lock` with the entry. An upgrade changes every instance of that
+Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
+which lets the next save from this directory refuse to overwrite someone
+else's. Leave that file out of version control. An upgrade changes every instance of that
 lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
