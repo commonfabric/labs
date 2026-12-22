@@ -283,7 +283,7 @@ impl Ty {
             _ => None,
         }
     }
-    fn item(&self) -> Option<Ty> {
+    pub(crate) fn item(&self) -> Option<Ty> {
         match self {
             Self::Array(t, _) | Self::Set(t) => Some((**t).clone()),
             Self::Map(k, v) => Some(Self::Tuple(Rc::new(vec![(**k).clone(), (**v).clone()]))),
@@ -786,10 +786,26 @@ impl<'a> Checker<'a, '_> {
         if self.assignable(a, b)? {
             Ok(())
         } else {
-            Err(self.error(
-                s,
-                &format!("{} is not assignable to {}", a.plan(), b.plan()),
-            ))
+            let mut message = format!("{} is not assignable to {}", a.plan(), b.plan());
+            if let (T::Array(x, from), T::Array(y, to)) = (a, b)
+                && *to != Mode::Readonly
+                && self.assignable(x, y)?
+            {
+                message = if *from == Mode::Readonly {
+                    "A readonly array is not assignable to a mutable one. Copy it with \
+                     `.slice()`, or declare the target `readonly`."
+                        .into()
+                } else {
+                    format!(
+                        "An array of {} is not assignable to a mutable array of {}, because \
+                         both could then change the same elements. Write the wider type where \
+                         the array is created, or declare the target `readonly`.",
+                        x.plan(),
+                        y.plan()
+                    )
+                };
+            }
+            Err(self.error(s, &message))
         }
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {

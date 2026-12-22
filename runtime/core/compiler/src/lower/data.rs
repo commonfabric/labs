@@ -868,8 +868,24 @@ impl<'a> Lower<'a, '_> {
                                 this.convert_value(inner, item, element)
                             })?
                         }
-                    } else {
+                    } else if matches!(
+                        spread.argument.get_inner_expression(),
+                        Expression::ArrayExpression(_)
+                    ) {
                         self.expected(f, &spread.argument, ty)?
+                    } else {
+                        let v = self.expr(f, &spread.argument)?;
+                        let item = self
+                            .graph
+                            .checked(&f.file, spread.argument.get_inner_expression().span())?
+                            .item();
+                        if v.ty == ty {
+                            v
+                        } else {
+                            self.map_values(f, v, element, |this, inner, value| {
+                                this.convert_checked_value(inner, value, element, item.as_ref())
+                            })?
+                        }
                     };
                     children.merge(&f.project(&v.allocations, Projection::Element));
                     // Later elements can mutate the source before concatenation.

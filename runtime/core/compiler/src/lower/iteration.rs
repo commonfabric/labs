@@ -409,10 +409,16 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected an inline callback"));
         };
         let body = Body::arrow(a);
-        self.apply_callback(f, body, &[item])
+        self.apply_callback(f, body, &[item], None)
     }
 
-    fn apply_callback(&mut self, f: &mut Frame, body: Body<'a>, args: &[Value]) -> Result<Value> {
+    fn apply_callback(
+        &mut self,
+        f: &mut Frame,
+        body: Body<'a>,
+        args: &[Value],
+        want: Option<TypeId>,
+    ) -> Result<Value> {
         self.bind_callback(f, body, args)?;
         let result = body
             .returned()
@@ -420,7 +426,10 @@ impl<'a> Lower<'a, '_> {
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(f, st)?
         }
-        self.expr(f, result)
+        match want {
+            Some(ty) => self.expected(f, result, ty),
+            None => self.expr(f, result),
+        }
     }
 
     pub(super) fn bind_callback(
@@ -1362,7 +1371,7 @@ impl<'a> Lower<'a, '_> {
                 );
                 array = self
                     .iterate(f, array, Some(empty.clone()), |this, inner, items| {
-                        this.append_items(inner, &empty, items)
+                        this.append_items(inner, &empty, items, None)
                     })?
                     .unwrap();
                 current = child;
@@ -1443,6 +1452,23 @@ impl<'a> Lower<'a, '_> {
                 Op::ArrayLastIndexOf
             };
             return Ok(self.library(f, op, TypeDef::Number, values));
+        }
+        // The library sorts strings, and an enum's order is that of its strings.
+        if name == "toSorted"
+            && args.is_empty()
+            && matches!(self.plan.types[element.0 as usize], TypeDef::Enum { .. })
+        {
+            let item = receiver
+                .item()
+                .ok_or_else(|| f.fail("expected an array element"))?;
+            let string = self.ty(TypeDef::String);
+            let strings =
+                self.map_values(f, array, string, |this, inner, v| this.widen_enum(inner, v))?;
+            let sorted = TypeDef::Array { element: string };
+            let sorted = self.library(f, Op::ArrayToSorted, sorted, vec![strings]);
+            return self.map_values(f, sorted, element, |this, inner, v| {
+                this.convert_checked_value(inner, v, element, Some(&item))
+            });
         }
         let library = match name {
             "join" => Some((Op::ArrayJoin, TypeDef::String)),
@@ -1815,6 +1841,8 @@ impl<'a> Lower<'a, '_> {
                 live_length: false,
             },
             |this, inner, item, index, acc| {
+                let mut mapped = None;
+                let mut want = None;
                 inner.array_from_sources.extend(&snapshot_sources);
                 inner.snapshots.extend(snapshots.clone());
                 let index_search = matches!(name, "findIndex" | "findLastIndex");
@@ -1855,6 +1883,9 @@ impl<'a> Lower<'a, '_> {
                         if name == "forEach" {
                             return Ok((inner.branch.clone(), None));
                         }
+                        if let Ty::Function(_, result, _) = signature {
+                            mapped = Some((*result).clone());
+                        }
                         result.ok_or_else(|| inner.fail("return a callback value"))?
                     } else if name == "forEach" {
                         this.bind_callback(inner, body, &params)?;
@@ -1875,7 +1906,21 @@ impl<'a> Lower<'a, '_> {
                         }
                         return Ok((inner.branch.clone(), None));
                     } else {
-                        this.apply_callback(inner, body, &params)?
+                        if matches!(name, "map" | "flatMap")
+                            && let Some(result) = body.returned()
+                        {
+                            let span = result.get_inner_expression().span();
+                            mapped = Some(this.graph.checked(&inner.file, span)?.clone());
+                            // `flatMap` appends the elements of an array result.
+                            let TypeDef::Array { element } = this.plan.types[init.ty.0 as usize]
+                            else {
+                                return Err(inner.fail("expected an array"));
+                            };
+                            let flattens =
+                                name == "flatMap" && matches!(mapped, Some(Ty::Array(..)));
+                            want = Some(if flattens { init.ty } else { element });
+                        }
+                        this.apply_callback(inner, body, &params, want)?
                     }
                 };
                 if reduce {
@@ -1885,10 +1930,12 @@ impl<'a> Lower<'a, '_> {
                 if name == "flatMap"
                     && matches!(this.plan.types[test.ty.0 as usize], TypeDef::Array { .. })
                 {
-                    return Ok((this.append_items(inner, &init, test)?, None));
+                    let item = mapped.as_ref().and_then(Ty::item);
+                    return Ok((this.append_items(inner, &init, test, item.as_ref())?, None));
                 }
                 if matches!(name, "map" | "flatMap") {
-                    return Ok((this.append(inner, &init, test), None));
+                    let value = this.array_item(inner, &init, test, mapped.as_ref())?;
+                    return Ok((this.append(inner, &init, value), None));
                 } else {
                     let mut yes = this.branch_frame(inner, 0)?;
                     let mut no = this.branch_frame(inner, 1)?;
@@ -1973,6 +2020,22 @@ impl<'a> Lower<'a, '_> {
         Ok(self.library(f, Op::ArrayJoin, TypeDef::String, vec![strings]))
     }
 
+    /// Converts a value to the element type of the array that receives it. A
+    /// conditional between string literals lowers to a `String`, and its
+    /// checked type makes the array one of `Enum`.
+    fn array_item(
+        &mut self,
+        f: &mut Frame,
+        array: &Value,
+        value: Value,
+        checked: Option<&Ty>,
+    ) -> Result<Value> {
+        let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
+            return Err(f.fail("expected an array"));
+        };
+        self.convert_checked_value(f, value, element, checked)
+    }
+
     fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
         f.store(&out.allocations, Element, &value.allocations);
         f.push(
@@ -1986,8 +2049,15 @@ impl<'a> Lower<'a, '_> {
         .trace
     }
 
-    fn append_items(&mut self, f: &mut Frame, out: &Value, items: Value) -> Result<Trace> {
+    fn append_items(
+        &mut self,
+        f: &mut Frame,
+        out: &Value,
+        items: Value,
+        checked: Option<&Ty>,
+    ) -> Result<Trace> {
         self.iterate(f, items.clone(), None, |this, inner, item| {
+            let item = this.array_item(inner, out, item, checked)?;
             Ok(this.append(inner, out, item))
         })?;
         Ok(items.trace)

@@ -7596,6 +7596,33 @@ export const App = pattern((s: PatternState<{send: Verb<number>}>) => {
 }
 
 #[test]
+fn diagnostic_says_why_a_mutable_array_rejects_narrower_elements() {
+    let source = |parameter: &str, target: &str| {
+        format!(
+            r#"import {{pattern, type PatternState}} from '@commonfabric/pattern-language';
+function first(xs: {target}): string {{ return xs.at(0) ?? ""; }}
+function run(ns: {parameter}): string {{
+  const labels = ns.map((n) => (n > 1 ? "keep" : "drop"));
+  return first(labels);
+}}
+export const App = pattern((s: PatternState<{{}}>) => ({{label: run([1])}}));"#
+        )
+    };
+    accepted(&request(&source("number[]", "readonly string[]")));
+    let d = refused(&request(&source("number[]", "string[]")), "Type error");
+    assert_eq!((d.line, d.column), (5, 16));
+    assert!(d.message.contains("Enum") && d.message.contains("String"));
+    assert!(d.message.contains("declare the target `readonly`"));
+
+    let copied = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+function run(xs: readonly string[]): string[] { return xs; }
+export const App = pattern((s: PatternState<{}>) => ({label: run(["a"])}));"#;
+    let d = refused(&request(copied), "Type error");
+    assert!(d.message.contains("`.slice()`"));
+    accepted(&request(&copied.replace("return xs", "return xs.slice()")));
+}
+
+#[test]
 fn diagnostic_locates_a_mutator_in_a_function_expression() {
     let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
 export const App = pattern((s: PatternState<{}>) => {

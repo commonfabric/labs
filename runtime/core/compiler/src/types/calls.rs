@@ -1219,6 +1219,12 @@ impl<'a> Checker<'a, '_> {
                             }
                             "some" | "every" | "find" | "findLast" | "findIndex"
                             | "findLastIndex" | "filter" => Some(T::Bool),
+                            // The result is a new array, so no other reader
+                            // sees it at the callback's own narrower type.
+                            "map" => match expected.map(T::present) {
+                                Some(T::Array(item, _)) => Some((*item).clone()),
+                                _ => None,
+                            },
                             _ => None,
                         };
                         let prior = self.for_each;
