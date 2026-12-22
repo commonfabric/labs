@@ -664,6 +664,26 @@ mod tests {
         assert_eq!(split.idle_ms_for(false), 45_000);
         assert_eq!(split.idle_ms_for(true), 15_000);
 
+        // Explicit `idle_ms: 600_000` with omitted `stream_idle_ms` still uses
+        // the 2-minute streaming default; deployments wanting 10-minute streams
+        // must set `stream_idle_ms: 600_000`.
+        let explicit_default_idle = entry(json!({ "bounds": { "idle_ms": 600_000 } })).unwrap();
+        assert_eq!(
+            explicit_default_idle.config.bounds.idle_ms_for(false),
+            600_000
+        );
+        assert_eq!(
+            explicit_default_idle.config.bounds.idle_ms_for(true),
+            120_000
+        );
+
+        let ten_min_stream = entry(json!({
+            "bounds": { "idle_ms": 600_000, "stream_idle_ms": 600_000 }
+        }))
+        .unwrap();
+        assert_eq!(ten_min_stream.config.bounds.idle_ms_for(false), 600_000);
+        assert_eq!(ten_min_stream.config.bounds.idle_ms_for(true), 600_000);
+
         let problem = entry(json!({ "bounds": { "stream_idle_ms": 0 } })).unwrap_err();
         assert!(problem.contains("bound"), "{problem}");
     }

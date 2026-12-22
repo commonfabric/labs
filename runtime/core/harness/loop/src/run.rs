@@ -681,22 +681,7 @@ impl Run {
             }
         }
         run.resumed = run.state.open_calls();
-        let elapsed_ms = run.live.profile().limits.elapsed_ms;
-        run.active_deadline = match run.flight.active_started {
-            Some(active_started) => active_started.saturating_add(elapsed_ms),
-            None => {
-                // Cross-process recovery: the prior process's monotonic origin
-                // is unavailable, so fall back to wall-clock elapsed time.
-                let wall_now = run.now();
-                let active_now = run.active_ms();
-                let spent_ms = run
-                    .state
-                    .started
-                    .map_or(0, |started| wall_now.0.saturating_sub(started.0));
-                let remaining_ms = elapsed_ms.saturating_sub(spent_ms);
-                active_now.saturating_add(remaining_ms)
-            }
-        };
+        run.active_deadline = run.flight.active_deadline;
         if let Some(grant) = &run.grant {
             run.active_deadline = run.active_deadline.min(grant.active_deadline);
         }

@@ -185,9 +185,10 @@ pub(crate) struct Flight {
     pub(crate) turn: TurnId,
     pub(crate) run: RunId,
     pub(crate) canceled: Canceled,
-    /// Monotonic active timestamp (`Clock::active_ms`) when this run started
-    /// in this process, or `None` when recovered after a process restart.
-    pub(crate) active_started: Option<u64>,
+    /// Monotonic active-clock deadline (`Clock::active_ms`) for this run's
+    /// `elapsed_ms` limit, anchored at `start` or once at cross-process
+    /// recovery so subsequent sleeps do not count against `elapsed_ms`.
+    pub(crate) active_deadline: u64,
     /// The events of the parts that arrived for the run and that the task
     /// carrying it forward has not taken, in the order of their positions.
     /// Each is recorded before it is put here, and the lock is held from
@@ -199,7 +200,7 @@ pub(crate) struct Flight {
 }
 
 impl Flight {
-    fn new(turn: TurnId, run: RunId, canceled: Canceled, active_started: Option<u64>) -> Arc<Self> {
+    fn new(turn: TurnId, run: RunId, canceled: Canceled, active_deadline: u64) -> Arc<Self> {
         Arc::new(Self {
             view: Mutex::new(RunView {
                 turn: turn.clone(),
@@ -210,7 +211,7 @@ impl Flight {
             turn,
             run,
             canceled,
-            active_started,
+            active_deadline,
             inbox: Mutex::new(Vec::new()),
             driving: AtomicBool::new(false),
         })
@@ -287,10 +288,10 @@ impl Live {
 pub(crate) struct Shared {
     pub(crate) setup: Setup,
     sessions: Mutex<HashMap<SessionId, Arc<Live>>>,
-    /// Monotonic active start timestamps (`Clock::active_ms`) for runs started
-    /// in this process so in-process reloads preserve active elapsed-time
-    /// budgets across wall-clock sleep jumps.
-    active_starts: Mutex<HashMap<RunId, u64>>,
+    /// Monotonic active-clock deadlines (`Clock::active_ms`) for runs started
+    /// or recovered in this process so in-process reloads and post-recovery
+    /// drives remain immune to wall-clock sleep jumps.
+    active_deadlines: Mutex<HashMap<RunId, u64>>,
 }
 
 /// The loop: the sessions of one process over one store.
@@ -345,7 +346,7 @@ impl Harness {
             shared: Arc::new(Shared {
                 setup,
                 sessions: Mutex::new(HashMap::new()),
-                active_starts: Mutex::new(HashMap::new()),
+                active_deadlines: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -673,7 +674,7 @@ impl Harness {
                     held.turn.clone(),
                     held.run.clone(),
                     canceled,
-                    held.active_started,
+                    held.active_deadline,
                 ));
             }
         }
@@ -1010,7 +1011,7 @@ impl Harness {
             Run::load(self.clone(), Arc::new(live), flight, None)?
                 .interrupt(field)
                 .await?;
-            lock(&self.shared.active_starts).remove(&run);
+            lock(&self.shared.active_deadlines).remove(&run);
         }
         Ok(())
     }
@@ -1104,15 +1105,37 @@ impl Harness {
                 // here, so a caller that asks again before the run is
                 // resumed stores no second request (AGENT-18).
                 let canceled = Canceled::new();
-                let requested = store
-                    .events(&stored.id, stored.run_from, u64::MAX >> 1)?
+                let run_events = store.events(&stored.id, stored.run_from, u64::MAX >> 1)?;
+                let requested = run_events
                     .iter()
                     .any(|event| matches!(event.body, EventBody::CancelRequested(_)));
                 if requested {
                     canceled.cancel();
                 }
-                let active_started = lock(&self.shared.active_starts).get(&run).copied();
-                Some(Flight::new(turn, run, canceled, active_started))
+                let existing_deadline = lock(&self.shared.active_deadlines).get(&run).copied();
+                let active_deadline = match existing_deadline {
+                    Some(deadline) => deadline,
+                    None => {
+                        // Cross-process recovery: debit wall-clock elapsed time
+                        // once at recovery and anchor the remaining budget to
+                        // this process's monotonic active clock so subsequent
+                        // sleep before or during `drive` does not expire it.
+                        let started = run_events.iter().find_map(|event| match &event.body {
+                            EventBody::TurnStarted(_) => Some(event.time),
+                            _ => None,
+                        });
+                        let wall_now = self.setup().clock.now();
+                        let active_now = self.setup().clock.active_ms();
+                        let elapsed_ms = snapshot.profile.limits.elapsed_ms;
+                        let spent_ms =
+                            started.map_or(0, |started| wall_now.0.saturating_sub(started.0));
+                        let remaining_ms = elapsed_ms.saturating_sub(spent_ms);
+                        let deadline = active_now.saturating_add(remaining_ms);
+                        lock(&self.shared.active_deadlines).insert(run.clone(), deadline);
+                        deadline
+                    }
+                };
+                Some(Flight::new(turn, run, canceled, active_deadline))
             }
             _ => None,
         };
@@ -1449,13 +1472,17 @@ impl Harness {
                 Err(error) => return Err(failure::store(error)),
             }
             *conversation = raised;
-            let active_started = self.setup().clock.active_ms();
-            lock(&self.shared.active_starts).insert(ids.1.clone(), active_started);
+            let active_deadline = self
+                .setup()
+                .clock
+                .active_ms()
+                .saturating_add(live.profile().limits.elapsed_ms);
+            lock(&self.shared.active_deadlines).insert(ids.1.clone(), active_deadline);
             *flight = Some(Flight::new(
                 ids.0.clone(),
                 ids.1.clone(),
                 canceled,
-                Some(active_started),
+                active_deadline,
             ));
             break Ok((ids, decisions));
         };
@@ -1517,7 +1544,7 @@ impl Harness {
         }
         flight.driving.store(false, Ordering::Release);
         if result.is_ok() {
-            lock(&self.shared.active_starts).remove(&flight.run);
+            lock(&self.shared.active_deadlines).remove(&flight.run);
             *lock(&live.flight) = None;
         }
         result
@@ -1650,8 +1677,10 @@ impl Harness {
         let flight = lock(&live.flight)
             .clone()
             .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
+        let run_id = flight.run.clone();
         let run = Run::load(self.clone(), live.clone(), flight, None)?;
         let report = run.interrupt(None).await?;
+        lock(&self.shared.active_deadlines).remove(&run_id);
         *lock(&live.flight) = None;
         Ok(report)
     }
@@ -2122,4 +2151,187 @@ pub(crate) fn evidence_of(parts: &[RecordedPart]) -> impl Iterator<Item = Prompt
     parts
         .iter()
         .filter_map(|part| part.raw.as_ref()?.evidence.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Fault,
+        config::{Capture, Destinations, Notices, Options, Profiles, Surfaces},
+        gateway::Gateways,
+        provider::Providers,
+        signal::Clock,
+    };
+    use harness_records::{
+        ContextReplacement, CredentialBinding, Destination, Limits, ModelChoice, Notice,
+        PromptRole, ProviderEntry, RunOutcome, Timestamp, WireFormat,
+    };
+    use harness_store::{Store, StoreOptions};
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp(1_000)
+        }
+
+        fn at(&self, _time: Timestamp) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct EmptyEnv;
+
+    impl Providers for EmptyEnv {
+        fn provider(&self, _entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
+            Err(Fault {
+                boundary: harness_records::Boundary::Caller,
+                class: Class::configuration(),
+                message: "no providers configured".into(),
+                detail: None,
+            })
+        }
+    }
+
+    impl Gateways for EmptyEnv {
+        fn gateway(
+            &self,
+            _choice: &ModelChoice,
+            _credential_owner: Option<&str>,
+        ) -> Result<Arc<dyn Gateway>, Fault> {
+            Ok(Arc::new(NoGateway(ModelSupport {
+                adapter: "test".into(),
+                format: WireFormat::Responses,
+                context_tokens: None,
+                native_tools: Vec::new(),
+                controls: Vec::new(),
+                compacts: false,
+                service: Label::default(),
+                credential: CredentialBinding {
+                    owner: "owner".into(),
+                    source: "api-key".into(),
+                    account: None,
+                },
+            })))
+        }
+    }
+
+    impl Profiles for EmptyEnv {
+        fn profile(&self, _name: &ProfileName) -> Option<Profile> {
+            None
+        }
+    }
+
+    impl Surfaces for EmptyEnv {
+        fn capture(&self, _session: &SessionId, _evidence: &PromptEvidence) -> Option<Capture> {
+            None
+        }
+    }
+
+    impl Destinations for EmptyEnv {
+        fn label(&self, _destination: &Destination) -> Option<Label> {
+            None
+        }
+    }
+
+    impl Notices for EmptyEnv {
+        fn notice(&self, _notice: Notice) {}
+    }
+
+    #[tokio::test]
+    async fn interrupt_removes_tracked_active_deadline_entry() {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let env = Arc::new(EmptyEnv);
+        let harness = Harness::new(Setup {
+            store,
+            providers: env.clone(),
+            gateways: env.clone(),
+            profiles: env.clone(),
+            surfaces: env.clone(),
+            destinations: env.clone(),
+            notices: env,
+            clock: Arc::new(FixedClock),
+            options: Options::default(),
+        });
+        let profile = Profile {
+            prompt_confidentiality: None,
+            instructions: None,
+            model: ModelChoice {
+                gateway: "gw".into(),
+                model: "m".into(),
+                controls: serde_json::Map::new(),
+                native_tools: Vec::new(),
+            },
+            limits: Limits {
+                model_requests: 5,
+                tool_calls: 5,
+                elapsed_ms: 5_000,
+                output_bytes: 1024,
+                model_attempts: std::num::NonZeroU32::new(1).unwrap(),
+                context_tokens: None,
+                cost: None,
+            },
+            ceiling: Label::default(),
+            enforcement: EnforcementMode::EnforceExplicit,
+            context_replacement: ContextReplacement::Never {},
+            providers: Vec::new(),
+            loop_tools: vec![LoopTool::Finish],
+            child_profiles: Vec::new(),
+            mounts: Vec::new(),
+            working_directory: "/".into(),
+            network: NetworkPosture::None {},
+            skills: Vec::new(),
+            owes: Vec::new(),
+            owed_reminders: None,
+            attachments: None,
+            idle_ms: None,
+            pending_ms: None,
+        };
+        let opened = harness
+            .open(OpenRequest {
+                session: SessionId::from("interrupt-cleanup"),
+                profile: ProfileChoice::Inline(Box::new(profile)),
+                prompt_confidentiality: None,
+                idempotency_key: None,
+                credential_owner: None,
+                attribution: Attribution::default(),
+                caller: None,
+                workspace: "/workspace".into(),
+                salt: Some([1; 32]),
+                child_profiles: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        harness
+            .start(
+                &opened.session,
+                TurnStart {
+                    parts: vec![PromptPart {
+                        role: PromptRole::Context,
+                        content: "go".into(),
+                        label: None,
+                        evidence: None,
+                        data: None,
+                    }],
+                    ..TurnStart::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lock(&harness.shared.active_deadlines).len(), 1);
+        let report = harness.interrupt(&opened.session).await.unwrap();
+        assert!(matches!(
+            report.outcome,
+            RunOutcome::Failed { failure } if failure.class == Class::interrupted()
+        ));
+        assert!(lock(&harness.shared.active_deadlines).is_empty());
+    }
 }
