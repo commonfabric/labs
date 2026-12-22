@@ -177,7 +177,7 @@ function relativeInside(root: string, file: string): string {
  * not among them.
  *
  * @throws where another member of the workspace can turn on one of them, so
- * that whether Cargo builds the target turns on which packages a build
+ * that whether Cargo builds the target depends on which packages a build
  * selects with it.
  */
 export function featuresOff(
@@ -199,7 +199,7 @@ export function featuresOff(
   if (unsure.length > 0) {
     throw new Error(
       `${target.unit} requires ${unsure.join(", ")}, which another member ` +
-        "of its workspace can turn on, so whether Cargo builds it turns on " +
+        "of its workspace can turn on, so whether Cargo builds it depends on " +
         "which packages a build selects with it",
     );
   }

@@ -338,8 +338,8 @@ export function pathDependencies(
  * directory, absolute.
  *
  * @throws where a dependency is neither a version nor a table, or is
- * inherited from the workspace or spells `default-features` the old way,
- * which the reading does not follow.
+ * inherited from the workspace or written with `default_features`, the old
+ * spelling, which the reading does not follow.
  */
 function dependenciesOf(
   directory: string,

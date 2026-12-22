@@ -162,12 +162,12 @@ sit beside it. A target's names are qualified by its file. A target whose
 manifest says `harness = false` runs whole, as one test named for the target,
 and one whose binary lists no tests, as most binaries do, is one test named for
 the target and skipped. `cargoSuite()` throws for a target needing a feature the
-suite does not turn on. `featuresOff()` throws for a target needing a feature
-that another member can turn on through its dependency on the target's package,
-since Cargo unifies features across what one build selects, and whether it
-builds the target then turns on which packages are built with it. A library's
-doctests are not among its tests: a repository whose libraries hold doctests
-runs `cargo test --doc` as a check.
+suite does not turn on. `featuresOff()` throws where a feature the target needs
+and the suite leaves off is one another member can turn on through its
+dependency on the target's package: Cargo unifies features across the packages
+one build selects, so whether it builds the target would depend on which
+packages a build selects with it. A library's doctests are not among its tests:
+a repository whose libraries hold doctests runs `cargo test --doc` as a check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
 the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
