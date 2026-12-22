@@ -525,12 +525,43 @@ impl Read<'_> {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;
-                let ready = self
-                    .sites
-                    .get(&lineage)
-                    .filter(|_| !historical && !restrict_index)
-                    .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
-                    .transpose()?;
+                let ready = if historical {
+                    None
+                } else if !restrict_index {
+                    self.sites
+                        .get(&lineage)
+                        .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
+                        .transpose()?
+                } else if let Some(directory) = &selection.directory
+                    && !has_text
+                    && !self.host.has_instances(self.policy.instance)
+                {
+                    // The root index spans sibling instances. A complete local
+                    // collection can use its own directory partition instead.
+                    let mut sites = BTreeMap::new();
+                    for view in &demand.mounted {
+                        let id = plan.views[view].query;
+                        let Some(site) =
+                            ExecSpaceCore::directory_site(snapshot, plan, request.plan, id)?
+                        else {
+                            continue;
+                        };
+                        let relation = site.relation;
+                        let source = &plan.relations[&relation];
+                        if matches!(source.source, RelationSource::Stored)
+                            && !source.allow_skip
+                            && cursor::local_fields(plan, relation)
+                            && !directory.borrowed.contains_key(&relation)
+                            && (projection.loaded.contains(&relation)
+                                || projection.activated.contains(&relation))
+                        {
+                            sites.insert(id, site.for_owners([directory.instance].into()));
+                        }
+                    }
+                    Some(std::borrow::Cow::Owned(sites))
+                } else {
+                    None
+                };
                 let postings = ready.as_deref().map(|sites| {
                     commonfabric_core_exec::eval::postings::Postings {
                         expired: &projection.expired,
