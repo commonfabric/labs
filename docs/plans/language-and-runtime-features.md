@@ -52,9 +52,10 @@ the same pull request.
    no rule sets the due time, and the wake fires nothing. Add one time per row,
    and a period. A wake works in a space with nothing in memory (STORE-60). A
    wake that was missed while the server was down fires once. A firing by the
-   clock is an event of the rule's principal (VIEW-63), while `once` runs as the
-   writer whose commit caused it (LANG-136, VIEW-90). First settle in the
-   specification which principal a scheduled run has.
+   clock is an event of the rule's principal (VIEW-63). VIEW-90 lets a rule name
+   a principal, or run as the writer that caused it, and no writer causes a
+   scheduled run. First say in the specification which principal the compiler
+   names for a schedule that a pattern declares.
    _Done when_ a reminder fires in a parked space, a period repeats, a wake
    missed while the server was down fires once, and a restart neither loses nor
    repeats one. _Needs_ steps 1 and 2.
@@ -113,13 +114,13 @@ the same pull request.
 9. [ ] **Readable tools.** A verb named `addOrder` is offered to a model as
    `fabric_x_` and hexadecimal digits, and results are keyed by field number. A
    query returns its first 100 rows without saying that more follow, and a
-   result over 64 KiB reaches the model without any of its fields. Offer a
-   readable name within
-   [TOOL-3](../specs/compiled-row-runtime/27-tool-providers.md), key fields by
-   name, and let the model ask for the next page. A page stays correct when rows
-   are added, removed or moved between two calls. The cursor of a read is a row
-   without its order key today, although VIEW-2 says that it carries the whole
-   key.
+   result over 64 KiB reaches the model without any of its fields. Offer the
+   author's own name, which needs
+   [TOOL-3](../specs/compiled-row-runtime/27-tool-providers.md) to accept
+   capital letters, key fields by name, and let the model ask for the next page.
+   A page stays correct when rows are added, removed or moved between two calls.
+   The cursor of a read is a row without its order key today, although VIEW-2
+   says that it carries the whole key.
    _Done when_ a scripted run reads a list of 500 rows in pages while rows
    change, and calls a camel-case verb.
 10. [ ] **The cause of a fault, shown to the pattern's author.**
