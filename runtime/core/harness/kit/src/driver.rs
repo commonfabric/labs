@@ -268,6 +268,16 @@ pub trait Session {
         Ok(false)
     }
 
+    /// The export of the session from the store of a process that ended
+    /// itself, read while no process of the harness runs. What it holds is
+    /// therefore exactly what that process stored. A session whose opening
+    /// was never answered has no run, and its export is empty.
+    fn stored_export(&mut self) -> Result<Export, DriverError> {
+        Err(DriverError::Unsupported(
+            "exporting a session whose process has ended".into(),
+        ))
+    }
+
     /// Starts the harness again over the store of the process that was
     /// killed or that ended itself.
     fn start_again(&mut self) -> Result<(), DriverError>;
