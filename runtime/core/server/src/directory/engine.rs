@@ -828,7 +828,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 ready = false;
             }
         }
-        if !ready || result.is_none() {
+        if !ready || result.transpose()?.is_none() {
             return Ok(None);
         }
         Ok(Some(target))

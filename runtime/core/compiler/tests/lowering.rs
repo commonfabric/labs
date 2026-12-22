@@ -10088,6 +10088,40 @@ export const Wrapper = pattern(({page}: PatternState<Input>) => {
 }
 
 #[test]
+fn a_wished_instance_list_rechecks_the_parent_guard() {
+    let source = r#"import {pattern,UI,isReady,type PatternState,type Wish,type InstanceRef} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{items:{title:string}[]}>;
+type State = {board:Wish<Board,"home","board">};
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+    {isReady(s.board) && s.board.items.map(row=><p>{row.title}</p>)}
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    let list = plan
+        .queries
+        .values()
+        .find(|q| {
+            q.nodes.iter().any(|n| {
+                matches!(
+                    n.operator,
+                    commonfabric_core_ir::plan::Operator::Input { .. }
+                )
+            })
+        })
+        .unwrap();
+    assert!(!list.guards.is_empty());
+}
+
+#[test]
+fn a_narrowed_instance_array_can_supply_a_list() {
+    let source = r#"import {pattern,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{items?:{title:string}[]}>;
+export default pattern((s:PatternState<{board:Board}>)=>({[UI]:<div>
+    {s.board.items !== undefined && s.board.items.map(row=><p>{row.title}</p>)}
+</div>}));"#;
+    accepted(&request(source));
+}
+
+#[test]
 fn a_plain_instance_window_has_a_provider_source() {
     let (_, consumer) = accepted(&request(
         r#"
@@ -10114,4 +10148,26 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
     assert!(consumer.window_only(interface, field));
     assert!(reader.array_result(required, &source).is_some());
     assert!(reader.accepts_minimum(contract, &source));
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    for bad in [-1, 4097] {
+        let mut altered = consumer.clone();
+        let constant = altered
+            .constants
+            .iter_mut()
+            .find(|c| {
+                matches!(
+                    c,
+                    Constant::Value {
+                        value: Literal::Int { value: 1 },
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let Constant::Value { value, .. } = constant else {
+            unreachable!()
+        };
+        *value = Literal::Int { value: bad };
+        assert!(verify_plan(&altered).is_err());
+    }
 }

@@ -515,14 +515,49 @@ fn application(
     configured: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
+    use commonfabric_core_exec::runtime::ArraySource;
     use commonfabric_core_ir::plan::Binding as Capture;
+    let array_input = |id| {
+        let ty = child.inputs.get(&id)?.ty;
+        let ty = match child.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
+    };
     let mut relations = std::collections::BTreeSet::new();
     let mut values = configured.clone();
+    let mut arrays = BTreeMap::new();
     for (&id, binding) in captures {
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                let value = eval.input(input, labels).ok()?;
+                // Forward a member by its checked binding. Reconstructing a
+                // list from a parent column would replace row IDs with positions.
+                let value = if let Some(source) = eval.world.member_arrays.get(&input) {
+                    arrays.insert(id, source.clone());
+                    match source {
+                        ArraySource::Member(handle, interface, field) => eval
+                            .world
+                            .member_values
+                            .get(&(*handle, *interface, Some(*field)))?
+                            .clone(),
+                        ArraySource::Capture(_, value) => value.clone(),
+                    }
+                } else if let Ok(value) = eval.input(input, labels) {
+                    value
+                } else if array_input(id)?
+                    && !child
+                        .queries
+                        .values()
+                        .any(|query| query.inputs.contains(&ViewInput::Binding { input: id }))
+                {
+                    // A withheld sibling need not participate in this view.
+                    continue;
+                } else {
+                    return None;
+                };
+
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],
@@ -566,6 +601,11 @@ fn application(
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
         }
+        if array_input(id)? {
+            arrays
+                .entry(id)
+                .or_insert_with(|| ArraySource::Capture(row.id, value.clone()));
+        }
         for (&q, query) in &child.queries {
             for param in &query.parameters {
                 if matches!(param.source,ParameterSource::Input{input} if input==id) {
@@ -577,6 +617,7 @@ fn application(
     relations.retain(|id| child.relations.contains_key(id));
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
+    world.member_arrays = arrays;
     Some(world)
 }
 

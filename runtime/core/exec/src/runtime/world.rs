@@ -443,6 +443,15 @@ impl ReferenceRead {
     }
 }
 
+/// An independent list reads either a checked member or an explicit
+/// application capture in the child's input namespace.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub enum ArraySource {
+    Member(Id, InterfaceId, ExportFieldId),
+    Capture(Id, Datum),
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
@@ -482,7 +491,7 @@ pub struct World {
     >,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_arrays: PlanTable<InputId, (Id, InterfaceId, ExportFieldId)>,
+    pub member_arrays: PlanTable<InputId, ArraySource>,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.

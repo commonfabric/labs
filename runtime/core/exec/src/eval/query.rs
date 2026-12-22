@@ -1370,21 +1370,44 @@ impl Read<'_, '_> {
             ),
             Operator::Input { input, arguments } => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(&(handle, interface, field)) =
-                    self.evaluator.world.member_arrays.get(input)
-                {
-                    let array = self
-                        .evaluator
-                        .world
-                        .member_values
-                        .get(&(handle, interface, Some(field)))
-                        .ok_or(Refusal::Refused)?;
+                if let Some(source) = self.evaluator.world.member_arrays.get(input) {
+                    use crate::runtime::ArraySource;
+                    let (handle, array, member) = match source {
+                        ArraySource::Member(handle, interface, field) => (
+                            *handle,
+                            self.evaluator
+                                .world
+                                .member_values
+                                .get(&(*handle, *interface, Some(*field)))
+                                .ok_or(Refusal::Refused)?,
+                            true,
+                        ),
+                        ArraySource::Capture(parent, value) => (*parent, value, false),
+                    };
+                    let declaration = &self.evaluator.plan.inputs[input];
+                    if !self.meets_integrity(declaration.requires_integrity, array)? {
+                        return Err(Refusal::Refused);
+                    }
+                    // The optional discriminator controls whether there can be rows.
+                    let array = if matches!(
+                        self.evaluator.plan.types[declaration.ty.0 as usize],
+                        TypeDef::Optional { .. }
+                    ) {
+                        self.observe(&array.label)?;
+                        match &*array.value {
+                            Value::Some(value) => value,
+                            Value::Undefined => return Ok(vec![]),
+                            _ => return Err(Refusal::InvalidInput),
+                        }
+                    } else {
+                        array
+                    };
                     let output = QueryOutput::array_rows(
                         self.evaluator.identity,
                         handle,
                         *input,
                         array,
-                        true,
+                        member,
                     )
                     .ok_or(Refusal::InvalidInput)?;
                     return self.bound_output(output);

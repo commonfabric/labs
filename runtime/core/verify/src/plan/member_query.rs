@@ -8,6 +8,8 @@ use super::*;
 pub enum Translation {
     Copy,
     Optional(Box<Self>),
+    // The provider omits the column itself when the value is absent.
+    OptionalColumn(Box<Self>),
     Array(Box<Self>),
     Record(Vec<Column>),
 }
@@ -26,8 +28,8 @@ impl Translation {
     pub fn direct(&self) -> bool {
         match self {
             Self::Copy => true,
-            Self::Array(value) | Self::Optional(value) => value.direct(),
-            Self::Record(_) => false,
+            Self::Array(value) => value.direct(),
+            Self::Optional(_) | Self::OptionalColumn(_) | Self::Record(_) => false,
         }
     }
 }
@@ -154,7 +156,7 @@ impl VerifiedPlan<'_> {
                 (outputs.next().is_none()
                     && !provider.interface.sequences.contains(&view)
                     && output.fields.len() == 1
-                    && !column.ty.optional
+                    && (!column.ty.optional || field.ty.ty != ty)
                     && column.name.accepts(&field.name)
                     && self.accepts_export(ty, provider, column.ty.ty))
                 .then_some(MemberResult {
@@ -162,11 +164,19 @@ impl VerifiedPlan<'_> {
                     sequence: false,
                     wrap: false,
                     column: Some(column.field),
-                    value: Translation::Copy,
+                    value: if column.ty.optional {
+                        Translation::OptionalColumn(Box::new(Translation::Copy))
+                    } else {
+                        Translation::Copy
+                    },
                 })
             })?;
         shape.wrap = field.ty.ty != ty
-            && (shape.sequence || !matches!(shape.value, Translation::Optional(_)));
+            && (shape.sequence
+                || !matches!(
+                    shape.value,
+                    Translation::Optional(_) | Translation::OptionalColumn(_)
+                ));
         let query = &provider.queries[&provider.views[&shape.view].query];
         (!query
             .parameters
@@ -236,7 +246,26 @@ impl VerifiedPlan<'_> {
             && let Some(field) = output.fields.values().next()
             && field.name.accepts(name)
             && (!field.ty.optional || matches!(self.types[ty.0 as usize], TypeDef::Optional { .. }))
-            && let Some(value) = translate(self, ty, provider, field.ty.ty, 0, &mut budget)
+            && let Some(value) =
+                translate(self, ty, provider, field.ty.ty, 0, &mut budget).or_else(|| {
+                    let TypeDef::Optional { value } = self.types[ty.0 as usize] else {
+                        return None;
+                    };
+                    if sequence
+                        || !field.ty.optional
+                        || !matches!(self.types[value.0 as usize], TypeDef::Array { .. })
+                    {
+                        return None;
+                    }
+                    Some(Translation::OptionalColumn(Box::new(translate(
+                        self,
+                        value,
+                        provider,
+                        field.ty.ty,
+                        0,
+                        &mut budget,
+                    )?)))
+                })
         {
             return Some(MemberResult {
                 view,

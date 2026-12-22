@@ -194,7 +194,11 @@ impl InstructionCheck<'_, '_, '_> {
                             InvalidBinding,
                         )?;
                         let (&count, predicate) = rest.split_first().ok_or(OperandType)?;
-                        require(self.ty(count)? == &TypeDef::Int, OperandType)?;
+                        require(
+                            self.ty(count)? == &TypeDef::Int
+                                && matches!(self.value(count)?.tag, Tag::Index(0..=4096)),
+                            OperandType,
+                        )?;
                         match predicate {
                             [] => {}
                             [column, needle] => {

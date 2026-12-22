@@ -1960,7 +1960,7 @@ export const Page=pattern((s:PatternState<{items:{title:string}[];title:string}>
         did(&remote.0),
         hex::encode(remote.1)
     ));
-    let app = instance(&mut owner, target, &page, 4, &[("board", address)]).await;
+    let app = instance(&mut owner, target, &page, 4, &[("board", address.clone())]).await;
     commit(
         &mut owner,
         target,
@@ -2001,16 +2001,94 @@ export const Page=pattern((s:PatternState<{items:{title:string}[];title:string}>
         r#"{s.board.items.map(row=><span>{row.title}</span>)}"#,
     );
     let list = pattern(&mut owner, target, &listing, 11).await;
-    let address = text(&format!(
-        "cf://{}/{}/cfrow1:{}",
-        server.addr,
-        did(&remote.0),
-        hex::encode(remote.1)
-    ));
-    let child = instance(&mut owner, target, &list, 12, &[("board", address)]).await;
+    let child = instance(&mut owner, target, &list, 12, &[("board", address.clone())]).await;
     let mut listed = watch(&server, 2, child, &list, "two").await;
     bind_title(&mut owner, other, remote.1, &board, 13, text("one")).await;
     assert_value(&direct_delta(&mut listed).await, text("one"));
+    let reviewed = listing.replace(
+        "type Board={items:{title:string}[]};",
+        r#"import type { RequiresIntegrity } from "@commonfabric/pattern-language";
+type Review = readonly [{type:"https://commonfabric.org/cfc/atom/PolicyCertified";policy:"review"}];
+type Board={items:RequiresIntegrity<{title:string}[],Review>};"#,
+    );
+    let guarded = pattern(&mut owner, target, &reviewed, 14).await;
+    let guarded_list = instance(
+        &mut owner,
+        target,
+        &guarded,
+        15,
+        &[("board", address.clone())],
+    )
+    .await;
+    assert!(matches!(
+        open(&server, 2, guarded_list, &guarded).await,
+        ServerMessage::Refusal(_)
+    ));
+    let mounted = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board={items:{title:string}[]};
+const List = pattern((s:PatternState<{source:InstanceRef<Board>}>)=>({
+    [UI]: <div>{s.source.items.map(row=><span>{row.title}</span>)}</div>
+}));
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <List source={s.board}/>
+}));
+export default Page;
+"#;
+    let parent = pattern(&mut owner, target, mounted, 16).await;
+    let mounted_list = instance(
+        &mut owner,
+        target,
+        &parent,
+        17,
+        &[("board", address.clone())],
+    )
+    .await;
+    let mounted_reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut mounted_reader, first) = socket::subscription(
+        mounted_reader,
+        mounted_list.0.to_vec(),
+        mounted_list.1.to_vec(),
+        false,
+        parent.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let assert_list = |table: &[u8], delta, expected: &str| {
+        let mounts = commonfabric_core_abi::resolve::mount_delivery(table, delta).unwrap();
+        assert!(
+            mounts
+                .windows
+                .iter()
+                .any(|window| contains_value(&table[window.clone()], text(expected))),
+            "expected {expected} in {:?}",
+            mounts.windows
+        );
+    };
+    assert_list(&first.dictionaries.identifiers, false, "one");
+    bind_title(&mut owner, other, remote.1, &board, 18, text("two")).await;
+    let ServerMessage::Frame(frame) = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        socket::receive(&mut mounted_reader),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected the mounted list to update")
+    };
+    assert_list(&frame.dictionaries.identifiers, true, "two");
+    let optional = listing.replace("items:", "items?:").replace(
+        "{s.board.items.map",
+        "{s.board.items !== undefined && s.board.items.map",
+    );
+    let optional_page = pattern(&mut owner, target, &optional, 19).await;
+    let optional_list = instance(
+        &mut owner,
+        target,
+        &optional_page,
+        20,
+        &[("board", address)],
+    )
+    .await;
+    shows(open(&server, 2, optional_list, &optional_page).await, "two");
     server.stop().await;
 }
 

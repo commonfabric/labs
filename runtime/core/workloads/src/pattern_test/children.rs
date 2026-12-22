@@ -143,20 +143,34 @@ impl Instance<'_> {
                 );
             }
             for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
-                let name = text(&required.name.current);
-                let Ok(value) = frame.export_member(
-                    &provider,
-                    &snap.identity,
-                    labels,
-                    &name,
-                    parent.plan.array_result(required, &provider.plan).as_ref(),
-                    &mut counters,
-                ) else {
-                    let row = &host.world.rows[&key];
-                    let mark = labels
-                        .join_ids(&row.existence, &row.fields[&field].label)
-                        .map_err(debug)?;
-                    let slot = (child.state.id, interface, Some(export));
+                let slot = (child.state.id, interface, Some(export));
+                let row = &host.world.rows[&key];
+                let mark = labels
+                    .join_ids(&row.existence, &row.fields[&field].label)
+                    .map_err(debug)?;
+                let Some(name) = provider
+                    .projection_name(&parent.plan, required)
+                    .map_err(debug)?
+                else {
+                    host.world
+                        .member_values
+                        .insert(slot, Datum::new(Value::Undefined, mark.clone()));
+                    host.world
+                        .member_unavailable
+                        .insert(slot, Datum::new(Value::Bool(false), mark));
+                    continue;
+                };
+                let Some(value) = frame
+                    .export_member(
+                        &provider,
+                        &snap.identity,
+                        labels,
+                        &name,
+                        parent.plan.array_result(required, &provider.plan).as_ref(),
+                        &mut counters,
+                    )
+                    .map_err(debug)?
+                else {
                     host.world.member_values.remove(&slot);
                     host.world
                         .member_unavailable

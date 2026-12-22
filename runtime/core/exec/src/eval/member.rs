@@ -136,8 +136,12 @@ fn translate(
 ) -> Result<Datum, Refusal> {
     *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
     let data = match (shape, &*value.value) {
-        (Translation::Copy, _) | (Translation::Optional(_), Value::Undefined) => {
+        (Translation::Copy, _)
+        | (Translation::Optional(_) | Translation::OptionalColumn(_), Value::Undefined) => {
             return Ok(value.clone());
+        }
+        (Translation::OptionalColumn(ty), _) => {
+            Value::Some(translate(value, ty, labels, remaining)?)
         }
         (Translation::Optional(ty), Value::Some(v)) => {
             Value::Some(translate(v, ty, labels, remaining)?)
@@ -214,7 +218,12 @@ fn window_result(
         let source = match shape.column {
             Some(field) => match row.field(field) {
                 Ok(value) => value,
-                Err(Refusal::Missing) if matches!(shape.value, Translation::Optional(_)) => {
+                Err(Refusal::Missing)
+                    if matches!(
+                        shape.value,
+                        Translation::Optional(_) | Translation::OptionalColumn(_)
+                    ) =>
+                {
                     missing = Datum::new(Value::Undefined, row.record.label.clone());
                     &missing
                 }
@@ -418,6 +427,46 @@ mod tests {
     };
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+
+    #[test]
+    fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let shape = MemberResult {
+            view: ViewId(0),
+            sequence: false,
+            wrap: false,
+            column: Some(FieldId(7)),
+            value: Translation::OptionalColumn(Box::new(Translation::Copy)),
+        };
+        for present in [false, true] {
+            let mut fields = PlanTable::new();
+            if present {
+                fields.insert(7, Datum::new(Value::Array(vec![]), public.clone()));
+            }
+            let output = QueryOutput {
+                rows: vec![OutputRow {
+                    id: Id::from_bytes([1; 32]),
+                    record: Datum::new(Value::Record(fields), public.clone()),
+                    order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+                }],
+                existence: public.clone(),
+                cursors: Default::default(),
+            };
+            assert!(matches!(
+                result(&shape, &output, None, &mut labels, &mut 0),
+                Err(Refusal::Limit)
+            ));
+            let projected = result(&shape, &output, None, &mut labels, &mut 10).unwrap();
+            if present {
+                assert!(
+                    matches!(&*projected.value,Value::Some(v) if matches!(&*v.value,Value::Array(a) if a.is_empty()))
+                );
+            } else {
+                assert!(matches!(&*projected.value, Value::Undefined));
+            }
+        }
+    }
 
     #[test]
     fn the_provider_seeks_only_the_callers_matching_rows() {
