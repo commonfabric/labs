@@ -1794,8 +1794,8 @@ fn lexical_limits_ignore_css_but_bound_substitutions_and_code() {
         format!("'{css}'"),
         format!("\"{css}\""),
         format!("`{css}${{s.value}}`"),
-        format!("/*{css}*/ 'ok'"),
-        format!("//{css}\n'ok'"),
+        format!("/*{css}*/ 'color:red'"),
+        format!("//{css}\n'color:red'"),
     ] {
         accepted(&request(&format!(
             r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
@@ -7754,6 +7754,113 @@ export const App = pattern((s: PatternState<{items: Item[]}>) => ({
     let d = refused(&request(src), "EFFECT-21");
     assert_eq!((d.line, d.column), (5, 5));
     assert!(d.message.contains(".reverse()") && d.message.contains(".toReversed()"));
+}
+
+#[test]
+fn diagnostic_locates_a_refused_style_declaration() {
+    let app = |attribute: &str| {
+        format!(
+            r#"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint?: string}}>) => ({{
+  [UI]: <p
+    {attribute}
+  >text</p>
+}}));"#
+        )
+    };
+    // Each case gives the literal that the diagnostic points at.
+    for (attribute, literal, declaration) in [
+        (
+            r##"style="padding: 8px; color: var(--cf-theme-color-text, #333)""##,
+            r#""padding"#,
+            "color: var(--cf-theme-color-text, #333)",
+        ),
+        (
+            r#"style="background:var(--cf-theme-color-surface)""#,
+            r#""background"#,
+            "background:var(--cf-theme-color-surface)",
+        ),
+        (
+            r##"style={"color: var(--cf-theme-color-text, #333)"}"##,
+            r#""color"#,
+            "color: var(--cf-theme-color-text, #333)",
+        ),
+        (
+            "style={`background: var(--cf-theme-color-surface)`}",
+            "`background",
+            "background: var(--cf-theme-color-surface)",
+        ),
+        (r#"style="float: left""#, r#""float"#, "float: left"),
+        (
+            "style={`color: red; float: left; width: ${s.wide}`}",
+            "`color",
+            "float: left",
+        ),
+        (
+            "style={`width: ${s.wide}; background: var(--cf-theme-color-surface)`}",
+            "`width",
+            "background: var(--cf-theme-color-surface)",
+        ),
+        (
+            "style={`width: ${s.wide}; float: left; height: ${s.wide}`}",
+            "`width",
+            "float: left",
+        ),
+        (
+            r##"style={{width: s.wide, color: s.tint ?? "var(--cf-theme-color-text, #333)"}}"##,
+            r#""var"#,
+            "color:var(--cf-theme-color-text, #333)",
+        ),
+        (
+            r##"style={{color: "var(--cf-theme-color-text, #333)"}}"##,
+            r#""var"#,
+            "color:var(--cf-theme-color-text, #333)",
+        ),
+        (
+            r#"style={{width: s.wide, zIndex: "var(--cf-theme-spacing-unit)"}}"#,
+            r#""var"#,
+            "z-index:var(--cf-theme-spacing-unit)",
+        ),
+        (
+            r##"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text, #333)"}}"##,
+            r#""var"#,
+            "color:var(--cf-theme-color-text, #333)",
+        ),
+    ] {
+        let d = refused(&request(&app(attribute)), "PLAN-61");
+        let column = 5 + attribute.find(literal).unwrap();
+        assert_eq!((d.line, d.column), (4, column), "{d:?}");
+        assert!(d.message.contains(&format!("`{declaration}`")), "{d:?}");
+        // The advice about variables is only for a declaration that uses one.
+        assert_eq!(
+            d.message.contains("without a fallback"),
+            declaration.contains("var("),
+            "{d:?}"
+        );
+    }
+    for attribute in [
+        r#"style={"color: var(--cf-theme-color-text)"}"#,
+        "style={`color: red; width: ${s.wide}; height: calc(${s.wide} + 1px); top: 0`}",
+        r#"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text)"}}"#,
+    ] {
+        accepted(&request(&app(attribute)));
+    }
+}
+
+/// The type checker knows only the lowercase name, so no other spelling
+/// reaches the check of a style's declarations.
+#[test]
+fn diagnostic_locates_a_style_attribute_in_another_case() {
+    let d = refused(
+        &request(
+            r#"import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{}>) => ({
+  [UI]: <p STYLE="float: left">text</p>
+}));"#,
+        ),
+        "Type error",
+    );
+    assert_eq!((d.line, d.column), (3, 12), "{d:?}");
 }
 
 #[test]
