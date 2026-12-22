@@ -779,10 +779,37 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
   firing past a stated limit is refused and recorded.
-- **VIEW-71.** A rule with a schedule records the time it is next due. When
+- **VIEW-71.** A rule comes due at a time in one of two ways: its issue names
+  one ([LANG-141](02-pattern-language.md)), or it has a period (LANG-142). The
+  space's store holds a row for each due time: the rule, the key, the time, its
+  label, and the record that fixes the principal (VIEW-96). The evaluation that
+  a commit asks for writes these rows before the request for it is settled, so
+  a restart evaluates again and loses none. At the time, the trigger query is
+  evaluated as that principal. An event that still has a value, and whose time
+  has passed, is sent. A later time replaces the row's, and where the event or
+  the time has no value the row is removed. The row of an issue is removed in
+  the transaction that writes the marker, and the row of a period is moved to
+  its next time in the transaction that records the run, so a restart repeats
+  nothing. Where the query fails, the row stays and is tried again after the
+  next commit in the space or the next time it opens (VIEW-95). When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space
   that has nothing in memory.
+- **VIEW-96.** A firing at a time has the principal that a record fixes
+  ([LABEL-99](08-labels-and-policy.md#the-acting-principal-and-evidence)). For
+  an issue in the space scope the record is that of the latest event whose
+  commit changed the time or the event of the call. In the user scope the
+  principal is the user it fires for. For a period it is the record of the
+  instance's creation. The check of VIEW-67 is made for that principal when the
+  firing runs. No session of theirs has to be open. A chain that holds only
+  `represents` links, none of which narrows the person's access, does not bind
+  the firing, because its session was the person (IDENT-9). A device whose
+  delegation has ended therefore leaves the times set on it as they were. Any
+  other chain is recorded with the time, and the firing is bound by it as of
+  when it runs (IDENT-14, VIEW-90): one whose delegation has expired or been
+  revoked by then is refused. An issue that is
+  refused reads as an error of its call and is not sent again. A period that is
+  refused records the refusal and comes due again at its next time.
 - **VIEW-72.** A trigger query can read another space, as
   [Across spaces and servers](12-across-spaces-and-servers.md) describes.
 
@@ -943,7 +970,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   every run. A rule whose principal lost access does not fire, and fires
   again only after access returns. A rule's write that the commit check
   refuses is refused. A budget used up by confidential firings does not
-  delay a public one. A scheduled rule fires in a space parked on disk. A
+  delay a public one. An issue with a time fires in a space parked on disk. So
+  does one whose time passed while no server ran, once. The process is killed
+  after the commit that sets a time, after the time is stored, and after the
+  firing's commit, and each time the event is sent exactly once. A time that is
+  changed twice sends one event, at the last time, and a removed one sends
+  none. A period runs at each of its times, and once for three it missed. The
+  firing runs as the last person who changed the time or the event, with their
+  session closed. One set by a delegate whose delegation has expired is
+  refused. A
   trigger query past its fuel fires nothing, and the record of the
   evaluation says that it failed. Two such commits give one report, which
   names the bound, and another rule of the same plan still fires.

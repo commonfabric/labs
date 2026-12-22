@@ -309,6 +309,13 @@ Checks run in four places:
   composes has the integrity of the handler's plan and no person's. A request
   to an agent harness is judged by this
   ([EFFECT-62](10-effects-and-agents.md)).
+- **LABEL-112.** A firing at a time (VIEW-71) is an event of the principal that
+  VIEW-96 gives it, and LABEL-108 holds for it. It carries the label of the
+  event, the key, and the time as they are when it runs, joined with the label
+  of each earlier time it was held for, because that it was not sent then
+  depends on them (VIEW-68, §8.9.2). The label is joined into the row of the
+  due time when a time is replaced. The firing of a period carries the label of
+  the event and of the instance's existence. The passing of a time is public.
 - **LABEL-26.** The context a boundary check receives carries what §8.10 of
   the specification gives it, including the purpose and the identifier of a
   consumed intent.

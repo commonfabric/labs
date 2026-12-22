@@ -485,18 +485,20 @@ and a case that shows it:
   allowance and the hop limit of [VIEW-69 and
   VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
   is held until a wait reaches the time at which it may be sent, and is then
-  sent as the principal who caused it. Each principal of the test may send to
-  the harness's sink. The runner grants a sink a public ceiling, so a test
-  does not show that a deployment's sink refuses a request's label. A request
-  of `agent` is pending until a wait, which gives it the next reply queued for
-  the harness's sink, and it stays pending where none is queued. Requests that
-  one step causes are given replies in the order of their rows. The runner
-  reads nothing for an agent, so a result has the label of its request and not
-  that of what a run would have read (EFFECT-62). A refused event reads as an
-  error of its call, as in a deployment, and the report of a later failure in
-  the same test names it. The step fails where a trigger query reaches a
-  limit, where the handler of a rule's event faults, or where rules send more
-  than a stated number of events within the step.
+  sent as the principal who caused it. A wait stops at each due time that it
+  passes (VIEW-71), in order, and the rules settle there before it goes on.
+  Each principal of the test may send to the harness's sink. The runner grants
+  a sink a public ceiling, so a test does not show that a deployment's sink
+  refuses a request's label. A request of `agent` is pending until a wait,
+  which gives it the next reply queued for the harness's sink, and it stays
+  pending where none is queued. Requests that one step causes are given
+  replies in the order of their rows. The runner reads nothing for an agent,
+  so a result has the label of its request and not that of what a run would
+  have read (EFFECT-62). A refused event reads as an error of its call, as in
+  a deployment, and the report of a later failure in the same test names it.
+  The step fails where a trigger query reaches a limit, where the handler of a
+  rule's event faults, or where rules send more than a stated number of events
+  within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
