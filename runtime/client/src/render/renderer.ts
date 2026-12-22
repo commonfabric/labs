@@ -29,7 +29,11 @@ import type {
 } from "./dom.ts";
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
-import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import {
+  type ComponentBinding,
+  type ComponentBindingRegistry,
+  makeWriter,
+} from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
@@ -273,6 +277,15 @@ export interface RendererOptions {
     proposal: Readonly<Record<string, unknown>>,
     plan: string,
   ) => Promise<void>;
+
+  /**
+   * Claims an element in which a template asks for another space's view. The
+   * binding receives each address. Without it the element stays empty.
+   */
+  readonly onSpaceView?: (
+    element: DomElement,
+    plan: string,
+  ) => ComponentBinding | undefined;
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
@@ -664,7 +677,26 @@ export class Renderer {
       element.addEventListener("click", invoke);
       cleanups.push(() => element.removeEventListener("click", invoke));
     }
+    const spaceViews = new Map<DomNode, ComponentBinding | undefined>();
+    for (const path of blueprint.spaceViews) {
+      const element = atPath(fragment, path) as DomElement;
+      const view = this.#options.onSpaceView?.(element, templateKey.planHash);
+      spaceViews.set(element, view);
+      if (view?.dispose) cleanups.push(view.dispose.bind(view));
+    }
+
+    /** Writes a value the shell keeps instead of the element. */
     function proposed(node: DomNode, name?: string) {
+      if (spaceViews.has(node)) {
+        const view = spaceViews.get(node);
+        return {
+          dispose: undefined,
+          write(value: unknown) {
+            view?.write(value);
+            return true;
+          },
+        };
+      }
       const values = proposals.get(node);
       if (!values || !name) return;
       return {

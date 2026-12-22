@@ -94,6 +94,43 @@ const URL_ATTRIBUTES = new Set([
   "usemap",
   "xlink:href",
 ]);
+/**
+ * Attributes a template can set on an HTML element, beyond the common ones.
+ * The plan verifier holds an equal list in `element-attributes.txt`.
+ */
+export const elementAttributes: ReadonlyMap<string, readonly string[]> =
+  new Map([
+    ["a", "href".split(" ")],
+    ["audio", "controls src".split(" ")],
+    ["button", "disabled name placeholder type value".split(" ")],
+    ["img", "alt src".split(" ")],
+    [
+      "input",
+      "checked disabled name placeholder readonly required type value".split(
+        " ",
+      ),
+    ],
+    ["option", "disabled name placeholder selected type value".split(" ")],
+    ["progress", "max value".split(" ")],
+    [
+      "select",
+      "disabled multiple name placeholder required type value".split(" "),
+    ],
+    [
+      "textarea",
+      "disabled name placeholder readonly required rows type value".split(" "),
+    ],
+    ["time", "datetime".split(" ")],
+    ["video", "controls src".split(" ")],
+  ]);
+const COMMON_ATTRIBUTES = new Set([
+  "class",
+  "id",
+  "role",
+  "slot",
+  "style",
+  "title",
+]);
 const BLOCKED_ATTRIBUTES = new Set([
   "archive",
   "attributionsrc",
@@ -342,13 +379,9 @@ export function writeAttribute(
   sink?: "Attribute" | "Url",
 ): boolean {
   const lower = name.toLowerCase();
-  if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
-    return false;
-  }
-  if (
-    element.localName === "a" &&
-    ["href", "target", "download", "ping", "rel"].includes(lower)
-  ) return false;
+  if (!acceptsAttribute(element.localName, lower)) return false;
+  // The link sinks bind the only destination an anchor has.
+  if (element.localName === "a" && lower === "href") return false;
   if (element.localName === "cf-markdown" && lower === "content") {
     if (typeof value !== "string") {
       element.removeAttribute("content");
@@ -374,6 +407,20 @@ export function writeAttribute(
   }
   element.setAttribute(name, text);
   return true;
+}
+
+/** Whether a template can set this lowercase attribute on an element. */
+function acceptsAttribute(tag: string, name: string): boolean {
+  if (!NAME.test(name)) return false;
+  if (
+    COMMON_ATTRIBUTES.has(name) || name.startsWith("aria-") ||
+    name.startsWith("data-")
+  ) return true;
+  // Every other component value reaches a declared property.
+  if (tag.includes("-")) {
+    return name === "src" || (tag === "cf-markdown" && name === "content");
+  }
+  return elementAttributes.get(tag)?.includes(name) ?? false;
 }
 
 function blockedAttribute(name: string): boolean {

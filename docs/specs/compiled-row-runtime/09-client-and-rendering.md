@@ -403,6 +403,17 @@ A template holds:
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
   handle. No closure from the pattern runs on the main thread.
+- **CLIENT-133.** A template sets only the attributes listed for its
+  element. Every element and component takes `class`, `id`, `role`, `slot`,
+  `style`, `title`, `aria-*` and `data-*`. The others are listed for one
+  element at a time, and an unlisted attribute is refused by the plan
+  verifier and again by the renderer when it writes. The list is one file,
+  and a test compares both checks with it. So an attribute that opens or
+  covers an element, moves focus, fetches, names another element, or picks a
+  window has no effect until it is added on purpose. Examples are `popover`,
+  `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target` on
+  an `area`. A component takes its remaining values as properties, and the
+  renderer lists those for each component.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -1246,6 +1257,36 @@ collaboration were compared against the real-time targets:
   effect, or tool sends `create` or a reviewed verb of a space instance
   (SPACE-4, SPACE-18). The name is a placeholder.
 
+- **CLIENT-132.** The component `cf-space-view` stands for the view of
+  another space on the same deployment. Its one attribute, `address`, names
+  what to draw. It takes no other attribute, no child and no event. The
+  renderer passes the address to the shell and writes nothing on the element,
+  so no class name, label, or text elsewhere in a view stands for one. The
+  shell draws a view there only when all of these hold:
+
+  - The page shows the person's own space, and the instance on it has the
+    Home lineage that the deployment's signed description names. A lineage
+    alone proves nothing, since anyone can publish under it in a space of
+    their own.
+  - The template belongs to the plan installed for that instance. A view
+    that Home borrows from another instance has another plan.
+  - The page is not inside another page's frame.
+  - The page shows fewer than four such views.
+
+  Everywhere else the element is empty. A view drawn this way draws no
+  further space, and its guest frames do not run, because a gesture inside a
+  frame never reaches the shell.
+
+  Before the view receives a click, a key, or typed text, the shell checks
+  that the person can see what they are using. Every element around the view
+  must be opaque. None may cut the view off or leave it a scroll window too
+  small to read, and the view must be at least 160 pixels wide. No other
+  element may cover more than a third of the view or of the control used. A
+  shadow counts as a cover, and so does an element that lets clicks through. A
+  gesture that fails the check does nothing. The check reads the page when the
+  gesture arrives. It does not judge colors, or how long the view has been in
+  place.
+
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
 and that a person made the gesture. The boundary of a trusted surface is the
@@ -1540,7 +1581,8 @@ presence.
   the host mounts no more frames on a page than the bound it states. When the
   session may no longer read something a frame was given, an `update` removes
   it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
-  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
+  no trusted surface (CLIENT-73) and holds neither a space control
+  (CLIENT-93) nor a space view (CLIENT-132).
 
 ## Failure modes this design rules out
 
@@ -1598,6 +1640,8 @@ presence.
 | Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
 | A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
+| A pattern draws another space's view nearly invisible, and a person's click in the pattern commits an event in that space | CLIENT-132 | T-CLIENT-36 | |
+| A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-133 | T-CLIENT-37 | |
 
 ## Tests
 
@@ -2002,6 +2046,16 @@ run in a native application in place of a browser.
   arrived is removed, and one is removed when the `everyone` entry is.
   The widget's process opens no socket and does not open the replica.
   Signing out removes every snapshot of the reader.
+- **T-CLIENT-36. A view of another space.** Home draws a counter from another
+  space, and a click on it commits there. The same element draws nothing in a
+  shared space, in a second pattern of the person's own space, and inside a
+  view that Home already embeds. A fifth view on a page is refused until one
+  closes. A click, a key, and typed text each do nothing while the view is
+  transparent, cut off, in a scroll window too small to read, or covered. A
+  person can still use a view they have scrolled partly out of sight.
+- **T-CLIENT-37. Listed attributes.** The verifier refuses a plan that sets
+  an unlisted attribute from a constant or a hole, and the renderer refuses
+  the same write. Both checks hold the same list.
 
 ## Interfaces to other modules
 

@@ -4970,7 +4970,7 @@ fn sinks_match_every_template_use_site() {
     let id = HoleId(0);
     for (name, sink, component, valid) in [
         ("title", SinkClass::Attribute, false, true),
-        ("href", SinkClass::Url, false, true),
+        ("href", SinkClass::Url, false, false),
         ("href", SinkClass::InsideLink, false, false),
         ("href", SinkClass::OutsideLink, false, false),
         ("HREF", SinkClass::Text, false, false),
@@ -5948,6 +5948,155 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
     }
+}
+
+/// Replaces the root template with one node whose attributes are string constants.
+fn plan_with_constants(
+    names: &[&str],
+    node: impl FnOnce(PlanTable<Text, Attribute>) -> TemplateNode,
+) -> ExecutablePlan {
+    let mut plan = query_fixture();
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "x".into() },
+    });
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let attributes = names
+        .iter()
+        .map(|name| (Text::from(*name), Attribute::Constant { value }))
+        .collect::<Vec<_>>();
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = node(PlanTable::from_iter(attributes));
+    plan
+}
+
+#[test]
+fn t_client_37_elements_take_only_the_attributes_listed_for_them() {
+    for (tag, name, valid) in [
+        ("button", "popover", false),
+        ("button", "popovertarget", false),
+        ("button", "popoverTargetAction", false),
+        ("button", "command", false),
+        ("button", "commandfor", false),
+        ("button", "interestfor", false),
+        ("button", "formtarget", false),
+        ("button", "autofocus", false),
+        ("div", "popover", false),
+        ("div", "inert", false),
+        ("div", "contenteditable", false),
+        ("div", "accesskey", false),
+        ("div", "nonce", false),
+        ("div", "value", false),
+        ("area", "href", false),
+        ("area", "target", false),
+        ("img", "referrerpolicy", false),
+        ("img", "usemap", false),
+        ("img", "crossorigin", false),
+        ("video", "poster", false),
+        ("video", "autoplay", false),
+        ("source", "src", false),
+        ("input", "src", false),
+        ("template", "shadowrootmode", false),
+        ("div", "class", true),
+        ("div", "CLASS", true),
+        ("div", "id", true),
+        ("div", "slot", true),
+        ("div", "aria-label", true),
+        ("div", "data-from", true),
+        ("button", "type", true),
+        ("button", "disabled", true),
+        ("input", "placeholder", true),
+        ("select", "name", true),
+        ("textarea", "rows", true),
+        ("progress", "max", true),
+        ("time", "dateTime", true),
+        ("video", "controls", true),
+    ] {
+        let plan = plan_with_constants(&[name], |attributes| TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes,
+        });
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name}");
+    }
+}
+
+#[test]
+fn attribute_holes_on_components_take_only_the_common_attributes() {
+    for (name, valid) in [
+        ("popover", false),
+        ("commandfor", false),
+        ("color", false),
+        ("href", false),
+        ("background", false),
+        ("src", true),
+        ("class", true),
+        ("aria-label", true),
+        ("data-from", true),
+    ] {
+        let hole = HoleId(0);
+        let sink = match name {
+            "src" | "href" | "background" => SinkClass::Url,
+            _ => SinkClass::Attribute,
+        };
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: "cf-button".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: [(name.into(), Attribute::Hole { hole })].into(),
+        });
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            hole,
+            Hole {
+                field: FIELD,
+                ty: INT,
+                sink,
+            },
+        );
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
+#[test]
+fn space_views_take_an_address_and_nothing_else() {
+    let view = |names: &[&str], children, events| {
+        plan_with_constants(names, |properties| TemplateNode::Component {
+            component: "cf-space-view".into(),
+            children,
+            events,
+            properties,
+        })
+    };
+    verify_plan(&view(&["address"], vec![], PlanTable::new())).unwrap();
+    for names in [&[] as &[&str], &["address", "style"], &["address", "class"]] {
+        let plan = view(names, vec![], PlanTable::new());
+        assert!(
+            matches!(verify_plan(&plan), Err(InvalidTemplate)),
+            "{names:?}"
+        );
+    }
+    let child = TemplateNode::Text { value: "x".into() };
+    let plan = view(&["address"], vec![child], PlanTable::new());
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+
+    let mut plan = query_fixture();
+    let TemplateNode::Element { events, .. } = &plan.templates[&TEMPLATE].root else {
+        unreachable!()
+    };
+    let events = events.clone();
+    let value = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "x".into() },
+    });
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+        component: "cf-space-view".into(),
+        children: vec![],
+        events,
+        properties: [("address".into(), Attribute::Constant { value })].into(),
+    };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
 }
 
 #[test]

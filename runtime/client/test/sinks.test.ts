@@ -4,6 +4,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { TrustedValue } from "../src/mod.ts";
+import { elementAttributes } from "../src/render/sinks.ts";
 import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
 describe("sinks", () => {
@@ -540,6 +541,68 @@ describe("sinks", () => {
       expect(root.childNodes).toEqual([]);
     }
   });
+
+  it("shares one attribute list with the plan verifier (T-CLIENT-37)", async () => {
+    const list = await Deno.readTextFile(
+      new URL(
+        "../../core/verify/src/plan/element-attributes.txt",
+        import.meta.url,
+      ),
+    );
+    expect(list.trimEnd().split("\n").map((line) => line.split(" "))).toEqual(
+      [...elementAttributes].map(([tag, names]) => [tag, ...names]),
+    );
+  });
+
+  for (
+    const [tag, name, accepted] of [
+      ["button", "popover", false],
+      ["button", "popoverTarget", false],
+      ["button", "command", false],
+      ["button", "commandfor", false],
+      ["button", "autofocus", false],
+      ["area", "href", false],
+      ["area", "target", false],
+      ["img", "referrerpolicy", false],
+      ["img", "usemap", false],
+      ["video", "poster", false],
+      ["div", "inert", false],
+      ["div", "value", false],
+      ["cf-button", "popover", false],
+      ["cf-button", "commandfor", false],
+      ["div", "class", true],
+      ["div", "aria-label", true],
+      ["img", "alt", true],
+      ["button", "type", true],
+      ["time", "dateTime", true],
+      ["cf-button", "class", true],
+    ] as const
+  ) {
+    it(`${accepted ? "writes" : "refuses"} \`${name}\` on <${tag}>`, () => {
+      const { root, renderer } = fixture();
+      const attributes = [[name, { kind: "Hole", hole: 0 }]] as const;
+      renderer.registerTemplate(
+        key(1),
+        template(
+          tag.includes("-")
+            ? {
+              kind: "Component",
+              component: tag,
+              properties: new Map(attributes),
+              children: [],
+              events: new Map(),
+            }
+            : element(tag, [], attributes),
+          [{ kind: "Attribute" }],
+        ),
+      );
+      const issues = renderer.apply([mount(1, 1), setHole(1, 0, "x")]);
+      expect(issues.length).toBe(accepted ? 0 : 1);
+      expect([...root.elements(tag)[0].attributes.values()]).toEqual(
+        accepted ? ["x"] : [],
+      );
+    });
+  }
 
   it("rejects pattern control over link browsing contexts", () => {
     const { root, renderer } = fixture();

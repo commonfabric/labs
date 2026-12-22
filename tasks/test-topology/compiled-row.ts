@@ -15,6 +15,7 @@ const native = [
   "runtime/shell/test/row-host-browser.test.ts",
   "runtime/shell/test/row-shell-browser.test.ts",
   "runtime/shell/test/row-shell-live.test.ts",
+  "runtime/shell/test/row-space-view.test.ts",
   "runtime/harness-console/test/console.browser.test.ts",
   "runtime/state-inspector/row/",
   "runtime/fuse/row-mount/live.test.ts",

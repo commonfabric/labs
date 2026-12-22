@@ -400,6 +400,11 @@ impl<'a> Checker<'a, '_> {
                 special.insert("value", "number | string");
             }
         }
+        if tag == "cf-space-view" {
+            // The shell draws this element. A view supplies only the address.
+            props.retain(|name, _| name == "address");
+            special.clear();
+        }
         let mut supplied = Set::new();
         let mut choices = 1usize;
         for attr in &open.attributes {
@@ -427,7 +432,7 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
-                    if k == "discloses" && !tag.is_empty() {
+                    if k == "discloses" && !matches!(tag, "" | "cf-space-view") {
                         let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
                         else {
                             return Err(c.error(a.span, "expected an array of disclosed values"));
@@ -582,7 +587,7 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
-        if tag == "cf-space-act" && !x.children.is_empty() {
+        if matches!(tag, "cf-space-act" | "cf-space-view") && !x.children.is_empty() {
             return Err(c.error(open.span, "space controls have no children"));
         }
         if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {

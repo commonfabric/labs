@@ -209,6 +209,7 @@ function declarations(ts: typeof TS) {
     "cf-resizable-panel-group",
     "cf-resizable-panel",
     "cf-resizable-handle",
+    "cf-space-view",
   ];
   function rowControls(n: TS.Node) {
     if (
@@ -313,6 +314,10 @@ describe("T-LANG-20", () => {
           subject: "?Principal",
           subjects: "?readonly { role: string; subject: Principal }[]",
         },
+      },
+      "cf-space-view": {
+        element: "CFSpaceView",
+        attributes: { address: "string" },
       },
       "cf-avatar": {
         "element": "CFAvatar",
@@ -473,6 +478,7 @@ describe("T-LANG-20", () => {
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
       "cf-space-act": "CFSpaceAct",
+      "cf-space-view": "CFSpaceView",
       "cf-submit-input": "CFSubmitInput",
       "cf-theme": "CFThemeProvider",
     });

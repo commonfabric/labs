@@ -61,6 +61,7 @@ interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
   readonly spaceActs: readonly Path[];
+  readonly spaceViews: readonly Path[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
@@ -118,6 +119,7 @@ export function compileTemplate(
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
   const spaceActs: Path[] = [];
+  const spaceViews: Path[] = [];
   let rejectedConstants = false;
 
   function addHole(hole: HoleId, path: Path, name?: string, component = false) {
@@ -201,6 +203,15 @@ export function compileTemplate(
             throw new TemplateCompileError("Invalid space control");
           }
           spaceActs.push(path);
+        }
+        if (lowerTag === "cf-space-view") {
+          if (
+            !component || node.children.length || node.events.size ||
+            node.properties.size !== 1 || !node.properties.has("address")
+          ) {
+            throw new TemplateCompileError("Invalid space view");
+          }
+          spaceViews.push(path);
         }
         if (lowerTag === "cf-iframe") {
           throw new TemplateCompileError(
@@ -373,6 +384,7 @@ export function compileTemplate(
     guests,
     displays,
     spaceActs,
+    spaceViews,
     rejectedConstants,
     regions,
     lists,

@@ -5527,6 +5527,30 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
     }
 }
 
+#[test]
+fn space_views_take_only_an_address() {
+    let view = |element| COUNTER.replace("<span>{doubled}</span>", element);
+    accepted(&request(&view(
+        r#"<cf-space-view address="cf://a.example/x"/>"#,
+    )));
+    for element in [
+        r#"<cf-space-view/>"#,
+        r#"<cf-space-view address={s.count}/>"#,
+        r#"<cf-space-view address="cf://a.example/x">child</cf-space-view>"#,
+        r#"<cf-space-view address="cf://a.example/x" style="opacity:0"/>"#,
+        r#"<cf-space-view address="cf://a.example/x" className="x"/>"#,
+        r#"<cf-space-view address="cf://a.example/x" onClick={() => {}}/>"#,
+    ] {
+        assert!(
+            matches!(
+                parity(&request(&view(element))),
+                CompileResponse::Rejected(_)
+            ),
+            "{element}"
+        );
+    }
+}
+
 // T-LANG-26
 #[test]
 fn viewer_role_is_private_to_view_evaluation() {

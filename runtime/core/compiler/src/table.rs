@@ -505,6 +505,13 @@ pub fn language() -> Table {
         },
     );
     components.insert(
+        "cf-space-view",
+        Component {
+            element: "CFSpaceView",
+            attributes: Names::from([("address", "string")]),
+        },
+    );
+    components.insert(
         "cf-principal",
         Component {
             element: "CFPrincipal",

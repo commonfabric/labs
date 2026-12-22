@@ -591,6 +591,7 @@ async function browserRuntime(
                   }
                 },
               {
+                onSpaceView: history.onSpaceView,
                 onSubmit: history.preserve,
                 onCommit: history.changed,
                 ...viewCallbacks(showTitle),
@@ -683,7 +684,7 @@ async function browserRuntime(
               );
             },
           },
-          async (root, sub, address) => {
+          self !== top ? undefined : async (root, sub, address) => {
             const active = await mountPattern(
               root,
               sub,
@@ -710,7 +711,7 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              viewCallbacks(),
+              { ...viewCallbacks(), guests: false },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();

@@ -8,7 +8,6 @@ import {
   type RowDriver,
   type RowSession,
 } from "@commonfabric/lib-shell/row";
-import type { ViewSubscription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Described,
@@ -46,6 +45,7 @@ import {
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
 import { resumeSpaceAct } from "./space-act.ts";
+import { type MountInline, SpaceViews } from "./space-view.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -142,147 +142,6 @@ export interface IdentityControls {
   >;
   switchIdentity(principal?: string): Promise<void>;
   createPersona(): Promise<void>;
-}
-
-/** Mounts one cross-space view inline inside a host container. */
-export type MountInline = (
-  root: HTMLElement,
-  sub: ViewSubscription,
-  address: string,
-) => Promise<(() => Promise<void>) | undefined>;
-
-/** Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces. */
-function watchInlineSpaces(
-  app: HTMLElement,
-  hostSpace: string,
-  connect: Connect,
-  mountInline: MountInline,
-): () => Promise<void> {
-  const active = new Map<
-    Element,
-    {
-      address: string;
-      container: HTMLElement;
-      close?: () => Promise<void>;
-      token: number;
-    }
-  >();
-  let seq = 0;
-  let disposed = false;
-
-  const teardown = async (host: Element): Promise<void> => {
-    const state = active.get(host);
-    if (!state) return;
-    active.delete(host);
-    state.token = -1;
-    state.container.remove();
-    // The view releases its subscription. The shell keeps the engine.
-    await state.close?.();
-  };
-
-  const showFailure = (
-    host: Element,
-    entry: { container: HTMLElement; token: number },
-    token: number,
-    message: string,
-  ) => {
-    if (disposed || active.get(host)?.token !== token) return;
-    const retry = element("button", "Retry");
-    retry.type = "button";
-    retry.addEventListener("click", () => {
-      if (active.get(host) === entry) {
-        void teardown(host).then(() => sync());
-      }
-    });
-    entry.container.replaceChildren(element("p", message), retry);
-  };
-
-  const sync = () => {
-    if (disposed) return;
-    const present = new Set(
-      app.querySelectorAll(".cf-inline-space[aria-label]"),
-    );
-    for (const host of [...active.keys()]) {
-      if (!present.has(host)) void teardown(host);
-    }
-    for (const host of present) {
-      const address = (host.getAttribute("aria-label") ?? "").trim();
-      let targetSpace = "";
-      try {
-        targetSpace = localSpace(address);
-      } catch {
-        targetSpace = "";
-      }
-      if (!targetSpace || targetSpace === hostSpace) {
-        void teardown(host);
-        continue;
-      }
-      const existing = active.get(host);
-      if (existing && existing.address === address) continue;
-      void teardown(host);
-      const container = document.createElement("div");
-      container.className = "row-inline-space";
-      host.append(container);
-      const token = ++seq;
-      const entry = { address, container, token } as {
-        address: string;
-        container: HTMLElement;
-        close?: () => Promise<void>;
-        token: number;
-      };
-      active.set(host, entry);
-      void (async () => {
-        try {
-          const connection = await connect(targetSpace);
-          if (disposed || active.get(host)?.token !== token) return;
-          const resolved = await connection.driver.resolve(address);
-          if (disposed || active.get(host)?.token !== token) return;
-          if (resolved.kind !== "found") {
-            showFailure(host, entry, token, "Inline space unavailable.");
-            return;
-          }
-          const instance = resolved.target.kind === "row" &&
-              resolved.target.instance || resolved.entity;
-          const description = await connection.driver.describe(instance);
-          if (disposed || active.get(host)?.token !== token) return;
-          const ui = interfaceView(resolved, description);
-          if (!ui) {
-            showFailure(host, entry, token, "Inline space view unavailable.");
-            return;
-          }
-          const close = await mountInline(container, ui, address);
-          if (disposed || active.get(host)?.token !== token) {
-            await close?.();
-            return;
-          }
-          entry.close = close;
-        } catch (error) {
-          showFailure(
-            host,
-            entry,
-            token,
-            error instanceof Error
-              ? error.message
-              : "Inline space unavailable.",
-          );
-        }
-      })();
-    }
-  };
-
-  const observer = new MutationObserver(() => sync());
-  observer.observe(app, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["aria-label", "class"],
-  });
-  sync();
-  return async () => {
-    disposed = true;
-    observer.disconnect();
-    await Promise.all([...active.keys()].map((host) => teardown(host)));
-  };
 }
 
 /**
@@ -619,26 +478,36 @@ export async function displayPanels(
           if (currentLink) labelSpace(currentLink);
         }
       };
+      const views = !history && mountInline
+        ? SpaceViews.for(
+          {
+            space: did,
+            principal,
+            instance,
+            description,
+            homeRoot: connection.homeRoot,
+          },
+          connect,
+          mountInline,
+        )
+        : undefined;
       const unmountHistory = await mountWithHistory(
         app,
         driver,
         address,
         ui,
-        mount,
+        views
+          ? (root, sub, title, position) =>
+            mount(root, sub, title, { ...position, onSpaceView: views.bind })
+          : mount,
         showTitle,
         historyLink,
         state,
       );
-      if (!history && mountInline) {
-        const stopInline = watchInlineSpaces(
-          app,
-          did,
-          connect,
-          mountInline,
-        );
+      if (views) {
         return async () => {
           // Start both teardowns during pagehide, while the socket is open.
-          await Promise.all([unmountHistory?.(), stopInline()]);
+          await Promise.all([unmountHistory?.(), views.close()]);
         };
       }
       return unmountHistory;

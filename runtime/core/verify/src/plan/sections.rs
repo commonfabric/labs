@@ -1448,6 +1448,18 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
+                if tag.index_key() == b"cf-space-view" {
+                    // The shell mounts another space's view in this element.
+                    // Its address is the pattern's only contribution.
+                    require(
+                        !native
+                            && events.is_empty()
+                            && children.is_empty()
+                            && attributes.len() == 1
+                            && attributes.contains_key(&Text::from("address")),
+                        InvalidTemplate,
+                    )?;
+                }
                 if tag.index_key() == b"cf-principal" {
                     let [TemplateNode::Hole { hole }] = children.as_slice() else {
                         return Err(InvalidTemplate);
@@ -2683,8 +2695,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
         cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
-        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vscroll
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-space-view
+        cf-submit-input cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vscroll
         cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
@@ -2704,7 +2716,9 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     let Some(sink) = destination(name) else {
         return false;
     };
-    if !attribute_sink(tag, name, &sink, native) {
+    // A component receives a constant as a property.
+    let component_property = !native && sink == SinkClass::Attribute;
+    if !component_property && !attribute_sink(tag, name, &sink, native) {
         return false;
     }
     if !native
@@ -2726,23 +2740,45 @@ pub fn safe_property(name: &Text) -> bool {
     matches!(destination(name), Some(SinkClass::Attribute))
 }
 
+/// Attributes a template can set on an HTML element, one element to a line.
+/// The browser renderer checks each write against an equal list.
+///
+/// An attribute is absent unless a view needs it. Many of the others act
+/// outside the element: they open or cover it, move focus, fetch, or name
+/// another element or window.
+const ELEMENT_ATTRIBUTES: &str = include_str!("element-attributes.txt");
+
+fn element_attribute(tag: &Text, name: &Text) -> bool {
+    let name = name.index_key().to_ascii_lowercase();
+    common_attribute(&name)
+        || ELEMENT_ATTRIBUTES.lines().any(|line| {
+            let mut words = line.split_ascii_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w.as_bytes() == tag.index_key())
+                && words.any(|w| w.as_bytes() == name)
+        })
+}
+
+/// Lists the attributes every element and component accepts.
+fn common_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"class" | b"id" | b"role" | b"slot" | b"style" | b"title"
+    ) || name.starts_with(b"aria-")
+        || name.starts_with(b"data-")
+}
+
 fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bool {
     let Some(expected) = destination(name) else {
         return false;
     };
-    if tag.index_key() == b"form" && name.index_key().eq_ignore_ascii_case(b"action") {
+    let property = matches!(sink, SinkClass::ComponentProperty { .. });
+    if native && !property && !element_attribute(tag, name) {
         return false;
     }
-    if tag.index_key().eq_ignore_ascii_case(b"a") {
-        if name.index_key().eq_ignore_ascii_case(b"href") {
-            return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
-        }
-        if ["target", "download", "ping", "rel"]
-            .iter()
-            .any(|k| name.index_key().eq_ignore_ascii_case(k.as_bytes()))
-        {
-            return false;
-        }
+    if tag.index_key() == b"a" && name.index_key().eq_ignore_ascii_case(b"href") {
+        return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
     }
     if *sink == SinkClass::BlobSource {
         return name.index_key() == b"src"
@@ -2775,6 +2811,14 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
                 && name.index_key().eq_ignore_ascii_case(property.index_key());
         }
         return property == name;
+    }
+    // Every other component value reaches a declared property.
+    if !native
+        && name.index_key() != b"src"
+        && !common_attribute(&name.index_key().to_ascii_lowercase())
+        && (tag.index_key(), name.index_key()) != (b"cf-markdown", b"content")
+    {
+        return false;
     }
     *sink == expected
         || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))

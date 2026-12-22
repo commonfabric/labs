@@ -54,11 +54,16 @@ export function refusalMessage(reason: Reason): string {
 type MountCallbacks =
   & Pick<
     RendererOptions,
-    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange"
+    "onOpenAddress" | "onOpenExternalUrl" | "onSpaceView" | "onTitleChange"
   >
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
     theme?: HostTheme;
+    /**
+     * Whether guest frames run. A gesture inside a frame never reaches this
+     * document, so a host that must check each gesture passes false.
+     */
+    guests?: boolean;
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
@@ -203,8 +208,9 @@ export async function mountPattern(
           if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
         },
         onSpaceAct,
+        onSpaceView: callbacks.onSpaceView,
         components: componentBindings,
-        guests,
+        guests: callbacks.guests === false ? undefined : guests,
         files: sub.instance && sub.branch === undefined
           ? currentFiles(sub.instance)
           : undefined,

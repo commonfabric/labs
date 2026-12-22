@@ -517,6 +517,7 @@ jobs:
             runtime/shell/test/row-auth-browser.test.ts \
             runtime/shell/test/row-history-scrubber.test.ts \
             runtime/shell/test/row-shell-live.test.ts \
+            runtime/shell/test/row-space-view.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
 

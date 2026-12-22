@@ -10,6 +10,11 @@ T-CLIENT-33
 T-CLIENT-34
 T-CLIENT-35
 
+# Client and rendering: embedded space views and attribute lists. Both have
+# tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
+T-CLIENT-36
+T-CLIENT-37
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2
