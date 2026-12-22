@@ -458,8 +458,8 @@ mod tests {
     fn the_harness_accepts_the_agent_provider() {
         let local = Path::new("/home/ada/.cf");
         let value = agent_provider(
-            "cf://127.0.0.1:8090/did:key:z6MkAda",
-            "did:key:z6MkServer",
+            "cf://127.0.0.1:8090/did:peer:3zQmHome",
+            "did:peer:3zQmServer",
             &local.join("agent.key"),
             &local.join("agent.link"),
             local,
