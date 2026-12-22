@@ -79,22 +79,26 @@ pub fn read(lock: &Path, target: &Target) -> Result<Option<u64>> {
 /// save is refused. A save with `--revision` replaces a file that cannot be
 /// read, and other spaces' saves then need theirs.
 ///
-/// Saves into several spaces can share `lock`, so each update holds the
-/// directory locked from reading the file to replacing it. The file itself
-/// cannot be the one locked, because every update puts a new one in its place.
+/// Saves into several spaces can share `lock`, so each update holds
+/// `FILE.revisions.lock` locked from reading the record to replacing it. That
+/// file is empty and stays in place. The record cannot be the one locked,
+/// because every update puts a new file there.
 pub fn write(lock: &Path, target: Target, revision: u64) -> Result<()> {
-    let dir = match lock.parent() {
-        Some(dir) if dir != Path::new("") => dir,
-        _ => Path::new("."),
-    };
-    let dir = File::open(dir)?;
-    dir.lock()?;
+    let record = file(lock);
+    let mut guard = record.as_os_str().to_owned();
+    guard.push(".lock");
+    let guard = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(guard)?;
+    guard.lock()?;
     let mut entries = load(lock).unwrap_or_default();
     entries.retain(|entry| entry.target != target);
     entries.push(Entry { target, revision });
     let mut text = serde_json::to_string_pretty(&entries)?;
     text.push('\n');
-    write_file(&file(lock), &text)
+    write_file(&record, &text)
 }
 
 #[cfg(test)]

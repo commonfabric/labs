@@ -218,7 +218,9 @@ cf read "$app/count"
   deployment origin, space, branch and lineage. So does `home setup` when it
   installs the root. Later `save` and `check` commands without `--revision`
   require that recorded revision, so a save that someone else made in between
-  is refused rather than overwritten. The record describes one working copy:
+  is refused rather than overwritten. Saves that run at the same time take
+  turns updating the record by locking `FILE.revisions.lock`, an empty file
+  that stays beside it. The record describes one working copy:
   keep it out of version control, and keep it with the source and lock when you
   move them. A lock whose lineage the space does not hold makes a first save.
 - When the space holds the lineage and there is no record, for example because
