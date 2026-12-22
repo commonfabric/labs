@@ -9980,3 +9980,23 @@ export default App;
     );
     assert_eq!(linked(&req).1.sub_plans.len(), 8);
 }
+
+#[test]
+fn reading_a_mapped_child_title_shares_its_mount() {
+    let req = request(
+        r#"
+import {UI,TITLE,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Child=pattern((s:PatternState<{name:string}>)=>({
+    [TITLE]:s.name,[UI]:<span>{s.name}</span>
+}));
+export const App=pattern((s:PatternState<{name:string}>)=>({
+    [UI]:<div>{[1,2].map(i=>{
+        const child=Child({name:s.name});
+        return <div title={child[TITLE]}>{child[UI]}</div>;
+    })}</div>
+}));
+export default App;
+"#,
+    );
+    assert_eq!(linked(&req).1.sub_plans.len(), 2);
+}

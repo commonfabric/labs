@@ -1082,19 +1082,25 @@ impl<'a> Lower<'a, '_> {
         if values.len() != app.inputs.len() {
             return Err(f.fail("provide each library input"));
         }
+        let positioned = positioned_site(&app.site, &self.positions);
+        let path = if title && self.lock.derived_sites.active.contains_key(&positioned) {
+            positioned
+        } else {
+            app.site
+        };
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing library site"))?;
-        self.pending.insert(
-            SubPlanUseId(self.lock.derived_sites.active[&app.site]),
-            PendingUse {
-                site,
-                mode: SubPlanMode::Once,
-                target: app.target,
-                bindings: captures,
-            },
-        );
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
+        // A title is a projection of the same child. Its captures must not
+        // replace the bindings of an already mounted application.
+        self.pending.entry(sub_plan).or_insert(PendingUse {
+            site,
+            mode: SubPlanMode::Once,
+            target: app.target,
+            bindings: captures,
+        });
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
         let prior = std::mem::replace(&mut f.file, file);

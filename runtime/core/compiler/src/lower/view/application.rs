@@ -562,7 +562,7 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("missing position for a mapped child"));
         };
         let sub_plan = SubPlanUseId(id);
-        if !self.positions.is_empty() && self.pending.contains_key(&sub_plan) {
+        if !self.mounted.insert(sub_plan) {
             return Err(f.fail("duplicate mounted child position"));
         }
         let site = self
