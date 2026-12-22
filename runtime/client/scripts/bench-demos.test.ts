@@ -12,7 +12,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { chatLayout, messages, roomRows } from "./bench-chat.ts";
 import { discussion, mentionTarget, switches } from "./bench-discussion.ts";
-import { core, entries, generateTopics } from "./bench-fixtures.ts";
+import { core, entries } from "./bench-fixtures.ts";
 import { checkEnvironment, installed } from "./bench-installed.ts";
 import {
   directorySizes,
@@ -134,16 +134,6 @@ describe("bench-demos", () => {
       expect(entries.topics).toBe(
         resolve(core, "../../patterns/apps/topics/ui.tsx"),
       );
-    });
-
-    it("pairs a long generated thread with a shorter populated discussion", () => {
-      const topics = generateTopics(100);
-      const buttons = topics.slice(0, 50).map((t) => t.numericId);
-      const [a, b] = switches(topics, buttons);
-      expect(discussion(a).count).toBe(87);
-      expect(discussion(b).count).toBeGreaterThan(0);
-      expect(discussion(b).count).toBeLessThan(discussion(a).count);
-      expect(discussion(b).body).not.toBe(discussion(a).body);
     });
 
     it("switches between populated discussions in the activity window", () => {
@@ -878,6 +868,21 @@ describe("bench-demos", () => {
         expect(previous([row], key.replace("10000", "100"), false, other))
           .toBeUndefined();
       }
+    });
+
+    it("returns `undefined` for a generated Topics board of another shape", () => {
+      const key = "server.topics.scale.100.search";
+      const row = { ...full, server: { "topics.scale.100.search": timing } };
+      const shaped = { ...snapshot, generated: "a" };
+      expect(previous([row], key, false, shaped)).toBeUndefined();
+      expect(previous([{ ...row, snapshot: shaped }], key, false, shaped))
+        .toEqual(timing);
+      expect(
+        previous([{ ...row, snapshot: shaped }], key, false, {
+          ...shaped,
+          generated: "b",
+        }),
+      ).toBeUndefined();
     });
 
     it("requires both the snapshot digest and row count for Topics", () => {

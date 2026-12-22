@@ -175,8 +175,8 @@ no second way to write.
   counts events and not rows or bytes, so such a client stays within a
   rate a person can reach while it writes megabytes a second. There is no
   other path for rows into a space: the core has no entry point for
-  importing them ([LIFE-28](13-lifecycle-and-migration.md)), and a bulk
-  write passes the checks, the log, and the sync of every other event.
+  importing them, and a bulk write passes the checks, the log, and the
+  sync of every other event.
 - **SERVER-25.** Input a machine paces is capped before admission: key
   autorepeat, a stream of pointer positions, and events from a guest frame
   ([LABEL-58](08-labels-and-policy.md#timing)). Successive values for one
@@ -402,7 +402,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | A handler exhausts its fuel, traps, or is refused | The event gets its outcome. The host is not involved. |
 | The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
-| SQLite reports corruption | The space is marked damaged in the directory, serves nothing, and an operator is alerted. The server repairs nothing by itself. |
+| A space's turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
+| SQLite reports corruption | The space is fenced until an operator repairs its files and restarts the server. The server's log names it as damaged. The server repairs nothing by itself. |
 | A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. A relation that would not fit in the budget by itself is never loaded, and an operator that needs a pass over it is refused as `budget` ([STORE-84](06-store-and-commit.md#the-memory-image)). |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
 | The compiler's child process passes its memory limit or its deadline, or ends abnormally | The server ends it, and the session gets the error result of SERVER-52. No space is involved. |
@@ -410,6 +411,27 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
 
 - **SERVER-36.** A fault in one space changes nothing for another space.
+- **SERVER-64.** A fenced space reopens only through the recovery checks that
+  a start of the server runs. If they fail, the space stays fenced. The first
+  attempt comes 250 milliseconds after the failure. Each further failure
+  doubles the delay, to at most 30 seconds, whether the attempt failed or the
+  space failed again after it reopened. Five minutes without a failure reset
+  the delay. The server's log records each fencing, with its cause, and each
+  reopening. It names the space by its redacted identifier, and attempts that
+  fail with the same cause add no lines. Reopening a space resumes the queued
+  rules that its fence kept from running, under the writer's session while
+  that session lasts. It starts no rule that another wave already holds, such
+  as one that waits for its budget.
+- **SERVER-65.** The server cannot tell whether a fenced space holds an event,
+  because the turn that failed may have committed it. It answers `busy` with a
+  delay to every event, saved pattern, subscription, review, and query, and
+  `unavailable` to a resolution. A `busy` signed request does not use its
+  sequence number. HTTP requests get status 503 with `Retry-After`. After the
+  space reopens, a repeated event that had committed gets its stored outcome
+  (CALL-9), and one that had not runs. An `unsubscribe` has no answer. Fencing
+  a space ends its subscriptions, and closes each connection that held one, so
+  that the client connects and subscribes again. The space's membership is in the closed
+  files, so any signed-in session that names the space gets the same answer.
 - **SERVER-37.** A `fault` result names no cause to a caller, because the
   cause may depend on data the caller cannot read
   ([LABEL-33](08-labels-and-policy.md#observations)). The cause goes to the
@@ -554,6 +576,7 @@ relies on are taken outside the code they measure:
 | One space's long work stalls every other space on the same worker | SERVER-2, SERVER-3, SERVER-4 | T-SERVER-2 | A-035, A-063 |
 | A target that assumes parallel workers is reported from a run on one thread | SERVER-7, SERVER-34 | T-SERVER-7 | A-066, A-260 |
 | A caller opens the store before the engine, and the engine takes a slower wake path | SERVER-29 | T-SERVER-7 | A-010 |
+| A passing failure, such as a full disk, makes a space unusable until the server restarts, or makes a client report a committed event as failed | SERVER-64, SERVER-65 | T-SERVER-19 | |
 | A failed wake leaves a space half open | SERVER-32 | T-SERVER-7 | A-016 |
 | A parked space still holds megabytes of operator state | SERVER-35 | T-SERVER-7 | A-018 |
 | A message's reported size is an estimate that differs from its encoding | SERVER-9 | T-SERVER-4 | C-146 |
@@ -691,6 +714,16 @@ relies on are taken outside the code they measure:
   row values; switching `background_catchup` to `budgeted` refreshes a
   shared parked hub during idle capacity without exceeding `T-SERVER-2`
   fairness bounds and returns the hub's memory to zero on re-park.
+- **T-SERVER-19. A failed turn.** An event is sent while its space cannot
+  write its journal. It gets `busy`, and when the cause has passed the same
+  event commits once. Another event fails after its commit. It gets `busy`,
+  and when the space has reopened the same event gets the outcome of the
+  first commit, with no second batch. While a space is fenced, each kind of
+  request is told to try again. A space whose recovery checks keep failing
+  stays fenced, and one that SQLite reports as damaged is not tried again. A
+  rule whose source failed after its commit fires once when the source has
+  reopened, and a rule that waits for its budget keeps its writer when an
+  unrelated space reopens.
 
 ## Interfaces to other modules
 
@@ -712,7 +745,7 @@ relies on are taken outside the code they measure:
 - [Across spaces and servers](12-across-spaces-and-servers.md) defines
   messages between servers, which use this transport's framing.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) defines the
-  tools that connect as sessions, the transition tool among them.
+  tools that connect as sessions.
 
 ## Open questions
 

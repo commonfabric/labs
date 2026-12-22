@@ -18,8 +18,8 @@ describe("row integration setup", { ignore: !ROW_ENGINE }, () => {
   guest.bindLifecycle();
 
   it("installs a Topics root in a space with a second writer", async () => {
-    const first = await Identity.generate({ implementation: "noble" });
-    const second = await Identity.generate({ implementation: "noble" });
+    const first = Identity.generate();
+    const second = Identity.generate();
     const spaceDid = await createTestSpace(first, {
       grants: { [second.did()]: "WRITE" },
     });
@@ -32,8 +32,8 @@ describe("row integration setup", { ignore: !ROW_ENGINE }, () => {
   });
 
   it("opens separate Homes, clicks Profile and switches the first browser to the second identity", async () => {
-    const first = await Identity.generate({ implementation: "noble" });
-    const second = await Identity.generate({ implementation: "noble" });
+    const first = Identity.generate();
+    const second = Identity.generate();
     const frontendUrl = FRONTEND_URL;
     const home = { builtin: "home" } as const;
     await owner.goto({ frontendUrl, view: home, identity: first });

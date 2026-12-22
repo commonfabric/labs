@@ -73,7 +73,7 @@ import {
   rerunFailures,
   runBatch,
   runInvocation,
-  runLane,
+  runLane as runLaneAsked,
   runLanes,
   RUNNER_REPORT_DIR,
   spoolRecords,
@@ -99,6 +99,7 @@ import {
   standIn,
 } from "./test-selection/census.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
+import type { CheckoutState } from "./clean-tree.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 import {
   type CommandContext,
@@ -135,6 +136,20 @@ import { shellQuote, type TestResult } from "./test-summary.ts";
  * lockfile from the root of the checkout.
  */
 const REPOSITORY = resolve(fromFileUrl(new URL("../../..", import.meta.url)));
+
+/**
+ * A lane over a root that is no checkout, whose tracked files are as their
+ * commit has them unless `deps` says otherwise.
+ */
+function runLane(
+  options: Parameters<typeof runLaneAsked>[0],
+  deps: Parameters<typeof runLaneAsked>[1],
+): ReturnType<typeof runLaneAsked> {
+  return runLaneAsked(options, {
+    checkout: () => Promise.resolve({ status: "", diff: "" }),
+    ...deps,
+  });
+}
 
 /**
  * How the fixture repository runs a failing unit test again: from the
@@ -5086,6 +5101,136 @@ describe("the lane's own housekeeping", () => {
     expect(partial.incomparable).toBeUndefined();
     expect(change.incomparable).toBeUndefined();
     expect(whole.incomparable).toBeUndefined();
+  });
+
+  it("fails when its batches changed a tracked file the checkout held as it began", async () => {
+    // Read before the batches and after them, so that a checkout changed
+    // before the lane began is no failure of the lane's, and a change the
+    // batches made to a file already changed is.
+    const lane = async (states: CheckoutState[]) => {
+      const lines: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => lines.push(line);
+      try {
+        const asked: string[] = [];
+        const ok = await runLane({
+          lane: 1,
+          of: 1,
+          full: false,
+          dryRun: false,
+          laneCount: false,
+          root,
+        }, {
+          repository: {
+            ...BAKERY,
+            topology: () => Promise.resolve([suite({ id: "idle" })]),
+          },
+          manifest: ({ at }) =>
+            Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+          spool: () => undefined,
+          checkout: (at) => {
+            asked.push(at);
+            return Promise.resolve(states[asked.length - 1]!);
+          },
+        });
+        return { ok, asked, printed: lines.join("\n") };
+      } finally {
+        console.log = log;
+      }
+    };
+    const clean = { status: "", diff: "" };
+    const edited = { status: " M deno.lock\0", diff: "-a\n+b\n" };
+    const untouched = await lane([clean, clean]);
+    expect(untouched.ok).toBe(true);
+    expect(untouched.asked).toEqual([root, root]);
+    expect((await lane([edited, edited])).ok).toBe(true);
+    const changed = await lane([clean, edited]);
+    expect(changed.ok).toBe(false);
+    expect(changed.printed).toContain(
+      "The lane changed 1 tracked file(s), which a test run must not: " +
+        "deno.lock.",
+    );
+    const further = await lane([edited, { ...edited, diff: "-a\n+c\n" }]);
+    expect(further.ok).toBe(false);
+    expect(further.printed).toContain("must not: deno.lock.");
+  });
+
+  it("reads a real checkout's tracked files through git, and passes a lane that left them as it found them", async () => {
+    // A tracked file the checkout had changed before the lane began.
+    const checkout = await Deno.makeTempDir({ prefix: "lane-checkout-" });
+    const git = (...args: string[]) =>
+      new Deno.Command("git", { args: ["-C", checkout, ...args] }).output();
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await git("init", "-q");
+      await Deno.writeTextFile(`${checkout}/kept.txt`, "as committed\n");
+      await git("add", "kept.txt");
+      await git(
+        "-c",
+        "user.name=lane",
+        "-c",
+        "user.email=lane@example.com",
+        "commit",
+        "-qm",
+        "kept",
+      );
+      await Deno.writeTextFile(`${checkout}/kept.txt`, "changed before\n");
+      const ok = await runLaneAsked({
+        lane: 1,
+        of: 1,
+        full: false,
+        dryRun: false,
+        laneCount: false,
+        root: checkout,
+      }, {
+        repository: {
+          ...BAKERY,
+          aliases: noAliasesFrom(checkout),
+          topology: () => Promise.resolve([suite({ id: "idle" })]),
+        },
+        manifest: ({ at }) =>
+          Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+        spool: () => undefined,
+      });
+      expect(ok).toBe(true);
+    } finally {
+      console.log = log;
+      await Deno.remove(checkout, { recursive: true });
+    }
+  });
+
+  it("fails, rather than stopping short, when it cannot read the checkout", async () => {
+    // A root that is no checkout, so git refuses to read it.
+    const bare = await Deno.makeTempDir({ prefix: "lane-no-checkout-" });
+    const log = console.log;
+    const lines: string[] = [];
+    console.log = (line: string) => lines.push(line);
+    try {
+      const ok = await runLaneAsked({
+        lane: 1,
+        of: 1,
+        full: false,
+        dryRun: false,
+        laneCount: false,
+        root: bare,
+        at: "2026-09-01T00:00:00Z",
+      }, {
+        repository: {
+          ...BAKERY,
+          aliases: noAliasesFrom(bare),
+          topology: () => Promise.resolve([suite({ id: "idle" })]),
+        },
+        manifest: ({ at }) =>
+          Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+        spool: () => undefined,
+      });
+      expect(ok).toBe(false);
+      expect(lines.join("\n")).toContain("cannot read the checkout's status");
+    } finally {
+      console.log = log;
+      await Deno.remove(bare, { recursive: true });
+    }
   });
 
   /**

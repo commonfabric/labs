@@ -63,7 +63,10 @@ can start a shared collection with public literals such as
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Never reassign the collection field.
+`rows.remove(row)`. Read any field you still need into a `const` before you
+remove its row. A loop collects the rows to remove in an array and removes them
+afterwards, unless each step removes only the row it visits. Never reassign the
+collection field.
 
 ## Choose the lifetime and the readers
 
@@ -305,6 +308,13 @@ confirmed result separate.
   check what the person sees after the destination mounts.
 - Return a string or `undefined` as `[TITLE]` next to `[UI]`. An embedding
   application receives titles and navigation requests and controls its page.
+- Take colors, radii, fonts and spacing for a native element from the theme,
+  such as `style="color: var(--cf-theme-color-text)"`. An inline `style` accepts
+  the variables `cf-theme` publishes, without a fallback, and custom properties
+  set inline on the element or around it in the same view. One refused
+  declaration removes the whole attribute. See
+  [theme variables in inline styles](style.md#theme-variables-in-inline-styles)
+  for the limits and where a refusal is reported.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
@@ -440,7 +450,9 @@ app=$(cf instantiate "$space" "$lineage" | jq -er .instance)
 cf read "$app/count"
 ```
 
-Keep `root.lock` with the entry. An upgrade changes every instance of that
+Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
+which lets the next save from this directory refuse to overwrite someone
+else's. Leave that file out of version control. An upgrade changes every instance of that
 lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.

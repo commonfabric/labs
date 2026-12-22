@@ -164,11 +164,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "Request",
-      "revision": 6
+      "revision": 7
     },
     {
       "name": "Response",
@@ -176,7 +176,7 @@
     },
     {
       "name": "EventFrame",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "NoticeFrame",
@@ -192,15 +192,15 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "CapabilityDescription",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "SessionOpenParams",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "SessionParams",
@@ -236,7 +236,7 @@
     },
     {
       "name": "EventsReadResult",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "EventsFollowParams",
@@ -264,11 +264,11 @@
     },
     {
       "name": "Event",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "SentEvent",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "Notice",
@@ -276,7 +276,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "TerminalReport",
@@ -308,15 +308,15 @@
     },
     {
       "name": "Profile",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "ProfileSet",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "ToolDescriptor",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "CallContext",
@@ -324,7 +324,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "Health",
@@ -332,11 +332,11 @@
     },
     {
       "name": "ToolList",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "CallRequest",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "EndpointError",
