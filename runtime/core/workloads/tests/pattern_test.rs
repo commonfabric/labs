@@ -43,6 +43,79 @@ export const web = test("presses the web button",t=>{
 }
 
 #[test]
+fn a_stored_instance_reference_reads_the_selected_board_after_a_change() {
+    let app = r#"import {handler, pattern, myRole, type InstanceRef, type Default, type PerSpace, type PatternState} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{revision:number}>;
+type State = {
+    board: PerSpace<Board>,
+    other?: PerSpace<Board>,
+    links: PerSpace<Default<{board:Board}[], []>>,
+};
+const select = handler<{value:Board}, State>(({value},s)=>{
+    const previous=s.board;
+    s.board=value;
+    s.other=value;
+    s.links.push({board:previous});
+});
+export const App = pattern((s:PatternState<State>)=>({
+    select:select(s),
+    revision:s.board.revision,
+    role:myRole(s.board),
+    other:s.other === undefined ? 0 : s.other.revision,
+    linked:s.links.at(0)?.board.revision ?? 0,
+}));"#;
+    let board = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+export const Board = pattern((s:PatternState<{revision:number}>)=>({revision:s.revision}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const initial = test("supplies the stored board to a required member projection", t=>{
+    const ada=t.owner("Ada");
+    const first=Board({revision:1});
+    const second=Board({revision:2});
+    const app=App({board:first,other:second});
+    return [
+        ada.sees(app.revision,1),
+        ada.sees(app.other,2),
+        ada.sends(app.select,{value:second}),
+        ada.sees(app.revision,2),
+    ];
+});
+export const select = test("reads the selected board", t=>{
+    const ada=t.owner("Ada");
+    const first=Board({revision:1});
+    const second=Board({revision:2});
+    const app=App({board:first});
+    return [
+        ada.sees(app.revision,1),
+        ada.sees(app.role,"owner"),
+        ada.sees(app.other,0),
+        ada.sees(app.linked,0),
+        ada.sends(app.select,{value:second}),
+        ada.sees(app.revision,2),
+        ada.sees(app.other,2),
+        ada.sees(app.linked,1),
+    ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
