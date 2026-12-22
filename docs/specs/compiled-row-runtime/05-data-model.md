@@ -41,7 +41,9 @@ The following cases use an optional, nullable string field called `note`.
 
 A stored number retains the sign of zero (CORE-83). Comparison uses
 the rule for the operation. For example, setting the key `-0` and
-then the key `0` replaces one entry in place. Storing `-0` as the
+then the key `0` replaces one entry in place. A `Map` key or `Set`
+element given as `-0` is kept as `0`, as in JavaScript, so `keys`,
+`values` and `entries` never return `-0` for one. Storing `-0` as the
 entry's value preserves its sign. Inspecting a key must leave the
 original operand intact.
 

@@ -63,7 +63,10 @@ can start a shared collection with public literals such as
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Never reassign the collection field.
+`rows.remove(row)`. Read any field you still need into a `const` before you
+remove its row. A loop collects the rows to remove in an array and removes them
+afterwards, unless each step removes only the row it visits. Never reassign the
+collection field.
 
 ## Choose the lifetime and the readers
 

@@ -605,7 +605,10 @@ impl Machine<'_, '_, '_> {
             return Ok(());
         }
         let selected = current.selected || !frame.unconditional();
-        let key = self.inherit_selection(selected, key)?;
+        // The caller's operand keeps the sign of its zero.
+        let key = self
+            .inherit_selection(selected, key)?
+            .without_negative_zero();
         let value = value
             .map(|v| self.inherit_selection(selected, v))
             .transpose()?;

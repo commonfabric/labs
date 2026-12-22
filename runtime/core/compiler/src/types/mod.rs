@@ -107,7 +107,7 @@ pub(crate) enum Ty {
     Writable(Rc<Ty>),
     Available(Rc<Ty>),
     Vector(Rc<Ty>),
-    Function(Rc<Vec<Ty>>, Rc<Ty>, bool),
+    Function(Rc<Vec<Ty>>, Rc<Ty>, Effect),
     Generic(Key),
     // Distinct, rigid types when checking a generic declaration (LANG-105).
     Parameter(Key, Option<Rc<Ty>>),
@@ -126,6 +126,15 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+}
+/// What a function changes that its caller can see.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Effect {
+    Pure,
+    /// A variable or an array of an enclosing function. Lowering follows an
+    /// array through its aliases and refuses a change to a stored one.
+    Local,
+    State,
 }
 use Ty as T;
 
@@ -283,7 +292,7 @@ impl Ty {
             _ => None,
         }
     }
-    fn item(&self) -> Option<Ty> {
+    pub(crate) fn item(&self) -> Option<Ty> {
         match self {
             Self::Array(t, _) | Self::Set(t) => Some((**t).clone()),
             Self::Map(k, v) => Some(Self::Tuple(Rc::new(vec![(**k).clone(), (**v).clone()]))),
@@ -394,6 +403,9 @@ pub(crate) struct Source<'a> {
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
     pub constant: Set<SymbolId>,
+    /// The symbols declared outside every function.
+    module: Set<SymbolId>,
+    parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
@@ -414,6 +426,8 @@ impl<'a> Source<'a> {
             type_only: Set::new(),
             value_exports: Map::new(),
             constant: Set::new(),
+            module: Set::new(),
+            parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
             forbidden: vec![],
@@ -423,11 +437,23 @@ impl<'a> Source<'a> {
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
         let name = match node {
             AstKind::BindingIdentifier(id) => {
-                if let Some(symbol) = id.symbol_id.get()
-                    && !scopes.symbol_is_mutated(symbol)
-                {
-                    self.stable.insert(symbol);
+                if let Some(symbol) = id.symbol_id.get() {
+                    if !scopes.symbol_is_mutated(symbol) {
+                        self.stable.insert(symbol);
+                    }
+                    if scopes.symbol_scope_id(symbol) == scopes.root_scope_id() {
+                        self.module.insert(symbol);
+                    }
                 }
+                None
+            }
+            AstKind::FormalParameter(p) => {
+                self.parameters.extend(
+                    p.pattern
+                        .get_binding_identifiers()
+                        .iter()
+                        .filter_map(|id| id.symbol_id.get()),
+                );
                 None
             }
             AstKind::IdentifierReference(id) => {
@@ -491,6 +517,7 @@ impl<'a> Source<'a> {
 struct Flow {
     facts: Map<Path, Ty>,
     first_write: Option<Span>,
+    first_local: Option<Span>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -547,6 +574,9 @@ struct Checker<'a, 'b> {
     for_each: Option<Span>,
     inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
+    /// The function declarations and arrow constants being checked, with the
+    /// innermost last.
+    defining: Vec<Key>,
     instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
 }
 pub(crate) fn check<'a>(
@@ -581,6 +611,7 @@ pub(crate) fn check<'a>(
         for_each: None,
         inline_reducer: None,
         functions: vec![],
+        defining: vec![],
         instantiations: Map::new(),
     };
     let mut errors = vec![];
@@ -786,10 +817,26 @@ impl<'a> Checker<'a, '_> {
         if self.assignable(a, b)? {
             Ok(())
         } else {
-            Err(self.error(
-                s,
-                &format!("{} is not assignable to {}", a.plan(), b.plan()),
-            ))
+            let mut message = format!("{} is not assignable to {}", a.plan(), b.plan());
+            if let (T::Array(x, from), T::Array(y, to)) = (a, b)
+                && *to != Mode::Readonly
+                && self.assignable(x, y)?
+            {
+                message = if *from == Mode::Readonly {
+                    "A readonly array is not assignable to a mutable one. Copy it with \
+                     `.slice()`, or declare the target `readonly`."
+                        .into()
+                } else {
+                    format!(
+                        "An array of {} is not assignable to a mutable array of {}, because \
+                         both could then change the same elements. Write the wider type where \
+                         the array is created, or declare the target `readonly`.",
+                        x.plan(),
+                        y.plan()
+                    )
+                };
+            }
+            Err(self.error(s, &message))
         }
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
