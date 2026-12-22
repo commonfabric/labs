@@ -1907,18 +1907,19 @@ fn svg_geometry_requires_static_attributes() {
 
 #[test]
 fn svg_numbers_are_finite_decimals() {
-    let svg = |attributes: &str| {
+    let svg = |content: &str| {
         request(&format!(
             r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
-        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<svg><rect {attributes}/></svg>}}));"#,
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:{content}}}));"#,
         ))
     };
+    let rect = |attributes: &str| svg(&format!("<svg><rect {attributes}/></svg>"));
     for attributes in [
         r#"width="1e2" height="+.5" x="-3." y="1E-2px" rx="50%""#,
         r#"opacity="0""#,
         r#"opacity="1.0""#,
     ] {
-        accepted(&svg(attributes));
+        accepted(&rect(attributes));
     }
     for attributes in [
         r#"width="""#,
@@ -1932,7 +1933,23 @@ fn svg_numbers_are_finite_decimals() {
         r#"opacity="1.0000000000000003""#,
         r#"opacity="-0.1""#,
     ] {
-        refused(&svg(attributes), "PLAN-7");
+        refused(&rect(attributes), "PLAN-7");
+    }
+    for (view_box, points, valid) in [
+        ("0 -1 1e2 .5", "0,1 2,3", true),
+        ("0 0 1e309 1", "0,1 2,3", false),
+        ("0 0 x 1", "0,1 2,3", false),
+        ("0 0 1 1", "0,1 2,1e309", false),
+        ("0 0 1 1", "0,1 2,x", false),
+    ] {
+        let source = svg(&format!(
+            r#"<svg viewBox="{view_box}"><polygon points="{points}"/></svg>"#
+        ));
+        if valid {
+            accepted(&source);
+        } else {
+            refused(&source, "PLAN-7");
+        }
     }
 }
 

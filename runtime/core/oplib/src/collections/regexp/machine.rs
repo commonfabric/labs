@@ -505,7 +505,22 @@ fn every_emoji_sequence_has_its_length_and_property() {
             let longest = emoji(&units, 1 << index).longest();
             assert_eq!(longest == Some(units.len()), found, "{units:x?}");
         }
-        for child in emoji_children(node) {
+        let children = emoji_children(node);
+        let known: Vec<_> = children.clone().map(emoji_unit).collect();
+        // A unit that no child has ends the match. For a node without children,
+        // the first of these belongs to a child of another node.
+        let near = known.iter().flat_map(|unit| [unit - 1, unit + 1]);
+        for unit in near.chain([emoji_unit(children.start)]) {
+            if !known.contains(&unit) {
+                let longer = [&units[..], &[unit]].concat();
+                assert_eq!(
+                    emoji(&longer, 63).longest(),
+                    emoji(&units, 63).longest(),
+                    "{longer:x?}"
+                );
+            }
+        }
+        for child in children {
             let mut units = units.clone();
             units.push(emoji_unit(child));
             nodes.push((child, units));

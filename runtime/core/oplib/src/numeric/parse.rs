@@ -64,7 +64,7 @@ fn complete_decimal(text: &str) -> Option<(bool, Option<Scientific<'_>>)> {
 }
 
 /// The digits of a nonzero decimal number from the first one that is not
-/// zero, and the power of ten of that digit.
+/// zero. `exponent` is the power of ten of that digit.
 struct Scientific<'a> {
     whole: &'a [u8],
     fraction: &'a [u8],
@@ -72,6 +72,8 @@ struct Scientific<'a> {
 }
 
 impl<'a> Scientific<'a> {
+    /// Splits a number that [`decimal_parts`] measured. `bytes` must end where
+    /// the number ends. Returns `None` for zero.
     fn new(bytes: &'a [u8], front: usize, after: usize) -> Option<Self> {
         let (whole, rest) = bytes.split_at(front);
         let point = usize::from(rest.first() == Some(&b'.'));
@@ -96,7 +98,8 @@ impl<'a> Scientific<'a> {
         self.whole.iter().chain(self.fraction).copied()
     }
 
-    /// Orders the number against the digits of another one.
+    /// Orders the number against another one. The first of `digits` must not be
+    /// zero, and `exponent` is the power of ten of that digit.
     fn compare(&self, digits: &[u8], exponent: i64) -> Ordering {
         self.exponent.cmp(&exponent).then_with(|| {
             let count = digits.len().max(self.whole.len() + self.fraction.len());
@@ -438,7 +441,11 @@ fn decimal_ranges_match_the_standard_library() {
         ("9", -1),
         ("9", 307),
     ] {
-        for digits in ["", "0", "1", "9"].map(|last| format!("{limit}{last}")) {
+        // The two long limits end in 5 and 2, so these include both exact ties
+        // and their neighbors.
+        for digits in ["", "0", "1", "2", "5", "9", "20", "21", "50", "51"]
+            .map(|last| format!("{limit}{last}"))
+        {
             let (first, rest) = digits.split_at(1);
             for number in [
                 format!("{first}.{rest}e{exponent}"),
@@ -457,6 +464,20 @@ fn decimal_ranges_match_the_standard_library() {
     ] {
         texts.extend(["", "+", "-"].map(|sign| format!("{sign}{text}")));
     }
+    // Many zeros can cancel a large exponent. The standard parser misreads an
+    // exponent of 655,360 or more, so these state the result.
+    let zeros = "0".repeat(700_000);
+    for (exponent, finite, unit) in [
+        (-700_000, true, true),
+        (-699_999, true, false),
+        (-699_600, false, false),
+    ] {
+        let text = format!("1{zeros}e{exponent}");
+        assert_eq!(is_finite_decimal(&text), finite, "{exponent}");
+        assert_eq!(is_unit_decimal(&text), unit, "{exponent}");
+    }
+    assert!(is_unit_decimal(&format!("0.{zeros}1e700001")));
+    assert!(!is_finite_decimal(&format!("0.{zeros}1e700400")));
     // Long random digits, with exponents on both sides of each limit.
     let mut seed = 1u64;
     let mut random = |bound: u64| {
