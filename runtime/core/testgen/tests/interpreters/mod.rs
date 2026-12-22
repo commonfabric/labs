@@ -30,6 +30,12 @@ pub struct Trace {
     pub fuel: (u64, TimedLabel),
 }
 
+impl Trace {
+    pub fn exhausted(&self) -> bool {
+        matches!(&self.result, Err((fault, _)) if fault == "FuelExhausted")
+    }
+}
+
 /// What one viewer can observe of a run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {

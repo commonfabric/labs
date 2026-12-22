@@ -262,6 +262,31 @@ fn only_the_executor_charges_for_tracing_written_text() {
 }
 
 #[test]
+fn only_the_executor_stores_the_events_bytes_outside_the_budget() {
+    let mut fixed = Fixed::new(Exchange::None);
+    fixed.case.pair.catalog.origin = EventOrigin::Engine;
+    fixed.store();
+    let field = 4;
+    let Data::Record(event) = &mut fixed.case.pair.left.arguments[0].data else {
+        panic!("an event record");
+    };
+    event.insert(field, cell(Data::Text("x".repeat(1_000))));
+    let read = Operation::RowGet {
+        row: ValueId(0),
+        field: FieldId(field),
+    };
+    let value = fixed.value(fixed.case.schema.types.text, read);
+    fixed.effect(Operation::RowSet {
+        row: ITEM,
+        field: NOTE,
+        value,
+    });
+    // Less than the text costs, and more than everything else.
+    fixed.case.budget = 900;
+    fixed.differs(STOP, Known::EventBytes);
+}
+
+#[test]
 fn a_thrown_message_keeps_its_author_only_in_the_executor() {
     let mut fixed = Fixed::new(Exchange::None);
     let author = IntegrityAtom::AuthoredBy {
