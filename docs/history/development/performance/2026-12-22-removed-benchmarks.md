@@ -280,4 +280,21 @@ The CI job for Topics workloads ran twelve times on `main` between 2026-12-20 an
 | Rows read, rows decoded, database steps, syncs | 0% for all 52 |
 | Pages and bytes read | 0% for 33, at most 10.3% for the others |
 
-TRIAL
+The runs were at twelve different commits, so a part of the time difference can
+come from the code. A trial on the same day measured one build only
+([run 51150567865](https://github.com/commonfabric/labs/actions/runs/51150567865)).
+Two GitHub-hosted machines with different processors each built the program
+once, copied it, and ran the two copies in turns, three times each.
+
+| Difference between two copies of one build, middle of three runs | Machine 1 | Machine 2 |
+| --- | ---: | ---: |
+| Middle value of the 52 timings | 0.5% | 0.4% |
+| Nine of ten timings are within | 1.3% | 0.8% |
+| Largest, for timings above one microsecond | 6% | 1% |
+| Largest, for the three timings near one microsecond | 20% | 14% |
+
+The same trial counted the processor instructions of four short `gate-a`
+workloads with Valgrind, three times on each of two machines. The six totals of
+each workload were within 0.5%, although one machine had an AMD and the other an
+Intel processor. The totals include the preparation of the test data. One count
+took between one and five minutes.

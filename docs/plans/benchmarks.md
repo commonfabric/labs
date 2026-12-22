@@ -58,6 +58,11 @@ works this way.
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.
 
+Counting processor instructions could also judge a pull request, because the
+counts stayed within 0.5% on different machines. It is left out at first. Almost
+every change moves the count a little, and the nightly comparison already finds
+slowdowns of this kind.
+
 ### Nightly comparison
 
 One machine runs two versions in turns: current `main`, and an accepted version
@@ -71,7 +76,14 @@ This is the check chosen for the Topics page, and the item
 `topics-bench-real-shape` is building it. This plan extends the same check to
 other apps and to the server.
 
-NOISE
+Comparing on one machine removes most of the variation. In a trial on two
+GitHub-hosted machines, two copies of one build differed by 0.5% (middle value),
+and by at most 6% for operations longer than a microsecond. Separate runs
+differed by 79%. The server timings therefore start with a limit of 10%, and
+operations near a microsecond are left out. Page timings vary more. Their limits
+come from the first nightly runs, which report and do not fail.
+
+Six runs of the server timings took 13 minutes.
 
 The published `cf` program contains the server and the web page. The nightly job
 downloads the published programs for both versions and does not build them.
