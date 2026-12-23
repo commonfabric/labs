@@ -2795,8 +2795,14 @@ async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &st
         .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
         .await
         .unwrap();
-    let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
-        panic!("Expected a receipt")
+    // The view can send an update before its subscription ends.
+    let frame = loop {
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected a receipt")
+        };
+        if !frame.outcomes.is_empty() {
+            break frame;
+        }
     };
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
 }
