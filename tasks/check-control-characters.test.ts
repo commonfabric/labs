@@ -121,7 +121,7 @@ describe("check-control-characters", () => {
           "runtime/shell/public/manifest.webmanifest",
           "tasks/test-identity-aliases/tags.test.ts.jsonl",
           "runtime/shell/public/assets/cf.svg",
-          "runtime/toolshed/Dockerfile",
+          "dashboard/Dockerfile",
           "docs/README.md",
         ]
       ) {
