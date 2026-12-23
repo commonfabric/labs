@@ -1372,6 +1372,65 @@ fn private_map_aggregation_only_affects_its_consumers() {
     );
 }
 
+#[path = "fixtures/null.rs"]
+mod null;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_function_computes_with_null() {
+    let operators = null::OPERATORS.iter();
+    let sources = operators
+        .map(|(body, _)| null::operator(body))
+        .chain(null::CHOICES.iter().map(|body| null::choice(body)))
+        .chain(null::PARSED.iter().map(|body| null::parsed(body)));
+    for source in sources {
+        let response = compile_in_process(&request(&source));
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = response
+        else {
+            panic!("{source}: {response:?}")
+        };
+        let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+        // No pattern here stores a `null`.
+        let mut stored = plan.relations.values().flat_map(|row| row.fields.values());
+        assert!(stored.all(|field| plan.types[field.ty.ty.0 as usize] == TypeDef::String));
+    }
+}
+
+#[test]
+fn a_view_says_what_to_show_for_null() {
+    let source = |shown: &str| {
+        request(&format!(
+            r#"
+import {{pattern,UI,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ text: Default<string, ""> }};
+const known = (text: string): string | null => text === "" ? null : text;
+const nothing = (text: string): null | undefined => text === "" ? null : undefined;
+export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> }}));"#
+        ))
+    };
+    for shown in [
+        "known(s.text) ?? 'a' ? 'some' : 'none'",
+        "known(s.text) === null ? 'none' : known(s.text) || ''",
+        "nothing(s.text) === null ? 'none' : 'absent'",
+        "[known(s.text)].map((x) => x === null ? '' : x)",
+        "s.text === '' ? null : <b>some</b>",
+    ] {
+        accepted(&source(shown));
+    }
+    for (shown, message) in [
+        ("known(s.text)", "can be `null` yet"),
+        ("nothing(s.text)", "can be `null` yet"),
+        ("null", "can be `null` yet"),
+        ("[known(s.text)]", "a list that holds `null` yet"),
+    ] {
+        let error = refused(&source(shown), "Type error");
+        assert!(error.message.contains(message), "{shown}: {error:?}");
+    }
+}
+
 #[path = "fixtures/composites.rs"]
 mod composites;
 
@@ -3233,10 +3292,19 @@ fn a_scalar_conditional_with_null_is_not_an_empty_view() {
             [UI]: <div>{s.ready ? "Ready" : null}</div>
         }));
     "#;
-    refused(&request(source), "PLAN-61");
+    for source in [
+        source.to_string(),
+        source.replace(
+            "s.ready ? \"Ready\" : null",
+            "((x: boolean): string | null => x ? \"Ready\" : null)(s.ready)",
+        ),
+    ] {
+        let shown = refused(&request(&source), "Type error").message;
+        assert!(shown.contains("Write what to show for `null`"), "{shown}");
+    }
     let view = source.replace("\"Ready\"", "<span>Ready</span>");
     refused(&request(&view.replace("null", "undefined")), "PLAN-14");
-    refused(&request(&view.replace("null", "(null as null)")), "PLAN-61");
+    refused(&request(&view.replace("null", "(null as null)")), "PLAN-14");
 }
 
 #[test]

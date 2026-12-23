@@ -3443,7 +3443,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3686,7 +3686,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }
