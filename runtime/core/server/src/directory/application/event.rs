@@ -747,11 +747,13 @@ impl Live {
         let proposals = settings.supplied.proposals(installed.hash);
         let proposes = proposals.is_some_and(|r| r.propose == Some(message.handler));
         let queue = registry.harness_target(instance);
-        if proposals.is_some()
-            && (branch.is_some()
-                || actor.0 != self.core.space_id()
-                || !proposes
-                    && (!peer.access(&self).is_some_and(Role::is_owner) || peer.session.acts_for))
+        if proposals.is_some_and(|r| r.propose.is_none())
+            || proposals.is_some()
+                && (branch.is_some()
+                    || actor.0 != self.core.space_id()
+                    || !proposes
+                        && (!peer.access(&self).is_some_and(Role::is_owner)
+                            || peer.session.acts_for))
             || installed.hash == REQUESTS.hash() && queue.is_none()
             || queue.is_some_and(|q| {
                 branch.is_some()

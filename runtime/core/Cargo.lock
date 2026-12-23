@@ -392,6 +392,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

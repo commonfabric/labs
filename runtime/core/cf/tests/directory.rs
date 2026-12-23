@@ -181,8 +181,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Recovery logs each space that it cannot open before the server listens.
+        // Before the server listens, it logs each space that it cannot open
+        // and each release of its own patterns that it cannot read.
         while line.starts_with("Damaged space ")
+            || line.starts_with("Proposals release ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -4773,52 +4775,86 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);
     s.ok(&["unfollow", base, lineage]);
-
-    // At startup the server publishes its own plan as the next release.
-    let host = s.origin.replace("ws://", "cf://");
-    drop(s._process);
-    let s = Server::launch(s.dir, 9);
-    let local = |a: &Value| {
-        a.as_str()
-            .unwrap()
-            .replace(&host, &s.origin.replace("ws://", "cf://"))
-    };
-    let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
-    let description = s.ok(&["describe", &inbox]);
-    assert_eq!(description["plan_hash"], earlier["plan_hash"]);
     assert_ne!(earlier["plan_hash"], hex::encode(PROPOSALS.hash().0));
-    for export in description["exports"].as_array().unwrap() {
-        let decision = ["approve", "reject", "expire"].map(Value::from);
-        assert_eq!(export["needs_person"], decision.contains(&export["name"]));
-    }
 
-    let expires = (now() + 50_000).to_string();
-    s.ok(&[
-        "delegation",
-        "issue",
-        &base,
-        &did(2),
-        "--acts-for",
-        "--expires",
-        &expires,
-        "--out",
-        "link",
-    ]);
-    let agent = |verb: &str, args: Value, code| {
-        let verb = format!("{inbox}/{verb}");
-        let args = args.to_string();
-        s.run(2, &["call", &verb, &args, "--delegation", "link"], code)
-    };
-    let offer = |delegate: u8| {
-        json!({
-            "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
-            "summary":"Order", "delegate":did(delegate)
-        })
-    };
-    assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
-    assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
-    let decision = json!({"proposalId":"order-1","settlement":"receipt"});
-    assert_eq!(agent("approve", decision, 4)["class"], "policy");
+    let host = s.origin.replace("ws://", "cf://");
+    let deployment = s.database(&catalog);
+    drop(s._process);
+    let mut dir = s.dir;
+    // At startup the server publishes its own plan as the next release. The
+    // Home has its own copy of the earlier plan, so it still runs after the
+    // deployment has lost the lock, and then the plan.
+    for (n, damage) in [
+        "",
+        "UPDATE plans SET has_files=0 WHERE hash=?",
+        "UPDATE plans SET executable=x'00' WHERE hash=?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !damage.is_empty() {
+            let db = rusqlite::Connection::open(&deployment).unwrap();
+            let plan = hex::decode(earlier["plan_hash"].as_str().unwrap()).unwrap();
+            assert_eq!(db.execute(damage, [plan]).unwrap(), 1);
+        }
+        let s = Server::launch(dir, 9);
+        let local = |a: &Value| {
+            a.as_str()
+                .unwrap()
+                .replace(&host, &s.origin.replace("ws://", "cf://"))
+        };
+        let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
+        let description = s.ok(&["describe", &inbox]);
+        assert_eq!(description["plan_hash"], earlier["plan_hash"]);
+        for export in description["exports"].as_array().unwrap() {
+            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decides = n < 2 && decision.contains(&export["name"]);
+            assert_eq!(export["needs_person"], decides, "{n}");
+        }
+
+        let (expires, link) = ((now() + 50_000).to_string(), format!("link-{n}"));
+        s.ok(&[
+            "delegation",
+            "issue",
+            &base,
+            &did(2),
+            "--acts-for",
+            "--expires",
+            &expires,
+            "--out",
+            &link,
+        ]);
+        let agent = |verb: &str, args: Value, code| {
+            let verb = format!("{inbox}/{verb}");
+            let args = args.to_string();
+            s.run(2, &["call", &verb, &args, "--delegation", &link], code)
+        };
+        let offer = |delegate: u8| {
+            json!({
+                "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
+                "summary":"Order", "delegate":did(delegate)
+            })
+        };
+        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        if n == 0 {
+            assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
+        } else {
+            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+        }
+        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
+        let (class, code) = if n < 2 {
+            ("evidence", 27)
+        } else {
+            ("policy", 4)
+        };
+        let refused = s.run(1, &["call", approve[0], approve[1]], code);
+        assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

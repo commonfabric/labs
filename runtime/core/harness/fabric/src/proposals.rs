@@ -3,7 +3,7 @@
 //! the requested action under the agent's authority.
 
 use commonfabric_core_client::{Read, TypedDelivery, TypedEdit, TypedValue};
-use commonfabric_core_protocol::protocol::EventMessage;
+use commonfabric_core_protocol::{describe::Type, protocol::EventMessage};
 
 use super::*;
 
@@ -12,8 +12,24 @@ enum Decision {
     Declined,
 }
 
-/// Field IDs are the contract of the system Proposals pattern.
-fn decision(delivery: &TypedDelivery, offer: &Value) -> Result<Option<Decision>> {
+/// The number of each field of a proposal, by name. A release that adds a
+/// field gives other numbers to the rest.
+fn fields(proposals: Option<&Export>) -> Result<BTreeMap<&str, u32>> {
+    if let Some(Type::Record(columns)) = proposals.and_then(|e| e.rows.as_ref())
+        && let [column] = &columns[..]
+        && let Type::Array(row) = &column.ty
+        && let Type::Record(fields) = &**row
+    {
+        return Ok(fields.iter().map(|f| (f.name.as_str(), f.id)).collect());
+    }
+    Err("Unknown proposals view".into())
+}
+
+fn decision(
+    delivery: &TypedDelivery,
+    names: &BTreeMap<&str, u32>,
+    offer: &Value,
+) -> Result<Option<Decision>> {
     for edit in delivery.changes.values().flatten() {
         let TypedEdit::Update(row) = edit else {
             continue;
@@ -26,27 +42,21 @@ fn decision(delivery: &TypedDelivery, offer: &Value) -> Result<Option<Decision>>
                 let Some(TypedValue::Record(fields)) = item else {
                     continue;
                 };
-                let text = |id| match fields.get(&id) {
+                let text = |name| match names.get(name).and_then(|id| fields.get(id)) {
                     Some(TypedValue::Text(s)) => Some(s.as_str()),
                     _ => None,
                 };
-                if text(2) != offer["proposalId"].as_str() {
+                if text("proposalId") != offer["proposalId"].as_str() {
                     continue;
                 }
-                for (id, name) in [
-                    (0, "args"),
-                    (1, "delegate"),
-                    (5, "summary"),
-                    (6, "target"),
-                    (7, "verb"),
-                ] {
-                    if text(id) != offer[name].as_str() {
+                for name in ["args", "delegate", "summary", "target", "verb"] {
+                    if text(name) != offer[name].as_str() {
                         return Err("Inconsistent proposal".into());
                     }
                 }
-                return match text(4) {
+                return match text("status") {
                     Some("approved") => Ok(Some(Decision::Approved(client::fixed(
-                        text(3).ok_or("Missing settlement")?,
+                        text("settlement").ok_or("Missing settlement")?,
                     )?))),
                     Some("rejected" | "expired") => Ok(Some(Decision::Declined)),
                     Some("pending") => Ok(None),
@@ -85,7 +95,8 @@ impl Engine {
             .follow_handle(&export(&inbox, "proposals")?, Read::default())
             .await?;
         let settlement = loop {
-            match decision(&follow.next().await?, offer)? {
+            let delivery = follow.next().await?;
+            match decision(&delivery, &fields(follow.export())?, offer)? {
                 Some(Decision::Declined) => {
                     return Ok(events::plain(
                         Disposition::Refused {

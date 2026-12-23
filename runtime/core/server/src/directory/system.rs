@@ -15,7 +15,10 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
 
 use super::Surface;
-use crate::{HostResult, auth::hex};
+use crate::{
+    HostResult,
+    auth::{hex, log_error},
+};
 
 pub const PROPOSALS_SOURCE: &str =
     include_str!("../../../../../patterns/system/proposals/main.tsx");
@@ -178,46 +181,33 @@ pub(crate) fn standalone(plan: PlanHash) -> bool {
 /// One release of the deployment's own Proposals pattern (EFFECT-54).
 pub(crate) struct Proposals {
     pub plan: PlanHash,
-    /// The only verb that is not a decision of the owner.
+    /// The only verb that is not a decision of the owner. The server refuses
+    /// every verb of a release without it, since it cannot tell which is which.
     pub propose: Option<u32>,
-    /// The argument of `propose` that names the signing delegate.
+    /// The argument of `propose` that names the signing delegate. The server
+    /// refuses each proposal to a release without it.
     pub delegate: Option<u32>,
     /// The view that shows the person what a decision is about.
     pub view: Option<u32>,
-    /// The verbs that need a person's gesture.
+    /// Every other verb. Each needs a person's gesture.
     pub decisions: Vec<Surface>,
 }
 
 impl Proposals {
     /// Reads the numbers of a release from its plan, and the names of the
     /// arguments from its lock.
-    fn new(hash: PlanHash, plan: &ExecutablePlan, lock: &PlanLock) -> Self {
-        let interface = &plan.interface;
-        let arguments = lock.verb_fields();
+    fn new(hash: PlanHash, plan: Option<&ExecutablePlan>, lock: Option<&PlanLock>) -> Self {
+        let interface = plan.map(|plan| &plan.interface);
+        let arguments = lock.map(PlanLock::verb_fields).unwrap_or_default();
         let verb = |name: &str| {
-            let mut verbs = interface.verbs.iter();
+            let mut verbs = interface?.verbs.iter();
             verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .map(|(id, _)| id.0)
         };
-        let mut views = interface.outputs.iter();
-        let decision = |name| {
-            let verb = verb(name)?;
-            Some(Surface {
-                plan: hex(&hash.0),
-                kind: super::SurfaceKind::Verb,
-                verb,
-                template: hex(&hash.0),
-                // The shell has no template to number the action, so it
-                // signs the verb.
-                action: verb.to_string(),
-                purpose: format!("{name} a Home proposal"),
-                inputs: (0..)
-                    .zip(arguments.get(&verb).into_iter().flatten().cloned())
-                    .collect(),
-            })
-        };
         let propose = verb("propose");
+        let mut views = interface.into_iter().flat_map(|i| &i.outputs);
+        let decisions = interface.into_iter().flat_map(|i| &i.verbs);
         Self {
             plan: hash,
             propose,
@@ -227,12 +217,78 @@ impl Proposals {
             view: views
                 .find(|(_, output)| output.name.current.index_key() == b"proposals")
                 .map(|(view, _)| view.0),
-            decisions: ["approve", "reject", "expire"]
-                .into_iter()
-                .filter_map(decision)
+            decisions: decisions
+                .filter(|(id, _)| propose != Some(id.0))
+                .map(|(id, verb)| Surface {
+                    plan: hex(&hash.0),
+                    kind: super::SurfaceKind::Verb,
+                    verb: id.0,
+                    template: hex(&hash.0),
+                    // The shell has no template to number the action, so it
+                    // signs the verb.
+                    action: id.0.to_string(),
+                    purpose: format!(
+                        "{} a Home proposal",
+                        String::from_utf8_lossy(verb.name.current.index_key())
+                    ),
+                    inputs: (0..)
+                        .zip(arguments.get(&id.0).into_iter().flatten().cloned())
+                        .collect(),
+                })
                 .collect(),
         }
     }
+
+    /// What the server's rules need and this release does not have.
+    fn missing(&self) -> Option<&'static str> {
+        [
+            (self.propose, "Missing verb propose"),
+            (self.delegate, "Missing argument delegate"),
+            (self.view, "Missing view proposals"),
+        ]
+        .into_iter()
+        .find_map(|(part, message)| part.is_none().then_some(message))
+    }
+
+    /// Reads release `number` from the deployment's own space. A Home has a
+    /// copy of the plan and can run it where the deployment's copy is damaged,
+    /// so a release that cannot be read is still recognized.
+    fn read(core: &SpaceInstance, hash: PlanHash, number: u64) -> Self {
+        let plan = || -> HostResult<_> {
+            let bytes = core.executable_bytes(hash)?.ok_or("Missing plan")?;
+            if content_hash(&bytes) != hash.0 {
+                return Err("Damaged plan".into());
+            }
+            Ok(decode_executable(&bytes)?)
+        };
+        let lock = || -> HostResult<_> {
+            let bytes = core.store().source_lock(hash)?.ok_or("Missing lock")?;
+            PlanLock::parse(std::str::from_utf8(&bytes)?).map_err(|e| format!("{e:?}").into())
+        };
+        let refused = |what| format!("Proposals release {number} refuses {what}");
+        let plan = plan().inspect_err(|e| log_error(&refused("every verb"), e));
+        let lock = lock().inspect_err(|e| log_error(&refused("proposals and decisions"), e));
+        let release = Self::new(hash, plan.as_ref().ok(), lock.as_ref().ok());
+        if plan.is_ok()
+            && lock.is_ok()
+            && let Some(message) = release.missing()
+        {
+            log_error(&refused("some verbs"), message);
+        }
+        release
+    }
+}
+
+/// The release that this server compiles.
+static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
+    let lock = &PROPOSALS.compiled.updated_lock;
+    Proposals::new(PROPOSALS.hash(), Some(&PROPOSALS.plan), Some(lock))
+});
+
+/// Whether the server has a rule of its own for the verb that `surface` names.
+pub(super) fn decides(surface: &Surface) -> bool {
+    let mut decisions = CURRENT.decisions.iter();
+    decisions.any(|d| (&d.plan, d.kind, d.verb) == (&surface.plan, surface.kind, surface.verb))
 }
 
 /// The plans whose verbs the server binds to rules of its own. A Home can
@@ -246,10 +302,6 @@ pub struct Supplied {
 impl Supplied {
     /// The release that `plan` is, if this deployment supplies it.
     pub(crate) fn proposals(&self, plan: PlanHash) -> Option<&Proposals> {
-        static CURRENT: LazyLock<Proposals> = LazyLock::new(|| {
-            let lock = &PROPOSALS.compiled.updated_lock;
-            Proposals::new(PROPOSALS.hash(), &PROPOSALS.plan, lock)
-        });
         if plan == CURRENT.plan {
             return Some(&CURRENT);
         }
@@ -260,33 +312,33 @@ impl Supplied {
         plan == REQUESTS.hash() || self.proposals(plan).is_some()
     }
 
-    /// Adds every release of the pattern that this deployment published.
+    /// Adds every release of the pattern that this deployment published. Only
+    /// a release whose statement cannot be read stays unknown.
     fn load(&self, core: &SpaceInstance, publisher: PrincipalId) -> HostResult<()> {
+        if let Some(message) = CURRENT.missing() {
+            return Err(format!("Invalid proposals pattern: {message}").into());
+        }
         let mut releases = BTreeMap::new();
         let recorded = core
             .releases(publisher, PROPOSALS.plan.header.lineage)
             .map_err(|e| format!("Missing proposals releases: {e:?}"))?;
-        for record in recorded {
-            let signed = SignedStatement::decode_stored(&record.bytes)?;
-            let Statement::Publication(PublicationStatement {
+        for (index, record) in (1..).zip(recorded) {
+            let signed = match SignedStatement::decode_stored(&record.bytes) {
+                Ok(signed) => signed,
+                Err(error) => {
+                    let context = format!("Proposals release statement {index} is not readable");
+                    log_error(&context, error);
+                    continue;
+                }
+            };
+            if let Statement::Publication(PublicationStatement {
+                number,
                 action: Action::Release { plan, .. },
                 ..
             }) = signed.statement
-            else {
-                continue;
-            };
-            let hash = PlanHash(plan);
-            let bytes = core
-                .executable_bytes(hash)?
-                .ok_or("Missing plan of a proposals release")?;
-            let lock = core
-                .store()
-                .source_lock(hash)?
-                .ok_or("Missing lock of a proposals release")?;
-            let lock = PlanLock::parse(std::str::from_utf8(&lock)?)
-                .map_err(|e| format!("Invalid lock of a proposals release: {e:?}"))?;
-            let release = Proposals::new(hash, &decode_executable(&bytes)?, &lock);
-            releases.insert(plan, release);
+            {
+                releases.insert(plan, Proposals::read(core, PlanHash(plan), number));
+            }
         }
         self.earlier
             .get_or_init(|| releases.into_values().collect());
@@ -298,7 +350,8 @@ impl Supplied {
 /// reviewed. Its gesture still signs a nonce from the server.
 #[test]
 fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
-    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Offers");
+    let verb = "    expire: expire(state),\n";
+    let source = PROPOSALS_SOURCE.replace(verb, &format!("{verb}    cancel: expire(state),\n"));
     let earlier = Pattern::compile(
         &[("main.tsx", &source)],
         Some(PROPOSALS.plan.header.lineage.0),
@@ -316,7 +369,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         inputs: BTreeMap::new(),
     });
     let lock = &earlier.compiled.updated_lock;
-    let release = Proposals::new(earlier.hash(), &earlier.plan, lock);
+    let release = Proposals::new(earlier.hash(), Some(&earlier.plan), Some(lock));
     let policy = super::CreationPolicy {
         reviewed_actions: propose.into(),
         supplied: Supplied {
@@ -334,5 +387,27 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         for name in ["approve", "reject", "expire"] {
             assert!(view(name).is_some(), "{name}");
         }
+    }
+    let cancel = policy.surface(earlier.hash(), earlier.verb("cancel"), None);
+    assert!(cancel.unwrap().1.is_some());
+}
+
+/// EFFECT-54. The rules need these names in the pattern's interface.
+#[test]
+fn a_release_without_a_part_of_the_interface_says_what_is_missing() {
+    assert_eq!(CURRENT.missing(), None);
+    for (from, to, message) in [
+        ("    propose: propose(state),\n", "", "Missing verb propose"),
+        ("delegate", "agent", "Missing argument delegate"),
+        (
+            "    proposals: proposals.map(",
+            "    listed: proposals.map(",
+            "Missing view proposals",
+        ),
+    ] {
+        let pattern = publication::edited((from, to));
+        let lock = &pattern.compiled.updated_lock;
+        let release = Proposals::new(pattern.hash(), Some(&pattern.plan), Some(lock));
+        assert_eq!(release.missing(), Some(message));
     }
 }

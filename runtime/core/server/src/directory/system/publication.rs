@@ -28,7 +28,8 @@ pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()>
 }
 
 /// Publishes each pattern whose plan differs from its last release. Then the
-/// directory recognizes every release of the Proposals pattern.
+/// directory recognizes every release of the Proposals pattern. A second call
+/// adds none to them.
 fn publish_patterns(
     directory: &Directory,
     key: &SigningKey,
@@ -210,34 +211,36 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
     }
 }
 
+/// Opens the directory of a deployment that signs with `key`.
+#[cfg(test)]
+fn open(root: &std::path::Path, key: &SigningKey) -> Directory {
+    let policy = crate::directory::CreationPolicy {
+        creators: [(key.did().to_string(), 1)].into(),
+        ..Default::default()
+    };
+    Directory::open(root, policy).unwrap()
+}
+
+/// Compiles the Proposals pattern with `from` replaced by `to`.
+#[cfg(test)]
+pub(super) fn edited((from, to): (&str, &str)) -> Pattern {
+    let source = super::PROPOSALS_SOURCE.replace(from, to);
+    assert_ne!(source, super::PROPOSALS_SOURCE);
+    Pattern::compile(
+        &[("main.tsx", &source)],
+        Some(PROPOSALS.plan.header.lineage.0),
+        Default::default(),
+    )
+}
+
 /// EFFECT-54. Each release has its own plan hash and may number its exports
 /// differently.
 #[tokio::test]
 async fn startup_recognizes_every_release_of_the_proposals() {
-    use super::PROPOSALS_SOURCE;
     use commonfabric_core_ir::plan::VerbId;
 
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_seed(&[10; 32]);
-    let open = || {
-        Directory::open(
-            root.path(),
-            crate::directory::CreationPolicy {
-                creators: [(key.did().to_string(), 1)].into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    };
-    let release = |(from, to)| {
-        let source = PROPOSALS_SOURCE.replace(from, to);
-        assert_ne!(source, PROPOSALS_SOURCE);
-        Pattern::compile(
-            &[("main.tsx", &source)],
-            Some(PROPOSALS.plan.header.lineage.0),
-            Default::default(),
-        )
-    };
     let earlier = [
         ("Agent proposals", "Offers"),
         // The arguments of a verb are numbered in the order of their names.
@@ -250,28 +253,28 @@ async fn startup_recognizes_every_release_of_the_proposals() {
             "  {\n    category: string;\n    proposalId: string;",
         ),
     ]
-    .map(release);
-    let other = release(("Agent proposals", "Requests"));
+    .map(edited);
+    let delegates = [1, 1, 2, 1];
+    let other = edited(("Agent proposals", "Requests"));
     {
-        let dir = open();
+        let dir = open(root.path(), &key);
         for pattern in &earlier {
             publish_patterns(&dir, &key, &[pattern]).unwrap();
         }
     }
-    let dir = open();
+    let dir = open(root.path(), &key);
     let policy = &dir.shared.policy;
     // The plan of this server needs no publication.
     assert!(policy.supplied.contains(PROPOSALS.hash()));
     assert!(!policy.supplied.contains(earlier[0].hash()));
     publish(&dir, &key).unwrap();
-    for pattern in earlier.iter().chain([&*PROPOSALS]) {
+    for (pattern, delegate) in earlier.iter().chain([&*PROPOSALS]).zip(delegates) {
         let hash = pattern.hash();
         let release = policy.supplied.proposals(hash).unwrap();
         assert_eq!(release.propose, Some(pattern.verb("propose")));
         assert!(!policy.reviews(hash, VerbId(pattern.verb("propose"))));
         let arguments = pattern.compiled.updated_lock.verb_fields();
-        let delegate = release.delegate.unwrap() as usize;
-        assert_eq!(arguments[&pattern.verb("propose")][delegate], "delegate");
+        assert_eq!(release.delegate, Some(delegate));
         for name in ["approve", "reject", "expire"] {
             assert!(policy.reviews(hash, VerbId(pattern.verb(name))), "{name}");
             let verb = pattern.verb(name);
@@ -284,6 +287,102 @@ async fn startup_recognizes_every_release_of_the_proposals() {
     }
     for plan in [other.hash(), HOME_ROOT.hash()] {
         assert!(!policy.supplied.contains(plan));
+    }
+}
+
+/// EFFECT-54. A release keeps the numbers of the one before it, so the server
+/// can publish another plan than the one it compiles without a lock.
+#[tokio::test]
+async fn startup_recognizes_the_plan_that_it_publishes() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[12; 32]);
+    let id = key.did().digest();
+    let dir = open(root.path(), &key);
+    let earlier = edited(("    expire: expire(state),\n", ""));
+    publish_patterns(&dir, &key, &[&earlier]).unwrap();
+    drop(dir);
+    let dir = open(root.path(), &key);
+    publish(&dir, &key).unwrap();
+    let mut turn = dir.shared.available(id).unwrap();
+    turn.slot.wake(&dir.shared, id).unwrap();
+    let core = &turn.slot.live.as_ref().unwrap().core;
+    let lineage = PROPOSALS.plan.header.lineage;
+    let hash = core.running(lineage).unwrap().plan_hash;
+    assert_ne!(hash, PROPOSALS.hash());
+    let bytes = core.executable_bytes(hash).unwrap().unwrap();
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes).unwrap();
+    let policy = &dir.shared.policy;
+    for (id, verb) in &plan.interface.verbs {
+        let proposes = verb.name.current.index_key() == b"propose";
+        assert_eq!(policy.reviews(hash, *id), !proposes, "{:?}", verb.name);
+    }
+    assert!(policy.supplied.proposals(hash).unwrap().delegate.is_some());
+}
+
+/// EFFECT-54. The server starts where a release is damaged, and refuses what
+/// it cannot check. A Home can have an intact copy of the same plan.
+#[tokio::test]
+async fn startup_keeps_a_release_that_it_cannot_read() {
+    use commonfabric_core_ir::plan::VerbId;
+
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[13; 32]);
+    let id = key.did().digest();
+    let patterns = ["Lost statement", "Lost plan", "Lost lock", "Intact"]
+        .map(|title| edited(("Agent proposals", title)));
+    let [statement, plan, lock, intact] = &patterns;
+    let dir = open(root.path(), &key);
+    for pattern in &patterns {
+        publish_patterns(&dir, &key, &[pattern]).unwrap();
+    }
+    drop(dir);
+    let file = crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+    let db = rusqlite::Connection::open(file).unwrap();
+    for (change, key) in [
+        (
+            "UPDATE release_statements SET statement=x'00' WHERE lineage=? AND release_number=1",
+            PROPOSALS.plan.header.lineage.0,
+        ),
+        (
+            "UPDATE plans SET executable=x'00' WHERE hash=?",
+            plan.hash().0,
+        ),
+        ("UPDATE plans SET has_files=0 WHERE hash=?", lock.hash().0),
+    ] {
+        assert_eq!(db.execute(change, [key]).unwrap(), 1, "{change}");
+    }
+    drop(db);
+
+    let dir = open(root.path(), &key);
+    crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+    publish(&dir, &key).unwrap();
+    let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+    let expected = [
+        "Proposals release statement 1 is not readable: ",
+        "Proposals release 2 refuses every verb: ",
+        "Proposals release 3 refuses proposals and decisions: ",
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, expected) in lines.iter().zip(expected) {
+        assert!(line.starts_with(expected), "{line}");
+    }
+    let policy = &dir.shared.policy;
+    assert!(!policy.supplied.contains(statement.hash()));
+    for (pattern, verbs, delegate) in [
+        (plan, false, false),
+        (lock, true, false),
+        (intact, true, true),
+        (&*PROPOSALS, true, true),
+    ] {
+        let release = policy.supplied.proposals(pattern.hash()).unwrap();
+        let propose = verbs.then(|| pattern.verb("propose"));
+        assert_eq!(release.propose, propose);
+        assert_eq!(release.view.is_some(), verbs);
+        assert_eq!(release.delegate.is_some(), delegate);
+        for name in ["approve", "reject", "expire"] {
+            let verb = VerbId(pattern.verb(name));
+            assert_eq!(policy.reviews(pattern.hash(), verb), verbs, "{name}");
+        }
     }
 }
 

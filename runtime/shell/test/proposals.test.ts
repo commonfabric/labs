@@ -11,6 +11,7 @@ import {
   type EventMessage,
   FrameWriter,
   type ResultValue,
+  spaceArguments,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -24,6 +25,18 @@ const lineage =
 const column = 2;
 const view = 7;
 const verbs = [{ id: 11, name: "approve" }, { id: 12, name: "reject" }];
+const text = { kind: "scalar", name: "string" };
+const proposal = {
+  args: "{}",
+  category: "bread",
+  delegate: "agent",
+  proposalId: "p1",
+  settlement: "",
+  status: "pending",
+  summary: "Order rye",
+  target: "shop",
+  verb: "order",
+};
 
 interface Installed {
   instance: string;
@@ -32,6 +45,8 @@ interface Installed {
   system?: true;
   /** The instance is still listed, but the server has none. */
   removed?: true;
+  /** The arguments of a decision, for a release with others. */
+  inputs?: string[];
 }
 
 /** An element that records its text, children and click handler. */
@@ -68,18 +83,8 @@ function delivery(subId: number, { instance, planHash }: Installed) {
   identifiers.bytes(Uint8Array.fromHex(planHash));
   identifiers.u32(view);
   identifiers.bool(false);
-  const texts = [
-    "{}",
-    "agent",
-    "p1",
-    "",
-    "pending",
-    "Order rye",
-    "shop",
-    "order",
-  ];
   const fields = new Map<number, ResultValue>(
-    texts.map((value, id) => [id, { kind: "text", value }]),
+    Object.values(proposal).map((value, id) => [id, { kind: "text", value }]),
   );
   const rows = new FrameWriter("payload");
   rows.u32(0); // no prediction rows
@@ -108,9 +113,15 @@ function delivery(subId: number, { instance, planHash }: Installed) {
   };
 }
 
+function record(names: string[]) {
+  return {
+    kind: "record",
+    fields: names.map((name, id) => ({ id, name, type: text })),
+  };
+}
+
 /** Shows Home's proposals for the listed instances. */
 async function show(installed: Installed[]) {
-  const text = { kind: "scalar", name: "string" };
   const signed: { plan_hash: string; instance: string }[] = [];
   const sent: EventMessage[] = [];
   const find = (instance?: string) => {
@@ -139,13 +150,7 @@ async function show(installed: Installed[]) {
                   name: "proposals",
                   type: {
                     kind: "array",
-                    element: {
-                      kind: "record",
-                      fields: Array.from(
-                        { length: 8 },
-                        (_, id) => ({ id, name: String(id), type: text }),
-                      ),
-                    },
+                    element: record(Object.keys(proposal)),
                   },
                 }],
               },
@@ -153,6 +158,9 @@ async function show(installed: Installed[]) {
             ...verbs.map((verb) => ({
               ...verb,
               kind: "verb",
+              event: record(
+                find(instance).inputs ?? ["proposalId", "settlement"],
+              ),
               needsPerson: true,
               callable: "meets",
             })),
@@ -255,6 +263,31 @@ describe("proposalsPanel()", () => {
       instance: supplied.instance,
       planHash: supplied.planHash,
     }]);
+  });
+
+  it("numbers the arguments as the release does", async () => {
+    const page = await show([{
+      ...supplied,
+      inputs: ["settlement", "proposalId"],
+    }]);
+    await page.press("Reject");
+    const [{ arguments: args, clientEventId }] = page.sent;
+    expect(args).toEqual(spaceArguments(
+      new Map([
+        [0, { kind: "text", value: clientEventId }],
+        [1, { kind: "text", value: proposal.proposalId }],
+      ]),
+    ));
+  });
+
+  it("offers no decision that takes an unknown argument", async () => {
+    const page = await show([{
+      ...supplied,
+      inputs: ["note", "proposalId", "settlement"],
+    }]);
+    expect(page.texts()).toContain("Order rye");
+    expect(page.texts()).not.toContain("Approve");
+    expect(page.texts()).not.toContain("Reject");
   });
 
   it("shows nothing of a pattern with another lineage", async () => {

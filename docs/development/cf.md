@@ -802,8 +802,10 @@ exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
-rejects duplicate entries at startup. A handler and an exported verb can
-share a number. A review nonce is valid only for the kind that issued it.
+rejects duplicate entries at startup. It also rejects an entry for a decision
+of the `Proposals` plan that it supplies, since it has a rule of its own for
+those. A handler and an exported verb can share a number. A review nonce is
+valid only for the kind that issued it.
 
 ### Surveying trust decisions
 

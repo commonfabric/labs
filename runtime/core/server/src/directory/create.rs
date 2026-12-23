@@ -1034,6 +1034,21 @@ fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostR
             "Invalid reviewed action"
         );
     }
+    // The server has a rule of its own for a decision on a Home proposal.
+    let proposals = &super::system::PROPOSALS;
+    let supplied = |kind, verb| super::Surface {
+        plan: hex(&proposals.hash().0),
+        verb: proposals.verb(verb),
+        ..surface(kind, 2, "0")
+    };
+    for verb in ["approve", "reject", "expire"] {
+        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
+        assert_eq!(refused.to_string(), "Invalid reviewed action");
+    }
+    open(vec![
+        supplied(Verb, "propose"),
+        supplied(Template, "approve"),
+    ])?;
     open(vec![
         surface(Verb, 2, "0"),
         surface(Template, 2, "0"),
@@ -1144,6 +1159,7 @@ impl Directory {
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((&surface.plan, surface.verb, binding))
+                || super::system::decides(surface)
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs

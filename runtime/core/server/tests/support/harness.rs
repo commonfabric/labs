@@ -286,7 +286,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
         Some(start + 55000),
     )
     .unwrap();
-    let mut agent = delegated_socket(&server, 2, true, &[link.encode().unwrap()]).await;
+    let mut agent = delegated_socket(server.addr, 2, true, &[link.encode().unwrap()]).await;
     let refused = decide(&mut agent, 2, &app, 41, decision).await;
     assert_refused(&refused, ReasonClass::Policy);
 
@@ -304,6 +304,85 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
     let decided = decide(&mut shell, 1, &app, 43, decision).await;
     assert_eq!(result(&decided), &Value::Unit);
     server.stop().await;
+}
+
+/// T-EFFECT-18. A Home on an earlier release takes the same signed decision,
+/// and refuses the same evidence.
+#[tokio::test]
+async fn a_signed_confirmation_decides_in_an_earlier_release() {
+    use commonfabric_core_address::{Entity, parse_lenient};
+    use release_cli::{Server, setup};
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(did(&id(1)).as_str(), did(&id(9)).as_str());
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    fs::write(root.join("main.tsx"), source).unwrap();
+    fs::write(root.join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    s.call(9, &[&save[..], &["--revision", "1"]].concat());
+    s.call(9, &["publish", &catalog, &lock.lineage, "--offer-source"]);
+    s.call(1, &["wake-followers", &catalog, &lock.lineage]);
+    s.call(1, &["unfollow", base, &lock.lineage]);
+    drop(s);
+
+    let s = Server::start(root, &cli);
+    let addr = s.origin["ws://".len()..].parse().unwrap();
+    let inbox = parse_lenient(home["proposals"].as_str().unwrap(), None).unwrap();
+    let Some(Entity::Row(instance)) = inbox.entity() else {
+        panic!("{home}")
+    };
+    let (mut owner, _) = open_at(addr, 1, vec![], None).await;
+    let describe = Describe {
+        space: id(1),
+        instance: *instance,
+        request_id: 1,
+    };
+    let reply = exchange(&mut owner, describe.encode().unwrap()).await;
+    let description = Described::decode(&reply).unwrap();
+    assert!(description.system);
+    assert_ne!(description.plan_hash, PROPOSALS.hash());
+    let app = Inbox {
+        app: (id(1), *instance),
+        input: 0,
+        description,
+    };
+    let proposal = "proposal-10";
+    let mut offer = app.call(10, "propose");
+    offer.arguments = texts(&["{}", &did(&id(1)), proposal, "Order", "bakery", "order"]);
+    assert_eq!(result(&invoke(&mut owner, offer).await), &Value::Unit);
+    let decision = Decision {
+        verb: "approve",
+        proposal,
+        confirmed: ("approve", proposal),
+        view: "proposals",
+        nonce: 19,
+    };
+    let mut shell = delegated_socket(addr, 1, true, &[]).await;
+    for (n, refusal) in [
+        Decision {
+            confirmed: ("approve", "other"),
+            ..decision
+        },
+        Decision {
+            view: "[UI]",
+            ..decision
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = decide(&mut shell, 1, &app, 11 + n as u8, refusal).await;
+        assert_refused(&refused, ReasonClass::Evidence);
+    }
+    let decided = decide(&mut shell, 1, &app, 19, decision).await;
+    assert_eq!(result(&decided), &Value::Unit);
+    let stored = rows(&mut owner, app.app, app.export("proposals"), None).await;
+    assert_value(&stored, Value::text(&"approved".into()));
 }
 
 /// A call to decide `proposal` with `verb`, and what the person confirmed: the

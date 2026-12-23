@@ -657,6 +657,12 @@ impl FollowHandle {
         TypedDelivery::decode(packet, export).map_err(ClientError::classify)
     }
 
+    /// The export that this subscription follows, with the names and numbers of
+    /// its fields. A delivery under another plan is an error.
+    pub fn export(&self) -> Option<&Export> {
+        self.export.as_ref()
+    }
+
     /// Renders a baseline or delta using the interface of this subscription.
     async fn next_named(&mut self) -> Result<Json> {
         let packet = self.packet().await?;
