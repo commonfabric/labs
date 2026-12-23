@@ -86,6 +86,10 @@ describe("cargo", () => {
         .toContain("compare-row-plans");
       expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
         .toEqual([]);
+      // A source file changes no lockfile, and a crate's manifest can.
+      expect(checks).not.toContain("review-lockfile");
+      expect(reached("cargo-checks", "runtime/core/oplib/Cargo.toml"))
+        .toContain("review-lockfile");
     });
 
     it("gives each crate's coverage member its counted Rust files alone", async () => {
