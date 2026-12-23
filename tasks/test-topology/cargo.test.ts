@@ -78,6 +78,12 @@ describe("cargo", () => {
       const checks = reached("cargo-checks", "runtime/core/kernel/src/lib.rs");
       expect(checks).toContain("wasm-library-tests");
       expect(checks).toContain("native-compiler-agreement");
+      expect(checks).toContain("compare-row-plans");
+      // A pattern's own change leaves the compiler as it is.
+      expect(reached("cargo-checks", "patterns/apps/topics/main.ts"))
+        .not.toContain("compare-row-plans");
+      expect(reached("cargo-checks", "base/pattern-language/src/dom.d.ts"))
+        .toContain("compare-row-plans");
       expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
         .toEqual([]);
     });

@@ -9,6 +9,7 @@ use commonfabric_core_kernel as kernel;
 
 use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
+pub mod compare;
 mod writers;
 use UpgradeRejection::*;
 pub use writers::{WriterBinding, writer_changes};

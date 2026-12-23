@@ -13,9 +13,12 @@ use commonfabric_core_compiler::{
 };
 use serde_json::{Value, json};
 
+mod compare;
+
 const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR [--root DIR]
     [--lock FILE | --init-lock FILE | --check-lock FILE]
        commonfabric-compiler --check-tests FILE.test.ts[x] ...
+       commonfabric-compiler --compare BEFORE_DIR AFTER_DIR
 
   --root DIR         Resolve the entry and its imports inside this source root
   --lock FILE        Update an existing lock
@@ -142,6 +145,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     if args.peek().is_some_and(|s| s == "--help") {
         println!("{USAGE}");
         return Ok(());
+    }
+    if args.peek().is_some_and(|s| s == "--compare") {
+        args.next();
+        let (Some(before), Some(after), None) = (args.next(), args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        return compare::run(Path::new(&before), Path::new(&after));
     }
     if args.peek().is_some_and(|s| s == "--check-tests") {
         args.next();

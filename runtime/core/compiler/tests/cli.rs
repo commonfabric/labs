@@ -338,3 +338,85 @@ fn shared_imports_require_a_containing_source_root() {
             .success()
     );
 }
+
+#[test]
+fn compare_lists_the_differences_and_the_plans_that_no_longer_verify() {
+    let dir = Temp::new("compare");
+    let entry = dir.0.join("main.tsx");
+    let label = |text: &str| {
+        let source = format!(
+            r#"
+import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const Label=pattern((s:PatternState<{{name:string}}>)=>({{[UI]:{text}}}));
+"#
+        );
+        fs::write(dir.0.join("label.tsx"), source).unwrap();
+    };
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+import {Label} from './label';
+export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s.name}/>}));
+"#;
+    fs::write(&entry, source).unwrap();
+    let (before, after) = (dir.0.join("before"), dir.0.join("after"));
+    label("<p>{s.name}</p>");
+    manifest(&before, compile(&entry, &before, &[]));
+    label("<p title={s.name}>{s.name}</p>");
+    manifest(&after, compile(&entry, &after, &[]));
+    let run = |args: &[&Path]| {
+        Command::new(BIN)
+            .arg("--compare")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let compare = |before: &Path, after: &Path| -> Value {
+        let output = run(&[before, after]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let same = compare(&before, &before);
+    assert_eq!(same, serde_json::json!({"refused": [], "differences": []}));
+
+    // The page names the label's plan by its hash, which is no difference.
+    let changed = compare(&before, &after);
+    assert_eq!(changed["refused"], serde_json::json!([]));
+    let found = changed["differences"].as_array().unwrap();
+    assert!(!found.is_empty());
+    for difference in found {
+        assert_eq!(difference["plan"], "label.tsx#Label", "{difference}");
+    }
+
+    // A later compile without the linked plan, and an earlier one without it.
+    let edit = |out: &Path, change: &dyn Fn(&mut Value)| {
+        let file = out.join("manifest.json");
+        let mut manifest = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        change(&mut manifest);
+        fs::write(&file, manifest.to_string()).unwrap();
+    };
+    edit(&after, &|manifest| {
+        manifest["links"] = serde_json::json!([])
+    });
+    for (x, y) in [(&before, &after), (&after, &before)] {
+        let found = compare(x, y);
+        let missing = found["differences"].as_array().unwrap().iter();
+        let missing: Vec<_> = missing.filter(|d| d["part"] == "linked plan").collect();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0]["plan"], "label.tsx#Label");
+    }
+
+    // A plan that this build cannot read, and the page that needs it.
+    fs::write(before.join("link-0.plan"), "no plan").unwrap();
+    let refused = compare(&before, &after);
+    let plans = refused["refused"].as_array().unwrap();
+    assert_eq!(plans[0]["plan"], "label.tsx#Label");
+    assert_eq!(plans[1]["plan"], "entry#Page");
+
+    for args in [&[][..], &[before.as_path()][..]] {
+        let failure = run(args);
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("Usage"));
+    }
+    assert!(!run(&[&dir.0, &after]).status.success());
+}
