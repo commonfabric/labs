@@ -54,6 +54,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _handle: Id,
         _interface: InterfaceId,
         _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Whether the result only reaches viewers. A handler gets a remote
+        // reference without its values.
+        _display: bool,
     ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
         Ok(None)
     }
@@ -64,6 +67,7 @@ pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::Provider;
 mod text;
+pub(crate) use text::PublishedText;
 #[cfg(test)]
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
@@ -1410,6 +1414,9 @@ impl BrowserBindings {
             let mut counters = Default::default();
             let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
                 Ok(output) => output,
+                Err(_) if world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
                 Err(error) => {
                     self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
                     return decline(ReasonClass::Policy);
@@ -1434,11 +1441,18 @@ impl BrowserBindings {
             }
             match evaluator.input(input, dictionary) {
                 Ok(value) => args.push(value),
+                Err(_) if world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
                 Err(_) => return decline(ReasonClass::NotFound),
             }
         }
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
+        // The handler ran without a value it asked for.
+        if world.withheld.read().is_some() {
+            return decline(ReasonClass::Unavailable);
+        }
         let (mut run, mut disposition) = match execution {
             Ok(execution) => execution,
             Err(disposition) => {
@@ -1616,6 +1630,7 @@ impl BrowserBindings {
         let children = self
             .assets
             .delivery_hashes(demand.children.iter().chain(members.values()).copied())?;
+        let mut bundle = None;
         for hash in children {
             let child = self.assets.entries[&hash].installed.verified().executable();
             let mut inputs = BTreeMap::new();
@@ -1636,6 +1651,29 @@ impl BrowserBindings {
                 {
                     return Err("Ambiguous child state binding".into());
                 }
+            }
+            // A directory mount can own session columns without a separate
+            // installation. Resolve them from its enclosing bundle's lock.
+            if demand.children.contains(&hash)
+                && self.assets.installed_plan(hash).is_none()
+                && child
+                    .relations
+                    .values()
+                    .any(|r| r.scope == Scope::PerSession)
+                && let Some(lock) = self
+                    .installations
+                    .get(&policy.instance)
+                    .and_then(|s| s.selection.directory.as_ref())
+                    .and_then(|d| d.lock.as_deref())
+            {
+                let lock = match &bundle {
+                    Some(lock) => lock,
+                    None => bundle.insert(
+                        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock)?)
+                            .map_err(|_| "Invalid session input lock")?,
+                    ),
+                };
+                cursor::session_inputs(child, lock, &mut inputs)?;
             }
             if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
                 policy.targets.insert(

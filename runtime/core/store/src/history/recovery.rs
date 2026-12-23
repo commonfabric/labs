@@ -48,6 +48,8 @@ pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryR
 }
 
 /// Commits the history operation and its released result as one client event.
+/// A recovery can change every row of the space, and the postings would count
+/// against the bound of its one commit. The commit unpublishes the indexes.
 pub fn recover_event(
     store: &mut Store,
     target: u64,
@@ -65,7 +67,7 @@ pub fn recover_event(
         author: None,
     };
     let (overlay, policy, report) = prepare(store, target, input)?;
-    super::commit_event(store, event, overlay, policy, release(&report))?;
+    super::commit_event(store, event, overlay, policy, None, release(&report))?;
     Ok(report)
 }
 

@@ -855,6 +855,7 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
         5 => Literal::Bytes {
             value: Bytes(blob(read)?.to_vec()),
         },
+        6 => Literal::Null,
         UNIT_LITERAL => Literal::Unit,
         8 => Literal::Array {
             elements: list(read, |read| literal(read, depth + 1))?,
@@ -1135,15 +1136,19 @@ fn encode_value(
             write.u32(policy.0)?;
             write.text(&text.to_utf16())
         }
-        Reason(reason) => write.byte(match reason {
-            UnavailableReason::Pending => 0,
-            UnavailableReason::Syncing => 1,
-            UnavailableReason::Refused => 2,
-            UnavailableReason::Error => 3,
-            UnavailableReason::Obsolete => 4,
-        }),
+        Reason(why) => reason(write, *why),
         _ => Ok(()),
     }
+}
+
+fn reason(write: &mut Writer, reason: UnavailableReason) -> Result<()> {
+    write.byte(match reason {
+        UnavailableReason::Pending => 0,
+        UnavailableReason::Syncing => 1,
+        UnavailableReason::Refused => 2,
+        UnavailableReason::Error => 3,
+        UnavailableReason::Obsolete => 4,
+    })
 }
 
 /// Reads a subscription parameter vector using the same literals as a first image.

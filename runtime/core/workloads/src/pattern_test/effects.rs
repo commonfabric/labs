@@ -11,6 +11,7 @@ use commonfabric_core_exec::{
     },
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom};
+use commonfabric_core_server::connectors::AgentPayload;
 use commonfabric_core_store::{
     events::{Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
     labels::{Grant, LabelStore},
@@ -63,6 +64,7 @@ pub(super) fn open(
     mut store: Store,
     instances: &[Instance],
     installer: PrincipalId,
+    members: &[PrincipalId],
 ) -> Result<(Writer, Effects)> {
     let mut sinks = Map::new();
     for instance in instances {
@@ -92,13 +94,18 @@ pub(super) fn open(
             .map_err(debug)?
             .write(&mut store, |tx| {
                 for &sink in sinks.keys() {
-                    tx.record_grant(Grant {
-                        id: grant(sink, installer),
-                        kind: "send".into(),
-                        resource: sink,
-                        grantee: Atom::User(did(&installer.0)),
-                        deadline: None,
-                    })?;
+                    // Each member's `agent` call runs in their own harness.
+                    let every = sink == content_hash(b"harness");
+                    let others = members.iter().filter(|&&m| every && m != installer);
+                    for &member in std::iter::once(&installer).chain(others) {
+                        tx.record_grant(Grant {
+                            id: grant(sink, member),
+                            kind: "send".into(),
+                            resource: sink,
+                            grantee: Atom::User(did(&member.0)),
+                            deadline: None,
+                        })?;
+                    }
                 }
                 Ok(())
             })
@@ -119,7 +126,7 @@ pub(super) fn open(
     ))
 }
 
-fn event(
+pub(super) fn event(
     store: &mut Writer,
     time: i64,
     principal: PrincipalId,
@@ -170,8 +177,9 @@ impl Effects {
                 });
             }
         };
-        let bytes = if dialog
-            && serde_json::from_str::<Json>(&s).is_ok_and(|v| v.get("calls").is_some())
+        let bytes = if AgentPayload::decode(payload).is_some() {
+            Text::from(s.as_str()).index_key().to_vec()
+        } else if dialog && serde_json::from_str::<Json>(&s).is_ok_and(|v| v.get("calls").is_some())
         {
             s.into_bytes()
         } else if payload.contains(&b'\n') {
@@ -358,14 +366,24 @@ impl Runner<'_> {
 
     pub(super) fn settle(&mut self) -> Result<()> {
         loop {
-            let mut dialogs = vec![];
-            let out = &mut self.store.0;
-            let ready = out.ready().map_err(debug)?;
-            if ready.is_empty() {
-                break;
-            }
+            let ready = self.store.0.ready().map_err(debug)?;
+            let mut answered = false;
+            let mut waits = false;
             for id in ready {
+                let out = &mut self.store.0;
                 let req = out.request(id).map_err(debug)?.ok_or("missing request")?;
+                // A run waits until a harness takes it (EFFECT-62).
+                if AgentPayload::decode(&req.payload_bytes).is_some()
+                    && self
+                        .effects
+                        .replies
+                        .get(&req.sink_id)
+                        .is_none_or(VecDeque::is_empty)
+                {
+                    waits = true;
+                    continue;
+                }
+                answered = true;
                 let check = OutboxCheck {
                     sinks: &self.effects.sinks,
                     subject: did,
@@ -432,10 +450,14 @@ impl Runner<'_> {
                     admitted_at_ms: self.time,
                     random_seed: id,
                 };
-                if let Some(requests) = self.effects.requests.get(&(index, RuleId(effect.0))) {
+                if req.binding.owning_row.is_some()
+                    && rules::records_firing(&plan, RelationId(effect.0))
+                {
+                    rules::receive(&plan, RuleId(effect.0), &req, out, queued)?;
+                } else if let Some(requests) = self.effects.requests.get(&(index, RuleId(effect.0)))
+                {
                     requests.receive(out, queued).map_err(debug)?;
                 } else if let Some(d) = self.effects.dialogs.get(&(index, RuleId(effect.0))) {
-                    dialogs.push((index, RuleId(effect.0)));
                     d.run(
                         out,
                         &OutboxCheck {
@@ -446,10 +468,13 @@ impl Runner<'_> {
                         dialog::Action::Receive,
                     )
                     .map_err(debug)?;
+                    self.advance_dialog((index, RuleId(effect.0)))?;
                 }
+                self.fire_for(req.principal, index)?;
             }
-            for key in dialogs {
-                self.advance_dialog(key)?;
+            self.rules.waits(waits);
+            if !answered {
+                break;
             }
         }
         Ok(())

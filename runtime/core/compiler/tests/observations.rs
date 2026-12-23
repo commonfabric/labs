@@ -203,7 +203,7 @@ export const Board=pattern((s:PatternState<State>)=>({mark:mark(s)}));
     assert!(
         p.instructions
             .values()
-            .any(|s| s.access == Some(Access::Scan))
+            .any(|s| s.access == Some(Access::Seek))
     );
     assert!(
         p.instructions

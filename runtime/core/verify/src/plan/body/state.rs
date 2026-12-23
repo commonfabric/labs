@@ -211,10 +211,9 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(QueryOrder);
                     };
                     let column = rel.fields.get(&field).ok_or(InvalidRelationShape)?;
+                    // A key is never absent, so it matches no absent field.
                     require(
-                        !column.ty.optional
-                            && column.ty.requires_integrity.is_none()
-                            && column.nested_path.is_none(),
+                        column.ty.requires_integrity.is_none() && column.nested_path.is_none(),
                         OperandType,
                     )?;
                     self.typed(*value, column.ty.ty)?;
@@ -880,7 +879,7 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
-        let def = self.schema().query(query)?;
+        let def = self.schema().strict_query(query)?;
         self.schema().charge_scan(def.parameters.len())?;
         let params: Vec<_> = def
             .parameters

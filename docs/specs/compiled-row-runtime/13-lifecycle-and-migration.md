@@ -59,7 +59,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused | |
 
 - **LIFE-6.** A default supplied for old rows carries the declared label of
@@ -103,6 +103,10 @@ source with the plan.
   (LIFE-10), and the bundle's lock extends the lock of the bundle the
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
+  A save rewrites no row, so it also refuses a change that has to, such as a
+  tightened label or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs one too, although its author
+  writes no function.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.
@@ -399,7 +403,8 @@ and a case that shows it:
   | Send | Sends an event to a verb and states the outcome: committed, with a predicate over the result, or refused, with the class |
   | Expect | Reads an exported view or query and states a predicate over its rows |
   | Activate | Finds a control in the rendered view, sets the fields the step names, and activates it (LIFE-81) |
-  | Wait | Moves the clock forward by a stated time |
+  | Wait | Moves the clock forward by a stated time, and settles the requests to sinks that are waiting |
+  | Mock | Queues the reply to one later request to a sink |
   | Leave | Ends the principal's session, which removes its entries from every room (LIFE-85) |
 
   The event of a send, the values of an activation, and each predicate
@@ -471,6 +476,31 @@ and a case that shows it:
   `participants` as the guest would be given them. A guest's own code is
   tested with the host for tests that the authoring package ships
   (CLIENT-106).
+- **LIFE-89.** The runner runs the rules of `once` and `agent` ([LANG-136,
+  LANG-137](02-pattern-language.md)) with the server host's code for the
+  evaluation of a trigger query, the key and the marker of an event, the count
+  against an allowance, the place of an event in its chain, and the label of a
+  result or a refusal. When it runs the rules, and how it keeps the events
+  that wait, are its own. The rules run at the commit of the step that causes
+  them, or at a read that causes them (EFFECT-61), until none has an event
+  that it may send. The next step observes the effects of those events. Each
+  rule runs as the principal of the step, or, where a response at a wait
+  causes it, as the principal whose request is answered. It runs under the
+  allowance and the hop limit of [VIEW-69 and
+  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
+  is held until a wait reaches the time at which it may be sent, and is then
+  sent as the principal who caused it. Each principal of the test may send to
+  the harness's sink. The runner grants a sink a public ceiling, so a test
+  does not show that a deployment's sink refuses a request's label. A request
+  of `agent` is pending until a wait, which gives it the next reply queued for
+  the harness's sink, and it stays pending where none is queued. Requests that
+  one step causes are given replies in the order of their rows. The runner
+  reads nothing for an agent, so a result has the label of its request and not
+  that of what a run would have read (EFFECT-62). A refused event reads as an
+  error of its call, as in a deployment, and the report of a later failure in
+  the same test names it. The step fails where a trigger query reaches a
+  limit, where the handler of a rule's event faults, or where rules send more
+  than a stated number of events within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -483,6 +513,7 @@ and a case that shows it:
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
   | `p.lacks(control)` | That the principal is shown no such control |
   | `wait(duration)` | A wait |
+  | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
   | `guest(name)` | A guest frame in the rendered view, by its accessible name. `p.sends(guest(name).verbs.add, event)` sends as the guest does, and `p.sees(guest(name).inputs.items, expected)` states what it is given (LIFE-86) |
   | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |

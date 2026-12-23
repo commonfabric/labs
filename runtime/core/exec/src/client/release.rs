@@ -467,11 +467,7 @@ impl Release<'_> {
                 Scope::PerUser => policy.partition,
                 Scope::PerSession => return Err(Refusal::Refused),
             };
-            if row.partition != partition
-                || row
-                    .expiry
-                    .is_some_and(|end| end < 0 || (end as u64) < policy.time)
-            {
+            if row.partition != partition || entry.expired(policy.time) {
                 return Err(Refusal::Refused);
             }
             used.insert(row.labels.existence);
@@ -505,7 +501,7 @@ impl Release<'_> {
         );
         for (key, row) in &world.rows {
             let def = &plan.relations[&key.relation];
-            let base = cfc::membership(&world, key.relation, &mut dictionary)?;
+            let base = cfc::row_membership(&world, key, &mut dictionary)?;
             let existence = dictionary
                 .join_ids(&base, &row.existence)
                 .map_err(|_| Refusal::Refused)?;

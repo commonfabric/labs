@@ -510,7 +510,7 @@ fn rule_outcomes(
             rule,
             &mut labels,
         )
-        .map(|events| events.len())
+        .map(|sent| sent.events.len())
     };
     roots.into_iter().map(evaluate).collect()
 }
