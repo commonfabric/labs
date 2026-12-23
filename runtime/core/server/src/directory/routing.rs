@@ -14899,18 +14899,39 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// A row makes an event of the instance due, whose query asks a model and
     /// whose handler asks a service. Both requests are made as the creator. The
     /// agent that the answers make due works for the person who added the row, and
-    /// a sender starts none. Where several people wait for the same answer, one who
-    /// may write starts it.
-    #[tokio::test]
-    async fn an_answer_starts_an_agent_only_for_the_person_who_began() -> HostResult<()> {
-        let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
-        for people in [&[writer][..], &[sender], &[sender, writer]] {
-            check_agent_after_answers(people).await?;
-        }
-        Ok(())
+    /// a sender starts none. Where several people wait for the same answer, the
+    /// first of them who may write starts it.
+    #[test]
+    fn an_answer_starts_an_agent_only_for_the_person_who_began() {
+        /// The stack of a directory worker. An evaluation nests deeply.
+        const STACK: usize = 8 * 1024 * 1024;
+        let test = async {
+            let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
+            let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
+            // The store does not return them in the order of their names.
+            let (first, second) = match principal(5) > principal(7) {
+                true => (5, 7),
+                false => (7, 5),
+            };
+            let writers = [first, second].map(|seed| (seed, Role::Writer));
+            for people in [&[writer][..], &[sender], &[sender, writer], &writers] {
+                check_agent_after_answers(people, false).await?;
+            }
+            check_agent_after_answers(&[writer], true).await
+        };
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
     }
 
-    async fn check_agent_after_answers(people: &[(u8, Role)]) -> HostResult<()> {
+    /// Each of `people` adds a row with the same text. With `over_rate`, each adds
+    /// another one at once, while the call may ask the model once in a second.
+    async fn check_agent_after_answers(people: &[(u8, Role)], over_rate: bool) -> HostResult<()> {
         use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
         use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
         use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
@@ -14954,20 +14975,30 @@ import {pattern,handler,once,agent,fetch,generateText,type AdmitsSender,type Pat
 interface Task {text:string; kind?:string}
 interface State {tasks:Default<Task[],[]>}
 const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"fig"});});
+const plum=handler<void,State>((_,s)=>{s.tasks.push({text:"plum"});});
 const save=handler<{task:Task;kind:string},State>(({task,kind})=>{
  task.kind=kind;
  fetch({method:"POST",url:"/save",body:kind,sink:"save"});
 });
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- return {add:add(s),send,
+ return {add:add(s),plum:plum(s),send,
  kinds:s.tasks.map(task=>{
   const kind=generateText({prompt:task.text}).result;
   return {pending:once(send,kind?{task,kind}:undefined,task.text).pending};
  }),
  runs:s.tasks.map(task=>({pending:agent<string>(task.kind?{prompt:task.kind}:undefined).pending}))};
 });"#;
-        let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
+        let space = RuleSpace::install(&directory, &creator, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                let personal = commonfabric_core_exec::firing::personal(&rule.principal);
+                if over_rate && !personal {
+                    rule.budget.effects = 1;
+                    rule.budget.interval_seconds = 1;
+                }
+            }
+        })
+        .await?;
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
 
@@ -14975,13 +15006,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let verified = commonfabric_core_verify::verify_plan(&space.plan)?;
         let mut registry = Registry::default();
         let mut grants = vec![];
+        let mut responses = None;
         for (n, name) in [(7, "model"), (8, "save")] {
             let model = name == "model";
             let mut effects = space.plan.effects.iter();
             let (&effect, _) = effects.find(|(_, e)| e.sink == name.into()).unwrap();
             let site = match model {
                 true => {
-                    Site::from_plan(&verified, space.instance, RuleId(effect.0), name)?.call_site
+                    let id = RuleId(effect.0);
+                    let site = Site::from_plan(&verified, space.instance, id, name)?;
+                    responses = Some(site.relation);
+                    site.call_site
                 }
                 false => SiteId([n; 32]),
             };
@@ -15030,16 +15065,30 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok(())
         })?;
 
-        for (n, ((_, person, _), _)) in (1..).zip(&sessions) {
-            space.submit(shared, &mut turn, n, person, "add")?;
+        let mut steps = 1..;
+        for ((_, person, _), _) in &sessions {
+            for verb in ["add", "plum"].iter().take(1 + usize::from(over_rate)) {
+                let step = steps.next().unwrap();
+                space.submit(shared, &mut turn, step, person, verb)?;
+            }
         }
+        // Nobody is recorded for a request that was not sent.
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let responses = store.read(|s| s.scan_relation(responses.unwrap()))?;
+        let db = rusqlite::Connection::open(store.path())?;
+        let sql = "SELECT count(DISTINCT request) FROM request_causes";
+        let recorded: usize = db.query_row(sql, [], |row| row.get(0))?;
+        assert_eq!(recorded, responses.len());
+        drop(db);
         // As in the server, the answers arrive in a task of their own.
         shared.deliver(turn);
         shared.tasks.close();
         tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
-        // Their texts are the same, so the model is asked once.
-        let mut expected = vec![7];
-        expected.extend(vec![8; people.len()]);
+        // The model is asked once for each text.
+        let rows = people.len() * (1 + usize::from(over_rate));
+        let mut expected = vec![7; 1 + usize::from(over_rate)];
+        expected.extend(vec![8; rows]);
+        asked.lock().unwrap().sort();
         assert_eq!(*asked.lock().unwrap(), expected);
         let turn = shared.turn(space.id).await.unwrap();
         let store = turn.slot.live.as_ref().unwrap().core.store();
@@ -15058,11 +15107,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok(actors)
         };
         let actor = |peer: &Peer| Value::Bytes(peer.session.principal.0.to_vec());
-        assert_eq!(sent(false)?, vec![actor(&creator); people.len()]);
+        assert_eq!(sent(false)?, vec![actor(&creator); rows]);
         let mut writers = sessions.iter().filter(|(_, role)| role.can_write());
-        let runs = writers.next().map_or(vec![], |((_, writer, _), _)| {
-            vec![actor(writer); people.len()]
-        });
+        let runs = writers
+            .next()
+            .map_or(vec![], |((_, writer, _), _)| vec![actor(writer); rows]);
         assert_eq!(sent(true)?, runs);
         Ok(())
     }

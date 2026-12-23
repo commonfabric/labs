@@ -1310,8 +1310,9 @@ pub(super) fn issue_writers(
 }
 
 /// Records that a chain that `person` began waits for the answers to `requests`.
-/// `Store::request_causes` names their identifiers. The record is written before
-/// the commit that makes a request. If that fails, `person` waits for no answer.
+/// A request is named by its stored response, or by the random seed of the event
+/// that made it. The record is written before the commit that makes a request, so
+/// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,

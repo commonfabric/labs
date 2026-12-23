@@ -761,8 +761,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   `agent` call (LANG-137) has the principal of the person whose event began the
   chain that made it due, because a run works for one person. For this the
   chain goes on through the events and the answers that an event leads to, also
-  through those of the creator, while VIEW-70 counts from each answer anew. The
-  host records with a request that a rule or one of its events waits for who
+  through those of the creator, while VIEW-70 counts from each answer anew.
+  Where a rule or one of its events waits for a request, the host records who
   began the chain, so the answer makes `agent` calls due for that person and
   not for the creator. An evaluation starts every `agent` call that is due in
   the instance for one person, also a call that somebody else's event made due
