@@ -328,7 +328,9 @@ tools. It is a mediator for what a process in the container read.
   regular files below the skill's directory, within bounds on their number,
   size, depth and names. A link, a submodule, a hidden file, a path that a
   file system could read as another, or a listing the host cut short refuses
-  the whole skill, and the refusal names its reason. It follows no redirect.
+  the whole skill, and the refusal names its reason. So does a file under
+  `scripts/` that is not text, or a manifest that does not let a model start
+  the skill. It follows no redirect.
   Its outcome holds the skill's metadata and none of the skill's text.
 - **TOOL-49.** The harness records the identifier, commit, source address
   and digests of an acquired skill for the session that acquired it. That
@@ -543,8 +545,8 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   absent from a parent whose child's profile names it, and is listed apart
   from the sandbox's tools where it is present. A model that a person told
   to do so finds a skill on a registry the test runs, acquires it, reads it and
-  runs its script in the sandbox. Each payload that TOOL-48 names is refused
-  before a file of it is fetched. After a private read, a search and an
+  runs its script in the sandbox. A listing that TOOL-48 refuses is refused
+  before the skill is downloaded. After a private read, a search and an
   acquisition are refused, nothing reaches the registry, and the acquired
   skill is still read. Its content is changed on disk and the next read is
   refused. A child reads what its parent acquired and another session does

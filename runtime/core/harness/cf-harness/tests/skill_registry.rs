@@ -259,7 +259,6 @@ esac
     let listed = &outcomes[2]["view"]["fields"]["skills"][0];
     assert_eq!(listed["name"], ID);
     assert_eq!(listed["description"], "Bake bread");
-    assert_eq!(listed["changed"], false);
 
     // The text reaches the model only once it is read, and adds no tool.
     let tools = request(&world, 0)["tools"].clone();
@@ -291,6 +290,21 @@ esac
         SCRIPT
     );
     assert!(serving.end().success());
+
+    // Each text has the label of its own address, and not the entry's alone.
+    let events = harness_store::Store::open(world.store().parent().unwrap(), Default::default())
+        .unwrap()
+        .events(&session, 0, 1000)
+        .unwrap();
+    let labels: Vec<_> = events
+        .iter()
+        .map(|event| serde_json::to_value(event).unwrap())
+        .filter(|event| event["kind"] == "tool-call-outcome")
+        .map(|event| event["body"]["raw"]["label"].clone())
+        .collect();
+    assert_ne!(labels[3], json!(Label::default()), "{labels:?}");
+    assert_eq!(labels[2]["integrity"], labels[3]["integrity"]);
+    assert_ne!(labels[1]["integrity"], labels[3]["integrity"]);
 
     // A later process restores the session with what it acquired.
     let asked = registry.asked();

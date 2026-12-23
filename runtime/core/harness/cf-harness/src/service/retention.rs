@@ -12,7 +12,12 @@ use crate::{export, private};
 impl Service {
     /// Catch up after downtime before serving requests (RUN-20).
     pub(crate) async fn retain(self: &Arc<Self>) -> Result<(), String> {
+        let retained = self.retain_sessions().await;
         self.sweep_skills();
+        retained
+    }
+
+    async fn retain_sessions(self: &Arc<Self>) -> Result<(), String> {
         let Some(policy) = &self.retention else {
             return Ok(());
         };
@@ -44,7 +49,9 @@ impl Service {
                 .saturating_add(policy.age_ms)
                 .saturating_sub(now);
             if left == 0 {
-                self.expire(id).await?;
+                let slot = self.slot(&id);
+                let _lock = slot.lifecycle.lock().await;
+                self.remove_locked(&id).await?;
             } else {
                 self.expire_after(id, left);
             }
@@ -86,6 +93,12 @@ impl Service {
     }
 
     pub(super) async fn expire_locked(&self, id: &SessionId) -> Result<(), String> {
+        self.remove_locked(id).await?;
+        self.sweep_skills();
+        Ok(())
+    }
+
+    async fn remove_locked(&self, id: &SessionId) -> Result<(), String> {
         let exported_to =
             if let Some(root) = self.retention.as_ref().and_then(|r| r.export_root.as_ref()) {
                 let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -122,7 +135,6 @@ impl Service {
             })
             .await
             .map_err(|e| e.to_string())?;
-        self.sweep_skills();
         self.harness.forget(id).await;
         super::lock(&self.sessions).remove(id);
         Ok(())

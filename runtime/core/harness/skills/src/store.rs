@@ -74,6 +74,8 @@ fn work_key(work: &Path) -> String {
 }
 
 /// The entries of a directory this module made, which is empty until then.
+/// It leaves out hidden files, which a desktop adds and this module never
+/// makes.
 fn names(path: &Path) -> io::Result<Vec<String>> {
     if let Err(error) = directory(path) {
         return match error.kind() {
@@ -81,22 +83,27 @@ fn names(path: &Path) -> io::Result<Vec<String>> {
             _ => Err(error),
         };
     }
-    fs::read_dir(path)?
-        .map(|entry| {
-            entry?
-                .file_name()
-                .into_string()
-                .map_err(|_| io::ErrorKind::InvalidData.into())
-        })
-        .collect()
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let name = entry?
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if !name.starts_with('.') {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
-/// Writes `bytes` under a name no reader can see half written.
+/// Writes `bytes` under a name no reader can see half written, also after a
+/// power loss. Content is not synced, since its digests show a loss.
 fn publish(stage: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
     let file = tempfile::Builder::new().prefix(STAGE).tempfile_in(stage)?;
     fs::write(file.path(), bytes)?;
+    file.as_file().sync_all()?;
     file.persist(target)?;
-    Ok(())
+    File::open(target.parent().unwrap())?.sync_all()
 }
 
 impl Store {
@@ -161,31 +168,31 @@ impl Store {
         Ok(record)
     }
 
-    /// The acquisitions of `session`, oldest first.
-    pub fn records(&self, session: &SessionId) -> io::Result<Vec<Record>> {
+    /// The acquisitions of `session` that can be read, oldest first, and how
+    /// many cannot.
+    pub fn records(&self, session: &SessionId) -> io::Result<(Vec<Record>, usize)> {
         let sessions = self.sessions();
         if !component(session.as_str()) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut records = names(&sessions.join(session.as_str()))?
+        let names = names(&sessions.join(session.as_str()))?;
+        let mut records: Vec<_> = names
             .iter()
-            .map(|name| Self::read_record(&sessions, session.as_str(), name))
-            .collect::<io::Result<Vec<_>>>()?;
+            .filter_map(|name| Self::read_record(&sessions, session.as_str(), name).ok())
+            .collect();
         records.sort_by(|a, b| (a.acquired_ms, &a.id).cmp(&(b.acquired_ms, &b.id)));
-        Ok(records)
+        let unreadable = names.len() - records.len();
+        Ok((records, unreadable))
     }
 
-    /// The record of one call, which a repeated call returns.
-    pub fn record(&self, session: &SessionId, call: &Digest) -> io::Result<Option<Record>> {
+    /// The record of one call, which a repeated call returns. A record that
+    /// cannot be read is none, and the repeated call acquires again.
+    pub fn record(&self, session: &SessionId, call: &Digest) -> Option<Record> {
         if !component(session.as_str()) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return None;
         }
         let name = format!("{}.json", call.as_str());
-        match Self::read_record(&self.sessions(), session.as_str(), &name) {
-            Ok(record) => Ok(Some(record)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        Self::read_record(&self.sessions(), session.as_str(), &name).ok()
     }
 
     /// Whether the content still holds exactly the files of the record.
@@ -286,19 +293,21 @@ impl Store {
 }
 
 /// Removes what sessions acquired once the session store no longer holds
-/// them (RUN-20). `held` says whether it holds a session.
+/// them (RUN-20). `held` says whether it holds a session. A store with a
+/// record that cannot be read keeps its content, and the others go on.
 pub fn sweep(
     home: &Path,
     work: &Path,
     held: impl Fn(&SessionId) -> io::Result<bool>,
 ) -> io::Result<()> {
     let stores = home.join(STORES);
+    let mut result = Ok(());
     for name in names(&stores)? {
-        Store {
+        let store = Store {
             root: stores.join(name),
             work: work_key(work),
-        }
-        .sweep(&held)?;
+        };
+        result = result.and(store.sweep(&held));
     }
-    Ok(())
+    result
 }

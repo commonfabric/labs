@@ -569,7 +569,9 @@ must not share it stores with different names.
 default branch of the skill's repository to a commit and downloads the skill's
 directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
 refuses the whole skill, with the paths, if the directory holds a link, a
-submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. The requests are
+submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
+one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
+`disable-model-invocation: true` or `user-invocable: false`. The requests are
 anonymous, and GitHub limits how many one address may send in an hour.
 
 A skill's text is a stranger's. It reaches the model as quoted material with the
@@ -581,8 +583,10 @@ sandbox names an interpreter, since files are kept without their executable bit:
 A session keeps up to 32 acquisitions, for later turns and after a restart. A
 child whose profile has the second entry with the same store reads them too.
 They are removed with the session (see
-[retention](#export-audit-and-retention)). A file that changed on disk is
-refused with the class `changed`, and acquiring the skill again replaces it.
+[retention](#export-audit-and-retention)), by a harness that runs with the same
+`work_root`. A work root that is no longer used keeps its acquisitions in the
+store. A file that changed on disk is refused with the class `changed`, and
+acquiring the skill again replaces it.
 
 An entry with the destination `tool-endpoint` takes a registry on this machine
 instead, at `http://127.0.0.1:PORT`.

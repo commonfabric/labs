@@ -83,17 +83,20 @@ struct Acquired {
 
 impl Acquired {
     /// The newest acquisition of each skill, by the registry's name for it.
-    /// A session's own acquisitions replace its parent's.
-    fn skills(&self) -> Result<BTreeMap<String, Record>, Fault> {
+    /// A session's own acquisitions replace its parent's. The flag says that
+    /// some record cannot be read.
+    fn skills(&self) -> (BTreeMap<String, Record>, bool) {
         let mut skills = BTreeMap::new();
+        let mut unreadable = false;
         for session in self.sessions.iter().rev() {
-            let records = self
-                .store
-                .records(session)
-                .map_err(|_| fault("The records of acquired skills cannot be read."))?;
+            let Ok((records, missing)) = self.store.records(session) else {
+                unreadable = true;
+                continue;
+            };
+            unreadable |= missing > 0;
             skills.extend(records.into_iter().map(|r| (r.id.clone(), r)));
         }
-        Ok(skills)
+        (skills, unreadable)
     }
 }
 
@@ -281,41 +284,42 @@ impl Skills {
 
     /// The outcome of a call. Its label is that of the acquired text in it,
     /// if there is any.
-    async fn perform(&self, registry: &Registry, call: Call<'_>) -> Result<ToolOutcome, Fault> {
+    async fn perform(&self, registry: &Registry, call: Call<'_>) -> ToolOutcome {
         if !self.tools.contains(call.tool) || call.canceled.is_canceled() {
-            return Ok(refused());
+            return refused();
         }
         let acquired = self.acquired.lock().unwrap().clone();
-        let skills = match &acquired {
-            Some(acquired) => acquired.skills()?,
-            None => BTreeMap::new(),
-        };
         if call.tool.as_str() == "list_skills" {
             let mut catalog = registry.catalog();
             let mut labels = Vec::new();
-            for record in skills.values() {
-                let acquired = acquired.as_ref().unwrap();
-                let mut summary = record.summary(acquired.guest.as_deref());
-                summary["changed"] = (!acquired.store.intact(record)).into();
-                catalog["skills"].as_array_mut().unwrap().push(summary);
-                labels.push(ingested(
-                    record,
-                    "SKILL.md",
-                    &record.files["SKILL.md"],
-                    &self.label,
-                ));
+            if let Some(acquired) = &acquired {
+                let (skills, unreadable) = acquired.skills();
+                for record in skills.values() {
+                    let summary = record.summary(acquired.guest.as_deref());
+                    catalog["skills"].as_array_mut().unwrap().push(summary);
+                    let digest = &record.files["SKILL.md"];
+                    labels.push(ingested(record, "SKILL.md", digest, &self.label));
+                }
+                if unreadable {
+                    catalog["diagnostics"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push("Unreadable record of an acquired skill.".into());
+                }
             }
-            return Ok(labeled(quoted(None, catalog), labels));
+            return labeled(quoted(None, catalog), labels);
         }
         let (Some(name), Some(path)) = (call.input["skill"].as_str(), call.input["path"].as_str())
         else {
-            return Ok(refused());
+            return refused();
         };
+        // Only a registry's name for a skill holds a slash.
         if call.tool.as_str() == "read_skill_resource"
-            && let Some(record) = skills.get(name)
+            && name.contains('/')
+            && let Some(acquired) = &acquired
+            && let Some(record) = acquired.skills().0.get(name)
         {
-            let acquired = acquired.as_ref().unwrap();
-            return Ok(match acquired.store.resource(record, path) {
+            return match acquired.store.resource(record, path) {
                 Resource::Missing => ToolOutcome::of(Disposition::Failed {
                     class: Class::not_found(),
                     correctable: true,
@@ -332,20 +336,18 @@ impl Skills {
                         vec![label],
                     )
                 }
-            });
+            };
         }
         let Some(skill) = registry.skills.get(name) else {
-            return Ok(refused());
+            return refused();
         };
         let Some((bytes, changed)) = skill.resource(path) else {
-            return Ok(refused());
+            return refused();
         };
         let digest = Digest::of(&bytes);
         if call.tool.as_str() == "read_skill_resource" {
             let summary = skill.summary(name);
-            return Ok(resource(
-                call.input, summary, path, &bytes, &digest, changed,
-            ));
+            return resource(call.input, summary, path, &bytes, &digest, changed);
         }
         if call.tool.as_str() != "run_skill_script"
             || !commonfabric_core_kernel::within_ceiling(&self.label.0, &call.context.ceiling.0)
@@ -354,29 +356,27 @@ impl Skills {
             || self.settings.host_scripts.get(&format!("{name}:{path}")) != Some(&digest)
             || !(bytes.starts_with(b"#!/bin/bash\n") || bytes.starts_with(b"#!/usr/bin/env bash\n"))
         {
-            return Ok(refused());
+            return refused();
         }
         if call.input["check_only"] == true {
-            return Ok(quoted(None, json!({"approved":true,"digest":digest})));
+            return quoted(None, json!({"approved":true,"digest":digest}));
         }
-        Ok(
-            match self
-                .scripts
-                .run(
-                    call.context.call.clone(),
-                    call.canceled.clone(),
-                    call.context.deadline,
-                    bytes,
-                )
-                .await
-            {
-                Ok(output) => quoted(Some(output), json!({"digest":digest})),
-                Err(class) => ToolOutcome::of(Disposition::Failed {
-                    class,
-                    correctable: false,
-                }),
-            },
-        )
+        match self
+            .scripts
+            .run(
+                call.context.call.clone(),
+                call.canceled.clone(),
+                call.context.deadline,
+                bytes,
+            )
+            .await
+        {
+            Ok(output) => quoted(Some(output), json!({"digest":digest})),
+            Err(class) => ToolOutcome::of(Disposition::Failed {
+                class,
+                correctable: false,
+            }),
+        }
     }
 }
 
@@ -453,7 +453,7 @@ impl Provider for Skills {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| fault("The skills provider is closed."))?;
-            let mut outcome = self.perform(&registry, call).await?;
+            let mut outcome = self.perform(&registry, call).await;
             // A join keeps only the integrity both sides have, so acquired
             // text takes none from this entry's label.
             let ingested = outcome.label.take();

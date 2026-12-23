@@ -123,6 +123,7 @@ fn hidden(c: char) -> bool {
         '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
@@ -451,7 +452,7 @@ impl Remote {
         entries: &[Entry],
         asked: Option<&str>,
     ) -> Result<String, Refusal> {
-        let manifests: Vec<_> = entries
+        let mut manifests: Vec<_> = entries
             .iter()
             .filter(|e| e.kind == "blob" && matches!(e.mode.as_str(), "100644" | "100755"))
             .filter_map(|e| {
@@ -470,66 +471,40 @@ impl Remote {
             };
             name == id.skill
         };
+        // A stated directory need not have the skill's name, but then its
+        // manifest does.
+        if let Some(asked) = asked {
+            manifests.retain(|(directory, _)| directory == asked);
+        }
         let mut found: Vec<_> = manifests
             .iter()
             .map(|(directory, _)| directory.clone())
             .filter(|d| named(d))
             .collect();
         if found.is_empty() {
-            let mut read: Vec<_> = manifests
-                .into_iter()
-                .filter(|(_, size)| *size <= FILE_BYTES)
-                .collect();
-            if read.len() > MANIFESTS {
-                return Err(Refusal::new(
-                    "not-found",
-                    format!(
-                        "No directory has the skill's name, and the repository has more than {MANIFESTS} skills to look through."
-                    ),
-                ));
-            }
-            read.sort();
-            let paths = read
-                .into_iter()
-                .map(|(directory, size)| (joined(&directory, "SKILL.md"), size))
-                .collect();
-            found = self
-                .fetch_all(base, paths)
-                .await?
-                .into_iter()
-                .filter(|(_, bytes)| manifest(bytes).is_some_and(|m| m.name == id.skill))
-                .map(|(path, _)| match path.rsplit_once('/') {
-                    Some((directory, _)) => directory.to_owned(),
-                    None => String::new(),
-                })
-                .collect();
+            found = self.search_manifests(id, base, manifests).await?;
         }
         // Repositories often hold the same skill once for each agent. Two
         // directories with one tree have the same files.
-        let mut trees = BTreeSet::new();
+        let trees: BTreeMap<_, _> = entries
+            .iter()
+            .filter(|e| e.kind == "tree")
+            .map(|e| (e.path.as_str(), e.sha.as_str()))
+            .collect();
+        let mut seen = BTreeSet::new();
         let distinct: Vec<_> = found
             .iter()
             .filter(|directory| {
-                entries
-                    .iter()
-                    .find(|e| e.kind == "tree" && e.path == **directory)
-                    .is_none_or(|e| trees.insert(e.sha.as_str()))
+                trees
+                    .get(directory.as_str())
+                    .is_none_or(|sha| seen.insert(*sha))
             })
             .cloned()
             .collect();
-        if let Some(asked) = asked {
-            return found
-                .into_iter()
-                .find(|d| d == asked)
-                .ok_or_else(|| Refusal {
-                    fields: json!({"directories":distinct}),
-                    ..Refusal::new("not-found", "The skill is not in this directory.")
-                });
-        }
         match distinct.as_slice() {
             [] => Err(Refusal::new(
                 "not-found",
-                "The repository holds no skill of this name.",
+                "The repository, or the stated directory, holds no skill of this name.",
             )),
             [one] => Ok(one.clone()),
             several => Err(Refusal {
@@ -540,6 +515,38 @@ impl Remote {
                 )
             }),
         }
+    }
+
+    /// The directories whose manifest names the skill.
+    async fn search_manifests(
+        &self,
+        id: &Id,
+        base: &str,
+        mut manifests: Vec<(String, u64)>,
+    ) -> Result<Vec<String>, Refusal> {
+        manifests.retain(|(_, size)| *size <= FILE_BYTES);
+        if manifests.len() > MANIFESTS {
+            return Err(Refusal::new(
+                "not-found",
+                format!(
+                    "No directory has the skill's name, and the repository has more than {MANIFESTS} skills to look through."
+                ),
+            ));
+        }
+        let paths = manifests
+            .into_iter()
+            .map(|(directory, size)| (joined(&directory, "SKILL.md"), size))
+            .collect();
+        Ok(self
+            .fetch_all(base, paths)
+            .await?
+            .into_iter()
+            .filter(|(_, bytes)| manifest(bytes).is_some_and(|m| m.name == id.skill))
+            .map(|(path, _)| match path.rsplit_once('/') {
+                Some((directory, _)) => directory.to_owned(),
+                None => String::new(),
+            })
+            .collect())
     }
 
     /// Fetches a skill at the commit its repository's default branch names

@@ -241,11 +241,11 @@ impl Acquisition {
         Ok(outcome)
     }
 
-    async fn acquire(&self, call: &Call<'_>) -> Result<ToolOutcome, Refusal> {
+    pub(crate) async fn acquire(&self, call: &Call<'_>) -> Result<ToolOutcome, Refusal> {
         let kept = |_| Refusal::new("store", "The store of acquired skills is unavailable.");
         let key = Digest::of(call.context.call.as_str().as_bytes());
         let session = &call.context.session;
-        if let Some(record) = self.store.record(session, &key).map_err(kept)? {
+        if let Some(record) = self.store.record(session, &key) {
             return Ok(self.acquired(session, &key, &record));
         }
         // What the session chose to acquire can depend on everything it
@@ -262,7 +262,8 @@ impl Acquisition {
                 "The conversation is more confidential than the store of acquired skills.",
             ));
         }
-        if self.store.records(session).map_err(kept)?.len() >= PER_SESSION {
+        let (records, unreadable) = self.store.records(session).map_err(kept)?;
+        if records.len() + unreadable >= PER_SESSION {
             return Err(Refusal::new(
                 "too-many",
                 "The session keeps no further acquired skills.",
@@ -423,11 +424,10 @@ impl Provider for Acquisition {
             }
             let session = &call.context.session;
             let key = Digest::of(call.context.call.as_str().as_bytes());
-            let record = self
+            Ok(self
                 .store
                 .record(session, &key)
-                .map_err(|_| fault("The record of an acquired skill cannot be read."))?;
-            Ok(record.map(|record| self.acquired(session, &key, &record)))
+                .map(|record| self.acquired(session, &key, &record)))
         })
     }
 
