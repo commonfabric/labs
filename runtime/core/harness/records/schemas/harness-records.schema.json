@@ -462,7 +462,7 @@
         },
         {
           "const": "run",
-          "description": "The run itself: it ended at a limit, it ended while it owed something, or every attempt of a model request came back empty (AGENT-10, AGENT-15, AGENT-17).",
+          "description": "The run itself: it ended at a limit, it ended while it owed something, or its model answered with nothing (AGENT-10, AGENT-15, AGENT-17).",
           "type": "string"
         }
       ]
@@ -3596,7 +3596,7 @@
         },
         {
           "const": "empty-response",
-          "description": "Every attempt of a model request returned a response with no text and no tool call (AGENT-17).",
+          "description": "The model returned a response with no text and no tool call, after it was told of one or in every attempt of a request (AGENT-17).",
           "type": "string"
         },
         {

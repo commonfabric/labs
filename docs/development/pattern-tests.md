@@ -109,11 +109,14 @@ It uses the core's admission, handler, commit, and labeled read paths.
   `ada.reviews(button("Reserve"), "Reserve", "Bakery", ["Bakery"])` to assert
   the exact declaration before signing. A control bound to the same handler
   without an action and a direct `sends` supply no evidence. Layout, focus,
-  styles, and host element behavior are outside the test. When a template maps
-  an array field to controls, the runner reads the array for the acting
-  principal at each step. Each occurrence keeps its own event arguments, even
-  for repeated values. An empty array requires the same read access as a
-  populated one. Controls in nested list projections need separate support.
+  and host element behavior are outside the test. After the last step, the
+  runner renders the view of each instance that the test created, for each
+  session that can read it. The test fails if a computed `style` holds a
+  declaration that no style can hold. When a template maps an array field to
+  controls, the runner reads the array for the acting principal at each step.
+  Each occurrence keeps its own event arguments, even for repeated values. An
+  empty array requires the same read access as a populated one. Controls in
+  nested list projections need separate support.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.
