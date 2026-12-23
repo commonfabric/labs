@@ -143,6 +143,50 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
     store.park().unwrap();
 }
 
+/// Stores the source and the lock of `compiled`. The server needs the lock to
+/// resolve a call from one instance to another.
+fn install_source(store: &mut Store, compiled: &CompiledPlan, source: &str) {
+    use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let plan = SourcePlan {
+        plan: &plan,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    };
+    let record = files.record("test").unwrap();
+    store
+        .install_plans_with_source(&[plan], &record, Some(&files))
+        .unwrap();
+}
+
+/// Adds an instance of `source` beside the root of `space`. Returns its
+/// identifier.
+fn add_instance(path: &std::path::Path, space: u8, source: &str) -> [u8; 32] {
+    use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
+    let compiled = gesture::compile(source);
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let mut store = Store::open(installed::path(path, space)).unwrap();
+    install_source(&mut store, &compiled, source);
+    let principal = PrincipalId(installed::id(1));
+    let session = Session {
+        principal,
+        session_signing_key: principal.0,
+        acts_for: false,
+    };
+    let mut core = SpaceInstance::open(store, false).unwrap();
+    let instance = core
+        .instantiate(session, plan.header.lineage, &Default::default(), false, 8)
+        .unwrap();
+    core.into_store().unwrap().park().unwrap();
+    *instance.instance_id.as_bytes()
+}
+
 impl Site {
     async fn start(path: &std::path::Path) -> Self {
         Self::with_lifetime(path, 60_000).await
@@ -662,20 +706,28 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
     assert_eq!(owned, 0);
 }
 
-/// Passes files and calls on to the instance it is linked to.
+/// Keeps the files and the calls it receives.
+const SHELF: &str = r#"
+import { type BlobRef, type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State={ files:Default<{file:BlobRef}[],[]>; notes:Default<{text:string}[],[]> };
+const keep=handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file});});
+const note=handler<void,State>((_,s)=>{s.notes.push({text:"called"});});
+export const Shelf=pattern((s:PatternState<State>)=>({
+ keep:keep(s), note:note(s), [UI]:<ul>{s.notes.map(row=><li>{row.text}</li>)}</ul>,
+}));
+"#;
+
+/// Passes files and calls on to a [`SHELF`].
 const RELAY: &str = r#"
 import { type BlobRef, handler, type InstanceRef, pattern, type PatternState, UI, type Verb, type Wish } from "@commonfabric/pattern-language";
 interface Shelf { keep:Verb<{file:BlobRef}>; note:Verb<void> }
-type State={ picture?:Wish<BlobRef,"home","picture">; shelf?:InstanceRef<Shelf>; file?:BlobRef; noted?:boolean };
-const keep=handler<{file:BlobRef},State>(({file},s)=>{s.file=file;});
-const note=handler<void,State>((_,s)=>{s.noted=true;});
+type State={ picture?:Wish<BlobRef,"home","picture">; shelf?:InstanceRef<Shelf> };
 const link=handler<{shelf:InstanceRef<Shelf>},State>(({shelf},s)=>{s.shelf=shelf;});
 const give=handler<{file:BlobRef},State>(({file},s)=>{const shelf=s.shelf;if(shelf!==undefined)shelf.keep({file});});
 const pass=handler<void,State>((_,s)=>{const file=s.picture;const shelf=s.shelf;if(file!==undefined&&shelf!==undefined)shelf.keep({file});});
 const tell=handler<void,State>((_,s)=>{const shelf=s.shelf;if(shelf!==undefined)shelf.note();});
 export const Relay=pattern((s:PatternState<State>)=>({
- shared:s.file!==undefined, noted:s.noted ?? false, keep:keep(s), note:note(s),
- link:link(s), give:give(s), pass:pass(s), tell:tell(s),
+ shared:s.picture!==undefined, link:link(s), give:give(s), pass:pass(s), tell:tell(s),
  [UI]:<div>
   <button onClick={pass(s)}>Pass</button><button onClick={tell(s)}>Tell</button>
   <p>{s.picture===undefined?"":"available"}</p>
@@ -684,22 +736,26 @@ export const Relay=pattern((s:PatternState<State>)=>({
 "#;
 
 #[tokio::test]
-async fn t_effect_20_a_call_to_an_instance_cannot_store_a_foreign_file() {
+async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
     let dir = tempfile::tempdir().unwrap();
     let home = gesture::compile(HOME);
     let relay = gesture::compile(RELAY);
     seed(dir.path(), 1, &home);
+    seed(dir.path(), 7, &relay);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    install_source(&mut store, &relay, RELAY);
+    store.park().unwrap();
+    let shelf = add_instance(dir.path(), 7, SHELF);
     let site = Site::install(dir.path(), 60_000, &relay).await;
     let home = Page::new(dir.path(), site.addr, 1, &home);
     let (_picture, _) = add_picture(&home, 1, "choose").await;
     let mut owner = site.with_picture().await;
-    // A page that is linked to itself receives its calls as another would.
     let link = site.verbs["link"];
     let outcome = site
-        .send(&mut owner, link, None, Some(Argument::Handle(site.root)))
+        .send(&mut owner, link, None, Some(Argument::Handle(shelf)))
         .await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-    // The receiver stores a file of its own space.
+    // The shelf stores a file of its own space.
     let (_own, _) = add_picture(&site, 1, "give").await;
     let handlers = &relay.updated_lock.handlers.active;
     for mounted in [false, true] {
