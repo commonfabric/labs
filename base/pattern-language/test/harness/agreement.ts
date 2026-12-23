@@ -112,6 +112,17 @@ function shape(
   if (kind === "Array" || kind === "Collection") {
     return kind + "<" + part(t.getNumberIndexType()!) + ">";
   }
+  if (kind === "Record" && t.getSymbol()?.name === "Headers") {
+    // The plan keeps the listed headers as fields that `get` reads.
+    const [names] = c.getTypeArguments(t as ts.TypeReference);
+    const fields = (names.isUnion() ? names.types : [names]).flatMap((name) =>
+      name.isStringLiteral() ? [name.value] : []
+    );
+    return `Record{${
+      fields.sort().map((name) => JSON.stringify(name) + ":Optional<String>")
+        .join(",")
+    }}`;
+  }
   if (kind === "Record" || kind === "Row") {
     const fields = t.getProperties().filter((x) => !x.name.startsWith("__@"))
       .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
