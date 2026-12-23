@@ -245,7 +245,10 @@ mod tests {
     use rusqlite::{Connection, Params, params};
 
     use super::{PENDING, RETRY_LOOKUP};
-    use crate::schema::METADATA;
+    use crate::{
+        binding::{Store, WAL_BATCH_FRAMES},
+        schema::METADATA,
+    };
 
     fn query_plan(sql: &str, arguments: impl Params) -> Vec<String> {
         let connection = Connection::open_in_memory().unwrap();
@@ -263,6 +266,27 @@ mod tests {
             query_plan(PENDING, []),
             ["SCAN events USING INDEX events_pending"]
         );
+    }
+
+    /// The index holds no event that has an outcome, so its creation writes a few
+    /// pages, however large the table is.
+    #[test]
+    fn a_store_with_many_events_gets_the_index_of_pending_events_when_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        drop(Store::open(&path).unwrap());
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "DROP INDEX events_pending;
+             WITH RECURSIVE number(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM number WHERE n < 5000)
+             INSERT INTO events SELECT n, zeroblob(32), zeroblob(1000), NULL, 1, x'00' FROM number;",
+        )
+        .unwrap();
+        let count = |sql: &str| old.query_row(sql, [], |row| row.get::<_, i32>(0)).unwrap();
+        assert!(count("SELECT page_count FROM pragma_page_count") > 2 * WAL_BATCH_FRAMES);
+        drop(Store::open(&path).unwrap());
+        let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'events_pending'";
+        assert_eq!(count(index), 1);
     }
 
     #[test]

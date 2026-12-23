@@ -439,8 +439,8 @@ impl OutboxDispatcher {
             return Err("Wrong connector".into());
         }
         let expired = now >= active.request.expires_at_ms;
-        // A response that arrived while the space was busy still counts. Its
-        // chunks are no longer published.
+        // A response counts until its timeout is recorded, because the space can
+        // be busy at the deadline. Its chunks are no longer published.
         let frame = loop {
             let frame = if let Some(waker) = waker {
                 match active.frames.poll_recv(&mut Context::from_waker(waker)) {
@@ -497,17 +497,18 @@ impl OutboxDispatcher {
         Ok(Progress::End)
     }
 
-    /// Starts recovered and newly committed attempts on the current Tokio runtime.
+    /// Starts recovered and newly committed attempts on the current Tokio
+    /// runtime, at least one for each connector, until the time `until`.
     pub(crate) fn start_ready(
         &mut self,
         registry: &Registry,
         now: i64,
-        until: Option<Instant>,
+        until: Instant,
     ) -> HostResult<()> {
         tokio::runtime::Handle::try_current()?;
         for connector in registry.connectors.values() {
             let mut connector = connector.lock().map_err(|_| "Connector fault")?;
-            self.send_ready(connector.as_mut(), now, |_, _| {}, until)?;
+            self.send_ready(connector.as_mut(), now, |_, _| {}, Some(until))?;
         }
         Ok(())
     }
@@ -525,7 +526,7 @@ impl OutboxDispatcher {
         limit: Duration,
     ) -> HostResult<Option<i64>> {
         let until = Instant::now() + limit;
-        self.start_ready(registry, now, Some(until))?;
+        self.start_ready(registry, now, until)?;
         let requests = self.active.values().map(|active| &active.request);
         let mut waiting: Vec<_> = requests
             .map(|request| (request.expires_at_ms, request.request_id, request.sink_id))
@@ -536,6 +537,8 @@ impl OutboxDispatcher {
                 continue;
             };
             let connector = connector.lock().map_err(|_| "Connector fault")?;
+            // Every open channel is polled, because that is what lets it wake
+            // the lane.
             match self.poll_frame(id, connector.as_ref(), now, Some(wake))? {
                 Progress::Pending => {}
                 Progress::Chunk(..) => wake.wake_by_ref(),

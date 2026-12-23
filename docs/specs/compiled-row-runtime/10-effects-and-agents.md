@@ -158,8 +158,9 @@ firings with no session-event ancestor).
 - **EFFECT-83.** A space sends its requests, records the responses that have
   arrived and runs their events in turns of about 50 ms, with at least one of
   each in a turn. An event that waits for the space runs before the next of
-  these turns, so it does not wait for all of them. A response that arrived
-  counts also when its deadline passed while it waited for such a turn.
+  these turns, so it does not wait for all of them. A response counts until the
+  space has recorded its timeout, so none is lost because the space was busy at
+  its deadline.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.

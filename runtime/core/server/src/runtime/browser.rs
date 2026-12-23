@@ -1,6 +1,9 @@
 //! Runs browser requests through the directory's single-writer lanes.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use commonfabric_core_exec::outbox::{SinkId, SinkSpec, State, can_resume};
 use commonfabric_core_store::{
@@ -62,7 +65,8 @@ impl EffectWriter {
         let mut sequencing = SequencerState::open(&mut store, limits)?;
         let mut effects = Effects::open(store, registry.specs())?;
         let now = effects.now(&mut sequencing)?;
-        effects.dispatcher()?.start_ready(&registry, now, None)?;
+        let until = Instant::now() + RESPONSE_SHARE;
+        effects.dispatcher()?.start_ready(&registry, now, until)?;
         Ok(Self {
             id,
             core,
@@ -138,9 +142,11 @@ impl EffectWriter {
                     .activate(&mut self.core, &self.registry, &mut self.sequencing)?;
             if !deliveries.is_empty() {
                 let now = self.effects.now(&mut self.sequencing)?;
+                // The lane sends the rest in its next turns.
+                let until = Instant::now() + RESPONSE_SHARE;
                 self.effects
                     .dispatcher()?
-                    .start_ready(&self.registry, now, None)?;
+                    .start_ready(&self.registry, now, until)?;
             }
         }
         Ok((reply, deliveries))
@@ -272,7 +278,8 @@ impl Effects {
         Ok(deliveries)
     }
 
-    /// Advances one response at a time so queued browser work can interleave.
+    /// Sends requests and records responses for a bounded time, and runs the
+    /// event of at most one response, so queued browser work can interleave.
     pub(crate) fn drive(
         &mut self,
         core: &mut ExecSpaceCore,
