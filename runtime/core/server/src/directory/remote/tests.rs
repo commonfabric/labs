@@ -18,6 +18,7 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     payload::{Edit, decode_projection},
 };
+use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::*;
@@ -819,6 +820,42 @@ async fn a_view_renders_before_its_image_arrives() -> HostResult<()> {
     assert_eq!(viewer.texts().await, ["Ada"]);
     host.peers.answer(RemoteLookup::Unavailable);
     assert_eq!(viewer.texts().await, ["syncing"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
+    use crate::directory::application::exports::Missing;
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let shared = &host.directory.shared;
+    let mut turn = shared.source_turn(host.home).await.unwrap();
+    let mut read = |name: &str| {
+        shared.read_source(&mut turn, &client.peer, &[], |source| {
+            source.exports(host.people, &[name.to_owned()].into())
+        })
+    };
+    let names = read("names")?.flatten().unwrap();
+    assert!(names.fields.is_empty() && names.sources.is_empty());
+    assert_eq!(names.missing, [("names".into(), Missing::Waiting)].into());
+    // The reader tries again once the gate opens the space here.
+    assert_eq!(names.basis.busy, [ELSEWHERE].into());
+    assert!(!names.basis.current(shared));
+    let mut arrival = std::pin::pin!(shared.source_ready(ELSEWHERE));
+    assert!(arrival.as_mut().now_or_never().is_none());
+    host.gate.open(&did(&ELSEWHERE), 1);
+    tokio::time::timeout(Duration::from_secs(10), arrival).await?;
+
+    // The first read leaves nothing behind that a later one would report.
+    let greeting = read("greeting")?.flatten().unwrap();
+    assert!(greeting.fields.contains_key("greeting"));
+    assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
+    let live = turn.slot.live.as_ref().unwrap();
+    assert!(live.application.remote.borrow().touched.is_empty());
     Ok(())
 }
 
