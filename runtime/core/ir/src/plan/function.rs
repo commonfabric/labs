@@ -378,6 +378,134 @@ impl ExecutablePlan {
         self.functions.iter().any(|f| f.body.reads_viewer_role())
     }
 
+    /// A window evaluates after the binding has been projected. Retain the
+    /// source only for contracts that call one.
+    pub fn reads_window(&self, interface: InterfaceId, field: Option<ExportFieldId>) -> bool {
+        self.reads_member_operation(interface, field, |kind| kind == LibraryOpId::MEMBER_WINDOW)
+    }
+
+    /// Reports whether a type holds an instance reference at any depth, of
+    /// one contract or of any.
+    pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::Reference {
+                    kind: RefKind::Instance { interface: id },
+                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
+                    pending.push(*element);
+                }
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                Some(TypeDef::Optional { value } | TypeDef::Available { value }) => {
+                    pending.push(*value);
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Reports whether a mounted child can receive an instance of a contract.
+    /// A column is matched by its ID in any row, which can only add a match.
+    fn passes_instance(&self, interface: InterfaceId) -> bool {
+        let instance = |ty| self.holds_instance(ty, Some(interface));
+        let passes = |bindings: &PlanTable<InputId, Binding>| {
+            bindings.values().any(|binding| match binding {
+                Binding::Input { input } => instance(self.inputs[input].ty),
+                Binding::Compute { function } => {
+                    let signature = self.functions[function.0 as usize].signature;
+                    matches!(self.types[signature.0 as usize],
+                        TypeDef::Signature { result, .. } if instance(result))
+                }
+                Binding::Query { query, .. } => instance(self.queries[query].output.row_type),
+                Binding::Collection { relation } => self.relations[relation]
+                    .fields
+                    .values()
+                    .any(|f| instance(f.ty.ty)),
+                Binding::Column { field } | Binding::FieldRef { field, .. } => {
+                    self.types.iter().any(|ty| {
+                        matches!(ty, TypeDef::Row { fields }
+                            if fields.get(field).is_some_and(|f| instance(f.ty)))
+                    })
+                }
+                _ => false,
+            })
+        };
+        // A child mounted for each row keeps its bindings on the use.
+        if self.sub_plans.values().any(|sub| passes(&sub.bindings)) {
+            return true;
+        }
+        let mut pending: Vec<_> = self.templates.values().map(|t| &t.root).collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => pending.extend(children),
+                TemplateNode::Application { bindings, .. } if passes(bindings) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A window can replace a full transfer only if no other use needs it.
+    /// Older direct reads and handlers can use synthetic scalar inputs. Keep
+    /// those whenever a parameter uses the same type.
+    pub fn window_only(&self, interface: InterfaceId, field: ExportFieldId) -> bool {
+        if !self.reads_window(interface, Some(field))
+            || self.passes_instance(interface)
+            || self.reads_member_operation(interface, Some(field), |kind| {
+                matches!(
+                    kind,
+                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE
+                )
+            })
+        {
+            return false;
+        }
+        let ty = self.interface.requires[&interface].outputs[&field].ty.ty;
+        !self.queries.values().any(|q| {
+            q.nodes.iter().any(|node| {
+                matches!(node.operator, Operator::Input { input, .. } if self.inputs[&input].ty == ty)
+            }) || q.parameters
+                .iter()
+                .any(|p| p.ty == ty && matches!(p.source, ParameterSource::Input { .. }))
+        }) && !self
+            .handlers
+            .values()
+            .any(|h| h.state.values().any(|input| self.inputs[input].ty == ty))
+    }
+
+    fn reads_member_operation(
+        &self,
+        interface: InterfaceId,
+        field: Option<ExportFieldId>,
+        accepts: impl Fn(u8) -> bool,
+    ) -> bool {
+        self.functions.iter().any(|f| {
+            f.body.contains_op(|op| {
+                let Operation::Library { op, .. } = op else {
+                    return false;
+                };
+                let Some((kind, receiver, export)) = op.member_parts() else {
+                    return false;
+                };
+                accepts(kind)
+                    && field.is_none_or(|f| f == export)
+                    && matches!(self.types.get(receiver.0 as usize),
+                Some(TypeDef::Reference {kind:RefKind::Instance {interface: id}}) if *id==interface)
+            })
+        })
+    }
+
     /// Reads an export or availability flag through a row-embedded instance handle.
     pub fn reads_member_exports(&self) -> bool {
         self.interface
@@ -392,7 +520,7 @@ impl ExecutablePlan {
                             if matches!(
                                 op.member_parts(),
                                 Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_QUERY,
+                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
                                     _,
                                     _,
                                 ))
@@ -719,6 +847,7 @@ impl LibraryOpId {
     pub const MEMBER_UNAVAILABLE: u8 = 0xf4;
     pub const VIEW_UNAVAILABLE: u8 = 0xf5;
     pub const MEMBER_QUERY: u8 = 0xf6;
+    pub const MEMBER_WINDOW: u8 = 0xf7;
     pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
     pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
@@ -732,14 +861,14 @@ impl LibraryOpId {
     /// high byte selects the operation. The remaining bits identify the
     /// contract and field, so a handle cannot select its own contract.
     pub fn member(kind: u8, interface: TypeId, field: ExportFieldId) -> Option<Self> {
-        ((Self::MEMBER_VALUE..=Self::MEMBER_QUERY).contains(&kind)
+        ((Self::MEMBER_VALUE..=Self::MEMBER_WINDOW).contains(&kind)
             && interface.0 < 4096
             && field.0 < 4096)
             .then_some(Self(((kind as u32) << 24) | (interface.0 << 12) | field.0))
     }
     pub fn member_parts(self) -> Option<(u8, TypeId, ExportFieldId)> {
         let kind = (self.0 >> 24) as u8;
-        (Self::MEMBER_VALUE..=Self::MEMBER_QUERY)
+        (Self::MEMBER_VALUE..=Self::MEMBER_WINDOW)
             .contains(&kind)
             .then_some((
                 kind,

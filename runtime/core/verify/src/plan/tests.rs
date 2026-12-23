@@ -3,6 +3,7 @@ use std::{cell::RefCell, collections::BTreeSet};
 use super::{reasons::*, *};
 
 mod charges;
+mod members;
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);

@@ -573,34 +573,66 @@ impl Machine<'_, '_, '_> {
                     };
                     let handle = Self::handle(&arguments[0])?;
                     let world = self.environment.world;
-                    if kind == LibraryOpId::MEMBER_QUERY {
+                    if matches!(kind, LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW) {
                         #[cfg(target_arch = "wasm32")]
                         return Err(Failure::read_refused());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            world.withheld.read_instance(&handle);
+                            use crate::eval::member::Member;
+                            let member = if kind == LibraryOpId::MEMBER_WINDOW {
+                                world
+                                    .withheld
+                                    .read_member(&(handle, interface, Some(field)));
+                                Member::Window(field)
+                            } else {
+                                world.withheld.read_instance(&handle);
+                                Member::Method(ExportQueryId(field.0))
+                            };
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&ExportQueryId(field.0)))
-                                .ok_or_else(Failure::read_refused)?;
+                                .and_then(|sources| sources.get(&member));
                             let contract = self
                                 .plan
                                 .interface
                                 .requires
                                 .get(&interface)
-                                .and_then(|c| c.queries.get(&ExportQueryId(field.0)))
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = source.call(
-                                self.environment,
-                                contract,
-                                &arguments[1],
-                                self.labels,
-                                &mut remaining,
-                            );
-                            world.withheld.record(source.withheld_read());
+                            let result = if let Some(source) = source {
+                                let result = source.call(
+                                    self.environment,
+                                    contract,
+                                    member,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
+                                );
+                                world.withheld.record(source.withheld_read());
+                                result
+                            } else {
+                                let slot = (handle, interface, Some(field));
+                                let array = world
+                                    .member_values
+                                    .get(&slot)
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let Some(array) = array else {
+                                    // VIEW-83. The refusal carries the label of the reason.
+                                    if kind == LibraryOpId::MEMBER_WINDOW
+                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    {
+                                        self.use_read_label(&reason.label)?;
+                                    }
+                                    return Err(Failure::read_refused());
+                                };
+                                crate::eval::member::window(
+                                    array,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
+                                )
+                            };
                             let (value, bytes) = result.map_err(|err| match err {
                                 crate::Refusal::Limit => Failure::limit(),
                                 _ => Failure::read_refused(),
@@ -608,6 +640,10 @@ impl Machine<'_, '_, '_> {
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
+                            if matches!(*value.value, Value::Reason(_)) {
+                                self.available(value)?;
+                                return Err(Failure::read_refused());
+                            }
                             return self.select(&arguments[0], &value);
                         }
                     }
@@ -637,11 +673,13 @@ impl Machine<'_, '_, '_> {
                         (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
                     );
                     world.withheld.read_member(&slot);
-                    let mut value = world
-                        .member_values
-                        .get(&slot)
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // VIEW-83. The refusal carries the label of the reason.
+                        if let Some(reason) = world.member_unavailable.get(&slot) {
+                            self.use_read_label(&reason.label)?;
+                        }
+                        return Err(Failure::read_refused());
+                    };
                     self.use_read_label(&value.label)?;
                     if matches!(*value.value, Value::Reason(_)) {
                         self.available(value)?;

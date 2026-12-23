@@ -2,7 +2,9 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::web_view};
+use crate::{
+    directory::application::Program, exec_core::composition::projected_member, http::web_view,
+};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -315,7 +317,13 @@ pub(crate) fn collect<'a>(
                     if values.values().any(|value| value.reason().is_some()) {
                         continue;
                     }
-                    let world = application(eval, &child, (values, relations));
+                    let world = application(eval, &child, row.id, (values, relations), labels);
+                    let Some(world) = world else {
+                        if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                            continue;
+                        }
+                        return None;
+                    };
                     let view = if host.interface.ref_outputs.contains_key(sub_plan) {
                         let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
                             continue;
@@ -574,11 +582,63 @@ fn captured(
     Some((values, relations))
 }
 
-fn application(eval: &Evaluator, child: &VerifiedPlan, (values, mut relations): Captured) -> World {
+fn application(
+    eval: &Evaluator,
+    child: &VerifiedPlan,
+    row: Id,
+    (mut values, mut relations): Captured,
+    labels: &mut LabelDictionary,
+) -> Option<World> {
+    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
+    let array_input = |id| {
+        let ty = child.inputs.get(&id)?.ty;
+        let ty = match child.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
+    };
+    let mut arrays = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    // The child reads an instance through its parent's projection. Both plans
+    // have one ID for the contract, because an ID comes from the program's
+    // lineage and the contract's shape. A contract of another program matches
+    // no projection. The choice of the instance adds its confidentiality to
+    // each member, as it does for a member the child reads in a function.
+    for (&id, member) in &child.interface.member_inputs {
+        let Some(instance) = values.get(&member.instance) else {
+            continue;
+        };
+        let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
+            &*instance.value,
+            instance_interface(child, child.inputs.get(&member.instance)?),
+        ) else {
+            return None;
+        };
+        let export = member.export;
+        let slot = (*handle, interface, Some(export));
+        if let Some(source) = eval.world.withheld.source(&slot) {
+            withheld.insert(id, source);
+            continue;
+        }
+        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+            continue;
+        };
+        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
+        }
+        values.entry(id).or_insert(value);
+    }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
+        }
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays
+                .entry(id)
+                .or_insert_with(|| ArraySource::Capture(row, value.clone()));
         }
         for (&q, query) in &child.queries {
             for param in &query.parameters {
@@ -591,7 +651,18 @@ fn application(eval: &Evaluator, child: &VerifiedPlan, (values, mut relations): 
     relations.retain(|id| child.relations.contains_key(id));
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
-    world
+    world.member_arrays = arrays;
+    for (input, source) in withheld {
+        world.withheld.input(input, source);
+        for (&q, query) in &child.queries {
+            for param in &query.parameters {
+                if param.source == (ParameterSource::Input { input }) {
+                    world.withheld.parameter((q, param.id), source);
+                }
+            }
+        }
+    }
+    Some(world)
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and
@@ -616,6 +687,7 @@ pub(crate) fn captured_world(
         reviewed_events: parent.reviewed_events.clone(),
         member_unavailable: parent.member_unavailable.clone(),
         member_queries: parent.member_queries.clone(),
+        member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
         member_text: parent.member_text.clone(),
         borrowed_text: parent.borrowed_text.clone(),
