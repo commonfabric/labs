@@ -658,9 +658,12 @@ ends.
   commit.
 - **LANG-47.** A derived value has no clock and no randomness. It may read
   the viewer from the context, and it may read the current date or a time
-  bucket of a stated period from the context. The bucket is an input of the
-  view, so the view is recomputed when the bucket changes
-  ([Queries, views, and rules](07-queries-views-and-rules.md)).
+  bucket of a stated period from the context. The period is at least one
+  minute. The bucket is an input of the view, so the view is recomputed when
+  the bucket changes
+  ([Queries, views, and rules](07-queries-views-and-rules.md)). An open view
+  is recomputed at the end of each period, with no write, so the period sets
+  its cost.
 - **LANG-48.** The compiler gives a derived value a better evaluation where
   it recognizes the expression's shape: a `filter` on a field becomes an
   index lookup, a count of a filtered collection inside a `map` becomes a
@@ -890,6 +893,13 @@ ends.
 - **LANG-62.** A collection may hold instances of different patterns. The
   reader states the interface it needs from each member. A pattern installed
   after the reader was written can be a member if it exports that interface.
+  The records in a list, and in an argument or a result of a query, are
+  matched by the names of their fields. The cases of a union have no names in
+  the plan, so no member could export an interface that has a union of record
+  types there. Such an interface in the state of a pattern or the event of a
+  handler, or inside another interface there, is a compile error that names the
+  field. An optional field is refused too, because its value would always be
+  absent.
 - **LANG-63.** A reader's interface can state a minimum that every member
   provides: a stable reference, an order, and a text to show when no richer
   view is available. A member whose pattern the reader does not know is
@@ -1274,6 +1284,21 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   effects (D14). An effect that changes the outside world is enqueued by a
   handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
   the labels, and the budget.
+- **LANG-150.** A call of LANG-65 inside a `map` over stored rows makes one
+  request for each row, and the request may read the fields of the row. The
+  `map` is applied to a stored collection, or to a `filter`, `toSorted`, or
+  `slice` of one, and its callback does not use the index. In a list that the
+  pattern returns, the callback does not use a value computed before the `map`
+  either; the request can hold that expression itself. The call stands in the
+  callback's own body, outside a helper, an inner loop, and an `if` statement.
+  A call in any other loop, helper, or `if` statement is a compile error that
+  says where to make the request. The value of a call can decide the event of
+  `once` (LANG-136). That is how a pattern stores each answer while nobody has
+  it open ([EFFECT-19](10-effects-and-agents.md)).
+- **LANG-151.** A pattern used as an element of another pattern's view makes
+  no request. Using a pattern that calls a function of LANG-65 as an element
+  is a compile error. The outer pattern makes the request and passes the
+  answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
   `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
   an expression over the pattern's values. This is how something that is true
@@ -1349,12 +1374,16 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. What a run may change
-  follows the integrity of the prompt. A part that is a value a person
-  authored, passed on unchanged, is that person's command to the run. A part
-  the pattern composed is context, whatever it says, so an author who wants a
-  person's words to be a command keeps them a part of their own. The spelling
-  is a placeholder.
+  change of it under the same key starts no second run. A request carries no
+  direct command, whoever wrote its words and whatever they say. The run
+  reads, reports progress and gives its result, and the request gives it no
+  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  label names another person or an outside source reaches the model marked as
+  quoted material, and every other part is context. An author who quotes
+  somebody stores that person's words in a field that declares authorship,
+  such as `AuthoredByCurrentUser<string>`, and passes the field as a separate
+  part. The label of any other field, or of a composed part, names no author.
+  The spelling is a placeholder.
 
   An invented example:
 
@@ -1757,6 +1786,36 @@ declarations. Compiling a pattern requires no TypeScript type check.
     700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
     each of 20 fields, about 350 items fit. The handler's base pays for decoding
     an `unknown` value that `decode` returned.
+- **LANG-143.** `Uint8Array` is the type of bytes. A function makes bytes from
+  text with `Uint8Array.fromBase64(text)`, `Uint8Array.fromHex(text)` and
+  `new TextEncoder().encode(text)`, and text from bytes with `toBase64()`,
+  `toHex()` and `new TextDecoder().decode(bytes)`. Each gives the result that
+  ECMAScript and the Encoding Standard define.
+  - The options are constants in the call: `alphabet` for both base64
+    directions, `omitPadding` for `toBase64`, and `fatal` and `ignoreBOM` for
+    `TextDecoder`. Another option is a compile error that lists these.
+    `lastChunkHandling` is not supported: `fromBase64` accepts missing padding,
+    as the default `"loose"` does. `TextDecoder` reads UTF-8 only.
+  - A `TextEncoder` and a `TextDecoder` are not values. The call is written on
+    the new object.
+  - Text that is not base64 or not hexadecimal, and bytes that are not UTF-8
+    with `fatal: true`, end the event as `throw` does. The message names the
+    conversion and what it expects, and repeats none of the text. In a derived
+    value it is a fault, so the view that reads the value is unavailable.
+  - The result carries the label of the source, and so does the message.
+  - A text has at most 1,048,576 UTF-16 code units. So one base64 text holds
+    786,432 bytes, and one hexadecimal text 524,288. A conversion to a longer
+    text is refused with that limit. The work follows the length of the source.
+    An event that carries the source pays for decoding it (CORE-111), so a
+    handler can decode a text of the longest length. Further work on the bytes
+    comes out of the handler's own fuel, at up to about four units for each byte
+    that is converted and stored.
+  - `sha256(bytes)` gives the SHA-256 hash (FIPS 180-4) as 32 bytes. JavaScript
+    offers this only as an asynchronous function, and a function of a pattern
+    does not wait. It takes two units for each byte, so a handler can hash up to
+    about 490,000 bytes.
+  - A field stores bytes in its row, and every reader of the field receives all
+    of them. `BlobRef` (LANG-124) is the type for a file that a person picks.
 - **LANG-144.** `htmlToMarkdown(html)` converts the visible content of an HTML
   document or fragment to CommonMark text, with the tables and strikethrough
   of GitHub's dialect. It accepts any string, however malformed, and has no
@@ -1822,6 +1881,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
@@ -2263,9 +2323,6 @@ implementation plan sets out.
 - **Graphemes.** Whether segmentation by grapheme is in the standard
   library, through `Intl.Segmenter` with a pinned Unicode version, depends
   on whether the workload patterns need it.
-- **The smallest time bucket** a derived value may read under LANG-47 is not
-  decided. It is bounded below by the timing rules in
-  [Labels and policy](08-labels-and-policy.md#timing).
 - **Whether a cost notice has to be acknowledged in source.** LANG-49
   reports it. Requiring an acknowledgment would add a name to the language.
 - **Work over a whole large collection.** LANG-39 refuses an event that
