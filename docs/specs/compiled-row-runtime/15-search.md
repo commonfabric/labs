@@ -393,8 +393,10 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   when the row's text is written and not when someone first searches. The
   requests of many rows are one firing (EFFECT-28), are coalesced
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
-  charged to the configured payer (EFFECT-53). No viewer's demand fires
-  these requests, so their payer is not a viewer. Until a row's response
+  charged to the payer (EFFECT-53). No viewer's demand fires these requests,
+  so their payer is never chosen by who looks: it is the space, or the person
+  in whose partition the row is. The cause of a row's request is that of the
+  event that wrote the text (EFFECT-67). Until a row's response
   is `ok`, the row is left out of the search (SEARCH-2).
 - **SEARCH-32.** The label of the text has to flow to the sink's ceiling
   (EFFECT-23). A row whose text does not is never sent, its embedding reads

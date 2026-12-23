@@ -225,6 +225,9 @@ struct MembershipChange {
   [Releases and following](25-releases-and-following.md#views-verbs-and-commands)
   adds `publications`, `releases`, and `follows`, with the verbs that
   change them. None of those verbs is a reviewed action.
+  [Effects and agents](10-effects-and-agents.md#what-requests-may-cost) adds
+  `budgets`, which shows an owner the space's budget and each person their
+  own, and the verb that sets one (EFFECT-77, EFFECT-78).
 - **SPACE-17.** The space instance exports these verbs. Each is admitted
   only from an owner, except `leave`:
 

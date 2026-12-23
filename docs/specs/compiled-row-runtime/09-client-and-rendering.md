@@ -221,6 +221,7 @@ that a reader can skip
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
+| `ask` | Client to server | A subscription number. It asks again for the requests of the view that are held or whose answer is old ([EFFECT-75](10-effects-and-agents.md#what-requests-may-cost)) |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
 | `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
@@ -250,7 +251,9 @@ the flag `held`, and a `window` may carry an extent
 ([REPLICA-16, REPLICA-23, REPLICA-24](30-client-replica.md)). A
 `save` may also carry a client event identifier, a condition, the flag
 `check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
-the lineage's revision (LIFE-63). An `event` may name a branch.
+the lineage's revision (LIFE-63). An `event` may name a branch. An `event`,
+a `subscribe`, and an `ask` may state that a person's act is the reason they
+were sent (EFFECT-65, EFFECT-66).
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a

@@ -467,15 +467,20 @@ relies on are taken outside the code they measure:
 ### Configuration, deployment, and backup
 
 - **SERVER-42.** Configuration is one file with an override per setting from
-  the environment. Every setting has a stated default: the data directory,
-  the listen address, the server's keys, the thread counts, the memory
-  budget, the idle time before parking, the batch caps, the queue bounds,
-  the rates per principal, the tick period, the lease lengths, the compile
-  mode, the number of compile workers, the bound of the compile queue, and
-  the limits and the deadline of a compile. The launch settings include
-  the following. An environment value replaces the file value for that
-  setting. A field override applies after the override of its containing
-  object, including on a feature reload.
+  the environment. Every setting but one has a stated default: the data
+  directory, the listen address, the server's keys, the thread counts, the
+  memory budget, the idle time before parking, the batch caps, the queue
+  bounds, the rates per principal, the tick period, the lease lengths, the
+  compile mode, the number of compile workers, the bound of the compile queue,
+  and the limits and the deadline of a compile. For sinks that charge it states
+  the prices, the payer of each binding, the default and the largest amounts of
+  a budget, and the deployment's limit for one day ([EFFECT-69,
+  EFFECT-78](10-effects-and-agents.md#what-requests-may-cost)). The
+  deployment's limit is the one setting with no default, and a server that has
+  a sink that charges and no such limit reports that when it starts. The launch
+  settings include the following. An environment value replaces the file value
+  for that setting. A field override applies after the override of its
+  containing object, including on a feature reload.
 
   | Setting | Environment override | Meaning |
   | --- | --- | --- |

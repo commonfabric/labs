@@ -776,7 +776,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   handler runs. A firing over budget is held until the budget allows it, and
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. A held firing is recorded and is visible to
-  whoever installed the rule.
+  whoever installed the rule. The money that requests cost has a budget of its
+  own, which belongs to a payer and not to a rule
+  ([EFFECT-72](10-effects-and-agents.md#what-requests-may-cost)).
 - **VIEW-95.** Where the trigger query of a rule that runs as its writer
   (VIEW-90) is refused, or its rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -827,7 +829,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded.
+  firing past a stated limit is refused and recorded. The engine also records
+  whether a person's act started the chain
+  ([EFFECT-65](10-effects-and-agents.md#what-caused-a-request)).
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space
