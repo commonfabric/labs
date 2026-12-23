@@ -297,16 +297,24 @@ async function run(cwd: string, command: string, args: string[]) {
   if (!success) throw new Error(command + " " + args[0] + " failed");
 }
 
-/** Runs the benchmark that belongs to the checkout at `root`. */
+/**
+ * Runs the benchmark that belongs to the checkout at `root`. It runs once more
+ * when it fails, because its check of the network can fail by chance.
+ */
 async function measure(root: string, iterations: number, history: string) {
-  await run(root, Deno.execPath(), [
-    "task",
-    "bench-row-demos",
-    ...["--suite", "topics", "--only", "browser"],
-    ...["--topics-sizes", String(size), "--rtt-ms", String(rtt)],
-    ...["--mbps", String(mbps)],
-    ...["--iterations", String(iterations), "--history", history],
-  ]);
+  const benchmark = () =>
+    run(root, Deno.execPath(), [
+      "task",
+      "bench-row-demos",
+      ...["--suite", "topics", "--only", "browser"],
+      ...["--topics-sizes", String(size), "--rtt-ms", String(rtt)],
+      ...["--mbps", String(mbps)],
+      ...["--iterations", String(iterations), "--history", history],
+    ]);
+  await benchmark().catch((error) => {
+    console.error(error);
+    return benchmark();
+  });
   const lines = (await Deno.readTextFile(history)).trim().split("\n");
   return recordSchema.parse(JSON.parse(lines[lines.length - 1]));
 }
