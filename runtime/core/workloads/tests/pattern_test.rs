@@ -2309,8 +2309,8 @@ const editReview = handler<{ from: string; to: string }, State>(({ from, to }, s
   if (review) review.text = to;
 });
 const removeReview = handler<{ text: string }, State>(({ text }, s) => {
-  const at = s.reviews.findIndex(r => r.text === text);
-  if (at >= 0) s.reviews.splice(at, 1);
+  const review = s.reviews.find(r => r.text === text);
+  if (review) s.reviews.remove(review);
 });
 const setTopic = handler<{ review: Review; topic: string }, State>(({ review, topic }) => {
   review.topic = topic;
