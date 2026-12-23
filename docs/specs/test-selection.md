@@ -822,19 +822,22 @@ absorbs a lane that spends more than its batches' average.
   on what its tests took only where none does.
 - A batch the lane's stop cut short is a lower bound, not a batch that
   finished: the passes it made, the one cut short counted whole, take at least
-  as long as it had run. It bounds nothing where one of its commands failed by
+  as long as it had run, and a pass the stop came before it started a command
+  is none it made. It bounds nothing where one of its commands failed by
   itself, and its tests are priced as the manifest it was packed by priced
   them. It bounds a suite run its way only where it is larger in its tests'
   prices than every finished batch of the suite run that way, by more than
-  `MIN_CORRECTION_SPAN_SECONDS`. The bound starts from the charge such a run
-  makes: the fit of its finished batches, or where none has finished the fit
-  run the other way, as that way is charged with its own bounds in, or the fit
-  of no batch at all. The correction is raised to the least at which each such
-  stopped batch is charged at least what it had run, its tests charged as
-  above at the larger of the corrected tests and their floor, and the result
-  is the suite's fit for that way of running it. A bound that raises nothing
-  changes nothing, and a stopped batch whose tests are priced at nothing
-  bounds nothing.
+  `MIN_CORRECTION_SPAN_SECONDS`. The bound is in its tests' prices, so it
+  starts from a charge read from prices that such a run makes: the fit of its
+  finished batches where it read their prices, or else the fit run the other
+  way where that one did, as that way is charged with its own bounds in, or
+  else the fit of no batch at all. The correction is raised to the least at
+  which each such stopped batch is charged at least what it had run, its tests
+  charged as above at the larger of the corrected tests and their floor, and
+  the result is the suite's fit for that way of running it. A bound that
+  raises nothing leaves a fit read from prices as it was, and replaces one
+  read from what tests took, and a stopped batch whose tests are priced at
+  nothing bounds nothing.
 - Where the batches cannot tell a charge per pass from a charge per unit,
   as when every batch opens one unit in one pass, `unitOverhead` carries
   it.

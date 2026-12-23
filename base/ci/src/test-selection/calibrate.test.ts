@@ -1287,10 +1287,32 @@ describe("calibrate", () => {
       expect(priced.fitted.has("s")).toBe(false);
     });
 
+    it("bounds a suite from a correction of one where its finished batches say no price", () => {
+      // The finished batch's fit reads what its tests took, which a bound
+      // in its tests' prices does not start from.
+
+      const fitted = calibrate({
+        setup: new Map(),
+        batches: [observed({ ran: 10, spent: 25, units: 1, measured: true })],
+        stopped: [{
+          suite: "s",
+          measured: true,
+          stopped: 3600,
+          units: 10,
+          passes: 1,
+          tests: 1455,
+          floor: 655,
+        }],
+      }, TEST_DIALS);
+      expect(fitted.suitesWithCoverage).toEqual({
+        s: { overhead: 0, correction: 3600 / 1455, unitOverhead: 0 },
+      });
+    });
+
     it("raises the other way's fit where a stopped batch run this way needs more", () => {
       const fitted = calibrate({
         setup: new Map(),
-        batches: [observed({ ran: 40, spent: 92, units: 4 })],
+        batches: [observed({ ran: 40, spent: 92, units: 4, priced: 40 })],
         stopped: [{
           suite: "s",
           measured: true,
@@ -1342,7 +1364,15 @@ describe("calibrate", () => {
       // A small batch finished, and a far larger one was cut short.
       const fitted = calibrate({
         setup: new Map(),
-        batches: [observed({ ran: 10, spent: 25, units: 1, measured: true })],
+        batches: [
+          observed({
+            ran: 10,
+            spent: 25,
+            units: 1,
+            measured: true,
+            priced: 10,
+          }),
+        ],
         stopped: [{
           suite: "s",
           measured: true,

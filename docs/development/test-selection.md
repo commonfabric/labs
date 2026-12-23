@@ -1624,15 +1624,16 @@ next. Each asks it of the identity the lane wrote, before the alias file
 rewrites anything, so no line in that file can turn a lane's overhead
 into a test's score.
 
-Left out of everything scored, they are not discarded. The publisher keeps
-them in its rolling aggregate over `COST_WINDOW_DAYS`, the same window it
-measures a test's cost over, and reads `setupCost` and each suite's fit from
-them for the next manifest. A lane writes one record per capability it opens and
-six per batch: what the batch spent, what the tests of its units and their hooks
-took between them, how many times its passes opened a unit, how many passes it
-made, what the packer priced the tests and hooks of those passes at, each pass
-counted whole, and what the packer charged the lane for the batch, which the fit
-does not read and which [When the cost model
+Left out of everything scored, they are not discarded. The publisher keeps them
+in its rolling aggregate over `COST_WINDOW_DAYS`, the same window it measures a
+test's cost over, and reads `setupCost` and each suite's fit from them for the
+next manifest. A lane writes one record per capability it opens and, for a batch
+that started a pass and whose units the packer priced, six, and the first four
+and the last for any other batch: what the batch spent, what the tests of its
+units and their hooks took between them, how many times its passes opened a
+unit, how many passes it made, what the packer priced the tests and hooks of
+those passes at, each pass counted whole, and what the packer charged the lane
+for the batch, which the fit does not read and which [When the cost model
 breaks](#when-the-cost-model-breaks) reads with the three a lane writes once
 about its work as a whole. None of the first five can be recovered from the
 records the batch produced: a reader of those records cannot tell which of them
@@ -1642,15 +1643,17 @@ batch missing any of the first four is not read. The correction is fitted
 against the tests' prices rather than what they took because the packer
 multiplies it by their prices: a test's price is read from every run of it
 alike, so a run slowed by something the prices take no account of, such as
-coverage, is charged that factor through the correction. A batch stored before
-the lanes wrote its priced tests is fitted against what its tests took, and once
-`COST_WINDOW_DAYS` have passed since every lane of a repository wrote them, no
-batch the fit reads lacks them. A batch the lane's stop cut short marks the six
-failed, since they describe only the part it ran, and writes one more: the floor
-the longest units of the passes it made set, which passes where none of its
-commands failed by itself and says that the six bound those passes from below.
-[What a lane is charged](../specs/test-selection.md#what-a-lane-is-charged) says
-how. A lane
+coverage, is charged that factor through the correction. A suite is fitted
+against what its tests took only while none of its batches says what its tests
+were priced at, as for batches stored before the lanes wrote it, and once
+`COST_WINDOW_DAYS` have passed since every lane of a repository wrote it, no
+batch the fit reads lacks it. A batch the lane's stop cut short marks its
+figures failed, since they describe only the part it ran, and, where it started
+a pass, writes one more: the floor the longest units of the passes it made set,
+a pass the stop came before it started a command being none it made, which
+passes where none of its commands failed by itself and says that the others
+bound those passes from below. [What a lane is
+charged](../specs/test-selection.md#what-a-lane-is-charged) says how. A lane
 also writes one record for each time a pass opened a unit whose hooks its
 results timed, `ci-lane hooks <suite> in <unit>`, which is where each unit's
 hooks are read from.
@@ -1784,12 +1787,12 @@ A suite's three figures are fitted to what its batches spent by least squares:
 `correction` for each second its units' tests and their hooks were priced at,
 none of them below zero. One fit never mixes prices with what tests took: a
 suite is fitted on the batches that say what their tests were priced at wherever
-any does, and on what its tests took only where none does. The correction is fitted only from at least
-`MIN_CORRECTION_SAMPLES` batches whose tests and hooks were priced at times
-spanning at least `MIN_CORRECTION_SPAN_SECONDS`, and only where it comes out
-above zero; otherwise it is one, and the other two are fitted to what the
-batches spent beyond what their tests and hooks were priced at. The fit is what
-a batch of its shape spends on average.
+any does, and on what its tests took only where none does. The correction is
+fitted only from at least `MIN_CORRECTION_SAMPLES` batches whose figures for
+their tests and hooks, their prices or what they took as above, span at least
+`MIN_CORRECTION_SPAN_SECONDS`, and only where it comes out above zero; otherwise
+it is one, and the other two are fitted to what the batches spent beyond those
+figures. The fit is what a batch of its shape spends on average.
 
 The packer charges a batch the fit, except that it charges the batch's tests no
 less than what the longest unit of each pass takes, added together, since a pass
@@ -1816,19 +1819,20 @@ batch that finished would have finished but for something, such as a test that
 hung until the stop ended it, and is passed over; a fit of averages would
 otherwise be raised to the slowest such batch for the whole cost window. A test
 that hangs in a batch larger than any that finished cannot be told from a slow
-one, and is read as one. The bound starts from the charge a run of that kind
-makes of the suite: the fit of its finished batches, or where none has finished
-the fit run the other way as that way is charged once its own bounds are in, or
-a correction of one. Each stopped batch then raises the correction to the least
-at which the passes it made are charged at least what it had run, counting its
-tests at the larger of the corrected tests and their floor, priced as the
-manifest it was packed by priced them. A bound that raises nothing leaves that
-charge as it was. So the next manifest charges a suite whose larger batches the
-stop cuts short at least what they were seen to take, and the packer spreads its
-tests over more lanes rather than packing them into one they cannot finish in.
-The correction is the figure the bound moves because a larger per-unit or
-per-pass charge would be paid in full by every lane that opens a unit, and would
-split nothing.
+one, and is read as one. The bound, being in the tests' prices, starts from a
+charge read from prices that a run of that kind makes of the suite: the fit of
+its finished batches where it read their prices, or else the fit run the other
+way, where that one read prices, as that way is charged once its own bounds are
+in, or else a correction of one. Each stopped batch then raises the correction
+to the least at which the passes it made are charged at least what it had run,
+counting its tests at the larger of the corrected tests and their floor, priced
+as the manifest it was packed by priced them. A bound that raises nothing leaves
+a fit read from prices as it was, and replaces one read from what tests took. So
+the next manifest charges a suite whose larger batches the stop cuts short at
+least what they were seen to take, and the packer spreads its tests over more
+lanes rather than packing them into one they cannot finish in. The correction is
+the figure the bound moves because a larger per-unit or per-pass charge would be
+paid in full by every lane that opens a unit, and would split nothing.
 
 A run charges each suite the fit for how it runs that suite's batches:
 `pricedForRun` in `base/ci/src/test-selection/census.ts` charges the coverage-on fit

@@ -1411,6 +1411,9 @@ export async function runBatch(
   // reader taking the batch's records as one list cannot tell a pass that
   // ran from one that stopped part way.
   const executions: Execution[] = [];
+  // The passes that started a command, which a stop can leave short of
+  // every pass the batch set up.
+  const began = new Set<Execution>();
   let ok = true;
   // Whether a command failed by itself, as a stop does not make one fail.
   let failed = false;
@@ -1426,8 +1429,6 @@ export async function runBatch(
   // batch's records as one list cannot tell that from a batch where
   // every execution ran.
   let unexplained = 0;
-  // How many times a pass opened a unit, over every pass.
-  let opened = 0;
   // Seconds the records the suite places in a unit took, and what the
   // units' hooks took, over every pass.
   let ran = 0;
@@ -1446,7 +1447,6 @@ export async function runBatch(
     const outputDir = path.join(workDir, `${batch.suite.id}-${run}`);
     const batchSpool = path.join(outputDir, "spool");
     await Deno.mkdir(batchSpool, { recursive: true });
-    opened += requests.length;
     // The tests a unit's skip list named for the plan, by unit and name.
     // Each is a test the plan gave another lane, or none, or one the
     // manifest does not hold that the first pass ran already, so the skip
@@ -1481,6 +1481,7 @@ export async function runBatch(
     });
     for (const invocation of invocations) {
       if (stop.signal !== undefined) break;
+      began.add(execution);
       const { results } = invocation;
       const outcome = await runInvocation(invocation, {
         ...env,
@@ -1591,11 +1592,15 @@ export async function runBatch(
   // floor written beside them below passes.
   if (stop.signal !== undefined) ok = false;
   const measured = coverage !== undefined;
+  // A pass the stop came before is no pass the batch made.
+  const made = stop.signal === undefined
+    ? executions
+    : executions.filter((execution) => began.has(execution));
   const figures: [BatchMeasurementKind, number][] = [
     ["spent", seconds * 1000],
     ["ran", ran * 1000],
-    ["units", opened],
-    ["passes", executions.length],
+    ["units", made.reduce((sum, { units }) => sum + units.length, 0)],
+    ["passes", made.length],
     ["projected", batch.projected * 1000],
   ];
   // What the passes it made are priced at, each pass whole, which is what
@@ -1603,9 +1608,9 @@ export async function runBatch(
   // correction is fitted against: what the tests took is a different
   // figure where the prices take no account of something, such as
   // coverage, that slows them.
-  const shape = batch.prices === undefined || executions.length === 0
+  const shape = batch.prices === undefined || made.length === 0
     ? undefined
-    : shapeOf(executions, batch.prices);
+    : shapeOf(made, batch.prices);
   if (shape !== undefined) figures.push(["priced", shape.tests * 1000]);
   // A batch the stop cut short says something all the same: the passes it
   // made, the one cut short counted whole, take at least as long as the

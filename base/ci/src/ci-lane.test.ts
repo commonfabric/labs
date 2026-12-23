@@ -3732,9 +3732,10 @@ describe("a lane told to stop", () => {
 
   it("records, for a batch it cut short, how long it had run and the part of its plan it reached", async () => {
     // A full run measures coverage. `first` was to run twice, at thirty
-    // seconds a run. Its first pass
-    // recorded nothing, which leaves it asking for the second, and the stop
-    // came as that one began, so the part it reached is both passes.
+    // seconds a run. Its first pass recorded nothing, which leaves it
+    // asking for the second, and the stop came as that one was set up,
+    // before it started a command, so the part it reached is the first
+    // pass.
     const { measured } = await lane(2, {
       repeats: 2,
       outcome: (asked) => asked === 1 ? "nothing" : "pass",
@@ -3744,7 +3745,7 @@ describe("a lane told to stop", () => {
         record.test.n === batchMeasurementName("first", true, kind)
       );
     // Its own figures describe only what it ran, and pass nothing on; the
-    // floor beside them says they bound the two passes it made.
+    // floor beside them says they bound the pass it made.
     expect(
       (["units", "passes", "priced", "spent", "stoppedFloor"] as const)
         .map((kind) => [kind, figure(kind)?.outcome]),
@@ -3758,7 +3759,7 @@ describe("a lane told to stop", () => {
     expect(
       (["units", "passes", "priced", "stoppedFloor"] as const)
         .map((kind) => figure(kind)?.durationMs),
-    ).toEqual([2, 2, 60_000, 60_000]);
+    ).toEqual([1, 1, 30_000, 30_000]);
   });
 
   it("records the bound of a batch it cut short as failed where a pass of it failed", async () => {

@@ -303,6 +303,10 @@ describe("modulesOf()", () => {
         "an include! of other than one literal in parentheses",
       ],
       [
+        'include!(concat!("OUT_DIR", "/x.rs"));\n',
+        "an include! of other than one literal in parentheses",
+      ],
+      [
         'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs"));\n',
         "an include! of other than one literal in parentheses",
       ],

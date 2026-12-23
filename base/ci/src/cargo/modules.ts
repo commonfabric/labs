@@ -269,9 +269,14 @@ async function readFile(
     } else if (wordAt(i) === "include" && punct(i + 1, "!") && opening(i + 2)) {
       const end = closing(tokens, i + 2, file);
       const argument = tokens[i + 3];
-      const generated = tokens.slice(i + 3, end).some((token) =>
-        token.kind === "string" && token.value === "OUT_DIR"
-      );
+      // What a build writes into `OUT_DIR`, named through `env!("OUT_DIR")`.
+      const generated = tokens.slice(i + 3, end).some((token, at, inside) => {
+        const [bang, open, name] = inside.slice(at + 1, at + 4);
+        return token.kind === "word" && token.text === "env" &&
+          bang?.kind === "punct" && bang.text === "!" &&
+          open?.kind === "punct" && open.text === "(" &&
+          name?.kind === "string" && name.value === "OUT_DIR";
+      });
       if (inRules) unfollowed("an include! in a macro's rules");
       if (
         punct(i + 2, "(") && argument?.kind === "string" && end === i + 4

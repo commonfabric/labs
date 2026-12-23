@@ -694,30 +694,53 @@ export function calibrate(
     );
     return past.length === 0 ? [] : [{ suite, measured, cut: past }];
   });
-  // A bound starts from the charge a run of its kind makes of the suite:
-  // the fit of its finished batches run the same way, or where there are
-  // none the charge such a run falls back on, the other way's, as
-  // `pricedCalibration()` says, or the reading that needs no evidence. It
-  // is raised twice, so that a suite neither of whose ways has finished is
-  // bounded from what the other way is charged once its own bounds are
-  // in: a run of either kind is then charged no less than the other's
-  // bounds, which errs high for one without coverage, rather than letting
-  // one way's bound lower what a run of it falls back on.
+  // A bound is in its tests' prices, so it starts from a charge read from
+  // prices: the fit of its finished batches run the same way where that
+  // fit read prices, or else the charge such a run falls back on, the
+  // other way's, as `pricedCalibration()` says, where that one did, or
+  // else the reading that needs no evidence. It is raised twice, so that a
+  // suite neither of whose ways has a fit read from prices is bounded from
+  // what the other way is charged once its own bounds are in: a run of
+  // either kind is then charged no less than the other's bounds, which
+  // errs high for one without coverage, rather than letting one way's
+  // bound lower what a run of it falls back on.
+  const key = (measured: boolean, suite: string) => `${measured}\t${suite}`;
+  const fromPrices = new Set(
+    [...batchesBy].flatMap(([measured, bySuite]) =>
+      [...bySuite].flatMap(([suite, batches]) =>
+        batches.some((o) => o.priced !== undefined)
+          ? [key(measured, suite)]
+          : []
+      )
+    ),
+  );
   const raised = (
-    charged: ReadonlyMap<boolean, ReadonlyMap<string, SuiteFit>>,
+    { fits, priced }: {
+      fits: ReadonlyMap<boolean, ReadonlyMap<string, SuiteFit>>;
+      priced: ReadonlySet<string>;
+    },
   ) => {
     const next = new Map(
-      [...fitted].map(([measured, fits]) => [measured, new Map(fits)]),
+      [...fitted].map(([measured, own]) => [measured, new Map(own)]),
     );
+    const nextPriced = new Set(fromPrices);
     for (const { suite, measured, cut } of beyond) {
-      const base = fitted.get(measured)!.get(suite) ??
-        charged.get(!measured)!.get(suite) ?? fitSuite([], dials);
+      const own = fitted.get(measured)!.get(suite);
+      const base = fromPrices.has(key(measured, suite))
+        ? own!
+        : priced.has(key(!measured, suite))
+        ? fits.get(!measured)!.get(suite)!
+        : fitSuite([], dials);
       const held = heldToStopped(base, cut);
-      if (held !== base) next.get(measured)!.set(suite, held);
+      // A fit of its own read from what tests took gives way to the bound.
+      if (held !== base || (own !== undefined && own !== base)) {
+        next.get(measured)!.set(suite, held);
+      }
+      nextPriced.add(key(measured, suite));
     }
-    return next;
+    return { fits: next, priced: nextPriced };
   };
-  const charged = raised(raised(fitted));
+  const charged = raised(raised({ fits: fitted, priced: fromPrices })).fits;
   const suitesOf = (measured: boolean) =>
     Object.fromEntries(
       [...charged.get(measured)!].map(([suite, fit]) => {

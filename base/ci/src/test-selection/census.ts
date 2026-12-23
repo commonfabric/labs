@@ -184,7 +184,11 @@ export interface Census {
  * Reads the working tree against a manifest.
  *
  * Two rules make a unit mandatory: the change touched what it covers, or
- * no manifest has ever seen it. The second is the rule the test-record
+ * no manifest has ever seen it. Of a unit the change touched, the tests it
+ * makes mandatory are those `touchedIn()` gives: every one, or where the
+ * unit's suite says which files each is written in, those written in a
+ * changed file, with the cheapest of them where a changed file holding
+ * tests has none of them written in it. The second is the rule the test-record
  * spec requires of any consumer that selects which tests run. A selector
  * that never runs the unselected starves its own data, and a renamed test
  * is an unknown identity until an alias lands.
