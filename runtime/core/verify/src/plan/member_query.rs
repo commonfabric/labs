@@ -93,14 +93,17 @@ impl PlanSchema<'_> {
         ) else {
             return false;
         };
+        let mut types = Match::new(self, provider);
         supplied.name.accepts(&contract.name)
             && want.source == ParameterSource::Caller
             && have.source == ParameterSource::Caller
             // `member_query` refuses such an argument at the provider.
             && !self.holds_instance(want.ty, None)
-            && self.reads_type(want.ty, provider, have.ty)
-            && provider.reads_type(have.ty, self, want.ty)
-            && self.reads_type(contract.row_type, provider, supplied.row_type)
+            && types.translate(want.ty, have.ty, 0).is_some()
+            && types
+                .translate(contract.row_type, supplied.row_type, 0)
+                .is_some()
+            && types.reversed().translate(have.ty, want.ty, 0).is_some()
     }
 }
 
@@ -130,10 +133,11 @@ impl VerifiedPlan<'_> {
         if self.holds_instance(required.ty, None) {
             return None;
         }
-        let argument = Match::new(provider, self).translate(parameter.ty, required.ty, 0)?;
+        let mut types = Match::new(provider, self);
+        let argument = types.translate(parameter.ty, required.ty, 0)?;
         // A caller may use the full declared argument. Check both directions
         // so an independently published query cannot silently ignore a key.
-        Match::new(self, provider).translate(required.ty, parameter.ty, 0)?;
+        types.reversed().translate(required.ty, parameter.ty, 0)?;
         Some(MemberQuery { argument, result })
     }
 
@@ -366,6 +370,16 @@ impl<'a> Match<'a> {
             entries: 65_536,
             budget: Default::default(),
             whole: TypePairs::new(),
+        }
+    }
+
+    /// Compares in the other direction with what is left of both limits.
+    fn reversed(self) -> Self {
+        Self {
+            target: self.source,
+            source: self.target,
+            whole: TypePairs::new(),
+            ..self
         }
     }
 
