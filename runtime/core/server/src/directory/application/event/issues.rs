@@ -11,11 +11,37 @@ use commonfabric_core_exec::{
     issues::{self, Failure, Sent},
     outbox::idempotency_key,
 };
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::VerifiedPlan;
 use std::collections::BTreeSet;
 
 mod settled;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
+
+/// The identity, row, argument and label of each event, and the rows that failed,
+/// in a form that does not depend on the dictionary that numbered the labels.
+type Comparable = (
+    Vec<(Id, Option<Id>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(Id, Failure)>,
+);
+
+fn comparable(
+    plan: &ExecutablePlan,
+    rule: RuleId,
+    sent: &Result<Sent, Failure>,
+    labels: &LabelDictionary,
+) -> Result<Comparable, Failure> {
+    let argument = plan.handlers[&plan.rules[&rule].handler].argument_row_type;
+    let sent = sent.as_ref().map_err(|&failure| failure)?;
+    let event = |e: &issues::Event| {
+        let value = client::encode_field(plan, argument, &e.value).ok();
+        let label = labels.resolve(&e.value.label).ok().cloned();
+        (e.marker, e.owner, value, label)
+    };
+    let events = sent.events.iter().map(event).collect();
+    Ok((events, sent.failed.clone()))
+}
 
 struct LocalScan {
     batch: u64,
@@ -444,6 +470,46 @@ impl Live {
         reported.insert(key, failure);
     }
 
+    /// The rows that the trigger query of `rule` reads, and what it sends. `whole`
+    /// loads all rows of the instance.
+    fn rule_events(
+        &self,
+        verified: &VerifiedPlan<'_>,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        rule: RuleId,
+        whole: bool,
+    ) -> Option<(Projection, Result<Sent, Failure>)> {
+        let named = (!whole)
+            .then(|| crate::exec_core::cursor::rule(&installed.plan, rule))
+            .flatten();
+        let mut projected = match peer {
+            Some(peer) => {
+                let windows = Default::default();
+                self.projection_of(peer, instance, installed, false, named, &windows, None)
+            }
+            None => {
+                let labels = LabelDictionary::new();
+                let execution = self.execution();
+                execution.project_with(actor, None, instance, installed, false, labels, named)
+            }
+        }?;
+        let session = projected
+            .policy
+            .session(&projected.session, 0, &projected.labels);
+        let (caller, _) = session.ok()?;
+        let sent = issues::trigger(
+            verified,
+            &mut projected.world,
+            &caller,
+            &self.application.identity,
+            rule,
+            &mut projected.labels,
+        );
+        Some((projected, sent))
+    }
+
     fn evaluate_issues(
         mut self,
         peer: Option<&Peer>,
@@ -527,17 +593,22 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let projected = match peer {
-                    Some(peer) => self.projection(peer, instance, installed, false),
-                    None => self
-                        .execution()
-                        .project_for(actor, None, instance, installed, false),
-                };
-                let Some((mut projected, caller)) = projected.and_then(|p| {
-                    let session = p.policy.session(&p.session, 0, &p.labels);
-                    let (caller, _) = session.ok()?;
-                    Some((p, caller))
-                }) else {
+                let time = now() / 1000;
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, sent) = rows.as_ref()?;
+                            Some(comparable(plan, id, sent, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    }
+                    rows
+                })?;
+                let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the writer"
                     } else {
@@ -549,14 +620,7 @@ impl Live {
                 let Sent {
                     events,
                     failed: rows,
-                } = match issues::trigger(
-                    &verified,
-                    &mut projected.world,
-                    &caller,
-                    &self.application.identity,
-                    id,
-                    &mut projected.labels,
-                ) {
+                } = match sent {
                     Ok(sent) => sent,
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
