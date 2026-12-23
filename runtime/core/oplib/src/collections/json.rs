@@ -54,7 +54,7 @@ pub trait Forms {
 
 /// A parsed document. JSON has no integer type, so an `Int` in `data` is the
 /// index in `texts` of a value that is read as text. The text is the one that
-/// [`stringify_json`] writes for the value.
+/// [`canonical_json`] writes for the value.
 pub struct Document {
     pub data: Data,
     pub texts: Vec<Vec<u16>>,
@@ -94,8 +94,23 @@ pub fn read_json_as(
 /// `null`, and an absent field is left out.
 pub fn stringify_json(value: Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
     let mut output = Vec::new();
-    write(value, &mut output, fuel)?;
+    write(value, Names::Created, &mut output, fuel)?;
     Ok(output)
+}
+
+/// Writes JSON as [`stringify_json`] does, but with the names of each object
+/// in ascending order, so equal values have equal texts.
+pub fn canonical_json(value: Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
+    let mut output = Vec::new();
+    write(value, Names::Ascending, &mut output, fuel)?;
+    Ok(output)
+}
+
+/// The order of an object's names. Array indexes come first in both.
+#[derive(Clone, Copy)]
+enum Names {
+    Created,
+    Ascending,
 }
 
 struct Parser<'a> {
@@ -177,7 +192,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Reads a value and writes the text that [`stringify_json`] gives for it.
+    /// Reads a value and writes the text that [`canonical_json`] gives for it.
     /// Only an object is held in parts, because its fields can change places.
     fn rewrite(&mut self, depth: usize, out: &mut Vec<u16>) -> Result<()> {
         if depth > MAX_DEPTH {
@@ -209,7 +224,11 @@ impl<'a> Parser<'a> {
                     fields.insert(key, field, parser.fuel)
                 })?;
                 out.push(123);
-                for (index, (_, field)) in fields.ordered(self.fuel)?.iter().enumerate() {
+                for (index, (_, field)) in fields
+                    .ordered(Names::Ascending, self.fuel)?
+                    .iter()
+                    .enumerate()
+                {
                     if index > 0 {
                         out.push(44);
                     }
@@ -224,7 +243,7 @@ impl<'a> Parser<'a> {
             }
             Some(116 | 102 | 110 | 45 | 48..=57) => {
                 let value = self.value(depth, None)?;
-                write(value, out, self.fuel)?;
+                write(value, Names::Ascending, out, self.fuel)?;
             }
             _ => return Err(Fault::Syntax.into()),
         }
@@ -373,7 +392,7 @@ impl<'a> Parser<'a> {
             let value = parser.value(depth + 1, form)?;
             fields.insert(key, value, parser.fuel)
         })?;
-        Ok(Data::Record(fields.ordered(self.fuel)?))
+        Ok(Data::Record(fields.ordered(Names::Created, self.fuel)?))
     }
 }
 
@@ -406,9 +425,8 @@ impl<T> Entries<T> {
         Ok(())
     }
 
-    /// Gives the fields in the order in which JavaScript enumerates them.
-    fn ordered(mut self, fuel: &mut Fuel) -> Result<Vec<(Vec<u16>, T)>> {
-        order(&mut self.fields, fuel)?;
+    fn ordered(mut self, names: Names, fuel: &mut Fuel) -> Result<Vec<(Vec<u16>, T)>> {
+        order(&mut self.fields, names, fuel)?;
         Ok(self.fields)
     }
 }
@@ -418,10 +436,27 @@ pub fn steps(length: usize) -> u64 {
     1 + u64::from(usize::BITS - length.leading_zeros())
 }
 
-fn order<T>(fields: &mut [(Vec<u16>, T)], fuel: &mut Fuel) -> Result<()> {
-    fuel.charge(fields.len() as u64 * steps(fields.len()))?;
-    record::order(fields);
+fn order<T>(fields: &mut [(Vec<u16>, T)], names: Names, fuel: &mut Fuel) -> Result<()> {
+    let compared = match names {
+        Names::Created => fields.len(),
+        Names::Ascending => fields.iter().map(|(name, _)| 1 + name.len() / 8).sum(),
+    };
+    fuel.charge(compared as u64 * steps(fields.len()))?;
+    match names {
+        Names::Created => record::order(fields),
+        Names::Ascending => super::stable_sort_by(fields, |(a, _), (b, _)| {
+            let index = |name| record::array_index(name).unwrap_or(u32::MAX);
+            let indexes = index(a).cmp(&index(b));
+            indexes.then_with(|| code_points(a).cmp(code_points(b)))
+        }),
+    }
     Ok(())
+}
+
+/// Two names compare by these as two `Text`s do.
+fn code_points(name: &[u16]) -> impl Iterator<Item = u32> + '_ {
+    char::decode_utf16(name.iter().copied())
+        .map(|point| point.map_or_else(|unit| unit.unpaired_surrogate().into(), u32::from))
 }
 
 fn append(out: &mut Vec<u16>, part: &[u16], fuel: &mut Fuel) -> Result<()> {
@@ -480,7 +515,7 @@ fn escape(out: &mut Vec<u16>, units: &[u16]) {
     out.push(34);
 }
 
-fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
+fn write(value: Data, names: Names, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
     match value {
         Data::Null | UNDEFINED => ascii(out, "null", fuel),
         Data::Scalar(ScalarValue::Bool(value)) => {
@@ -503,12 +538,12 @@ fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
                 if index > 0 {
                     ascii(out, ",", fuel)?;
                 }
-                write(value, out, fuel)?;
+                write(value, names, out, fuel)?;
             }
             ascii(out, "]", fuel)
         }
         Data::Record(mut fields) => {
-            order(&mut fields, fuel)?;
+            order(&mut fields, names, fuel)?;
             ascii(out, "{", fuel)?;
             for (index, (key, value)) in fields
                 .into_iter()
@@ -520,7 +555,7 @@ fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
                 }
                 quote(out, &key, fuel)?;
                 ascii(out, ":", fuel)?;
-                write(value, out, fuel)?;
+                write(value, names, out, fuel)?;
             }
             ascii(out, "}", fuel)
         }

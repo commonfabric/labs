@@ -269,6 +269,8 @@ impl<'a> Schema<'a> {
                 | TypeDef::FunctionLocal {
                     ty: FunctionType::Null,
                 } => true,
+                // Only the operations of JSON read an unknown value (LANG-142).
+                TypeDef::Opaque => false,
                 _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
             };
             let mut unstorable = matches!(

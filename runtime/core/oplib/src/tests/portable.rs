@@ -487,12 +487,42 @@ impl collections::Forms for WholeText {
 }
 
 #[test]
+fn json_read_as_text_has_one_form_for_each_value() {
+    for (source, expected) in [
+        (
+            r#" { "b" : 2, "a" : 1, "10" : 3, "9" : 4, "01": 5 } "#,
+            r#"{"9":4,"10":3,"01":5,"a":1,"b":2}"#,
+        ),
+        (
+            r#"{"a":1,"b":[],"a":{"d":null,"c":{}}}"#,
+            r#"{"a":{"c":{},"d":null},"b":[]}"#,
+        ),
+        // The order of the characters, and not of their UTF-16 code units.
+        (
+            "{\"\u{1f600}\":1,\"\u{e000}\":2,\"\\ud800\":3}",
+            "{\"\\ud800\":3,\"\u{e000}\":2,\"\u{1f600}\":1}",
+        ),
+        ("[-0, 1.0, 1E3, 0.10, 1e400]", "[0,1,1000,0.1,null]"),
+        (
+            r#"["\u0061\/\n", "\ud83d\ude00"]"#,
+            "[\"a/\\n\",\"\u{1f600}\"]",
+        ),
+    ] {
+        let units: Vec<_> = source.encode_utf16().collect();
+        let mut fuel = Fuel::new(10_000);
+        let document = collections::read_json_as(&units, Some((&WholeText, 0)), &mut fuel);
+        let text = String::from_utf16(&document.ok().unwrap().texts[0]).unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
 fn json_read_as_text_is_what_the_writer_gives_for_the_value() {
     // Both readers accept the same texts, and refuse the others at the same place.
     fn compare(source: &[u16]) -> bool {
         let (mut read, mut rewritten) = (Fuel::new(1 << 30), Fuel::new(1 << 30));
         let expected = collections::read_json(source, &mut read)
-            .map(|data| collections::stringify_json(data, &mut read).unwrap());
+            .map(|data| collections::canonical_json(data, &mut read).unwrap());
         let actual = collections::read_json_as(source, Some((&WholeText, 0)), &mut rewritten)
             .map(|document| document.texts);
         let accepted = expected.is_ok();

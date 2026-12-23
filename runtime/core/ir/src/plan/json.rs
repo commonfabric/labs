@@ -236,8 +236,8 @@ impl TextPlaces<'_> {
     fn shape(&self, id: ConstantId) -> Option<(ConstantId, &TypeDef, &JsonShape)> {
         let (ty, shape) = self.plan.json(id).ok()?;
         match shape {
-            // An absent field has no text, so the layer adds nothing here.
-            JsonShape::Optional { value } => self.shape(*value),
+            // An absent field has no text, and `null` holds none.
+            JsonShape::Optional { value } | JsonShape::Nullable { value } => self.shape(*value),
             _ => Some((id, ty, shape)),
         }
     }
@@ -260,11 +260,13 @@ impl TextPlaces<'_> {
                 holds = self.held_by(*element, known, fuel)?;
             }
             Some((_, _, JsonShape::Tuple { elements })) => {
+                fuel.charge(elements.len() as u64)?;
                 for element in elements {
                     holds |= self.held_by(*element, known, fuel)?;
                 }
             }
             Some((_, _, JsonShape::Record { fields })) => {
+                fuel.charge(fields.len() as u64)?;
                 for field in fields {
                     holds |= self.held_by(field.shape, known, fuel)?;
                 }
@@ -349,7 +351,7 @@ impl<'a> Reader<'a, '_> {
                         .and_then(|index| self.texts.get_mut(index))
                         .map(std::mem::take)
                         .ok_or(Error::InvalidOperands)?,
-                    data => collections::stringify_json(data, self.fuel)?,
+                    data => collections::canonical_json(data, self.fuel)?,
                 };
                 Literal::Opaque {
                     value: Bytes(String::from_utf16_lossy(&text).into_bytes()),

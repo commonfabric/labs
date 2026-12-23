@@ -6,7 +6,7 @@ use super::{Data, Error, Positions, Result, UNDEFINED, VALUE_HEADER, bytes_add, 
 
 pub(super) type Fields = Vec<(Vec<u16>, Data)>;
 
-fn array_index(key: &[u16]) -> Option<u32> {
+pub(super) fn array_index(key: &[u16]) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || key[0] == u16::from(b'0') && key.len() > 1 {
         return None;
     }

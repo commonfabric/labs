@@ -468,6 +468,40 @@ fn decode_gives_a_value_or_a_reason_for_each_item() {
         stringified(body, item),
         text(&item.replace(r"\u00e9", "\u{e9}"))
     );
+    // Equal values have the same text at every place in a type.
+    let item = r#"{"b":[1.0,{"d":1,"c":-0}],"a":0,"a":"x"}"#;
+    let kept = r#"{"a":"x","b":[1,{"c":0,"d":1}]}"#;
+    for (ty, source, written) in [
+        ("unknown", "ITEM", "ITEM"),
+        ("unknown[]", "[ITEM, null]", "[ITEM,null]"),
+        (
+            "{ items: unknown[] | null }",
+            r#"{"items":[1],"\u0069tems":[ITEM]}"#,
+            r#"{"items":[ITEM]}"#,
+        ),
+        (
+            "{ items: unknown[] | null }",
+            r#"{"items":null}"#,
+            r#"{"items":null}"#,
+        ),
+        (
+            "{ pair?: [number, unknown] }",
+            r#"{"pair":[1, ITEM]}"#,
+            r#"{"pair":[1,ITEM]}"#,
+        ),
+        (
+            "{ kind: 'a'; item: unknown } | { kind: 'b' }",
+            r#"{"item":ITEM,"kind":"a"}"#,
+            r#"{"item":ITEM,"kind":"a"}"#,
+        ),
+    ] {
+        let body = format!("const x: {ty} = JSON.parse(text); s.out = JSON.stringify(x);");
+        assert_eq!(
+            stringified(&body, &source.replace("ITEM", item)),
+            text(&written.replace("ITEM", kept)),
+            "{ty}"
+        );
+    }
     // The outer value still has to match.
     let body = "const x: { item: unknown } = JSON.parse(text); s.out = JSON.stringify(x);";
     let (_, run) = handled(body, "{}");
@@ -489,7 +523,7 @@ fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
         };
         const copy = (text: string): string => {
             const page: { items: unknown[]; next?: unknown } = JSON.parse(text);
-            return `${JSON.stringify(page)}${page.items.length}${page.next === undefined}`;
+            return `${JSON.stringify(page)}${page.items.length > 1}${page.next === undefined}`;
         };
         const load = handler<{text: string}, State>(({text}, s) => {
             const read = order(text);
@@ -567,39 +601,42 @@ fn a_value_of_other_bytes_than_utf_8_is_no_json() {
     assert!(matches!(refused, JsonError::Operation(_)), "{refused:?}");
 }
 
-/// A page of `count` items with `fields` fields each, and their type.
-fn page_of_items(count: usize, fields: usize) -> (String, String) {
-    let texts = (1..fields).map(|n| format!(r#""field{n}":"abcdefghijkl""#));
+/// `count` items with `fields` fields each, and their type.
+fn items(count: usize, fields: usize, text: &str) -> (String, String) {
+    let texts = (1..fields).map(|n| format!(r#""field{n}":"{text}""#));
     let item: Vec<_> = texts.chain([r#""loaves":2"#.into()]).collect();
     let item = format!("{{{}}}", item.join(","));
     let types = (1..fields).map(|n| format!("field{n}: string"));
     let types: Vec<_> = types.chain(["loaves: number".into()]).collect();
     (
-        format!(r#"{{"items":[{}]}}"#, vec![item; count].join(",")),
+        format!("[{}]", vec![item; count].join(",")),
         types.join("; "),
     )
 }
 
-/// LANG-142: the items of a page cost less than twice as much one at a time as
-/// all at once, and an event has the fuel to store the page of an importer.
+/// An event has the fuel to store the page of an importer item by item. It pays
+/// for reading the text of each item, also when the page is only a list.
 #[test]
 fn an_event_decodes_and_stores_a_page_item_by_item() {
-    for (count, fields, stored) in [
-        (100, 3, true),
-        (1_500, 3, false),
-        (100, 20, true),
-        (500, 20, true),
+    for (count, fields, value, stored) in [
+        (100, 3, "abcdefghijkl", true),
+        (1_500, 3, "abcdefghijkl", false),
+        (100, 20, "abcdefghijkl", true),
+        (500, 20, "abcdefghijkl", true),
+        (500, 20, "abcdefghijkl", false),
+        (500, 20, "日本語日本語日本語日本語", false),
     ] {
-        let (source, types) = page_of_items(count, fields);
-        let used = ["Order", "unknown"].map(|ty| {
-            let read = match ty {
-                "Order" => "const order = item;",
-                _ => {
-                    "const read = decode<Order>(item);
-                     if (read.status === 'rejected') throw new Error('refused');
-                     const order = read.value;"
-                }
-            };
+        let (items, types) = items(count, fields, value);
+        let page = format!(r#"{{"items":{items}}}"#);
+        let decoded = "const read = decode<Order>(item);
+            if (read.status === 'rejected') throw new Error('refused');
+            const order = read.value;";
+        let used = [
+            ("{ items: Order[] }", "page.items", "const order = item;", &page),
+            ("{ items: unknown[] }", "page.items", decoded, &page),
+            ("unknown[]", "page", decoded, &items),
+        ]
+        .map(|(ty, list, read, source)| {
             let store = if stored { "s.orders.push(order);" } else { "" };
             let mut app = App::new(&format!(
                 r#"
@@ -607,22 +644,21 @@ fn an_event_decodes_and_stores_a_page_item_by_item() {
                 type Order = {{ {types} }};
                 type State = {{ out: Default<string, "">; orders: Default<Order[], []> }};
                 const load = handler<{{text: string}}, State>(({{text}}, s) => {{
-                    const page: {{ items: {ty}[] }} = JSON.parse(text);
+                    const page: {ty} = JSON.parse(text);
                     let loaves = 0;
-                    for (const item of page.items) {{ {read} loaves += order.loaves; {store} }}
+                    for (const item of {list}) {{ {read} loaves += order.loaves; {store} }}
                     s.out = String(loaves);
                 }});
                 export default pattern((s: PatternState<State>) => ({{out: s.out, count: s.orders.length, load: load(s)}}));
                 "#
             ));
-            let run = app.load(&source);
+            let run = app.load(source);
             assert!(run.result.is_ok(), "{count} {fields} {ty}: {:?}", run.result);
             assert_eq!(app.written(&run, "out"), text(&(2 * count).to_string()));
             run.fuel_used
         });
-        println!("{count} items with {fields} fields, stored: {stored}: {used:?}");
         if !stored {
-            assert!(used[1] < 2 * used[0], "{count} {fields}: {used:?}");
+            assert!(2 * used[1] < 5 * used[0], "{count} {fields}: {used:?}");
         }
     }
 }

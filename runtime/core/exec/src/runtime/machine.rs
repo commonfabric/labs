@@ -213,11 +213,13 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Only the first use that stores or parses an admitted leaf can spend its
-/// byte allowance. Keeping the Rc alive prevents reuse of its address during a run.
+/// What the event still pays for each text and byte value that it carries. Only
+/// the first use that stores or parses one spends it, and `JSON.parse` hands
+/// what is left to the items that it gives as text. Keeping the Rc alive
+/// prevents reuse of its address during a run. Only identity lookups matter.
 #[derive(Default)]
 struct InputFuel {
-    leaves: Vec<(Rc<Value>, u64)>,
+    leaves: HashMap<*const Value, (Rc<Value>, u64)>,
     used: u64,
 }
 
@@ -226,7 +228,6 @@ impl InputFuel {
         let mut input = Self::default();
         if let Some(event) = event {
             input.collect(event);
-            input.leaves.sort_unstable_by_key(|(v, _)| Rc::as_ptr(v));
         }
         input
     }
@@ -246,31 +247,46 @@ impl InputFuel {
                 return;
             }
         };
-        if admitted != 0 {
-            self.leaves.push((
-                value.value.clone(),
-                admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE),
-            ));
+        self.allow(value, admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE));
+    }
+
+    fn allow(&mut self, value: &Datum, amount: u64) {
+        if amount > 0 {
+            let value = value.value.clone();
+            self.leaves.insert(Rc::as_ptr(&value), (value, amount));
         }
     }
 
-    fn leaf(&self, value: &Datum) -> Option<usize> {
-        self.leaves
-            .binary_search_by_key(&Rc::as_ptr(&value.value), |(v, _)| Rc::as_ptr(v))
-            .ok()
-    }
-
     fn allowed(&self, value: &Datum) -> u64 {
-        self.leaf(value).map_or(0, |i| self.leaves[i].1)
+        self.leaves
+            .get(&Rc::as_ptr(&value.value))
+            .map_or(0, |(_, amount)| *amount)
     }
 
     fn spend(&mut self, value: &Datum, bytes: u64) -> u64 {
-        let Some(i) = self.leaf(value) else {
+        let Some((_, amount)) = self.leaves.get_mut(&Rc::as_ptr(&value.value)) else {
             return 0;
         };
-        let paid = std::mem::take(&mut self.leaves[i].1).min(bytes);
+        let paid = std::mem::take(amount).min(bytes);
         self.used += paid;
         paid
+    }
+
+    /// The work of reading a text: the walk before the operation, and one unit
+    /// for each UTF-16 code unit.
+    fn reading(value: &Value) -> u64 {
+        let (bytes, units) = match value {
+            Value::Text(text) => (
+                text.index_key().len(),
+                text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
+            ),
+            Value::Opaque(item) => (
+                item.0.len(),
+                std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),
+            ),
+            _ => return 0,
+        };
+        (bytes + units) as u64
     }
 
     /// Divides what a parsed text could still pay among the items in `value`
@@ -278,16 +294,13 @@ impl InputFuel {
     fn pass_on(&mut self, mut rest: u64, value: &Datum) {
         let mut stack = vec![value];
         while let Some(datum) = stack.pop() {
-            if let Value::Opaque(item) = &*datum.value {
-                let share = rest.min(2 * item.0.len() as u64);
+            if matches!(*datum.value, Value::Opaque(_)) {
+                let share = rest.min(Self::reading(&datum.value));
                 rest -= share;
-                if share > 0 {
-                    self.leaves.push((datum.value.clone(), share));
-                }
+                self.allow(datum, share);
             }
             stack.extend(datum.value.children());
         }
-        self.leaves.sort_unstable_by_key(|(v, _)| Rc::as_ptr(v));
     }
 }
 
@@ -680,21 +693,11 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
-    /// Lets an event pay for reading the text that it carries: the walk before
-    /// the operation, and one unit for each UTF-16 code unit. Returns what the
+    /// Lets an event pay for reading the text that it carries. Returns what the
     /// text could still pay.
     fn parses(&mut self, text: &Datum) -> u64 {
-        let (bytes, units) = match &*text.value {
-            Value::Text(units) => (
-                units.index_key().len(),
-                units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
-            ),
-            // UTF-8 text has at most one UTF-16 unit for each byte.
-            Value::Opaque(item) => (item.0.len(), item.0.len()),
-            _ => return 0,
-        };
         let allowed = self.input.allowed(text);
-        let paid = self.input.spend(text, (bytes + units) as u64);
+        let paid = self.input.spend(text, InputFuel::reading(&text.value));
         self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
         allowed - paid
     }

@@ -7175,6 +7175,10 @@ fn decode_reads_an_opaque_value_and_gives_two_records() {
             plan.types[id.0 as usize] = def;
         });
     }
+    // Nothing compares two unknown values, so a set has none.
+    mutation(&plan, OperandType, |plan| {
+        plan.types.push(TypeDef::Set { element: unknown });
+    });
     // An unknown value covers every other value, so no choice contains it.
     let null = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::FunctionLocal {

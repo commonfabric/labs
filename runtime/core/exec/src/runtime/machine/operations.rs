@@ -704,7 +704,9 @@ impl Machine<'_, '_, '_> {
                     )?;
                     let result = self.library_result(value)?;
                     if let (1.., Some(result)) = (unspent, &result) {
-                        self.input.pass_on(unspent, &result.datum);
+                        let array = result.mutable.as_ref().map(|cell| cell.borrow());
+                        let value = array.as_ref().map_or(&result.datum, |array| &array.datum);
+                        self.input.pass_on(unspent, value);
                     }
                     return Ok(result);
                 }

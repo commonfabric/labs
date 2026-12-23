@@ -1746,8 +1746,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
     The compiler applies these rules. A plan gives such a value the type
     `Opaque`, whose content no instruction but the two operations reads.
   - The work follows the length of the item's text. `JSON.parse` and `decode`
-    each read it once. One event can decode 4,096 items with three short fields
-    each.
+    each read it once, and the event pays for most of both (CORE-111). One event
+    can decode and store about 2,900 items with 3 short fields each, or about
+    700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
+    each of 20 fields, about 350 items fit. The handler's base pays for decoding
+    an `unknown` value that `decode` returned.
 
 ### The standard library
 

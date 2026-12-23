@@ -233,6 +233,10 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
+One event can check and store about 2,900 items with 3 short fields each, or
+about 700 with 20. With text outside ASCII, about half as many fit. If a service
+can send more, ask it for smaller pages and send one event for each.
+
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
