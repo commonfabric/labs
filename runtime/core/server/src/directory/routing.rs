@@ -1247,6 +1247,8 @@ impl Fetches {
 struct SetAside {
     request: Request,
     extensions: Options,
+    /// Counts the event against its sender's share of the queue.
+    slot: Option<QueueSlot>,
     missing: super::remote::Missing,
 }
 
@@ -1577,16 +1579,25 @@ impl Shared {
         };
         let mut held = lane.unhold(session);
         let expired = if arrived { None } else { held.pop_front() };
+        let mut admitted = Vec::new();
         let mut refused = Vec::new();
-        for mut item in held.into_iter().rev() {
-            match self.admit_local(id) {
+        for mut item in held {
+            // No event runs after an earlier one of its session was refused.
+            let permit = match refused.last() {
+                Some(&(_, refusal)) => Err(refusal),
+                None => self.admit_local(id),
+            };
+            match permit {
                 Ok(permit) => {
                     item.permit = permit;
-                    lane.bytes += item.bytes;
-                    lane.queue.push_front(item);
+                    admitted.push(item);
                 }
                 Err(refusal) => refused.push((item, refusal)),
             }
+        }
+        for item in admitted.into_iter().rev() {
+            lane.bytes += item.bytes;
+            lane.queue.push_front(item);
         }
         if !lane.queue.is_empty() {
             self.start_pending(id, lane, lookups);
@@ -1597,7 +1608,7 @@ impl Shared {
         if let Some(item) = expired {
             item.unavailable();
         }
-        for (item, refusal) in refused.into_iter().rev() {
+        for (item, refusal) in refused {
             let _ = item
                 .done
                 .send(item.peer.refuse_permit(&item.request, refusal));
@@ -1813,11 +1824,15 @@ impl Shared {
                 Some(SetAside {
                     request,
                     extensions,
+                    slot,
                     missing,
                 }) if result.is_ok() => {
                     let item = Waiting {
                         permit: None,
-                        admission: Admission::default(),
+                        admission: Admission {
+                            _slot: slot,
+                            ..Default::default()
+                        },
                         peer,
                         request,
                         extensions,
@@ -2259,10 +2274,13 @@ impl Shared {
             return Err(error);
         }
         let admission = if admission.deferred {
-            let Some(admission) = self.admit(peer, &mut request, false) else {
+            let Some(admitted) = self.admit(peer, &mut request, false) else {
                 return Ok(());
             };
-            admission
+            Admission {
+                aside: admission.aside,
+                ..admitted
+            }
         } else {
             admission
         };
@@ -4775,6 +4793,7 @@ impl Shared {
                     *aside.lock().unwrap() = Some(SetAside {
                         request,
                         extensions,
+                        slot: admission._slot,
                         missing,
                     });
                     return Ok(());

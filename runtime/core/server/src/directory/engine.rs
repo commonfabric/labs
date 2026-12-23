@@ -805,9 +805,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 observed, remote, ..
             } = &mut *reads;
             let view = directory.remote.as_ref();
-            if observed
-                .iter()
-                .any(|(_, head)| remote.contradicts(view, &head.basis()))
+            if remote.mixes(view, target.space, &image)
+                || observed
+                    .iter()
+                    .any(|(_, head)| remote.contradicts(view, &head.basis()))
             {
                 return Ok(None);
             }
@@ -848,6 +849,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         worker.cuts.replace(cuts);
         reads.remote = worker.remote.take();
         let images = std::mem::replace(&mut reads.remote.touched, touched);
+        reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
         let nested_busy = worker.busy_sources.replace(busy);
         let dependencies = worker.remote_dependencies.replace(dependencies);

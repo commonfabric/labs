@@ -39,6 +39,7 @@ pub struct Cut {
     /// The epoch at which the host served the space.
     pub epoch: u64,
     pub generation: u64,
+    /// The last batch the image includes, as a receipt's remote basis counts.
     pub position: u64,
 }
 
@@ -390,19 +391,39 @@ impl Pass {
     pub fn contradicts(&mut self, view: &dyn RemoteView, basis: &RemoteBasisEntry) -> bool {
         let stale: Vec<_> = self
             .reads
-            .values()
-            .filter_map(|seen| match seen {
-                RemoteLookup::Ready(image) => Some(image),
+            .iter()
+            .filter_map(|(key, seen)| match seen {
+                RemoteLookup::Ready(image) => Some((key.space, image)),
                 _ => None,
             })
-            .filter(|image| {
-                let mut sources = image.sources.iter();
-                sources.any(|source| source.space_id == basis.space_id && source != basis)
+            .filter(|(space, image)| {
+                let own = image.basis(*space);
+                let mut cuts = image.sources.iter().chain([&own]);
+                cuts.any(|cut| cut.space_id == basis.space_id && cut != basis)
             })
-            .map(Arc::downgrade)
+            .map(|(_, image)| Arc::downgrade(image))
             .collect();
         stale.iter().for_each(|image| self.outdated(view, image));
         !stale.is_empty()
+    }
+
+    /// Whether `image` and another image in this evaluation show different
+    /// cuts of one space. Requests newer images of both if so.
+    pub fn mixes(
+        &mut self,
+        view: &dyn RemoteView,
+        space: SpaceId,
+        image: &Arc<ExportImage>,
+    ) -> bool {
+        let own = image.basis(space);
+        let mut mixed = false;
+        for basis in image.sources.iter().chain([&own]) {
+            mixed |= self.contradicts(view, basis);
+        }
+        if mixed {
+            self.outdated(view, &Arc::downgrade(image));
+        }
+        mixed
     }
 
     /// The canonical address of an instance this evaluation has shown to

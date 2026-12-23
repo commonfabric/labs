@@ -77,14 +77,14 @@ impl Declaration<'_> {
                 continue;
             };
             let member = (id, interface, Some(export));
-            if let Some(value) = world.member_values.get(&member) {
+            if let Some(source) = world.withheld.source(&member) {
+                missing.insert(InputId(argument));
+                world.withheld.input(InputId(argument), source);
+                withheld.insert(InputId(argument), source);
+            } else if let Some(value) = world.member_values.get(&member) {
                 arguments.insert(InputId(argument), value.clone());
             } else {
                 missing.insert(InputId(argument));
-                if let Some(source) = world.withheld.source(&member) {
-                    world.withheld.input(InputId(argument), source);
-                    withheld.insert(InputId(argument), source);
-                }
             }
         }
         for (&q, query) in &self.plan.queries {

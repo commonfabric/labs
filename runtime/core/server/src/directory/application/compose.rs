@@ -166,10 +166,10 @@ impl Worker {
         class: crate::protocol::ReasonClass,
     ) -> crate::protocol::ReasonClass {
         let remote = self.remote.borrow();
-        let Some(&space) = remote.touched.first() else {
+        if remote.touched.is_empty() {
             return class;
-        };
-        self.busy_sources.borrow_mut().insert(space);
+        }
+        self.busy_sources.borrow_mut().extend(&remote.touched);
         crate::protocol::ReasonClass::Unavailable
     }
 
@@ -191,14 +191,10 @@ impl Worker {
 
     /// Records the image's own cut and every cut it was computed from.
     fn record_image(&self, space: Space, image: &Arc<ExportImage>) -> Option<()> {
+        let cut = SourceCut::Remote(Arc::downgrade(image));
         for basis in std::iter::once(image.basis(space)).chain(image.sources.iter().cloned()) {
-            self.record_observation(
-                space,
-                Observation {
-                    cut: SourceCut::Remote(Arc::downgrade(image)),
-                    basis,
-                },
-            )?;
+            let cut = cut.clone();
+            self.record_observation(space, Observation { cut, basis })?;
         }
         Some(())
     }
@@ -847,8 +843,17 @@ impl Live {
         let Some(image) = self.argument_image(directory, peer, reader, interface, target)? else {
             return Ok(());
         };
+        // The handler reads the role and nothing the image was computed
+        // from, so its receipt names this cut alone. A view that reads the
+        // stored reference applies XSPACE-59 to the rest.
         self.application
-            .record_image(target.space, &image)
+            .record_observation(
+                target.space,
+                Observation {
+                    cut: SourceCut::Remote(Arc::downgrade(&image)),
+                    basis: image.basis(target.space),
+                },
+            )
             .ok_or(Unavailable)?;
         let audience = labels.intern(image.audience.clone()).map_err(|_| Policy)?;
         let viewer = did(&peer.session.principal.0);

@@ -1413,6 +1413,9 @@ impl BrowserBindings {
             let mut counters = Default::default();
             let output = match evaluator.query(rule.query, &[], dictionary, fuel, &mut counters) {
                 Ok(output) => output,
+                Err(_) if world.withheld.read().is_some() => {
+                    return decline(ReasonClass::Unavailable);
+                }
                 Err(error) => {
                     self.report_event(verified.hash(), request, &Failure::new("rule_query", error));
                     return decline(ReasonClass::Policy);

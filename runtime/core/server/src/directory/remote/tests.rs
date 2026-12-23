@@ -68,6 +68,7 @@ export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.nam
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
+const SECOND: [u8; 32] = [0x56; 32];
 
 fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
     let request = CompileRequest {
@@ -138,6 +139,7 @@ impl Peers {
 impl RemoteView for Peers {
     fn get(&self, key: &ImageKey) -> RemoteLookup {
         assert_eq!(key.space, ELSEWHERE);
+        assert!([INSTANCE, SECOND].contains(key.instance.as_bytes()));
         let scripted = self.script.lock().unwrap().pop_front();
         scripted.unwrap_or_else(|| self.answer.lock().unwrap().clone())
     }
@@ -351,9 +353,13 @@ impl Host {
     }
 
     fn remote(&self, verb: &str, id: u8) -> EventMessage {
+        self.refer(verb, INSTANCE, id)
+    }
+
+    fn refer(&self, verb: &str, instance: [u8; 32], id: u8) -> EventMessage {
         let argument = Argument::ExternalInstance {
             space: ELSEWHERE,
-            instance: INSTANCE,
+            instance,
         };
         self.event(verb, argument, id)
     }
@@ -373,9 +379,10 @@ impl Host {
         let lookups = self.lookups.clone();
         let peer = client.peer.clone();
         let permit = shared.admit_local(self.home).unwrap();
-        let request = Request::View(ClientMessage::Event(event), Default::default());
+        let mut request = Request::View(ClientMessage::Event(event), Default::default());
+        let admission = shared.admit(&peer, &mut request, true).unwrap();
         tokio::spawn(async move {
-            let admission = (Admission::default(), permit);
+            let admission = (admission, permit);
             shared
                 .enqueue(&lookups, peer, admission, request, Options::default())
                 .await
@@ -468,6 +475,7 @@ async fn a_stalled_peer_holds_up_neither_other_sessions_nor_a_seal() -> HostResu
     assert_eq!(key.viewer, first.peer.session.principal);
 
     committed(host.settle(&mut second, host.sign("hello", 2)).await?);
+    // The wait holds no runtime thread, so another timer still fires.
     tokio::time::sleep(Duration::from_millis(1)).await;
 
     let name = did(&host.home);
@@ -513,6 +521,106 @@ async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> Ho
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
     assert!(writer.is_silent());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_that_wakes_its_space_waits_for_its_image() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let name = did(&host.home);
+    host.gate.seal(&name);
+    host.directory.shared.evict(host.home).await?;
+    host.gate.open(&name, 2);
+    let mut client = host.connect();
+    let waiting = host.send(&client, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    host.peers.answer(ready(profile("Ada", 1)));
+    waiting.await??;
+    committed(client.outcome().await.1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
+    let mut host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    for (instance, id) in [(INSTANCE, 1), (SECOND, 2)] {
+        let event = host.refer("addProfile", instance, id);
+        committed(host.settle(&mut client, event).await?);
+    }
+    // The two images were computed from different cuts of a third space.
+    let at = |position| {
+        ready(ExportImage {
+            sources: vec![RemoteBasisEntry {
+                space_id: [0x99; 32],
+                generation: 0,
+                position,
+            }],
+            ..profile("Ada", 1)
+        })
+    };
+    let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    for mut viewer in [host.connect(), host.browse()] {
+        *host.peers.script.lock().unwrap() = [at(1), at(2)].into();
+        let shown = if viewer.peer.engine {
+            host.show(&mut viewer, page).await?
+        } else {
+            host.subscribe(&mut viewer, "names").await?
+        };
+        assert!(shown.contains(&"syncing".to_owned()), "{shown:?}");
+        let requested = [host.requests.recv().await, host.requests.recv().await];
+        let requested = requested.map(|key| *key.unwrap().instance.as_bytes());
+        assert!(requested.contains(&INSTANCE) && requested.contains(&SECOND));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let image = |space_id, position| {
+        Arc::new(ExportImage {
+            sources: vec![RemoteBasisEntry {
+                space_id,
+                generation: 0,
+                position,
+            }],
+            ..profile("Ada", 1)
+        })
+    };
+    let key = |space, instance| ImageKey {
+        space,
+        instance: Id::from_bytes(instance),
+        viewer: PrincipalId([1; 32]),
+        authority: [2; 32],
+        reader: host.plan.verified().hash(),
+        interface: InterfaceId(0),
+    };
+    let first = image([0x99; 32], 1);
+    for (second, mixed) in [
+        (image([0x99; 32], 1), false),
+        (image([0x99; 32], 2), true),
+        // The first image is itself at position 1 of its space.
+        (image(ELSEWHERE, 2), true),
+    ] {
+        let mut pass = Pass {
+            display: true,
+            ..Default::default()
+        };
+        let keys = [key(ELSEWHERE, INSTANCE), key([0x78; 32], SECOND)];
+        pass.reads.extend([
+            (keys[0].clone(), RemoteLookup::Ready(first.clone())),
+            (keys[1].clone(), RemoteLookup::Ready(second.clone())),
+        ]);
+        let view = host.peers.as_ref();
+        assert_eq!(pass.mixes(view, keys[1].space, &second), mixed);
+        let mut requested = Vec::new();
+        while let Ok(key) = host.requests.try_recv() {
+            requested.push(key);
+        }
+        requested.sort();
+        assert_eq!(requested, if mixed { keys.to_vec() } else { vec![] });
+    }
     Ok(())
 }
 
@@ -723,11 +831,7 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
             .await?,
     );
     // Every edge that closes the cycle is refused, not only the first.
-    let second = Argument::ExternalInstance {
-        space: ELSEWHERE,
-        instance: [0x56; 32],
-    };
-    let second = host.event("addProfile", second, 2);
+    let second = host.refer("addProfile", SECOND, 2);
     committed(host.settle(&mut client, second).await?);
     let home = RemoteBasisEntry {
         space_id: host.home,
