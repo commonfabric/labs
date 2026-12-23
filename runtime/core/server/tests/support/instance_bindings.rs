@@ -4654,10 +4654,26 @@ async fn a_long_path_of_instances_ends_at_the_limit() {
     server.stop().await;
 }
 
-// Every path through these instances ends in a cycle, and there are far more
-// paths than instances.
+/// How often each instance was read through a reference to it.
+static COMPOSED: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn count_compositions() {
+    use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
+    OBSERVER.get_or_init(|| {
+        |event| {
+            if let Observation::Composed(instance) = event {
+                *COMPOSED.lock().unwrap().entry(instance).or_default() += 1;
+            }
+        }
+    });
+}
+
+// Every path through these instances ends in a cycle. Seven instances have
+// 1,956 paths from each of them.
 #[tokio::test]
-async fn a_group_that_shows_all_its_members_opens_in_bounded_time() {
+async fn a_group_that_shows_all_its_members_composes_few_of_its_paths() {
+    count_compositions();
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -4672,7 +4688,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
     let lock = pattern(&mut owner, target, source, 1).await;
-    let titles = (0..6).map(|n| format!("member {n}")).collect::<Vec<_>>();
+    let titles = (0..7).map(|n| format!("member {n}")).collect::<Vec<_>>();
     let mut made = Vec::new();
     for (title, n) in titles.iter().zip(100..) {
         made.push(instance(&mut owner, target, &lock, n, &[("title", text(title))]).await);
@@ -4681,17 +4697,19 @@ export const Page = pattern((s:PatternState<State>)=>({
     for ((app, card), n) in pairs.filter(|(app, card)| app != card).zip(120..) {
         add_card(&mut owner, app, card, n).await;
     }
-    let opened = async {
-        for (app, own) in made.iter().zip(&titles) {
-            let page = shows(open(&server, 1, *app, &lock).await, own);
-            for title in titles.iter().filter(|title| *title != own) {
-                assert_value(&page.rows, text(title));
-            }
-        }
+    let composed = || -> usize {
+        let counts = COMPOSED.lock().unwrap();
+        made.iter().filter_map(|app| counts.get(&app.1)).sum()
     };
-    tokio::time::timeout(std::time::Duration::from_secs(60), opened)
-        .await
-        .unwrap();
+    for (app, own) in made.iter().zip(&titles) {
+        let before = composed();
+        let page = shows(open(&server, 1, *app, &lock).await, own);
+        for title in titles.iter().filter(|title| *title != own) {
+            assert_value(&page.rows, text(title));
+        }
+        let composed = composed() - before;
+        assert!((1..1000).contains(&composed), "{composed}");
+    }
     server.stop().await;
 }
 
@@ -4806,33 +4824,24 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     let lock = pattern(&mut owner, target, RING, 1).await;
     let app = instance(&mut owner, target, &lock, 2, &[("title", text("first"))]).await;
     invoke_unit(&mut owner, app, "rename", 3).await;
+    let branches = [
+        fork(&mut owner, target, 2, 4).await,
+        fork(&mut owner, target, 2, 5).await,
+    ];
     drop(owner);
     server.stop().await;
-    let sql = |statements: &str| {
-        let data = sharded_path(&dir.path().join("directory/data"), target.0);
-        rusqlite::Connection::open(data.join("space.sqlite"))
-            .unwrap()
-            .execute_batch(statements)
-            .unwrap();
-    };
-    // A new instance, its removal, a new plan and a changed row each write
-    // more than a commit may.
-    let size = i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096;
-    sql(&format!(
-        "CREATE TABLE padding(data BLOB);
-         CREATE TRIGGER large_instance AFTER INSERT ON instances BEGIN
-             INSERT INTO padding VALUES(zeroblob({size}));
-         END;
-         CREATE TRIGGER large_removal AFTER INSERT ON space_admin BEGIN
-             INSERT INTO padding VALUES(zeroblob({size}));
-         END;
-         CREATE TRIGGER large_change AFTER INSERT ON change_index BEGIN
-             INSERT INTO padding VALUES(zeroblob({size}));
-         END;
-         CREATE TRIGGER large_plan AFTER INSERT ON plans BEGIN
-             INSERT INTO padding VALUES(zeroblob({size}));
-         END;"
-    ));
+    // A new instance, a change to the space, a new plan and a changed row each
+    // write more than a commit may.
+    limit_commits(
+        dir.path(),
+        target,
+        &[
+            "INSERT ON instances",
+            "INSERT ON space_admin",
+            "INSERT ON change_index",
+            "INSERT ON plans",
+        ],
+    );
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let title = lock.exports.active["input:entry#Page.title"];
@@ -4843,9 +4852,35 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     };
     let remove = |n: u8| event(target, n, SpaceVerbId::Remove, one(app.1), None);
     let undo = |n: u8| event(target, n, SpaceVerbId::Undo, one([3; 32]), None);
+    let bind = |n: u8| {
+        let values = [
+            (1, Value::Bytes(app.1.to_vec())),
+            (2, Value::Int(title.into())),
+            (3, text("bound")),
+        ];
+        let args = arguments(&values.into()).unwrap();
+        event(target, n, SpaceVerbId::Bind, args, None)
+    };
+    let number = |n: u8, verb, value: u64| event(target, n, verb, one(value.to_le_bytes()), None);
+    let recover = async |owner: &mut Socket, n: u8| {
+        let args = one(2u64.to_le_bytes());
+        let challenge = nonce(owner, target.0, SpaceVerbId::Recover).await;
+        let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
+        event(target, n, SpaceVerbId::Recover, args, Some(proof))
+    };
+    let calls = [
+        create(20),
+        remove(30),
+        undo(31),
+        bind(32),
+        number(33, SpaceVerbId::Branch, 2),
+        number(34, SpaceVerbId::Discard, branches[0]),
+        number(35, SpaceVerbId::Merge, branches[1]),
+        recover(&mut owner, 36).await,
+    ];
     // The same calls again answer from their receipts.
     for _ in 0..2 {
-        for call in [create(20), remove(30), undo(31)] {
+        for call in calls.clone() {
             let reply = invoke(&mut owner, call).await;
             assert_eq!(refusal(&reply), ReasonClass::Budget);
         }
@@ -4863,11 +4898,7 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     }
     drop(owner);
     server.stop().await;
-    sql(
-        "DROP TRIGGER large_instance; DROP TRIGGER large_removal; DROP TRIGGER large_plan;
-         DROP TRIGGER large_change;
-         DROP TABLE padding;",
-    );
+    limit_commits(dir.path(), target, &[]);
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let reply = invoke(&mut owner, create(20)).await;
@@ -4877,7 +4908,20 @@ async fn a_call_that_needs_too_many_pages_is_refused() {
     pattern(&mut owner, target, LIST, 23).await;
     let undone = invoke(&mut owner, undo(24)).await;
     assert!(matches!(result(&undone), Value::Record(_)), "{undone:?}");
-    let removed = invoke(&mut owner, remove(25)).await;
+    fork(&mut owner, target, 2, 25).await;
+    for call in [bind(26), number(27, SpaceVerbId::Discard, branches[0])] {
+        let reply = invoke(&mut owner, call).await;
+        assert_eq!(result(&reply), &Value::Unit);
+    }
+    let merged = invoke(&mut owner, number(28, SpaceVerbId::Merge, branches[1])).await;
+    assert_merge(result(&merged), &[]);
+    let recovery = recover(&mut owner, 40).await;
+    let recovered = invoke(&mut owner, recovery).await;
+    assert!(
+        matches!(result(&recovered), Value::Record(_)),
+        "{recovered:?}"
+    );
+    let removed = invoke(&mut owner, remove(41)).await;
     assert_eq!(result(&removed), &Value::Unit);
     server.stop().await;
 }

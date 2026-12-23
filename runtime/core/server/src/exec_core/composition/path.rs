@@ -82,6 +82,10 @@ impl<'a> ReadPath<'a> {
             self.composed.set(self.composed.get() + 1);
         }
         *repeats += 1;
+        #[cfg(feature = "measure")]
+        crate::directory::measurement::record(
+            crate::directory::measurement::Observation::Composed(instance),
+        );
         Some(Self {
             instance,
             parent: Some(self),
