@@ -917,6 +917,7 @@ impl InstructionCheck<'_, '_, '_> {
                 InvalidBinding,
             )?;
         }
+        let mut filled = PlanKeys::new();
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {
@@ -935,8 +936,15 @@ impl InstructionCheck<'_, '_, '_> {
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
                     let expected = remote.inputs.get(&input).ok_or(UnknownInput(input))?;
-                    self.schema()
-                        .import_type(self.value(value)?.ty, remote, expected.ty)?;
+                    let ty = self.value(value)?.ty;
+                    if let TypeDef::Record { fields } = self.schema().ty(ty)?
+                        && let Some(row) = remote.list_input(input)
+                    {
+                        let relation = self.schema().first_rows(fields, remote, row)?;
+                        require(filled.insert(relation), InvalidBinding)?;
+                    } else {
+                        self.schema().import_type(ty, remote, expected.ty)?;
+                    }
                 }
             }
         }
