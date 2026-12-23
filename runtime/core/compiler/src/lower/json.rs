@@ -106,6 +106,11 @@ impl<'a> Lower<'a, '_> {
                 let tag = tag.ok_or_else(|| f.fail("expected a tagged union"))?;
                 (ty, JsonShape::Tagged { tag, cases })
             }
+            Ty::Union(_) if !t.printable() => {
+                return Err(f.fail(
+                    "JSON reads a union of scalars, or a union of records that a field with a string literal type tells apart. Declare each record with `type`, because an `interface` declares a row",
+                ));
+            }
             Ty::Union(items) if !items.iter().all(|t| matches!(t, Ty::Literal(_))) => {
                 // Literals of one primitive share a case of the plan type.
                 let mut cases: Vec<(TypeId, Option<Vec<Literal>>)> = vec![];

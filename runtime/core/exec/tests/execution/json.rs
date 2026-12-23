@@ -259,12 +259,12 @@ fn stringified(body: &str, source: &str) -> Value {
     app.written(&run, "out")
 }
 
-/// Runs a handler whose body is `body` for one event text.
-#[track_caller]
+/// Runs a handler whose body is `body`, for one event text.
 fn handled(body: &str, source: &str) -> (App, Run) {
     let pattern = r#"
         import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
         type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
+        type Mark = Shape | { kind: "bent"; name: string };
         type State = { out: Default<string, ""> };
         const load = handler<{text: string}, State>(({text}, s) => { BODY });
         export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
@@ -396,17 +396,116 @@ fn json_writes_a_union_after_a_guard_leaves_one_case() {
 }
 
 #[test]
-fn a_handler_reads_a_page_of_a_thousand_records() {
-    let order = |id| format!(r#"{{"id":"order-{id}","loaves":2,"note":"by noon"}}"#);
-    let page = (0..1000).map(order).collect::<Vec<_>>().join(",");
+fn json_writes_a_union_after_a_guard_leaves_some_cases() {
+    // Two cases hold the same fields, so only the guard tells them apart.
     let body = r#"
-        const orders: { id: string; loaves: number }[] = JSON.parse(text);
-        s.out = String(orders.length) + (orders.at(999)?.id ?? "");
+        const mark: Mark = JSON.parse(text);
+        if (mark.kind === "round") { s.out = "round"; return; }
+        const left: { kind: "named"; name: string } | { kind: "bent"; name: string } = mark;
+        let out = JSON.stringify(mark) + JSON.stringify([left]);
+        if (left.kind === "bent") {
+            const bent: { kind: string; name: string } = left;
+            out += bent.kind + JSON.stringify(bent);
+        }
+        s.out = out;
     "#;
-    assert_eq!(
-        stringified(body, &format!("[{page}]")),
-        text("1000order-999")
-    );
+    for (source, written) in [
+        (r#"{"kind":"round","size":2}"#, "round"),
+        (
+            r#"{"kind":"named","name":"a"}"#,
+            r#"{"kind":"named","name":"a"}[{"kind":"named","name":"a"}]"#,
+        ),
+        (
+            r#"{"kind":"bent","name":"a"}"#,
+            r#"{"kind":"bent","name":"a"}[{"kind":"bent","name":"a"}]bent{"kind":"bent","name":"a"}"#,
+        ),
+    ] {
+        assert_eq!(stringified(body, source), text(written), "{source}");
+    }
+}
+
+#[test]
+fn a_handler_reads_a_page_of_a_thousand_records() {
+    let page = |count: usize, record: &dyn Fn(usize) -> String| {
+        format!("[{}]", (0..count).map(record).collect::<Vec<_>>().join(","))
+    };
+    let short = |id| format!(r#"{{"id":"order-{id}","loaves":2,"note":"by noon"}}"#);
+    let names = [
+        "assignee",
+        "channel",
+        "created_at",
+        "description",
+        "due_date",
+        "estimate",
+        "id",
+        "labels_text",
+        "milestone",
+        "notes",
+        "owner_id",
+        "priority",
+        "project",
+        "region",
+        "reporter",
+        "source",
+        "status",
+        "title",
+        "updated_at",
+        "url",
+    ];
+    let long = |_| {
+        let fields = names.map(|name| format!(r#""{name}":"abcdefghijkl""#));
+        format!("{{{}}}", fields.join(","))
+    };
+    let row = names.map(|name| format!("{name}: string")).join("; ");
+    // A handler has 1,000,000 units, and an event pays for two passes over its text.
+    for (ty, last, source, limit) in [
+        (
+            "id: string; loaves: number; note: string",
+            "id",
+            page(1000, &short),
+            80_000,
+        ),
+        (
+            "id: string; loaves: number; note: string",
+            "id",
+            page(4096, &short),
+            300_000,
+        ),
+        (row.as_str(), "title", page(1000, &long), 750_000),
+    ] {
+        let carried = source.len() as u64;
+        let mut app = App::new(&format!(
+            r#"
+            import {{handler, pattern, type Default, type PatternState}} from '@commonfabric/pattern-language';
+            type State = {{ out: Default<string, ""> }};
+            const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+                const rows: {{ {ty} }}[] = JSON.parse(text);
+                s.out = rows.at(999)?.{last} ?? "";
+            }});
+            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
+            "#
+        ));
+        let run = app.load(&source);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let expected = if last == "id" {
+            "order-999"
+        } else {
+            "abcdefghijkl"
+        };
+        assert_eq!(app.written(&run, "out"), text(expected));
+        assert!(
+            run.fuel_used - 2 * carried < limit,
+            "{} {carried}",
+            run.fuel_used
+        );
+    }
+}
+
+#[test]
+fn a_handler_reads_a_text_up_to_the_limit_of_a_string() {
+    let body = "const values: string[] = JSON.parse(text); s.out = String(values.length);";
+    let source = format!("[\"{}\"]", "a".repeat(1_048_576 - 4));
+    assert_eq!(stringified(body, &source), text("1"));
 }
 
 #[test]

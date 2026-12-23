@@ -305,13 +305,6 @@ impl<'a> Lower<'a, '_> {
                 return self.convert_scalar_cases(f, v, ty);
             }
         }
-        if self.variants.contains_key(&v.ty)
-            && let TypeDef::Union { cases } = &self.plan.types[v.ty.0 as usize]
-            && cases.values().any(|&case| case == ty)
-        {
-            let cases = cases.clone();
-            return self.union_case(f, v, ty, cases);
-        }
         let payload = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => ty,
@@ -373,37 +366,72 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    /// Reads the record that a guard left as the only case of a tagged union.
-    /// The verifier needs the proof at the read.
-    fn union_case(
+    /// Converts a tagged union to the cases that a guard left. `checked` is the
+    /// narrower type at the expression. Gives nothing when no guard ran, because
+    /// a value of any case can arrive then.
+    pub(super) fn narrowed_union(
         &mut self,
         f: &mut Frame,
-        v: Value,
+        v: &Value,
         ty: TypeId,
-        cases: PlanTable<u32, TypeId>,
-    ) -> Result<Value> {
+        checked: &Ty,
+    ) -> Result<Option<Value>> {
+        let (Some(variants), TypeDef::Union { cases }) =
+            (self.variants.get(&v.ty), &self.plan.types[v.ty.0 as usize])
+        else {
+            return Ok(None);
+        };
+        let (kept, union) = match checked {
+            Ty::Union(items) => (items.as_ref().as_slice(), true),
+            one => (std::slice::from_ref(one), false),
+        };
+        let fits = if union {
+            self.variants.get(&ty).is_some_and(|left| left == kept)
+        } else {
+            (0..)
+                .zip(variants)
+                .any(|(tag, case)| case == checked && cases[&tag] == ty)
+        };
+        if !fits || kept.len() == variants.len() {
+            return Ok(None);
+        }
+        let cases = (0..)
+            .zip(variants)
+            .map(|(tag, case)| {
+                let position = kept.iter().position(|left| left == case);
+                (tag, cases[&tag], position)
+            })
+            .collect::<Vec<(u32, _, _)>>();
         let mut arms = Map::new();
         let mut allocations = Allocations::empty();
-        for (tag, case) in cases {
+        for (tag, case, position) in cases {
             let mut arm = self.branch_frame(f, tag)?;
-            if case == ty {
+            let arm = if let Some(position) = position {
                 let read = Operation::UnionGet { union: v.id, tag };
-                let record = arm.push(ty, read, v.trace.clone());
-                allocations.merge(&f.project(&v.allocations, Projection::Variant(tag)));
-                arms.insert(tag, arm.arm(ty, Some(record.id)));
+                let mut value = arm
+                    .push(case, read, v.trace.clone())
+                    .with_allocations(f.project(&v.allocations, Projection::Variant(tag)));
+                if union {
+                    value = arm.union(ty, position as u32, value);
+                }
+                allocations.merge(&value.allocations);
+                arm.arm(ty, Some(value.id))
             } else {
+                // The verifier needs the proof at the read.
                 arm.block.exit = Exit::InvalidValue;
                 let mut arm = arm.into_arm();
                 arm.body.result = Some(ty);
-                arms.insert(tag, arm);
-            }
+                arm
+            };
+            arms.insert(tag, arm);
         }
         let read = Operation::Switch {
             value: v.id,
             arms,
             default: None,
         };
-        Ok(f.push(ty, read, v.trace).with_allocations(allocations))
+        let value = f.push(ty, read, v.trace.clone());
+        Ok(Some(value.with_allocations(allocations)))
     }
 
     /// The verifier needs a local proof even when an earlier guard returned.
@@ -1003,6 +1031,12 @@ impl<'a> Lower<'a, '_> {
         if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
             let checked = self.graph.checked(&f.file, e.span())?.clone();
             return self.convert_checked_value(f, v, ty, Some(&checked));
+        }
+        if v.ty != payload && self.variants.contains_key(&v.ty) {
+            let checked = self.graph.checked(&f.file, e.span())?.clone();
+            if let Some(narrowed) = self.narrowed_union(f, &v, payload, &checked)? {
+                return self.cast_value(f, narrowed, ty, e.span());
+            }
         }
         self.cast_value(f, v, ty, e.span())
     }

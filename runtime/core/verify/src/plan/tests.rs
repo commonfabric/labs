@@ -6535,7 +6535,7 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
                     cases: vec![shape(0), shape(1)],
                 },
             ),
-            // Shapes 6 to 9 are two records that `a` tells apart.
+            // Shape 8 names one record twice, so its cases have the same tag.
             (STRING, tag("x")),
             (case, one_field(6)),
             (

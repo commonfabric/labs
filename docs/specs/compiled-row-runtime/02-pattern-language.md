@@ -40,12 +40,12 @@ one of the four rules below requires it.
   expression gives when it is run as plain JavaScript over arrays of the
   rows the viewer may read. The engine may evaluate it another way, and
   every such way is an optimization that gives the same value. The
-   language differs from JavaScript as follows. A strict row-set read
-   (LANG-29) from which a contributor is withheld is a refusal, and not the
-   value over the rows that remain. A comparison of two strings with `<`
-   follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
-   only the fields its declared type names, and `JSON.stringify` writes
-   fields in the order of their names (LANG-141).
+  language differs from JavaScript as follows. A strict row-set read
+  (LANG-29) from which a contributor is withheld is a refusal, and not the
+  value over the rows that remain. A comparison of two strings with `<`
+  follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
+  only the fields its declared type names, and `JSON.stringify` writes
+  fields in the order of their names (LANG-141).
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -1649,17 +1649,19 @@ declarations. Compiling a pattern requires no TypeScript type check.
   result for every value. None of them narrows its argument's type
   (LANG-106).
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
-  receives the result, as in `const page: Page = JSON.parse(text)`. The type
-  is built from booleans, numbers, strings, `null`, literals of these,
-  arrays, tuples, records, unions of scalars, and unions of records that a
-  field with a string literal type tells apart.
+  receives the result, as in `const page: Page = JSON.parse(text)`, or from
+  `as`. The type is built from booleans, numbers, strings, `null`, literals of
+  these, arrays, tuples, records, unions of scalars, and unions of records
+  that a field with a string literal type tells apart. A `bigint` is refused at
+  compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
     value it is a fault, so the view that reads the value is unavailable. The
     message gives the place in the value, the declared kind and the kind
     found, for example `JSON.parse at items[3].count: expected a number,
     found a string`. It lists at most 8 declared values and has at most 500
-    characters. It repeats none of the text, and it carries the label of the
-    text.
+    characters. A text that is not JSON gives the UTF-16 code unit at which
+    reading stopped, counted from 1. The message repeats none of the text, and
+    it carries the label of the text.
   - An object may hold fields that the type does not declare. They are not
     kept, so a pattern declares the fields it uses.
   - `JSON.stringify(value)` writes the fields of a record in ascending order
@@ -1667,15 +1669,18 @@ declarations. Compiling a pattern requires no TypeScript type check.
     array indexes come first, as in JavaScript. Absent fields are left out,
     and an absent element of an array or tuple is written as `null`.
     A value of a row type is refused, because it can be a reference to a
-    stored row. The author copies the fields into a record.
+    stored row. The author copies the fields into a record. A value that can
+    be absent as a whole is refused, because the result would not be a string.
   - A JSON `null` is read where the declared type has `null`, and only there
     (LANG-97). `null` for a field declared `note?: string` does not match.
   - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
     array or object, 32 levels of nesting, and 32 MiB of values. The message
     for a larger one names these limits. The work follows the length of the
-    text and the number of its values. One event can read an array of 4,096
-    records with three short fields each and has about a fifth of its work
-    left, or one string of about 900,000 code units.
+    text, the number of its values and the number of its field names, declared
+    or not. A text that an event carries pays for its own length (CORE-111).
+    One event can read 4,096 records with three short fields each with less
+    than a third of its work, and 1,000 records with twenty fields each with
+    about two thirds.
 
 ### The standard library
 
