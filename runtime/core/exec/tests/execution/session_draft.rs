@@ -136,8 +136,9 @@ fn a_handler_that_only_the_browser_runs_shows_why_it_failed() {
     } from "@commonfabric/pattern-language";
     type List = { draft: PerSession<Default<string, "">> };
     const edit = handler<void, List>((_, s) => {
+        const full = s.draft === "";
         s.draft = "Milk";
-        throw new Error("The list is full.");
+        if (full) throw new Error("The list is full.");
     });
     export const ListView = pattern((s: PatternState<List>) => ({
         [UI]: <button onClick={edit(s)}>{s.draft}</button>,
