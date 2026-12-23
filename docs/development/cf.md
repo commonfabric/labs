@@ -116,8 +116,18 @@ Keep the credential file outside the served asset tree, readable only by
 the server account. Paths resolve relative to the configuration file.
 The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
 The origin must match exactly, including the port and excluding the path.
+The token cannot contain a quotation mark or a backslash.
 The connector adds the bearer authorization header. An unreadable file,
 empty token or mismatched origin stops startup.
+
+A pattern's `fetch` can read the response headers `Cache-Control`,
+`Content-Encoding`, `Content-Language`, `Content-Type`, `ETag` and
+`Last-Modified`. To allow others, list every header that a request may ask for,
+as in `{"http":{"methods":["GET"],"response_headers":["Link","Retry-After"]}}`.
+A request for a header that is not listed is not sent, and the server prints the
+name. Cookies and authentication headers such as `WWW-Authenticate` stop
+startup. Use a new sink ID for another list. For the old ID the server keeps
+the stored responses, and also the stored refusals of unlisted headers.
 
 For model requests give `url` the complete endpoint path and set
 `connector` to `{"model":{"default":"small","allowed":["small"]}}`.
@@ -182,7 +192,11 @@ cf read "$app/count"
   Plain WebSocket traffic is unencrypted even with a pin.
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
-  Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+  `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
+  that other users can read or write. It also refuses one that they can replace,
+  because they own or can write to a directory on the way to it. The message says
+  what to change. A sticky directory such as `/tmp` is accepted when you or the
+  administrator own both it and the entry that the path uses in it.
   A file in any other form, such as the PEM key files of the earlier tools,
   is refused with exit status 2 and a message that names the file and says
   which form it is in, without showing its content.
@@ -528,6 +542,11 @@ use a parser that preserves integers outside the safe range of `Number`.
 For `bytes`, use a hex string such as `"0080ff"` or `""` for empty bytes.
 On the main line, use a row address from a read or creation receipt in
 the same space for a row reference.
+
+A field of type `string | null` prints as `{"tag":0,"value":null}` when it holds
+`null`, and as `{"tag":1,"value":"milk"}` when it holds text. With `--named` it
+prints as `null` or `"milk"`. An argument of such a type takes either `null` or
+the plain value.
 
 Use JSON strings for text. If the text contains an unpaired UTF-16
 surrogate, use `{"utf16":[55296,97]}` for a lone high surrogate followed

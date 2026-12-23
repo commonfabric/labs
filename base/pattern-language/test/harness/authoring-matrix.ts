@@ -171,11 +171,12 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports:
-      "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
+      "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser AuthoredForCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
     test: typed(`
       import {
         type Confidential, type Integrity, type AddIntegrity, type RequiresIntegrity,
-        type MaxConfidentiality, type AuthoredByCurrentUser, type RepresentsCurrentUser,
+        type MaxConfidentiality, type AuthoredByCurrentUser, type AuthoredForCurrentUser,
+        type RepresentsCurrentUser,
         type ExactCopy, type CurrentPrincipal, type WriteAuthorizedBy,
         cfcAtom, handler, pattern,
       } from "@commonfabric/pattern-language";
@@ -191,6 +192,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         admitted: RequiresIntegrity<string, typeof evidence>;
         ceiling: MaxConfidentiality<string, typeof evidence>;
         author: AuthoredByCurrentUser<string>;
+        delegated: AuthoredForCurrentUser<string>;
         profile: RepresentsCurrentUser<string>;
         copied: ExactCopy<string, readonly ["text"]>;
       }
@@ -234,6 +236,15 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 /** Adds the exports whose fixtures the native agreement check leaves out. */
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
+  {
+    exports: "htmlToMarkdown",
+    test: typed(`
+      import { htmlToMarkdown } from "@commonfabric/pattern-language";
+      export function probe(page: { html: string }): string {
+        return htmlToMarkdown(page.html);
+      }
+    `),
+  },
   {
     exports: "embed EmbeddingRequest EmbeddingResult",
     test: typed(`
@@ -313,6 +324,10 @@ export const excludedAuthoringExports = new Map<string, string>([
   ...excluded(
     "Presence members myRole onInsert present principalOf",
     "Presence, viewer, member list and row label reads checked by the native compiler and executor tests",
+  ),
+  ...excluded(
+    "decode",
+    "Its check of the written type is in the plan, and the executor tests cover it",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",
