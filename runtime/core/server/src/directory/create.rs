@@ -1511,14 +1511,47 @@ pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
         "Removing the files of a creation that did not finish: space={}",
         crate::auth::redacted_space(&id)
     );
-    // Without the checkpoint, a flat journal can no longer be located.
+    // The database goes last. Until then, the next start can tell that these
+    // files belong to an unfinished creation, and finishes the removal.
     let journal = layout::locate(&root.join("restore"), id)?;
-    remove_data(root, id)?;
+    super::restore::remove_entries(&journal)?;
     if journal.try_exists()? {
         fs::remove_file(&journal)?;
         File::open(journal.parent().unwrap())?.sync_all()?;
     }
-    super::restore::remove_entries(&journal)
+    let path = layout::locate(&root.join("data"), id)?;
+    if path.try_exists()? {
+        for file in creation_files(&path)? {
+            if file.ends_with("space.sqlite") {
+                File::open(&path)?.sync_all()?;
+            }
+            fs::remove_file(file)?;
+        }
+    }
+    remove_data(root, id)
+}
+
+/// The files in the directory of an unfinished creation, in the order of their
+/// removal. A store does not open without the log that its `-synced` file
+/// describes, so this file goes first.
+fn creation_files(path: &Path) -> HostResult<Vec<PathBuf>> {
+    let mut files = vec![];
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            files.push(file.path());
+        }
+    }
+    files.sort_by_key(|file| {
+        if file.ends_with("space.sqlite-synced") {
+            0
+        } else if file.ends_with("space.sqlite") {
+            2
+        } else {
+            1
+        }
+    });
+    Ok(files)
 }
 
 /// Removes the files of a space whose record says that it is deleted, after
@@ -2924,5 +2957,36 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         shared.settlement_blocked(BTreeSet::new(), ancestors),
         [subscriber, hub].into()
     );
+    Ok(())
+}
+
+#[test]
+fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult<()> {
+    let id = [7; 32];
+    for removed in 0..=4 {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("data"))?;
+        let data = layout::prepare(&dir.path().join("data"), id)?;
+        fs::create_dir(&data)?;
+        // A process that stops leaves the sidecars of an open store.
+        let store = Store::open(data.join("space.sqlite"))?;
+        let left = dir.path().join("left");
+        fs::create_dir(&left)?;
+        for file in creation_files(&data)? {
+            fs::copy(&file, left.join(file.file_name().unwrap()))?;
+        }
+        drop(store);
+        fs::remove_dir_all(&data)?;
+        fs::rename(&left, &data)?;
+
+        let files = creation_files(&data)?;
+        assert_eq!(files.len(), 4, "{files:?}");
+        for file in &files[..removed] {
+            fs::remove_file(file)?;
+        }
+        assert!(unfinished(dir.path(), id)?, "{removed}");
+        abandon_creation(dir.path(), id)?;
+        assert!(!data.exists());
+    }
     Ok(())
 }
