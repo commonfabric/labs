@@ -1414,7 +1414,11 @@ impl<'a> Lower<'a, '_> {
                 };
                 let values = args
                     .iter()
-                    .map(|e| self.expr(f, e))
+                    .zip([TypeDef::String, TypeDef::Number, TypeDef::Bool])
+                    .map(|(argument, ty)| {
+                        let ty = self.ty(ty);
+                        self.expected(f, argument, ty)
+                    })
                     .collect::<Result<_>>()?;
                 let value = self.ty(value);
                 return Ok(self.library(f, op, TypeDef::Optional { value }, values));

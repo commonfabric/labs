@@ -59,9 +59,6 @@ impl<'a> Checker<'a, '_> {
             "NaN" | "Infinity" => Ok(T::Number),
             "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt"
             | "Temporal" => Ok(T::Builtin(id.name.to_string())),
-            "TimeZone" if self.file == crate::frontend::DATES => {
-                Ok(T::Builtin(id.name.to_string()))
-            }
             n => Err(self.bad(s, &format!("unresolved name {n}"))),
         }
     }
@@ -487,6 +484,14 @@ impl<'a> Checker<'a, '_> {
         match d {
             VariableDeclaration(v) => {
                 if v.declare {
+                    // The compiler's own module names its operations so.
+                    if let ([d], crate::frontend::DATES) = (&v.declarations[..], self.file.as_str())
+                        && let Some(id) = d.id.get_binding_identifier()
+                    {
+                        let builtin = T::Builtin(id.name.to_string());
+                        self.values.insert(self.key(id)?, builtin);
+                        return Ok(());
+                    }
                     return Err(self.bad(v.span, "ambient declaration"));
                 }
                 for d in &v.declarations {

@@ -95,10 +95,7 @@ fn decode_reads_the_texts_that_the_standard_reads() {
         };
         match case["output"].as_str() {
             Some(expected) => assert_eq!(plain(&found), expected, "{case}"),
-            None => assert!(
-                plain(&found).starts_with("decode: "),
-                "{found:?} {case}"
-            ),
+            None => assert!(plain(&found).starts_with("decode: "), "{found:?} {case}"),
         }
     }
     for (written, reason) in [

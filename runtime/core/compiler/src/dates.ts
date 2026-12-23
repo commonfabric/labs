@@ -139,29 +139,40 @@ export function toISOString(value: number): string {
  * does not have, and for a time without an offset, which has no meaning here.
  */
 export function parse(text: string): number {
-  const iso = text.match(
+  const iso = text.replace(
     /^([0-9]{4}|[+-][0-9]{6})(?:-([0-9]{2})(?:-([0-9]{2}))?)?(?:[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]+))?)?([Zz]|[+-][0-9]{2}:?[0-9]{2}))?$/,
+    "|$1|$2|$3|$4|$5|$6|$7|$8",
   );
-  if (!iso) return mail(text, 0 / 0);
-  const year = iso.at(1) ?? "";
+  if (iso === text) return mail(text, 0 / 0);
+  const parts = iso.split("|");
+  const year = part(parts, 1, "");
   if (year === "-000000") return 0 / 0;
-  const hour = Number(iso.at(4) ?? "0");
+  const hour = Number(part(parts, 4, "0"));
   const time = clock(
     hour === 24 ? 0 : hour,
-    Number(iso.at(5) ?? "0"),
-    Number(iso.at(6) ?? "0"),
-    Number(((iso.at(7) ?? "") + "000").slice(0, 3)),
+    Number(part(parts, 5, "0")),
+    Number(part(parts, 6, "0")),
+    Number((part(parts, 7, "") + "000").slice(0, 3)),
   );
   if (hour === 24 && time !== 0) return 0 / 0;
   const day = dayOf(
     Number(year),
-    Number(iso.at(2) ?? "1"),
-    Number(iso.at(3) ?? "1"),
+    Number(part(parts, 2, "1")),
+    Number(part(parts, 3, "1")),
   );
   return near(
     (hour === 24 ? day + 1 : day) * DAY + time -
-      offsetOf(iso.at(8) ?? "Z") * 1000,
+      offsetOf(part(parts, 8, "Z")) * 1000,
   );
+}
+
+/**
+ * One part of a text that a pattern took apart. An expression replaces such a
+ * text with its groups, each after a bar, and leaves any other text as it is.
+ */
+function part(parts: string[], index: number, absent: string): string {
+  const text = parts.at(index) ?? "";
+  return text === "" ? absent : text;
 }
 
 /** Not-a-number for an instant that `Date` and `Temporal` do not have. */
@@ -174,34 +185,37 @@ function near(instant: number): number {
  * `unknown` is the offset for a zone whose letters it does not define.
  */
 function mail(text: string, unknown: number): number {
-  const parts = text.replace(/\([^()]*\)/g, " ").match(
+  const plain = text.replace(/\([^()]*\)/g, " ");
+  const read = plain.replace(
     /^\s*(?:[a-z]{3,9}\s*,?\s*)?([0-9]{1,2})\s+([a-z]{3})\s+([0-9]{2,6})\s+([0-9]{1,2})\s*:\s*([0-9]{2})(?:\s*:\s*([0-9]{2}))?\s+([+-][0-9]{4}|[a-z]{1,5})\s*$/i,
+    "|$1|$2|$3|$4|$5|$6|$7",
   );
-  if (!parts) return 0 / 0;
+  if (read === plain) return 0 / 0;
+  const parts = read.split("|");
   const month = "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(
-    (parts.at(2) ?? "").toLowerCase(),
+    part(parts, 2, "").toLowerCase(),
   );
   if (month % 3 !== 0) return 0 / 0;
-  const digits = parts.at(3) ?? "";
+  const digits = part(parts, 3, "");
   const year = Number(digits) +
     (digits.length === 2 && Number(digits) < 50
       ? 2000
       : digits.length < 4
       ? 1900
       : 0);
-  const second = Number(parts.at(6) ?? "0");
+  const second = Number(part(parts, 6, "0"));
   const time = clock(
-    Number(parts.at(4) ?? ""),
-    Number(parts.at(5) ?? ""),
+    Number(part(parts, 4, "")),
+    Number(part(parts, 5, "")),
     second === 60 ? 59 : second,
     0,
   );
-  const zone = parts.at(7) ?? "";
+  const zone = part(parts, 7, "");
   const known = zone.startsWith("+") || zone.startsWith("-")
     ? offsetOf(zone)
     : letters(zone.toUpperCase());
   return near(
-    dayOf(year, month / 3 + 1, Number(parts.at(1) ?? "")) * DAY + time -
+    dayOf(year, month / 3 + 1, Number(part(parts, 1, ""))) * DAY + time -
       (known ?? unknown) * 1000,
   );
 }
@@ -220,7 +234,7 @@ function letters(zone: string): number | undefined {
 /** The seconds ahead of UTC of an offset, such as `+01`, `-0330` or `Z`. */
 function offsetOf(text: string): number {
   if (text === "Z" || text === "z") return 0;
-  const digits = text.slice(1).replaceAll(":", "").padEnd(6, "0");
+  const digits = text.slice(1).replace(/:/g, "").padEnd(6, "0");
   const seconds = clock(
     Number(digits.slice(0, 2)),
     Number(digits.slice(2, 4)),
@@ -240,43 +254,46 @@ type Written = {
 };
 
 function written(text: string): Written | undefined {
-  const parts = text.match(
-    /^(?:([0-9]{4}|[+-][0-9]{6})-([0-9]{2})-([0-9]{2})|([0-9]{4}|[+-][0-9]{6})([0-9]{2})([0-9]{2}))(?:[Tt ]([0-9]{2})(?::([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,9}))?)?|([0-9]{2})(?:([0-9]{2})(?:[.,]([0-9]{1,9}))?)?)?([Zz]|[+-][0-9]{2}(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2}(?:[0-9]{2})?)?)?)?((?:\[[^\[\]]{1,80}\])*)$/,
+  const start = text.indexOf("[");
+  const zone = start < 0 ? "" : zoneOf(text.slice(start));
+  const time = start < 0 ? text : text.slice(0, start);
+  const read = time.replace(
+    /^(?:(\d{4}|[+-]\d{6})-(\d\d)-(\d\d)|(\d{4}|[+-]\d{6})(\d\d)(\d\d))(?:[Tt ](\d\d)(?::(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?|(\d\d)(?:(\d\d)(?:[.,](\d{1,9}))?)?)?([Zz]|[+-]\d\d(?::\d\d(?::\d\d)?|\d\d(?:\d\d)?)?)?)?$/,
+    "|$1$4|$2$5|$3$6|$7|$8$11|$9$12|$10$13|$14",
   );
-  if (!parts) return undefined;
-  const year = parts.at(1) ?? parts.at(4) ?? "";
-  const hour = parts.at(7);
-  const second = Number(parts.at(9) ?? parts.at(12) ?? "0");
+  if (read === time) return undefined;
+  const parts = read.split("|");
+  const year = part(parts, 1, "");
+  const second = Number(part(parts, 6, "0"));
   const local = dayOf(
         Number(year),
-        Number(parts.at(2) ?? parts.at(5) ?? ""),
-        Number(parts.at(3) ?? parts.at(6) ?? ""),
+        Number(part(parts, 2, "")),
+        Number(part(parts, 3, "")),
       ) * DAY + clock(
-      Number(hour ?? "0"),
-      Number(parts.at(8) ?? parts.at(11) ?? "0"),
+      Number(part(parts, 4, "0")),
+      Number(part(parts, 5, "0")),
       second === 60 ? 59 : second,
       Number(
-        ((parts.at(10) ?? parts.at(13) ?? "") + "000").slice(0, 3),
+        (part(parts, 7, "") + "000").slice(0, 3),
       ),
     );
-  const zone = zoneOf(parts.at(15) ?? "");
   if (year === "-000000" || Number.isNaN(local) || zone === undefined) {
     return undefined;
   }
   return {
     local,
-    timed: hour !== undefined,
-    offset: parts.at(14) ?? "",
+    timed: part(parts, 4, "") !== "",
+    offset: part(parts, 8, ""),
     zone,
   };
 }
 
 /**
- * The time zone among the annotations of a text, empty if they name none, or
+ * The time zone among annotations in brackets, empty if they name none, or
  * nothing if they require what is not supported here, as another calendar.
  */
 function zoneOf(annotations: string): string | undefined {
-  if (annotations === "") return "";
+  if (!annotations.endsWith("]")) return undefined;
   let zone = "";
   const items = annotations.slice(1, -1).split("][");
   for (const [index, item] of items.entries()) {
@@ -318,17 +335,14 @@ function local(value: number): number {
 
 function instantIn(text: string): number {
   const at = written(text);
-  return at && at.offset !== ""
-    ? near(at.local - offsetOf(at.offset) * 1000)
-    : 0 / 0;
+  if (!at || at.offset === "") return 0 / 0;
+  return near(at.local - offsetOf(at.offset) * 1000);
 }
 
 function localIn(text: string): number {
   const at = written(text);
-  return at && at.offset.toUpperCase() !== "Z" &&
-      !Number.isNaN(offsetOf(at.offset))
-    ? local(at.local)
-    : 0 / 0;
+  if (!at || at.offset.toUpperCase() === "Z") return 0 / 0;
+  return Number.isNaN(offsetOf(at.offset)) ? 0 / 0 : local(at.local);
 }
 
 function dayIn(text: string): number {
@@ -368,7 +382,7 @@ export function ZonedDateTime_decode(text: string): Read<Zoned> {
     instant = TimeZone.instant(zone, at.local, !at.timed) ?? 0 / 0;
   } else if (at.offset.toUpperCase() !== "Z") {
     // An offset without seconds stands for one that rounds to its minute.
-    const rounds = at.offset.replaceAll(":", "").length < 7;
+    const rounds = at.offset.replace(/:/g, "").length < 7;
     let same = false;
     for (const beside of [0, -DAY, DAY]) {
       const offset =
@@ -392,7 +406,8 @@ export function ZonedDateTime_decode(text: string): Read<Zoned> {
 
 /** The offset to the nearest minute, half a minute away from zero. */
 function minute(offset: number): number {
-  return Math.sign(offset) * Math.floor(Math.abs(offset) / 60000 + 0.5) * 60000;
+  const minutes = Math.floor(Math.abs(offset) / 60000 + 0.5);
+  return (offset < 0 ? -minutes : minutes) * 60000;
 }
 
 /** Reads a text, or refuses it as `Temporal` throws a `RangeError`. */
@@ -658,7 +673,7 @@ function ahead(at: Zoned): number {
 }
 
 export function ZonedDateTime_from(text: string): Zoned {
-  return required(ZonedDateTime_decode(text));
+  return required<Zoned>(ZonedDateTime_decode(text));
 }
 
 export function ZonedDateTime_epochMilliseconds(at: Zoned): number {
@@ -750,17 +765,11 @@ export function ZonedDateTime_subtract(at: Zoned, duration: Duration): Zoned {
 function later(at: Zoned, duration: Duration, sign: number): Zoned {
   const dated = (duration.years ?? 0) !== 0 || (duration.months ?? 0) !== 0 ||
     (duration.weeks ?? 0) !== 0 || (duration.days ?? 0) !== 0;
-  const start = dated
-    ? found(
-      TimeZone.instant(
-        at.zone,
-        found(
-          local(movedLocal(ZonedDateTime_toPlainDateTime(at), duration, sign)),
-        ),
-        false,
-      ) ?? 0 / 0,
-    )
-    : at.instant;
+  let start = at.instant;
+  if (dated) {
+    const moved = movedLocal(ZonedDateTime_toPlainDateTime(at), duration, sign);
+    start = TimeZone.instant(at.zone, found(local(moved)), false) ?? 0 / 0;
+  }
   return {
     instant: found(near(start + sign * elapsed(duration))),
     zone: at.zone,

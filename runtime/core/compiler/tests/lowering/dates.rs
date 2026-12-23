@@ -61,7 +61,7 @@ fn a_sort_by_time_uses_an_index() {
             r#"import {{pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string; due: Temporal.Instant }}
 export default pattern((s: PatternState<{{ tasks: Default<Task[], []> }}>) => ({{
-  first: s.tasks.toSorted((a, b) => {order}).slice(0, 5).map((task) => task.title),
+  first: s.tasks.toSorted((a, b) => {order}).slice(-5),
 }}));"#
         );
         let (_, plan) = accepted(&request(&source));
@@ -104,11 +104,18 @@ fn a_value_of_temporal_is_accepted_where_the_standard_gives_the_same() {
 
 #[test]
 fn a_use_that_would_differ_from_the_standard_is_refused() {
+    let mut wrong = Vec::new();
     for (body, message) in [
-        ("s.is = at < at;", "`<` cannot compare two values of Temporal.Instant"),
+        (
+            "s.is = at < at;",
+            "`<` cannot compare two values of Temporal.Instant",
+        ),
         ("s.is = at === at;", "Use `Temporal.Instant.compare`"),
         ("s.is = day !== day;", "Use `Temporal.PlainDate.compare`"),
-        ("if (s.next) s.n = 1;", "Compare one that can be absent with `undefined`"),
+        (
+            "if (s.next) s.n = 1;",
+            "Compare one that can be absent with `undefined`",
+        ),
         ("s.n = s.next ? 1 : 0;", "is always true"),
         ("s.is = !s.next;", "is always true"),
         ("s.is = Boolean(at);", "is always true"),
@@ -116,7 +123,10 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
         ("s.next = s.next || at;", "is always true"),
         ("s.is = [day].includes(day);", "Use `some` with `equals`"),
         ("s.n = [day].indexOf(day);", "Use `some` with `equals`"),
-        ("s.text = [day].join();", "Use `map` with `toString()` first"),
+        (
+            "s.text = [day].join();",
+            "Use `map` with `toString()` first",
+        ),
         (
             "s.n = [day].toSorted().length;",
             "Use `toSorted((a, b) => Temporal.PlainDate.compare(a, b))`",
@@ -125,24 +135,41 @@ fn a_use_that_would_differ_from_the_standard_is_refused() {
         ("s.text = JSON.stringify(day);", "plain data"),
         ("s.text = String(day);", "invalid scalar conversion"),
         ("s.n = at + 1;", "invalid operands"),
-        ("s.n = at;", "expected"),
-        ("s.next = days;", "expected"),
-        ("s.next = day;", "expected"),
+        ("s.n = at;", "Instant is not assignable to Number"),
+        ("s.next = days;", "Number is not assignable to Optional"),
+        ("s.next = day;", "PlainDate is not assignable to Optional"),
         ("s.n = new Map<Temporal.Instant, number>().size;", "key"),
-        ("s.n = zoned.instant;", "Temporal.ZonedDateTime has no `instant`"),
+        (
+            "s.n = zoned.instant;",
+            "Temporal.ZonedDateTime has no `instant`",
+        ),
         ("s.text = day.toLocaleString();", "Put the text together"),
-        ("s.next = Temporal.Now.instant();", "Temporal has no `Now` in a pattern"),
-        ("s.next = Temporal.Instant.from({});", "expected"),
-        ("s.next = at.add({ days: 1 });", "`days` has no effect here"),
+        (
+            "s.next = Temporal.Now.instant();",
+            "Temporal has no `Now` in a pattern",
+        ),
+        (
+            "s.next = Temporal.Instant.from({});",
+            "Record is not assignable to String",
+        ),
+        ("s.next = at.add({ days: 1 });", "unexpected field days"),
         ("s.next = at.add();", "wrong number of arguments"),
         ("s.n = day.until(day, 1).days;", "wrong number of arguments"),
-        ("const x: Temporal.Duration = { days: 1 }; s.n = x.days;", "Write a duration as a record"),
-        ("s.next = decode<{ at: Temporal.Instant }>(s.text).value.at;", ""),
+        (
+            "const x: Temporal.Duration = { days: 1 }; s.n = x.days;",
+            "Write a duration as a record",
+        ),
+        (
+            "s.next = decode<{ at: Temporal.Instant }>(s.text).value.at;",
+            "",
+        ),
     ] {
-        let CompileResponse::Rejected(errors) = parity(&event(body)) else {
-            panic!("accepted {body}")
-        };
-        assert!(errors[0].message.contains(message), "{body}: {errors:?}");
-        assert_eq!(errors[0].line, 5, "{body}: {errors:?}");
+        match parity(&event(body)) {
+            CompileResponse::Rejected(errors)
+                if errors[0].message.contains(message) && errors[0].line == 5 => {}
+            CompileResponse::Rejected(errors) => wrong.push(format!("{body}: {:?}", errors[0])),
+            _ => wrong.push(format!("accepted {body}")),
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

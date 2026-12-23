@@ -253,6 +253,12 @@ impl<'a> Checker<'a, '_> {
                 ));
             }
         }
+        // The functions of `dates.ts` share one type of duration.
+        for parameter in &mut parameters {
+            if matches!(parameter, T::Record(_)) {
+                *parameter = ty('a');
+            }
+        }
         let mut arguments = args.to_vec();
         if let Some(receiver) = receiver {
             arguments.insert(0, receiver);
