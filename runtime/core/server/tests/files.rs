@@ -878,9 +878,7 @@ async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
     let (status, _, body) = site.post(token, "fetch", at.as_bytes(), range).await;
     assert_eq!((status, body.as_slice()), (206, b"ict".as_slice()));
 
-    let (_stranger, stranger_token, rows) = site.connect(2).await;
-    assert!(site.locations(&rows).is_empty());
-    refused(&site, stranger_token, &locations[0]).await;
+    denied(&site, 2, &locations[0]).await;
 
     cover.leave(&mut viewer).await;
     refused(&site, token, &locations[0]).await;

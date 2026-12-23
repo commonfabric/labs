@@ -823,6 +823,7 @@ async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
 #[tokio::test]
 async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
+    let home = host.home;
     let image = |space_id, position| {
         Arc::new(ExportImage {
             sources: vec![RemoteBasisEntry {
@@ -839,7 +840,7 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
         viewer: PrincipalId([viewer; 32]),
         authority: [2; 32],
         exports: Arc::new(["name".to_owned()].into()),
-        path: [host.home].into(),
+        path: [home].into(),
     };
     let first = image([0x99; 32], 1);
     for (second, viewer, mixed) in [
@@ -1375,7 +1376,9 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
         let [(relation, field, row)] = &mut files[..] else {
             panic!("the cover holds {} files", files.len())
         };
-        let shape = labels.class_shape(row.field_labels[field])?;
+        let shape = labels
+            .class_shape(row.field_labels[field])
+            .ok_or("the file has no label")?;
         let integrity = shape.integrity().to_vec();
         labels.write(&mut store, |tx| {
             let class = tx.intern_class(Label {
