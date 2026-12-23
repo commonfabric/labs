@@ -504,8 +504,9 @@ impl super::super::Worker {
 }
 
 impl Live {
-    /// Whether a page's event calls an instance of another space. A handler
-    /// that can make such a call takes only the reference to that instance.
+    /// Whether a page's event calls an instance of another space, or has made
+    /// a call that waits. A handler that can make such a call takes only the
+    /// reference to that instance.
     pub(in crate::directory) fn calls_elsewhere(
         &self,
         peer: &Peer,
@@ -513,6 +514,13 @@ impl Live {
         instance: SpaceId,
         installed: &InstancePlan,
     ) -> bool {
+        // An upgrade can have changed what the handler does since the call.
+        if self
+            .waiting_call(peer, event)
+            .is_ok_and(|sequence| sequence.is_some())
+        {
+            return true;
+        }
         let Some(source) = receiver(&installed.plan, HandlerId(event.handler)) else {
             return false;
         };
@@ -633,11 +641,11 @@ impl Live {
         })
     }
 
-    /// Adds the sender of a repeated event to the sessions that wait for the
-    /// call it already made. Returns whether there is such a call.
-    pub(super) fn await_call(&mut self, peer: &Peer, message: &EventMessage) -> HostResult<bool> {
+    /// The sequence of the call that an event made, while it waits for an
+    /// outcome.
+    fn waiting_call(&self, peer: &Peer, message: &EventMessage) -> HostResult<Option<u64>> {
         if self.application.calls.destinations.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let target = message.outcome_target().ok_or("Invalid invocation site")?;
         let cause = Cause {
@@ -645,11 +653,16 @@ impl Live {
             target: &target,
             event: &message.client_event_id,
         };
-        let Some(sequence) = self
+        Ok(self
             .reader
             .borrow_mut()
-            .read(|s| table::waiting(s, cause))?
-        else {
+            .read(|s| table::waiting(s, cause))?)
+    }
+
+    /// Adds the sender of a repeated event to the sessions that wait for the
+    /// call it already made. Returns whether there is such a call.
+    pub(super) fn await_call(&mut self, peer: &Peer, message: &EventMessage) -> HostResult<bool> {
+        let Some(sequence) = self.waiting_call(peer, message)? else {
             return Ok(false);
         };
         let callers = self.application.calls.callers.entry(sequence).or_default();

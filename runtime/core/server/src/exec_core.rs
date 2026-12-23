@@ -1145,7 +1145,7 @@ impl BrowserBindings {
             None => HandlerId(request.target.handler),
         };
         // A reviewed handler needs an authenticated claim in the same
-        // transaction, including when an older plan's handler is remapped.
+        // transaction, including for an event formed under an older plan.
         if plan.interface.reviewed_writers.contains(&handler) {
             return decline(ReasonClass::Evidence);
         }
@@ -1525,32 +1525,44 @@ impl BrowserBindings {
             .changes
             .iter()
             .any(|e| matches!(e.change, Change::SendMember(..)));
-        edits.apply(world, policy.partition, &run, None)?;
         let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
-        if sends {
-            // An uncommitted provider write must never survive a refusal in the
-            // writer's projection cache. Isolate every participant until commit.
-            let parent = std::mem::take(projection);
-            drop(guard);
-            if let Err(error) = tx.deliver(
-                worlds,
-                verified.hash(),
-                dispatch::Participant {
-                    projection: parent,
-                    edits,
-                },
-                run,
-                fuel,
-                &mut result,
-            ) {
-                if error.is::<binding::Error>() {
-                    return Err(error);
-                }
-                self.report_event(verified.hash(), request, &*error);
-                return decline(ReasonClass::Policy);
+        let staged = match edits.apply(world, policy.partition, &run, None) {
+            Err(error) => {
+                drop(guard);
+                Err(error)
             }
-        } else {
-            edits.persist(&tx, plan, projection, &mut result)?;
+            Ok(()) if sends => {
+                // An uncommitted provider write must never survive a refusal in the
+                // writer's projection cache. Isolate every participant until commit.
+                let parent = std::mem::take(projection);
+                drop(guard);
+                tx.deliver(
+                    worlds,
+                    verified.hash(),
+                    dispatch::Participant {
+                        projection: parent,
+                        edits,
+                    },
+                    run,
+                    fuel,
+                    &mut result,
+                )
+            }
+            Ok(()) => {
+                let persisted = edits.persist(&tx, plan, projection, &mut result);
+                drop(guard);
+                persisted
+            }
+        };
+        if let Err(error) = staged {
+            if error.is::<binding::Error>() {
+                return Err(error);
+            }
+            // The other events of the batch must neither fail with this one
+            // nor read the changes it had already applied to the projection.
+            worlds.invalidate_instance(request.target.instance);
+            self.report_event(verified.hash(), request, &*error);
+            return decline(ReasonClass::Policy);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);

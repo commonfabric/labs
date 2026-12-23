@@ -844,6 +844,28 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     spaces.stop().await;
 }
 
+/// An upgrade of the view does not hide a call that an open page made.
+#[tokio::test]
+async fn a_page_with_an_older_plan_gets_the_outcome_of_its_call() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    spaces.tab = spaces.page(2).await;
+    let mut event = spaces.press("addOne");
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    event.plan = Some([9; 32]);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    let repaired = |s: &Spaces| repair(&s.database(s.board));
+    spaces.restart(repaired).await;
+    spaces.tab = spaces.page(2).await;
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_person_can_have_32_calls_without_an_outcome() {
     let mut spaces = Spaces::new(VIEW).await;

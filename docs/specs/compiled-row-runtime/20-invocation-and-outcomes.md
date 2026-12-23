@@ -107,8 +107,9 @@ a restart and through a restore that the restore journal covers
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
   An event that calls a verb in another space settles when that space has
   answered (XSPACE-66). It stays admitted through a crash, because the call
-  is durable, and a second sending waits for the same outcome. A refusal by
-  the other space, `not-found` included, is a recorded outcome of the event.
+  is durable. A second sending waits for the same outcome, also after an
+  upgrade of the calling pattern. A refusal by the other space, `not-found`
+  included, is a recorded outcome of the event.
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
@@ -117,7 +118,13 @@ a restart and through a restore that the restore journal covers
   identifier and the contracts are equal, the event runs under the plan the
   lineage runs. Where they differ, or the server no longer holds the stated
   plan, the outcome is `plan-changed`. A difference of the hash alone
-  refuses nothing.
+  refuses nothing. An event that names a bound handler is compared by the
+  verb that handler exports in the stated plan, and it runs that handler or
+  none. Where the plan the lineage runs exports the verb through another
+  handler, the outcome is `plan-changed`: a person who pressed one button
+  never gets another button's action. An event that settled before the plan
+  changed is still a redelivery, because its target is the handler the
+  client named (STORE-15).
 - **CALL-9.** The server sends an outcome only after it is durable
   (SERVER-11), in a `frame`. A session with no subscription receives the
   frame as any session does. No client learns an outcome by waiting for a
@@ -568,6 +575,10 @@ identifier and the step, and it keeps no journal.
   the event, it runs under the new plan and commits. Where it does not,
   the outcome is `plan-changed`, it is recorded, and a redelivery returns
   it.
+  A press of a button commits, its response is lost, and an upgrade makes
+  the verb of the button's handler an export of another handler. The same
+  event sent again gets its recorded outcome, and a new press from the older
+  page gets `plan-changed`. Neither runs the other handler.
 - **T-CALL-10. Effects.** A verb enqueues a request to a sink that is held
   for a stated time. The outcome arrives before the sink is called and
   holds nothing about the request. The caller disconnects, the response
