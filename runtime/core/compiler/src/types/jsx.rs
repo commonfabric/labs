@@ -740,8 +740,8 @@ impl Ty {
     }
 }
 
-// Structural component records reach the browser with ordinal columns.
-// Extra fields or stored rows would change the meaning of those ordinals.
+// The map reads a marker's values from the record itself. A stored row would
+// arrive as a reference, and an extra field has no meaning to the map.
 fn map_columns(name: &str, value: &Ty) -> bool {
     let position = |ty: &Ty| matches!(ty, T::Record(fields) if fields.len() == 2);
     match (name, value) {

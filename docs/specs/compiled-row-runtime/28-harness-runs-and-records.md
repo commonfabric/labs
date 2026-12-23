@@ -296,11 +296,93 @@ and this section is built on its proposal.
   [IDENT-1](22-identity-and-delegation.md) defines, with the signer's
   identifier beside it.
 - **RUN-19.** The audit reads an export and nothing else. It checks the
-  clauses the audit of the TypeScript harness checks, AUD-1 to AUD-25, and a
-  clause for each requirement of module 26 that an export can show. It
-  verifies the seal against the files it read, and against the signer a
-  caller names where one is named. It links no crate of the harness other
-  than the records crate.
+  AUD clauses listed below, and requirements of modules 26 to 28 that an
+  export can show, each under its own number. It verifies the seal against
+  the files it read, and against the signer a caller names where one is
+  named. A failure names the first clause that does not hold. The audit
+  links no crate of the harness other than the records crate.
+
+  - **AUD-1.** The snapshot, its profile and each terminal report state
+    one model, one set of providers, one enforcement mode and one list of
+    reduced assurances.
+  - **AUD-2.** No decision is recorded under the disabled mode. Only a
+    gate states a reason or a warning, and only one the session's mode
+    gives.
+  - **AUD-3.** Each effect has its gate, a gate has its call, and an
+    outcome has the provider or the child it came from. The effect class
+    is the one the tool's descriptor states, and that of a `delegate` call
+    is no narrower than the widest of the child's provider tools. The
+    reason and labels of a write are recomputed. A file under `outputs/`
+    that no event and no handle names is counted in the audit's result and
+    is no failure, since a process can end between storing a file and
+    recording its event.
+  - **AUD-4.** A refused call or model request has no raw outcome and no
+    attempt, and the model is shown the refusal's class.
+  - **AUD-5.** Handles and their referents are unique. Each came from an
+    outcome, a caller's request, or the `delegate` call that named it, and
+    is used only after the outcome that returned it.
+  - **AUD-6.** Model messages, calls, outcomes and the transcript pair one
+    to one, in order.
+  - **AUD-7.** A mode that does not enforce is disclosed as a reduced
+    assurance.
+  - **AUD-8.** The conversation's label never falls, and an assumed label
+    stays marked.
+  - **AUD-9.** The raw record behind each message, prompt part and outcome
+    is present.
+  - **AUD-13.** An unvouched provider is disclosed and absent under
+    `enforce-strict`. Under an enforcing mode, an unvouched provider and
+    one labeled by origin each have a default label.
+  - **AUD-14.** General network access is disclosed as a reduced
+    assurance, and nothing else is disclosed as that. A decision compares
+    the labels of its own check, each once, and one on a model request
+    compares the conversation's label.
+  - **AUD-15.** A child's enforcement mode is no weaker than its parent's.
+  - **AUD-20.** A view the model was shown with no cut stated is the whole
+    view the provider returned, and a stated cut agrees with that view in
+    its text and sizes. A view ends with the loop's fixed note for each
+    attachment left out. The comparison is not made where the view held an
+    identifier the loop removed, or where the view was too large for its
+    event, whose record then keeps the shown text in its place.
+  - **AUD-21.** Each verdict follows from the labels it records, and the
+    labels are those of the outcome. Under an enforcing mode, a tool that
+    changes something ran under a mediator.
+  - **AUD-22.** A direct command has its binding: kernel name, surface,
+    subject, value digest and capture. A capture has one binding, in one
+    turn, and a note of the loop carries no authority.
+  - **AUD-23.** A child's ceiling is within that of a parent that
+    enforces.
+  - **AUD-24.** A handle's label has all the confidentiality its referent
+    was returned with, and no integrity one of those labels lacks. A
+    child's handle has at least the label the parent had returned for it
+    when the child started.
+
+  The audit does not check these numbers:
+
+  - **AUD-10 to AUD-12.** These numbers name no clause.
+  - **AUD-16.** That a set of runs holds at least one refusal by label is
+    a property of the set. One session that needed no refusal is not at
+    fault. The kit's scenarios show the refusals.
+  - **AUD-17.** The posture a deployment publishes is read from the
+    deployment, which an export does not hold.
+  - **AUD-18.** That separate sessions ran under one posture is a property
+    of the set. Within an export, AUD-15 and AUD-23 relate a child's
+    posture to its parent's.
+  - **AUD-19.** Which ceiling a shell renders under is decided outside the
+    harness, and no record of a session states it.
+  - **AUD-25.** A label that appears across a followed link shows only in
+    the cells. An export holds the labels the server returned, and neither
+    the cells nor their links.
+
+  An export also cannot show the comparison that allowed a model request:
+  the request's decision is recorded only where the request was refused or
+  is a gap, and the snapshot does not hold the label of the gateway's
+  service.
+
+  _Open question._ A direct command passes the gate on its authority alone
+  (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
+  only that a mediator bounded the change. Whether the record of such a
+  call should also state the labels the mediator compared, so that an
+  export can show the comparison, needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
   configuration says so. Removing one is an event of the store.
@@ -317,7 +399,12 @@ and this section is built on its proposal.
   appears in a record. A model service's response that repeats the credential it
   was sent fails its attempt, is not sent again, and is neither stored nor
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
-  for in a response.
+  for in a response. `config init` writes the first configuration and the first
+  profile of a home that has neither. The gateway's address and the model's name
+  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  stated, and it has no mount, no network and no provider other than a Fabric
+  entry the caller names. The command writes no secret, changes no file that
+  exists, and prints the commands that lead to a first run.
 
 ### The console
 
@@ -452,6 +539,10 @@ Each test runs through
   limits, and the return schema of each, and the model's native tools, each
   apart from the others. A method the description does not list is refused with
   the class `unsupported`.
+- **T-RUN-16. A first run.** For each gateway adapter, an empty home, `config
+  init`, a stored credential and `run` complete a turn at the scripted gateway,
+  and `config check` accepts the files. With either file present, `config init`
+  writes nothing and the file is unchanged.
 
 ## Interfaces to other modules
 

@@ -68,6 +68,40 @@ jobs:
           deno run --allow-read tasks/check-bench-report.ts
           bench-results/results.json
 
+      # The Topics page runs in Chrome against a release build of the server, at
+      # the delay and download rate at which opening a topic takes as long as on
+      # the team's board. Its timings join the report only once they are all
+      # there, so a failure here fails the run and leaves the report as it was.
+      - name: 🔧 Install the Rust toolchain
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: 🔧 Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: 🔧 Verify Playwright and its stable Chrome channel
+        working-directory: runtime/client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏋️ Time the Topics page
+        timeout-minutes: 45
+        run: |
+          deno task bench-row-demos --suite topics --only browser \
+            --topics-sizes 4800 --rtt-ms 28 --mbps 15 --iterations 7 \
+            --history "$RUNNER_TEMP/topics.jsonl"
+          deno run --allow-read --allow-write tasks/add-topics-benchmarks.ts \
+            "$RUNNER_TEMP/topics.jsonl" bench-results/results.json
+
       - name: 📤 Upload benchmark results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

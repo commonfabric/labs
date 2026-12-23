@@ -386,7 +386,7 @@ fn references(
     ty: &Type,
     value: &mut Value,
     path: &str,
-    call: Call<'_>,
+    held: &[Reference],
     generic: bool,
 ) -> Result<()> {
     match ty {
@@ -396,8 +396,7 @@ fn references(
             } else {
                 path.into()
             };
-            let r = &call
-                .references
+            let r = &held
                 .iter()
                 .find(|r| r.pointer == pointer)
                 .ok_or_else(invalid)?
@@ -417,12 +416,14 @@ fn references(
                 _ => return Err(invalid().into()),
             };
         }
-        Type::Optional(t) if !value.is_null() => references(t, value, path, call, generic)?,
+        Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
         Type::Record(fs) | Type::Union(fs) => {
-            for f in fs {
-                if let Some(v) = value.get_mut(&f.name) {
-                    references(&f.ty, v, &catalog::child(path, &f.name), call, generic)?;
-                }
+            // The client also accepts a field's ID as its key. A tool's
+            // schema has only names, and a skipped field would reach the
+            // client with an address that no handle supplied.
+            for (name, v) in value.as_object_mut().into_iter().flatten() {
+                let f = fs.iter().find(|f| f.name == *name).ok_or_else(invalid)?;
+                references(&f.ty, v, &catalog::child(path, name), held, generic)?;
             }
         }
         Type::Array(t) => {
@@ -432,7 +433,7 @@ fn references(
                 .iter_mut()
                 .enumerate()
             {
-                references(t, v, &format!("{path}/{i}"), call, generic)?;
+                references(t, v, &format!("{path}/{i}"), held, generic)?;
             }
         }
         _ => {}
@@ -457,7 +458,7 @@ pub(super) fn arguments(call: Call<'_>, e: &Export, generic: bool) -> Result<Val
         e.event.as_ref().unwrap_or(&params),
         &mut args,
         "",
-        call,
+        call.references,
         generic,
     )?;
     Ok(args)
@@ -474,6 +475,55 @@ pub(super) fn instance(call: Call<'_>, field: &str) -> Result<Address> {
         return Err(invalid().into());
     }
     Ok(address)
+}
+
+/// AGENT-36. The server binds an instance input to the address in its text,
+/// so an instance comes from a handle and a literal cannot name one.
+pub(super) fn bindings(call: Call<'_>, verb: &str, args: &mut Value) -> Result<()> {
+    let named = |v: &Value| {
+        v.as_str()
+            .and_then(|s| parse_lenient(s, None).ok())
+            .is_some_and(|a| a.entity().is_some())
+    };
+    let handle = |field: &str| -> Result<Value> { Ok(json!(instance(call, field)?.to_string())) };
+    let fields = args.as_object_mut().ok_or_else(invalid)?;
+    let raw = if verb == "bind" {
+        if fields.remove("reference").is_some() {
+            let old = fields.insert("binding".into(), handle("reference")?);
+            if old.is_some() {
+                return Err(client::usage("Pass a binding or a reference").into());
+            }
+            return Ok(());
+        }
+        fields.get("binding").is_some_and(named)
+    } else {
+        let written = fields.remove("bindings");
+        let absent = written.is_none();
+        let mut literals = match written {
+            Some(Value::Object(literals)) => literals,
+            None => Map::new(),
+            Some(_) => return Err(invalid().into()),
+        };
+        let raw = literals.values().any(named);
+        fields.remove("handles");
+        if let Some(links) = fields.remove("references") {
+            for (input, index) in links.as_object().ok_or_else(invalid)? {
+                let index = index.as_u64().ok_or_else(invalid)?;
+                let address = handle(&format!("handles/{index}"))?;
+                if literals.insert(input.clone(), address).is_some() {
+                    return Err(client::usage("Pass a binding or a reference").into());
+                }
+            }
+        }
+        if !absent || !literals.is_empty() {
+            fields.insert("bindings".into(), Value::Object(literals));
+        }
+        raw
+    };
+    if raw {
+        return Err(client::usage("Pass an instance as a reference, not as text").into());
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -678,6 +728,44 @@ mod tests {
         .unwrap();
         assert_eq!(out.referents[1].shape, "relation/37");
         assert_eq!(out.referents[2].kind, "instance");
+    }
+
+    // AGENT-36. The client reads a field by its name or its ID.
+    #[test]
+    fn a_field_id_cannot_carry_an_address_past_the_reference_check() {
+        use commonfabric_core_protocol::describe::Field;
+        let field = |id, name: &str, ty| Field {
+            id,
+            ty,
+            name: name.into(),
+            label: String::new(),
+            optional: true,
+        };
+        let shop = Type::Record(vec![field(5, "shop", Type::Instance(7))]);
+        let event = Type::Record(vec![field(2, "at", shop)]);
+        let held = [Reference {
+            pointer: "/handles/0".into(),
+            referent: Referent {
+                space: None,
+                identity: "held".into(),
+                kind: "instance".into(),
+                shape: "instance".into(),
+                label: None,
+            },
+            held: None,
+        }];
+        let check = |mut args: Value| references(&event, &mut args, "", &held, true).map(|()| args);
+        assert_eq!(
+            check(json!({"at":{"shop":0}})).unwrap(),
+            json!({"at":{"shop":"held"}})
+        );
+        for args in [
+            json!({"at":{"5":"cf://example.com/other"}}),
+            json!({"2":{"shop":"cf://example.com/other"}}),
+            json!({"at":{"shop":"cf://example.com/other"}}),
+        ] {
+            assert!(check(args.clone()).is_err(), "{args}");
+        }
     }
 
     #[test]
