@@ -781,6 +781,8 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
+The pattern has to return the verb that `once` calls, as `send` above.
+
 The call runs as the person whose change caused it. Members can share a list in
 which one of them may not read every row, or not every result of a call. Write
 the callback so that this does not stop the other rows:

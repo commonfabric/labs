@@ -520,6 +520,27 @@ fn issue_rejects_local_fields_and_handler_calls() {
 }
 
 #[test]
+fn once_asks_for_the_export_of_its_verb() {
+    let source = TASKS.replace("return {send, tasks", "return {tasks");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted a call of a verb that is not exported")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(error.rule, "LANG-136");
+    assert_eq!(
+        error.message,
+        "Return the verb that `once` calls from the pattern"
+    );
+    let line = source
+        .lines()
+        .position(|l| l.contains("once(send"))
+        .unwrap();
+    assert_eq!(error.line, line + 1);
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }

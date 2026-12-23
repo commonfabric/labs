@@ -18,9 +18,29 @@ impl<'a> Lower<'a, '_> {
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
-            let RulePrincipal::Writer { scope, .. } = self.plan.rules[&id].principal else {
+            let RulePrincipal::Writer { scope, agent, .. } = self.plan.rules[&id].principal else {
                 continue;
             };
+            // Only an exported verb keeps its identity across versions, and a
+            // sent event names it. Exports are known only once all are lowered.
+            if !agent
+                && self.plan.handlers[&self.plan.rules[&id].handler]
+                    .exported_verb
+                    .is_none()
+            {
+                let message = "Return the verb that `once` calls from the pattern";
+                let site = self
+                    .sites
+                    .iter()
+                    .find(|(_, path)| self.lock.relations.active.get(*path) == Some(&id.0));
+                return Err(match site {
+                    Some(((file, start), _)) => {
+                        self.graph
+                            .error(file, Span::new(*start, *start), "LANG-136", message)
+                    }
+                    None => Error::error("", "LANG-136", message),
+                });
+            }
             let (&query, q) = self
                 .plan
                 .queries
