@@ -437,9 +437,10 @@ mod tests {
     fn a_change_of_the_members_notes_the_instances_with_calls() -> Result<()> {
         use crate::members::{Role, Subject};
         let (_dir, mut store) = two_instances()?;
+        let person = |id| Subject::Principal(crate::events::PrincipalId([id; 32]));
+        store.set_member(person(4), Some(Role::Owner))?;
         evaluated(&mut store)?;
-        let person = Subject::Principal(crate::events::PrincipalId([4; 32]));
-        store.set_member(person, Some(Role::Writer))?;
+        store.set_member(person(5), Some(Role::Writer))?;
         assert_eq!(store.unevaluated_instances()?, [([1; 32], 1)]);
         Ok(())
     }
