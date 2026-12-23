@@ -1177,7 +1177,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<HostResult<()>> {
+    ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let role = peer.access(self)?;
         if !role.can_read() {
@@ -1226,8 +1226,9 @@ impl Live {
             audience: audience.clone(),
             role,
         };
+        let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
-            if let Err(error) = self.project_inherited(
+            match self.project_inherited(
                 peer,
                 reader,
                 *address.instance.as_bytes(),
@@ -1237,7 +1238,8 @@ impl Live {
                 session,
                 labels,
             )? {
-                return Some(Err(error));
+                Ok(inherited) => expiry.include(inherited),
+                Err(error) => return Some(Err(error)),
             }
         } else if let Err(error) = frame.project_reference(
             reader,
@@ -1264,7 +1266,7 @@ impl Live {
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
         }
-        Some(Ok(()))
+        Some(Ok(expiry))
     }
 
     fn project_provider(
@@ -1964,7 +1966,7 @@ impl Live {
                                     String::from_utf16(&output.name.current.to_utf16()).ok()?;
                                 let shape = d
                                     .plan
-                                    .array_result(&contract.outputs[&export], &declaration.plan);
+                                    .field_result(&contract.outputs[&export], &declaration.plan);
                                 if let Ok(mut value) = owner_frame
                                     .export_member(
                                         &declaration,
@@ -2103,7 +2105,7 @@ impl Live {
                         host.world.member_unavailable.insert(slot, flag(false));
                         continue;
                     };
-                    let shape = d.plan.array_result(required, &pd.plan);
+                    let shape = d.plan.field_result(required, &pd.plan);
                     let export_value = frame
                         .export_member(
                             &pd,
@@ -2754,18 +2756,32 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
+/// Reports that a test has to start again, because the freshness interval of
+/// its request ended too early.
+#[cfg(test)]
+const LATE: &str = "The interval ended before the page was open";
+
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
-    foreign_windows(
-        r#"
+    // The interval starts at time zero and ends a few seconds from now. A slow
+    // host can reach the end before the page is open, or while the page reads
+    // the answer again. The next attempt has more time for both.
+    for (seconds, margin) in [(10, 1000), (40, 4000), (160, 16_000)] {
+        let end = (now() / 1000 + seconds) * 1000;
+        let provider = r#"
 import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
-    const answer=generateText({prompt:s.name,freshness_interval_ms:2000});
-    return {title:answer.result??s.name};
+    const answer=generateText({prompt:s.name,freshness_interval_ms:END});
+    return {title:answer.result??answer.error??s.name};
 });
-"#,
-        Check::Freshness,
-    ).await
+"#
+        .replace("END", &end.to_string());
+        match foreign_windows(&provider, Check::Freshness { end, margin }).await {
+            Err(error) if error.to_string() == LATE => {}
+            result => return result,
+        }
+    }
+    Err(LATE.into())
 }
 
 #[cfg(test)]
@@ -2834,6 +2850,18 @@ fn configure_demand(
     let plan = assets.entries[&hash].installed.verified();
     live.application.effects = Arc::new(model_registry(&plan, instance, ceiling)?);
     Ok(())
+}
+
+/// Lets the first key send to the sink of [`model_registry`].
+#[cfg(test)]
+fn send_grant() -> commonfabric_core_store::labels::Grant {
+    commonfabric_core_store::labels::Grant {
+        id: [8; 32],
+        kind: "send".into(),
+        resource: [7; 32],
+        grantee: commonfabric_core_kernel::Atom::User(socket::key(1).did().to_string()),
+        deadline: None,
+    }
 }
 
 #[cfg(test)]
@@ -2986,12 +3014,20 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 enum Check {
     Intersecting,
     WindowDemand,
-    Private { viewer: u8, admitted: bool },
+    Private {
+        viewer: u8,
+        admitted: bool,
+    },
     Sender,
     Wave,
     Windows,
     Clock,
-    Freshness,
+    /// A request whose freshness interval ends at `end`. The page reads the
+    /// answer again `margin` before that. Both are in milliseconds.
+    Freshness {
+        end: u64,
+        margin: u64,
+    },
     Basis,
     Transitive,
     Diamond,
@@ -3305,9 +3341,7 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
     };
     if let Some((viewer, admitted)) = private {
         use commonfabric_core_kernel::Atom;
-        use commonfabric_core_store::{
-            events::PrincipalId, labels::Grant, members::Subject, schema::Role,
-        };
+        use commonfabric_core_store::{events::PrincipalId, members::Subject, schema::Role};
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3345,13 +3379,7 @@ export const Home=pattern((s:PatternState<{title:Default<string,"Ada">}>)=>({tit
                     confidentiality: vec![vec![who]],
                     ..Default::default()
                 })?;
-                tx.record_grant(Grant {
-                    id: [8; 32],
-                    kind: "send".into(),
-                    resource: [7; 32],
-                    grantee: Atom::User(key(1).did().to_string()),
-                    deadline: None,
-                })
+                tx.record_grant(send_grant())
             })?;
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
@@ -3603,20 +3631,6 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
         }
-        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
-            use commonfabric_core_protocol::payload::{Edit, decode_projection};
-            let expected = commonfabric_core_store::schema::Value::text(&text.into());
-            decode_projection(rows, delta)
-                .unwrap()
-                .values()
-                .flatten()
-                .filter_map(|edit| match edit {
-                    Edit::Update { fields, .. } => Some(fields),
-                    _ => None,
-                })
-                .flat_map(|fields| fields.values().flatten())
-                .any(|field| field.value.as_ref() == Some(&expected))
-        }
 
         let (between, _) = install_bound(
             &mut client,
@@ -3683,7 +3697,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Freshness) {
+    if matches!(check, Check::Freshness { .. }) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3880,6 +3894,21 @@ export const Book = pattern((s:PatternState<State>)=>({
             assert!(tokio::time::Instant::now() < deadline, "still busy");
             tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
         }
+    }
+
+    fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let expected = commonfabric_core_store::schema::Value::text(&text.into());
+        decode_projection(rows, delta)
+            .unwrap()
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .any(|field| field.value.as_ref() == Some(&expected))
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
@@ -4149,48 +4178,110 @@ export default Page;
             }
         );
     };
-    if matches!(check, Check::Freshness) {
+    if let Check::Freshness { end, margin } = check {
         let source = space(&note)?;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
             let cache = live.application.foreign.borrow();
             let provider = cache.values().next().unwrap();
-            let end = provider.expiry.0.expect("configured demand deadline");
-            assert_eq!(end, (provider.policy.time / 2 * 2 + 1) as i64);
-            (end + 1) as u64 * 1000
+            let last = provider.expiry.0.expect("configured demand deadline");
+            (last + 1) as u64 * 1000
         };
-        // Start in the first second of the bucket so the warm window
-        // can use the cached projection with the source writer held.
-        let phase = now() % 2000;
-        if phase >= 1000 {
-            tokio::time::sleep(std::time::Duration::from_millis(2000 - phase)).await;
+        let left = |until: u64| std::time::Duration::from_millis(until.saturating_sub(now()));
+
+        // A page of the source shows the answer to its request.
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: source.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "title").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
         }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        shared.turn(source).await?.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            LabelStore::open(&store)?.write(&mut store, |tx| tx.record_grant(send_grant()))?;
+            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+            Ok(live)
+        })?;
+        let mut asking = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        exchange(&mut asking, request.clone()).await;
+        shared.turn(source).await?.slot.update(|live| {
+            live.drive_connectors(
+                &shared.policy,
+                &mut None,
+                std::task::Waker::noop(),
+                &mut None,
+                &mut None,
+            )
+        })?;
+        drop(asking);
+        let mut reader = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+            .await
+            .0;
+        let shown = titles(exchange(&mut reader, request).await);
+
         let reply = exchange(&mut socket, subscribe("headings", false, 1)).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         let expires = deadline(&shared.turn(consumer).await?);
         let held = shared.turn(source).await?;
-        // The last whole second in this bucket still uses the cached answer.
-        tokio::time::sleep(std::time::Duration::from_millis(
-            (expires - 1000).saturating_sub(now()),
-        ))
-        .await;
+        if expires > end || now() + margin >= end {
+            drop(held);
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
+        assert_eq!((expires, shown), (end, vec!["done".to_owned()]));
+        // Shortly before the end, the page still uses the cached answer.
+        tokio::time::sleep(left(end - margin)).await;
         let warm = exchange(&mut socket, window.clone()).await;
+        let late = now() >= end;
+        drop(held);
+        if late {
+            stop.cancel();
+            server.await??;
+            return Err(LATE.into());
+        }
         assert!(
             matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
             "{warm:?}"
         );
-        drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(
-            expires.saturating_sub(now()),
-        ))
-        .await;
-        let reply = exchange(&mut socket, window.clone()).await;
-        assert!(
-            matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
-            "{reply:?}"
-        );
-        assert!(deadline(&shared.turn(consumer).await?) > expires);
+
+        // At the end, both pages change with no message from a client. The
+        // source issues the request again (EFFECT-27), and its page shows the
+        // new answer.
+        for (page, text) in [(&mut reader, Some("second")), (&mut socket, None)] {
+            loop {
+                let wait = left(end) + std::time::Duration::from_secs(30);
+                let update = tokio::time::timeout(wait, socket::receive(page))
+                    .await
+                    .expect("an update with no message from a client");
+                assert!(now() >= end);
+                let ServerMessage::Frame(frame) = update else {
+                    panic!("{update:?}")
+                };
+                let shows = |text| frame.deltas.iter().any(|d| has_text(&d.delta, true, text));
+                if text.is_none_or(shows) {
+                    break;
+                }
+            }
+        }
         stop.cancel();
         server.await??;
         return Ok(());

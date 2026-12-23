@@ -6,7 +6,7 @@ pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
     pub join_responses: bool,
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
@@ -39,6 +39,8 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// The end of the period that the last projection's time inputs hold for.
+    pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
@@ -48,6 +50,24 @@ pub(super) struct Demand {
 pub(super) struct ProjectedEditor {
     field: FieldUse,
     copies: BTreeSet<(ViewId, FieldId)>,
+}
+
+impl Demand {
+    /// Forgets what the previous projection read.
+    pub(super) fn begin(&mut self) {
+        self.targets_read.clear();
+        self.expiry = Default::default();
+    }
+
+    /// The end of the period that the views of the page read at `time`. Every
+    /// view counts if the server evaluates one of them, because the branch
+    /// that shows a list can depend on a view that the browser evaluates.
+    pub(super) fn period_end(&self, plan: &ExecutablePlan, time: u64) -> ProviderExpiry {
+        if self.remote.is_empty() {
+            return Default::default();
+        }
+        ProviderExpiry::views(plan, &self.mounted, time)
+    }
 }
 
 impl ProjectedEditor {
@@ -150,9 +170,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if matches!(rule.trigger, RuleTrigger::Demand { .. })
-                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                {
+                if plan.reply(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -612,6 +630,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             caller_digest: None,
