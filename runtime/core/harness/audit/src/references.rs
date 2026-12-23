@@ -100,24 +100,108 @@ fn exposed(value: &Value, id: &str) -> bool {
     }
 }
 
+/// What the loop takes out of an outcome's view before a model sees it.
+fn identifiers<'a>(
+    returned: &'a ToolOutcome,
+    passed: &'a [&'a HandleEntry],
+) -> impl Iterator<Item = &'a String> {
+    returned
+        .referents
+        .iter()
+        .chain(passed.iter().map(|e| &e.referent))
+        .flat_map(|r| std::iter::once(&r.identity).chain(&r.space))
+        .chain(returned.resources.iter().map(|r| &r.locator))
+}
+
 pub(super) fn redacted(
     view: &ShownView,
     returned: &ToolOutcome,
     passed: &[&HandleEntry],
 ) -> Result<()> {
-    let identifiers = returned
-        .referents
-        .iter()
-        .chain(passed.iter().map(|e| &e.referent))
-        .flat_map(|r| std::iter::once(&r.identity).chain(&r.space))
-        .chain(returned.resources.iter().map(|r| &r.locator));
-    for id in identifiers {
+    for id in identifiers(returned, passed) {
         require(
             !contains(&view.text, id) && !view.fields.as_ref().is_some_and(|v| exposed(v, id)),
             "AGENT-32: private identifier in a model view",
         )?;
     }
     Ok(())
+}
+
+/// A view shown with no cut is the whole view the provider returned, and one
+/// that states a cut starts as that view does. Two views cannot be compared
+/// here: one whose text or fields hold an identifier the loop removed, and
+/// one too large for its event, whose record keeps the text that was shown
+/// in its place beside the provider's raw output.
+pub(super) fn complete(
+    view: &ShownView,
+    returned: &ToolOutcome,
+    entries: &[HandleEntry],
+    passed: &[&HandleEntry],
+) -> Result<()> {
+    let clause = "AUD-20: undisclosed omission";
+    let Some(whole) = &returned.view else {
+        return Ok(());
+    };
+    let mut offered = whole.attachments.iter();
+    require(
+        view.attachments
+            .iter()
+            .all(|shown| offered.any(|attachment| attachment == shown)),
+        clause,
+    )?;
+    let stored = returned.raw.is_some()
+        && whole.fields.is_none()
+        && matches!(whole.text.as_slice(), [Span::Text(text)] if text == &view.text);
+    if stored {
+        return Ok(());
+    }
+    let handle = |index: u32| {
+        let referent = returned.referents.get(index as usize)?;
+        let entry = entries
+            .iter()
+            .find(|e| e.referent.identity == referent.identity)?;
+        Some(entry.handle.as_str())
+    };
+    let mut text = String::new();
+    for span in &whole.text {
+        text.push_str(match span {
+            Span::Text(part) => part,
+            Span::Referent(index) => handle(*index).ok_or(clause)?,
+        });
+    }
+    let mut fields = whole.fields.clone();
+    for position in &whole.field_referents {
+        *fields
+            .as_mut()
+            .and_then(|fields| fields.pointer_mut(&position.pointer))
+            .ok_or(clause)? = handle(position.referent).ok_or(clause)?.into();
+    }
+    if identifiers(returned, passed)
+        .any(|id| contains(&text, id) || fields.as_ref().is_some_and(|v| exposed(v, id)))
+    {
+        return Ok(());
+    }
+    let omitted = whole.attachments.len() - view.attachments.len();
+    text.push_str(&ATTACHMENT_DROPPED.repeat(omitted));
+    require(
+        match &view.cut {
+            None => view.fields == fields && view.text == text,
+            Some(cut) => {
+                let starts = |whole: &str| {
+                    whole
+                        .get(..cut.shown_bytes as usize)
+                        .is_some_and(|shown| view.text == format!("{shown}{}", cut.note()))
+                };
+                // A stored session can hold cuts that counted the fields
+                // and showed only the text.
+                let written = fields.as_ref().map_or(0, |fields| fields.to_string().len());
+                let apart = cut.whole_bytes == (text.len() + written) as u64 && starts(&text);
+                let whole = Cut::whole(text, fields.as_ref());
+                apart || cut.whole_bytes == whole.len() as u64 && starts(&whole)
+            }
+        },
+        clause,
+    )
 }
 
 #[cfg(test)]

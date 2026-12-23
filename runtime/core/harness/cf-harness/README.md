@@ -350,10 +350,16 @@ The audit replays the event log and checks the transcript, reports, decisions,
 usage, labels and handles against it. A failure names the clause on standard
 error and exits unsuccessfully. On success the JSON result reports the scope and
 signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
-a child exported alone. Export its parent to verify delegated authority. A
-session export cannot establish deployment-wide or corpus claims, the contents
+a child exported alone. Export its parent to verify delegated authority.
+`unreferenced_outputs` counts the files under `outputs/` that no event and no
+handle names, which a process that ended while it stored one can leave.
+
+A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The
-paired-world tests compare requests recorded at the gateway.
+paired-world tests compare requests recorded at the gateway. RUN-19 in
+[module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)
+lists what each `AUD` clause checks, and the reason for each number the audit
+does not check.
 
 Closed sessions stay in the store unless `configuration.json` sets `retention`.
 This example keeps them for a day and archives them before removal.

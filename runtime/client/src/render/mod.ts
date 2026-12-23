@@ -32,3 +32,4 @@ export {
   type HandleRead,
   TrustedValue,
 } from "./sinks.ts";
+export { isUrlParameter, type UrlParameters } from "./url-parameter.ts";
