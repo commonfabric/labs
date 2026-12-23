@@ -44,7 +44,8 @@ impl<'a> Window<'a> {
     }
 
     // Every predicate observes membership, including misses after the
-    // prefix has filled. Keep only the requested matches for transfer.
+    // prefix has filled. Keep only the requested matches for transfer. A
+    // predicate over a failed value gives its reason.
     fn include(
         &self,
         item: &Datum,
@@ -52,9 +53,9 @@ impl<'a> Window<'a> {
         membership: &mut TimedLabel,
         labels: &mut LabelDictionary,
         remaining: &mut u64,
-    ) -> Result<bool, Refusal> {
+    ) -> Result<Result<bool, UnavailableReason>, Refusal> {
         let Some((column, needle)) = self.filter else {
-            return Ok(true);
+            return Ok(Ok(true));
         };
         let Value::Record(fields) = &*item.value else {
             return Err(Refusal::InvalidInput);
@@ -76,13 +77,15 @@ impl<'a> Window<'a> {
         let field = fields.get(&column).ok_or(Refusal::InvalidInput)?;
         *membership = join(labels, membership, &item.label)?;
         *membership = join(labels, membership, &field.label)?;
-        let Value::Text(value) = &*field.value else {
-            return Err(Refusal::InvalidInput);
+        let value = match &*field.value {
+            Value::Text(value) => value,
+            Value::Reason(reason) => return Ok(Err(*reason)),
+            _ => return Err(Refusal::InvalidInput),
         };
         *remaining = remaining
             .checked_sub(1 + (value.index_key().len() + needle.index_key().len()) as u64)
             .ok_or(Refusal::Limit)?;
-        Ok(value == needle)
+        Ok(Ok(value == needle))
     }
 }
 
@@ -95,22 +98,31 @@ pub(crate) fn window(
     remaining: &mut u64,
 ) -> Result<(Datum, usize), Refusal> {
     let window = Window::new(args)?;
-    let Value::Array(items) = &*array.value else {
-        return Err(Refusal::InvalidInput);
+    let items = match &*array.value {
+        Value::Array(items) => items,
+        Value::Reason(_) => return Ok((array.clone(), array.value.allocation_bytes())),
+        _ => return Err(Refusal::InvalidInput),
     };
     let mut membership = array.label.clone();
+    let mut failed = None;
     let mut values = Vec::with_capacity(window.count.min(items.len()));
     for item in items {
         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
-        if window.include(item, &Translation::Copy, &mut membership, labels, remaining)?
-            && values.len() < window.count
-        {
-            values.push(item.clone());
+        match window.include(item, &Translation::Copy, &mut membership, labels, remaining)? {
+            Ok(true) if values.len() < window.count => values.push(item.clone()),
+            Ok(_) => {}
+            Err(reason) => failed = failed.or(Some(reason)),
         }
     }
-    let value = Datum::new(Value::Array(values), membership);
+    let value = Datum::new(list(values, failed), membership);
     let bytes = transfer_size(&value)?;
     Ok((value, bytes))
+}
+
+/// A failed element, or one that a predicate cannot decide, makes the whole
+/// list unavailable (VIEW-80).
+fn list(values: Vec<Datum>, failed: Option<UnavailableReason>) -> Value {
+    failed.map_or(Value::Array(values), Value::Reason)
 }
 
 /// Keeps an already admitted executable and its imports alive for one read.
@@ -167,6 +179,7 @@ fn translate(
         | (Translation::Optional(_) | Translation::OptionalColumn(_), Value::Undefined) => {
             return Ok(value.clone());
         }
+        (_, Value::Reason(reason)) => Value::Reason(*reason),
         (Translation::OptionalColumn(ty), _) => {
             Value::Some(translate(value, ty, labels, remaining)?)
         }
@@ -235,7 +248,7 @@ pub fn column(
 }
 
 fn wrap(shape: &MemberResult, value: Datum) -> Datum {
-    if !shape.wrap {
+    if !shape.wrap || matches!(*value.value, Value::Reason(_)) {
         return value;
     }
     let label = value.label.clone();
@@ -257,6 +270,7 @@ fn window_result(
     if window.is_none() && output.rows.len() > MAX_ROWS {
         return Err(Refusal::Limit);
     }
+    let mut failed = None;
     let mut values =
         Vec::with_capacity(window.map_or(output.rows.len(), |w| w.count.min(output.rows.len())));
     for row in &output.rows {
@@ -279,6 +293,13 @@ fn window_result(
             },
             None => &row.record,
         };
+        if let Value::Reason(reason) = *source.value
+            && (shape.sequence || window.is_some())
+        {
+            membership = join(labels, &membership, &source.label)?;
+            failed = failed.or(Some(reason));
+            continue;
+        }
         if let Some(w) = window {
             if !shape.sequence {
                 let (Value::Array(items), [_]) = (&*source.value, output.rows.as_slice()) else {
@@ -292,18 +313,23 @@ fn window_result(
                 };
                 for item in items {
                     *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
-                    if w.include(item, element, &mut membership, labels, remaining)?
-                        && values.len() < w.count
-                    {
-                        values.push(translate(item, element, labels, remaining)?);
+                    match w.include(item, element, &mut membership, labels, remaining)? {
+                        Ok(true) if values.len() < w.count => {
+                            values.push(translate(item, element, labels, remaining)?);
+                        }
+                        Ok(_) => {}
+                        Err(reason) => failed = failed.or(Some(reason)),
                     }
                 }
                 break;
             }
-            if !w.include(source, &shape.value, &mut membership, labels, remaining)?
-                || values.len() >= w.count
-            {
-                continue;
+            match w.include(source, &shape.value, &mut membership, labels, remaining)? {
+                Ok(true) if values.len() < w.count => {}
+                Ok(_) => continue,
+                Err(reason) => {
+                    failed = failed.or(Some(reason));
+                    continue;
+                }
             }
         }
         let mut value = translate(source, &shape.value, labels, remaining)?;
@@ -318,7 +344,7 @@ fn window_result(
         value.label = join(labels, &value.label, &membership)?;
     }
     if shape.sequence || window.is_some() {
-        return Ok(Datum::new(Value::Array(values), membership));
+        return Ok(Datum::new(list(values, failed), membership));
     }
     if values.len() != 1 {
         return Err(Refusal::InvalidInput);
@@ -407,7 +433,16 @@ impl QuerySource {
         let view = &plan.views[&shape.view];
         let mut evaluate = |argument: Option<Datum>, dictionary: &mut LabelDictionary| {
             let mut counters = EvalCounters::default();
+            let floor = match view.label {
+                LabelExpr::Declared { policy } => {
+                    Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
+                }
+                _ => None,
+            };
+            // A reader that goes on past a failed value reads the reasons
+            // here too.
             let output = Evaluator {
+                isolated: reader.isolated,
                 provider_indexes: Some(Lookup {
                     query: view.query,
                     plan: &plan,
@@ -430,15 +465,20 @@ impl QuerySource {
                 dictionary,
                 *remaining,
                 &mut counters,
-            )?;
+            );
+            // The reader pays for a failed query too.
             *remaining = remaining
                 .checked_sub(counters.fuel_used)
                 .ok_or(Refusal::Limit)?;
-            let floor = match view.label {
-                LabelExpr::Declared { policy } => {
-                    Some(self.world.policies.get(&policy).ok_or(Refusal::Refused)?)
+            let output = match output {
+                Err(error) if reader.isolated && error != Refusal::Limit => {
+                    let mut failed = counters.take_failure_or_bound().ok_or(error)?;
+                    if let Some(floor) = floor {
+                        failed.label = join(dictionary, &failed.label, floor)?;
+                    }
+                    return Ok((failed, 0));
                 }
-                _ => None,
+                output => output?,
             };
             let answer = window_result(
                 &shape,
@@ -521,6 +561,104 @@ mod tests {
                 assert!(matches!(&*projected.value, Value::Undefined));
             }
         }
+    }
+
+    #[test]
+    fn a_reader_pays_for_a_query_of_another_instance_that_fails() {
+        let verified = |source: &str| {
+            let CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } = compile_in_process(&CompileRequest {
+                entry: "main.ts".into(),
+                modules: [("main.ts".into(), source.into())].into(),
+                lock: None,
+                edits: Default::default(),
+                lock_mode: LockMode::Init,
+                limits: Default::default(),
+            })
+            else {
+                panic!("{source}")
+            };
+            let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+            let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
+            Rc::new(plan.unwrap())
+        };
+        let provider = verified(
+            r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+const count = (text: string): number => {
+  let n = 0;
+  for (const word of text.split(" ")) n += word.length;
+  return n;
+};
+const check = (n: number): void => { if (n > 6) throw new Error("long"); };
+export const Page = pattern((s: PatternState<{title: string}>) => ({
+  detail: (q: {text: string}) => { check(count(q.text)); return {text: q.text}; },
+}));"#,
+        );
+        let reader = verified(
+            r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = {detail: (q: {text: string}) => {text: string}};
+export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
+  shown: s.card.detail({text: "a b c d"}).text,
+}));"#,
+        );
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User("reader".into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            0,
+        );
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let source = QuerySource::new(
+            provider,
+            World::default(),
+            session.clone(),
+            None,
+            public.clone(),
+        );
+        let reader = reader.verified();
+        let contract = reader.interface.requires.values().next().unwrap();
+        let method = *contract.queries.keys().next().unwrap();
+        let world = World::default();
+        let (bindings, authority) = Default::default();
+        let mut call = |text: &str| {
+            let text = Datum::new(Value::Text(text.into()), public.clone());
+            let args = [Datum::new(
+                Value::Record([(0, text)].into()),
+                public.clone(),
+            )];
+            let mut fuel = 1_000_000;
+            let evaluator = Evaluator {
+                isolated: true,
+                ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
+            };
+            let (value, _) = source
+                .call(
+                    &evaluator,
+                    contract,
+                    Member::Method(method),
+                    &args,
+                    &mut labels,
+                    &mut fuel,
+                )
+                .unwrap();
+            (value.reason().is_some(), 1_000_000 - fuel)
+        };
+        let (failed, answered) = call("a b c d");
+        assert!(!failed);
+        // It throws after the same work on one word more.
+        let (failed, spent) = call("aa bb cc dd");
+        assert!(failed);
+        assert!(spent * 2 > answered, "{spent} of {answered}");
     }
 
     #[test]

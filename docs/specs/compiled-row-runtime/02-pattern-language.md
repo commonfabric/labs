@@ -1714,7 +1714,7 @@ declarations. Compiling a pattern requires no TypeScript type check.
   that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
-    value it is a fault, so the view that reads the value is unavailable. The
+    value it is a fault, so that value is unavailable (VIEW-79). The
     message gives the place in the value, the declared kind and the kind
     found, for example `JSON.parse at items[3].count: expected a number,
     found a string`. It lists at most 8 declared values and has at most 500
