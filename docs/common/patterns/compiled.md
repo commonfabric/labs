@@ -233,6 +233,13 @@ writing. Keep any role requirements on both.
 Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
+**Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
+`Private` value only when its edit handler writes that field and nothing else.
+If the handler also writes another field, the runtime withholds the value and
+the control goes blank while the person types. Derive the other values in the
+view. For example, a search box writes `s.query`, and the view passes
+`s.query` to `searchText`.
+
 **Model requests.** `generateText` and `generateObject` use a rule whose
 response persists. Neither the request nor the condition that triggers it
 can read `PerSession` state. For example, a bakery can ask about its shared
