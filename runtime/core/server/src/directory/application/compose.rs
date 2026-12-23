@@ -2188,11 +2188,15 @@ impl Effects {
 }
 
 /// Accepts only the linked declaration at this verified creation site.
-/// A collection argument must be one of the source's actual bound inputs.
+/// A collection argument must be one of the source's actual bound inputs, and
+/// `borrowed` names the owner of each one that was passed to the source.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn child(
     live: &Live,
+    peer: &Peer,
     installed: &InstancePlan,
     parent: [u8; 32],
+    borrowed: &BTreeMap<RelationId, [u8; 32]>,
     entry: &Staged,
     world: &World,
     labels: &LabelDictionary,
@@ -2221,11 +2225,49 @@ pub(super) fn child(
         lock: &source.lock,
         name,
     };
-    Child::linked(&d, &provider, parent, entry, world, labels, classes).map(|(child, _)| child)
+    let edge = |input: InputId, kind: &RefKind, value: &Value| -> HostResult<InstanceSource> {
+        let (instance, provider, interface) = match *kind {
+            RefKind::Collection { row_type } => {
+                let mut relations = provider.plan.relations.iter();
+                let relation = relations.find(|(_, def)| def.row_type == row_type);
+                let owner = relation.and_then(|(id, _)| borrowed.get(id)).copied();
+                let hash = match owner {
+                    Some(id) => {
+                        let owner = live.instance_plan(peer, id, None);
+                        owner.ok_or("Missing collection owner")?.hash
+                    }
+                    None => installed.hash,
+                };
+                (owner.unwrap_or(parent), hash, row_type.0)
+            }
+            RefKind::Instance { interface } => {
+                let Value::Reference(Reference::Handle(id)) = value else {
+                    return Err("Missing handle".into());
+                };
+                let id = *id.as_bytes();
+                let checked = inputs::validate_handle(live, peer, hash, plan, interface, id);
+                let hash = checked.map_err(|_| "Refused instance reference")?;
+                (id, hash, interface.0)
+            }
+            _ => return Err("Unresolved binding".into()),
+        };
+        Ok(InstanceSource {
+            instance,
+            consumer: hash.0,
+            provider: provider.0,
+            input: input.0,
+            interface,
+            label: 0,
+        })
+    };
+    Child::linked(&d, &provider, parent, entry, world, labels, classes, edge)
+        .map(|(child, _)| child)
 }
 
 impl Child {
-    /// Checks a static creation and builds its durable bindings and initial state.
+    /// Checks a static creation and builds its durable bindings and initial
+    /// state. `edge` resolves a reference to a collection or an instance.
+    #[allow(clippy::too_many_arguments)]
     pub fn linked(
         caller: &Declaration,
         provider: &Declaration,
@@ -2234,6 +2276,7 @@ impl Child {
         world: &World,
         labels: &LabelDictionary,
         classes: &LabelStore,
+        edge: impl Fn(InputId, &RefKind, &Value) -> HostResult<InstanceSource>,
     ) -> HostResult<(Self, crate::exec_core::composition::State)> {
         if !entry.bound_verbs.is_empty() {
             return Err("Creation requires captured endpoints".into());
@@ -2280,17 +2323,10 @@ impl Child {
             let label = classes
                 .find_class(labels.resolve(&v.label)?)
                 .ok_or("Unknown child label")?;
-            let source = match provider.plan.types[ty.0 as usize] {
-                TypeDef::Reference {
-                    kind: RefKind::Collection { row_type },
-                } if label == 0 => Source::Instance(InstanceSource {
-                    instance: parent,
-                    consumer: hash.0,
-                    provider: caller.plan.hash().0,
-                    interface: row_type.0,
-                    input: input.0,
-                    label,
-                }),
+            let source = match &provider.plan.types[ty.0 as usize] {
+                TypeDef::Reference { kind } if label == 0 => {
+                    Source::Instance(edge(input, kind, &v.value)?)
+                }
                 TypeDef::Reference { .. } => return Err("Unresolved binding".into()),
                 _ => Source::Value(Labeled {
                     value: client::encode_field(&provider.plan, ty, v)

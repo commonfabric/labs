@@ -990,6 +990,15 @@ pub(super) fn invocation(
                     .values()
                     .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
     });
+    // The directory writer finds the owner of state that another instance
+    // passed to this one.
+    let passed = installed.plan.handlers.get(&handler).is_some_and(|h| {
+        let effects = &h.effects;
+        !(effects.writes.is_empty()
+            && effects.writes_through_parameters.is_empty()
+            && effects.creates.is_empty()
+            && effects.removes.is_empty())
+    }) && holds_passed_state(live, instance, &installed.plan);
     // The queue settles every event it runs. The directory writer can leave
     // one unsettled while it lacks an instance on another server.
     let references = !installed.plan.interface.requires.is_empty()
@@ -1000,6 +1009,7 @@ pub(super) fn invocation(
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     (directory_only
+        || passed
         || directory_mounted
         || references
         || event.evidence.is_some()
@@ -1007,6 +1017,37 @@ pub(super) fn invocation(
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
+}
+
+/// Whether another instance owns a list or a field of this one.
+fn holds_passed_state(live: &Live, instance: SpaceId, plan: &ExecutablePlan) -> bool {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{RefKind, TypeDef},
+    };
+    use commonfabric_core_store::instances::Source;
+    let queue = live.engine.as_ref();
+    if let Some(held) = queue.and_then(|e| e.core.borrow().holds_passed_state(&instance)) {
+        return held;
+    }
+    let read =
+        |s: &commonfabric_core_store::binding::Snapshot<'_>| s.bindings(Id::from_bytes(instance));
+    let bindings = live.core.store().read(read).unwrap_or_default();
+    bindings
+        .iter()
+        .any(|(input, binding)| match binding.source {
+            Source::Reference(_) => true,
+            Source::Instance(_) => plan.inputs.get(input).is_some_and(|slot| {
+                let ty = &plan.types[slot.ty.0 as usize];
+                matches!(
+                    ty,
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { .. }
+                    }
+                )
+            }),
+            _ => false,
+        })
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an

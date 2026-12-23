@@ -223,6 +223,340 @@ async fn removing_a_collection_owner_only_blocks_the_borrower() {
     server.stop().await;
 }
 
+/// A page that creates an editor over its own list.
+const EDITORS: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Verb,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Row {title:string}
+interface Tools {add:Verb<{}>;rename:Verb<{}>;clear:Verb<{}>}
+type Rows={items:Row[]};
+const add=handler<{},Rows>((_,s)=>{s.items.push({title:"added"});});
+const rename=handler<{},Rows>((_,s)=>{for(const row of s.items) row.title=row.title+"!";});
+const clear=handler<{},Rows>((_,s)=>{for(const row of s.items.slice()) s.items.remove(row);});
+export const Editor=pattern<Rows,Tools>((s:PatternState<Rows>)=>({
+    add:add(s), rename:rename(s), clear:clear(s),
+    [UI]:<div>{s.items.map(row=><p>{row.title}</p>)}</div>
+}));
+type State=Rows&{editors:Default<{editor:InstanceRef<Tools>}[],[]>};
+const make=handler<{},State>((_,s)=>{
+    const editor:InstanceRef<Tools>=Editor({items:s.items});
+    s.editors.push({editor});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), add:add(s), rename:rename(s), clear:clear(s),
+    [UI]:<div>{s.items.map(row=><p>{row.title}</p>)}</div>
+}));
+"#;
+
+/// The editor that `make` created in the page. The server must not run.
+fn created_editor(dir: &Path, target: Space, page: &PlanLock) -> Space {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::schema::{RelationKey, Value as Stored};
+    let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
+    let relation = page.relations.active["entry#Page.editors"];
+    let field = page.fields[&relation].active["editor"];
+    let key = RelationKey {
+        lineage: LineageId(hex::decode(&page.lineage).unwrap().try_into().unwrap()),
+        relation: RelationId(relation),
+    };
+    let rows = Store::open(database)
+        .unwrap()
+        .read(|s| s.scan_relation(key));
+    let row = rows.unwrap().pop().unwrap();
+    let Some(Stored::Ref(editor)) = row.fields.get(&field) else {
+        panic!("{row:?}")
+    };
+    (target.0, *editor)
+}
+
+/// Whether the page shows each title.
+async fn titles(server: &Server, page: (Space, &PlanLock), expected: &[(&str, bool)]) {
+    let ServerMessage::First(first) = open(server, 1, page.0, page.1).await else {
+        panic!("the page does not open")
+    };
+    for (title, shown) in expected {
+        assert_eq!(contains_value(&first.rows, text(title)), *shown, "{title}");
+    }
+}
+
+async fn refusal(socket: &mut Socket, target: Space, name: &str, nonce: u8) -> ReasonClass {
+    let verb = unit_event(socket, target, name, nonce).await;
+    let reply = invoke(socket, verb).await;
+    match &reply.replies[0].kind {
+        Outcome::Rejected { reason } | Outcome::Refused { reason } => reason.class(),
+        Outcome::Receipt(receipt) => match &receipt.disposition {
+            Disposition::Refused { reason } => reason.class(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Changes the list of `page` through `editor`, an instance that was passed it.
+async fn change_passed_list(
+    server: &Server,
+    owner: &mut Socket,
+    page: (Space, &PlanLock),
+    editor: Space,
+) {
+    invoke_unit(owner, editor, "add", 20).await;
+    titles(server, page, &[("source", true), ("added", true)]).await;
+    // The page owns the row that its editor added.
+    invoke_unit(owner, page.0, "rename", 21).await;
+    titles(server, page, &[("source!", true), ("added!", true)]).await;
+    invoke_unit(owner, editor, "rename", 22).await;
+    titles(server, page, &[("source!!", true), ("added!!", true)]).await;
+
+    // A reader of the space may change the list through neither instance.
+    commit(owner, page.0, 23, SpaceVerb::Grant(person(2), Role::Reader)).await;
+    let mut reader = server.connect(2).await;
+    let direct = refusal(&mut reader, page.0, "add", 24).await;
+    assert_eq!(refusal(&mut reader, editor, "add", 25).await, direct);
+    titles(server, page, &[("added", false)]).await;
+
+    let source = EDITORS.replace("<p>{row.title}</p>", "<b>{row.title}</b>");
+    let lock = page.1.to_json().unwrap().into_bytes();
+    let saved = save(
+        owner,
+        page.0,
+        &source,
+        Some(lock),
+        options(26, Condition::ExpectedRevision(1)),
+    )
+    .await;
+    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+    invoke_unit(owner, editor, "add", 27).await;
+    titles(server, page, &[("added!!", true), ("added", true)]).await;
+
+    let remove = event(page.0, 28, SpaceVerbId::Remove, one(editor.1), None);
+    assert_eq!(result(&invoke(owner, remove).await), &Value::Unit);
+    titles(server, page, &[("added!!", true), ("added", true)]).await;
+    invoke_unit(owner, page.0, "rename", 29).await;
+    titles(server, page, &[("added!!!", true), ("added!", true)]).await;
+}
+
+/// LANG-59. A row that a borrower adds belongs to the owner of the list.
+#[tokio::test]
+async fn an_instance_changes_a_list_that_another_instance_passed_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, EDITORS, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    let b = instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await;
+    change_passed_list(&server, &mut owner, (a, &page), b).await;
+    server.stop().await;
+}
+
+/// The parent owns the list, or was passed it itself.
+#[tokio::test]
+async fn a_created_child_changes_the_list_that_its_parent_passed_to_it() {
+    for borrowed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let page = pattern(&mut owner, target, EDITORS, 1).await;
+        let list = [("items", items(&page, "source"))];
+        let a = instance(&mut owner, target, &page, 2, &list).await;
+        let parent = if borrowed {
+            instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await
+        } else {
+            a
+        };
+        invoke_unit(&mut owner, parent, "make", 4).await;
+        server.stop().await;
+        let editor = created_editor(dir.path(), target, &page);
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        change_passed_list(&server, &mut owner, (a, &page), editor).await;
+        server.stop().await;
+    }
+}
+
+/// A created child keeps its plan, which has the policies that the list had
+/// at that time.
+#[tokio::test]
+async fn a_created_child_writes_a_list_only_under_the_policies_of_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, EDITORS, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    invoke_unit(&mut owner, a, "make", 3).await;
+    server.stop().await;
+    let editor = created_editor(dir.path(), target, &page);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let upgrade = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), writers_named().into_bytes())].into(),
+            lock: Some(page.to_json().unwrap().into_bytes()),
+        },
+    };
+    let upgraded = options(4, Condition::ExpectedRevision(1));
+    let (saved, _) = save_message(&mut owner, upgrade, upgraded).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    invoke_unit(&mut owner, a, "add", 5).await;
+    let reason = refusal(&mut owner, editor, "add", 6).await;
+    assert_eq!(reason, ReasonClass::Policy);
+    server.stop().await;
+}
+
+/// The editors with a list that only `add` may write.
+fn writers_named() -> String {
+    EDITORS.replace(
+        "type Rows={items:Row[]}",
+        "type Rows={items:WriteAuthorizedBy<Row[],typeof add>}",
+    )
+}
+
+#[tokio::test]
+async fn a_created_child_reads_an_instance_that_its_parent_passed_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let shown = instance(&mut owner, target, &card, 2, &[("title", text("passed"))]).await;
+    let source = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Card {title:string}
+interface Shown {title:string}
+type Input={card:InstanceRef<Card>};
+export const Reader=pattern<Input,Shown>((s:PatternState<Input>)=>({title:s.card.title,[UI]:<p>{s.card.title}</p>}));
+type State=Input&{editors:Default<{editor:InstanceRef<Shown>}[],[]>};
+const make=handler<{},State>((_,s)=>{
+    const editor:InstanceRef<Shown>=Reader({card:s.card});
+    s.editors.push({editor});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), [UI]:<div>{s.editors.map(row=><p>{row.editor.title}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 3).await;
+    let a = instance(
+        &mut owner,
+        target,
+        &page,
+        4,
+        &[("card", Value::Ref(shown.1))],
+    )
+    .await;
+    invoke_unit(&mut owner, a, "make", 5).await;
+    titles(&server, (a, &page), &[("passed", true)]).await;
+    server.stop().await;
+}
+
+/// LANG-59. The field stays in the row of the instance that owns it, and only
+/// a handler that its author named may write a field with a writer condition.
+#[tokio::test]
+async fn a_handler_sets_a_field_that_another_instance_passed_to_it() {
+    let named = EDITORS.replace(
+        "{title:string}",
+        "{title:WriteAuthorizedBy<string,typeof rename>}",
+    );
+    for (provider, allowed) in [(EDITORS, true), (&*named, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let list = pattern(&mut owner, target, provider, 1).await;
+        let rows = [("items", items(&list, "source"))];
+        let a = instance(&mut owner, target, &list, 2, &rows).await;
+        let page = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={title:string;count:Default<number,0>};
+const change=handler<{},State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
+export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<p>{s.title}{s.count}</p>}));
+"#;
+        let page = pattern(&mut owner, target, page, 3).await;
+        let app = instance(&mut owner, target, &page, 4, &[("title", text("own"))]).await;
+        let ServerMessage::First(first) = open(&server, 1, a, &list).await else {
+            panic!("the list does not open")
+        };
+        let [row] = ids(&first.rows)[..] else {
+            panic!("expected one row")
+        };
+        let relation = list.relations.active["entry#Page.items"];
+        let field = list.fields[&relation].active["title"];
+        let fields = page.fields.values();
+        let local = *fields.clone().find_map(|f| f.active.get("title")).unwrap();
+        let link = Value::Record(
+            [
+                (1, Value::Ref(row)),
+                (2, Value::Int(0)),
+                (3, Value::Bytes(a.1.to_vec())),
+                (4, Value::Int(relation.into())),
+                (5, Value::Int(field.into())),
+                (6, Value::Record([(local, Value::Int(field.into()))].into())),
+            ]
+            .into(),
+        );
+        let input = page.exports.active["input:entry#Page.title"];
+        bind_input(&mut owner, target, app.1, input, 5, link).await;
+        titles(&server, (app, &page), &[("source", true)]).await;
+        if allowed {
+            invoke_unit(&mut owner, app, "change", 6).await;
+        } else {
+            let reason = refusal(&mut owner, app, "change", 6).await;
+            assert_eq!(reason, ReasonClass::Policy);
+        }
+        for shown in [(app, &page), (a, &list)] {
+            titles(
+                &server,
+                shown,
+                &[("source!", allowed), ("source", !allowed)],
+            )
+            .await;
+        }
+        commit(
+            &mut owner,
+            target,
+            7,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+        let mut reader = server.connect(2).await;
+        refusal(&mut reader, app, "change", 8).await;
+        titles(
+            &server,
+            (a, &list),
+            &[("source!", allowed), ("source", !allowed)],
+        )
+        .await;
+        server.stop().await;
+    }
+}
+
+/// The author of the list chooses the handlers that write it, and the choice
+/// holds also where the list is passed.
+#[tokio::test]
+async fn a_passed_list_keeps_its_writer_condition() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, &writers_named(), 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    let b = instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await;
+    invoke_unit(&mut owner, b, "add", 4).await;
+    assert_eq!(
+        refusal(&mut owner, b, "rename", 5).await,
+        ReasonClass::Policy
+    );
+    titles(
+        &server,
+        (a, &page),
+        &[("source", true), ("added", true), ("source!", false)],
+    )
+    .await;
+    server.stop().await;
+}
+
 fn alice() -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(did(&id(1)))]],

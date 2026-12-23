@@ -103,6 +103,11 @@ impl DirectoryInputs {
             .unwrap_or(self.instance)
     }
 
+    /// Whether another instance owns a list or a field of this one.
+    pub(super) fn passed(&self) -> bool {
+        !self.borrowed.is_empty() || self.external().next().is_some()
+    }
+
     pub(super) fn instances(
         &self,
     ) -> impl Iterator<Item = &commonfabric_core_store::instances::InstanceSource> {

@@ -316,10 +316,8 @@ impl Inputs {
                     if peer.session.acts_for
                         || !peer.verified.unrestricted()
                         || !peer.access(live).is_some_and(|role| role.can_read())
-                        || !matches!(&def.kind, InputKind::Reference{writes,..} if writes.is_empty())
                         || rel.policies.authorship.is_some()
                         || rel.policies.represented_principal.is_some()
-                        || rel.policies.authorized_writers.is_some()
                         || rel.fields.values().any(|field| {
                             field.floor.is_some()
                                 || field.write_ceiling.is_some()

@@ -137,6 +137,24 @@ the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
+## Pass a list or a field to another instance
+
+A handler can create an instance and pass it a list of its own pattern, as in
+`const editor: InstanceRef<Tools> = Editor({ items: s.items })`. Declare the row
+type as an `interface`, and the list without a `Default`. Both instances read
+and write the same rows. A row that the new instance adds belongs to the owner
+of the list, so it stays when the new instance is removed.
+
+A change through the new instance needs the access that a change in the owner
+needs, and a `WriteAuthorizedBy` condition holds in both. A created instance
+keeps the version of the pattern that created it. If the owner later declares
+other policies for the list, the created instance can still read the list, and
+the server refuses its changes.
+
+The same holds for a field that a binding takes from another instance. A handler
+that sets the field changes the row that holds it. If the author of that row
+named the handlers that may write the field, no handler of another pattern can.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

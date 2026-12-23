@@ -3708,6 +3708,13 @@ impl ExecSpaceCore {
             .unwrap_or_default()
     }
 
+    /// Whether another instance owns a list or a field of `instance`, if this
+    /// queue serves it.
+    pub(crate) fn holds_passed_state(&self, instance: &[u8; 32]) -> Option<bool> {
+        let state = self.bindings.installations.get(instance)?;
+        Some(state.selection.directory.as_ref()?.passed())
+    }
+
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
         self.bindings.peers.get(&id).is_some_and(|peer| {
             peer.demand.values().any(|d| {

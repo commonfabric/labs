@@ -279,7 +279,7 @@ impl Edits {
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
                 if directory.borrowed.contains_key(&r) {
-                    return Err("Borrowed collection is read-only".into());
+                    return Err("The directory writer changes a passed collection".into());
                 }
                 crate::directory::application::owner(instance, actor.principal.0, *scope)
             } else if *scope == Scope::PerSpace {

@@ -41,6 +41,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
+mod passed;
 pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
@@ -3218,8 +3219,10 @@ impl Execution<'_> {
                         return Err(ReasonClass::Policy);
                     }
                     let child = if entry.bound_verbs.is_empty() {
+                        let peer = peer.ok_or(ReasonClass::Policy)?;
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, peer, installed, instance, &borrowed, entry, &world, &labels,
+                            &classes,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3427,7 +3430,8 @@ impl Execution<'_> {
                     lineage: plan.header.lineage,
                     relation,
                 };
-                let owner = owner(instance, actor.0, plan.relations[&relation].scope);
+                let holder = borrowed.get(&relation).copied().unwrap_or(instance);
+                let owner = owner(holder, actor.0, plan.relations[&relation].scope);
                 effects.positions.push(((key, owner), next));
             }
         }
@@ -3462,12 +3466,59 @@ impl Execution<'_> {
                 Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let mut indexes = BTreeMap::new();
-        for k in changed {
-            if borrowed.contains(&k.relation) {
-                return Err(ReasonClass::Policy);
+        let mut visibility = |key: RelationKey, def: &RelationDef, row: &mut Row| {
+            let keys = match indexes.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| s.indexes(key))
+                        .map_err(|_| ReasonClass::Invalid)?,
+                ),
+            };
+            let mut staged = staged_labels.borrow_mut();
+            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            for &index in keys.iter() {
+                let shape = row
+                    .index_label(def, index, |id| {
+                        classes
+                            .class_shape(id)
+                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
+                    })
+                    .ok_or(ReasonClass::Policy)?;
+                let id = if let Some(id) = classes.find_class(&shape) {
+                    id
+                } else {
+                    // Branches record rows without installing staged classes.
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Policy);
+                    }
+                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
+                        staged.push(shape);
+                        staged.len() - 1
+                    });
+                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
+                };
+                row.visibility.insert(index, id);
             }
+            Ok::<_, ReasonClass>(())
+        };
+        let mut lenders = BTreeMap::new();
+        let mut passed = Vec::new();
+        for k in changed {
             let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
+            let holder = match borrowed.get(&k.relation) {
+                None => instance,
+                Some(&id) => {
+                    if let std::collections::btree_map::Entry::Vacant(lender) =
+                        lenders.entry(k.relation)
+                    {
+                        lender.insert(passed::list_owner(self.live, peer, id, plan, k.relation)?);
+                    }
+                    id
+                }
+            };
             let partition = match def.scope {
                 Scope::PerSpace => {
                     space = !session_only;
@@ -3483,7 +3534,7 @@ impl Execution<'_> {
             let owner = if configured {
                 actor.0
             } else {
-                owner(instance, actor.0, def.scope)
+                owner(holder, actor.0, def.scope)
             };
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                 Some(row.clone())
@@ -3553,7 +3604,7 @@ impl Execution<'_> {
                         .iter()
                         .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field))
                     {
-                        return Err(ReasonClass::Policy);
+                        passed.push((column, v.clone()));
                     }
                     continue;
                 }
@@ -3661,51 +3712,43 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            let keys = match indexes.entry(relation) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                    self.reader
-                        .borrow_mut()
-                        .read(|s| s.indexes(relation))
-                        .map_err(|_| ReasonClass::Invalid)?,
-                ),
-            };
-            let mut staged = staged_labels.borrow_mut();
-            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
-            for &index in keys.iter() {
-                let shape = stored
-                    .index_label(def, index, |id| {
-                        classes
-                            .class_shape(id)
-                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
-                    })
-                    .ok_or(ReasonClass::Policy)?;
-                let id = if let Some(id) = classes.find_class(&shape) {
-                    id
-                } else {
-                    // Branches record rows without installing staged classes.
-                    if installed.branch.is_some() {
-                        return Err(ReasonClass::Policy);
-                    }
-                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
-                        staged.push(shape);
-                        staged.len() - 1
-                    });
-                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
-                };
-                stored.visibility.insert(index, id);
-            }
+            let lent = lenders.get(&k.relation);
+            let def = lent.map_or(def, |plan| &plan.relations[&k.relation]);
+            visibility(relation, def, &mut stored)?;
             overlay.upserts.push((relation, stored));
+        }
+        for (column, value) in passed {
+            if installed.branch.is_some() {
+                return Err(ReasonClass::Policy);
+            }
+            let (key, mut row, plan) = passed::field(
+                self,
+                peer,
+                instance,
+                plan,
+                &policy,
+                &column,
+                &value,
+                class,
+                &mut overlay,
+            )?;
+            visibility(key, &plan.relations[&key.relation], &mut row)?;
+            overlay.upserts.push((key, row));
+            space = true;
         }
         // Include all versions and user partitions of an owner's markers in
         // the deletion batch, so undo and log replay restore them together.
         let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
-        let markers = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
-            self.reader
-                .borrow_mut()
-                .read(|s| s.scan_relation(marker))
-                .map_err(|_| ReasonClass::Invalid)
-        })?;
+        let mut markers = std::collections::BTreeSet::new();
+        for plan in std::iter::once(plan).chain(lenders.values().map(|plan| &**plan)) {
+            let owned = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
+                self.reader
+                    .borrow_mut()
+                    .read(|s| s.scan_relation(marker))
+                    .map_err(|_| ReasonClass::Invalid)
+            })?;
+            markers.extend(owned);
+        }
         overlay.deletes.extend(markers);
         if let Disposition::Committed {
             positions: next, ..
