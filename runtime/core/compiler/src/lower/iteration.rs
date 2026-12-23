@@ -16,6 +16,7 @@ enum Lookup {
 fn reads_held_values(instructions: &[Instruction]) -> bool {
     instructions.iter().all(|i| match &i.operation {
         Operation::Constant { .. }
+        | Operation::Null
         | Operation::LocalGet { .. }
         | Operation::RecordGet { .. }
         | Operation::RowGet { .. }
@@ -29,6 +30,15 @@ fn reads_held_values(instructions: &[Instruction]) -> bool {
         Operation::If { yes, no, .. } => {
             no.body.exit == Exit::InvalidValue && reads_held_values(&yes.body.instructions)
         }
+        // The same for a value whose type allows `null`.
+        Operation::Switch {
+            arms,
+            default: None,
+            ..
+        } => arms.values().all(|arm| {
+            arm.body.exit == Exit::InvalidValue || reads_held_values(&arm.body.instructions)
+        }),
+        Operation::UnionGet { .. } => true,
         _ => false,
     })
 }
@@ -766,10 +776,11 @@ impl<'a> Lower<'a, '_> {
             };
             let field = FieldId(*self.lock.fields[&relation.0].active.get(&name)?);
             let def = &rel.fields[&field];
+            let ty = self.nullable_payload(def.ty.ty).unwrap_or(def.ty.ty);
             (def.ty.requires_integrity.is_none()
                 && def.nested_path.is_none()
                 && matches!(
-                    self.plan.types[def.ty.ty.0 as usize],
+                    self.plan.types[ty.0 as usize],
                     TypeDef::Bool
                         | TypeDef::Number
                         | TypeDef::Int
@@ -832,6 +843,7 @@ impl<'a> Lower<'a, '_> {
                 Expression::StringLiteral(_)
                     | Expression::NumericLiteral(_)
                     | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral(_)
             );
             if !literal && !matches!(root, Expression::Identifier(_)) {
                 return Ok(Lookup::Scan(SCAN_KEY));
@@ -870,11 +882,18 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
             // The checker can know that a value is present although its
-            // declaration allows `undefined`.
+            // declaration allows `undefined`. A `null` is a value to look for.
             let read = self.expr(&mut candidate, value)?;
-            let mut bound = self.present(&mut candidate, read)?;
+            let mut bound = self.present_or(&mut candidate, read, None)?;
             let held = reads_held_values(&candidate.block.instructions[start..]);
-            if bound.ty != ty && self.names_cases(ty, &checked) {
+            // The key of a field that can be `null` has the field's type.
+            let (column, value) = match (self.nullable_payload(ty), &checked) {
+                (Some(payload), Ty::Nullable(value)) => (payload, &**value),
+                (Some(payload), value) => (payload, value),
+                (None, value) => (ty, value),
+            };
+            let null = column != ty && self.is_null(bound.ty);
+            if bound.ty != ty && (bound.ty == column || null || self.names_cases(column, value)) {
                 bound = self.convert_checked_value(&mut candidate, bound, ty, Some(&checked))?;
             }
             if bound.ty != ty {

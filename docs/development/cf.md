@@ -539,6 +539,11 @@ For `bytes`, use a hex string such as `"0080ff"` or `""` for empty bytes.
 On the main line, use a row address from a read or creation receipt in
 the same space for a row reference.
 
+A field of type `string | null` prints as `{"tag":0,"value":null}` when it holds
+`null`, and as `{"tag":1,"value":"milk"}` when it holds text. With `--named` it
+prints as `null` or `"milk"`. An argument of such a type takes either `null` or
+the plain value.
+
 Use JSON strings for text. If the text contains an unpaired UTF-16
 surrogate, use `{"utf16":[55296,97]}` for a lone high surrogate followed
 by `a`, for example. The array holds every code unit of the string as an

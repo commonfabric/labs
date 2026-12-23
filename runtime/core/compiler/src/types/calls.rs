@@ -1704,7 +1704,7 @@ fn decodable(t: &Ty) -> bool {
         T::Record(fields) | T::Row(_, fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && decodable(&f.ty)),
-        T::Optional(t) | T::Array(t, _) => decodable(t),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, _) => decodable(t),
         _ => false,
     }
 }

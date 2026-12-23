@@ -2959,18 +2959,32 @@ impl<'a> Lower<'a, '_> {
                     {
                         Binding::Field(name)
                     } else if decl.type_annotation.is_some()
-                        && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
                         && let Some(id) = decl
                             .id
                             .get_binding_identifier()
                             .and_then(|i| i.symbol_id.get())
-                        && let Some(Ty::Record(fields)) =
-                            self.graph.facts.bindings.get(&(f.file.clone(), id))
-                        && fields.values().all(|field| field.attributes.is_empty())
+                        && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
+                        && match declared {
+                            Ty::Record(fields) => {
+                                matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                                    && fields.values().all(|field| field.attributes.is_empty())
+                            }
+                            // The checker keeps the declared type here.
+                            _ => {
+                                declared.admits_null()
+                                    && !matches!(
+                                        declared.present(),
+                                        Ty::Row(..) | Ty::Ref(_) | Ty::View
+                                    )
+                            }
+                        }
                     {
                         // The annotation supplies the enum and union tags that
                         // a literal alone cannot encode in the record slots.
-                        let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                        let declared = declared.clone();
+                        let file = f.file.clone();
+                        self.copies_rows(f, e, &file, &decl.id);
+                        let ty = self.scalar(&declared)?;
                         Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
                         let file = f.file.clone();

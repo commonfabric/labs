@@ -296,9 +296,14 @@ string.
 `undefined`. If you have to tell a missing row from a missing note, check the
 row first.
 
-A stored field cannot hold `null` yet. If a missing value can stand for `null`,
-store it in an optional field: `issue.closed = closed === null ? undefined :
-closed`. The stored field then no longer tells the two apart.
+Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
+`Set` of the values of a field and a `===` on a stored field keep a missing
+value, `null` and a value apart. A view shows nothing for `null` and for a
+missing value. To sort by such a field, choose a value for `null` first.
+
+An update of an installed pattern cannot add `null` to the type of a stored
+field, or remove it. Add a new field instead. An iframe guest cannot receive or
+send `null` yet.
 
 ## Choose the lifetime and the readers
 

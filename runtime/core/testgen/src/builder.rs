@@ -602,9 +602,7 @@ impl<'a> Builder<'a> {
             return self.constant(ty, literal);
         }
         let t = self.t;
-        if ty == t.null {
-            self.push(Operation::Null, Some(ty), 0)
-        } else if ty == t.map {
+        if ty == t.map {
             self.push(Operation::MapNew { entries: vec![] }, Some(ty), 0)
         } else if ty == t.set {
             self.push(Operation::SetNew { values: vec![] }, Some(ty), 0)
@@ -653,6 +651,7 @@ pub(crate) fn literal(choices: &mut Choices, types: &[TypeDef], ty: TypeId) -> O
     const NUMBERS: [f64; 7] = [0.0, 1.0, 2.0, 0.5, -3.0, f64::NAN, 1e300];
     const TEXTS: [&str; 5] = ["", "a", "ab", "b a", "7"];
     Some(match &types[ty.0 as usize] {
+        TypeDef::Null => Literal::Null,
         TypeDef::Bool => Literal::Bool {
             value: choices.below(2) == 1,
         },
@@ -1331,6 +1330,7 @@ impl Builder<'_> {
                     t.texts,
                     t.pair,
                     t.either,
+                    t.nullable,
                     t.maybe_int,
                     t.vector,
                 ]);
@@ -1474,12 +1474,15 @@ impl Builder<'_> {
             }
             "OptionalGet" => self.optional_get(),
             "UnionNew" => {
-                let (tag, ty) = *self.choices.pick(&[(0, t.int), (1, t.bool)]);
-                let value = self.need(ty)?;
-                self.push(UnionNew { tag, value }, Some(t.either), 0)
+                let (union, cases) = self.union();
+                let tag = self.choices.below(2);
+                let value = self.need(cases[tag])?;
+                let tag = tag as u32;
+                self.push(UnionNew { tag, value }, Some(union), 0)
             }
             "UnionTag" => {
-                let value = self.need(t.either)?;
+                let (union, _) = self.union();
+                let value = self.need(union)?;
                 self.push(UnionTag { value }, Some(t.int), 0)
             }
             "UnionGet" => self.union_get(),
@@ -2323,6 +2326,7 @@ impl Builder<'_> {
         let t = self.t;
         let ty = *self.choices.pick(&[
             t.maybe_int,
+            t.maybe_nullable,
             t.maybe_text,
             t.maybe_item_ref,
             t.maybe_item,
@@ -2390,17 +2394,25 @@ impl Builder<'_> {
         self.push(Operation::OptionalGet { value }, Some(ty), slot.origins)
     }
 
-    fn union_get(&mut self) -> Option<ValueId> {
+    /// A union type and the types of its two cases.
+    fn union(&mut self) -> (TypeId, [TypeId; 2]) {
         let t = self.t;
+        *self
+            .choices
+            .pick(&[(t.either, [t.int, t.bool]), (t.nullable, [t.null, t.int])])
+    }
+
+    fn union_get(&mut self) -> Option<ValueId> {
+        let (ty, cases) = self.union();
         if self.depth > 0 || !self.can_nest() {
-            let value = self.need(t.bool)?;
-            let union = self.push(Operation::UnionNew { tag: 1, value }, Some(t.either), 0)?;
-            return self.push(Operation::UnionGet { union, tag: 1 }, Some(t.bool), 0);
+            let value = self.need(cases[1])?;
+            let union = self.push(Operation::UnionNew { tag: 1, value }, Some(ty), 0)?;
+            return self.push(Operation::UnionGet { union, tag: 1 }, Some(cases[1]), 0);
         }
-        let value = self.need(t.either)?;
+        let value = self.need(ty)?;
         let result = self.block_result();
         let mut arms = PlanTable::new();
-        for (tag, ty) in [(0, t.int), (1, t.bool)] {
+        for (tag, ty) in (0..).zip(cases) {
             let arm = self.arm(result, Some((value, tag)), |inner, proven| {
                 if let Some(union) = proven {
                     inner.push(Operation::UnionGet { union, tag }, Some(ty), 0);
