@@ -36,8 +36,13 @@ const REPOSITORY = "https://github.com/commonfabric/labs";
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
 
-/** One line of text, which cannot start a new Markdown block. */
-const line = z.string().min(1).max(200).regex(/^[^\p{Cc}\u2028\u2029]+$/u);
+/**
+ * One line of text, which cannot start a new Markdown block. The board trims
+ * titles, so a title is found again only when its parts are trimmed too.
+ */
+const line = z.string().trim().min(1).max(200).regex(
+  /^[^\p{Cc}\u2028\u2029]+$/u,
+);
 
 const measureSchema = z.object({
   /** What was measured, such as `time`. */
@@ -69,7 +74,10 @@ export const findingSchema = z.object({
   ),
   slowdowns: z.array(z.object({
     action: line,
-    measures: z.array(measureSchema).min(1),
+    measures: z.array(measureSchema).refine(
+      (measures) => measures.some(isOver),
+      "No measure exceeds its limit",
+    ),
     cause: causeSchema.optional(),
   })).min(1),
 });
@@ -90,6 +98,10 @@ export interface TopicBoard {
 
 function growth({ before, after }: Measure) {
   return (after - before) / before * 100;
+}
+
+function isOver(measure: Measure) {
+  return growth(measure) > measure.limitPercent;
 }
 
 /** Writes a number with at most four significant digits, or as an integer. */
@@ -185,7 +197,7 @@ function reported(texts: string[], { name, unit }: Measure) {
  */
 export function isWorse(measures: Measure[], texts: string[]) {
   return measures.some((m) =>
-    growth(m) > m.limitPercent &&
+    isOver(m) &&
     m.after > Math.max(m.before, reported(texts, m)) *
         (1 + m.limitPercent / 100)
   );

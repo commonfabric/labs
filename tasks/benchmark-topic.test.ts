@@ -94,6 +94,16 @@ describe("benchmark-topic", () => {
       const elsewhere = { ...found(120), run: "https://example.org/runs/7" };
       expect(findingSchema.safeParse(elsewhere).success).toBe(false);
     });
+
+    it("trims the text that makes up a title", () => {
+      expect(findingSchema.parse(found(120, [" Search "])).slowdowns[0].action)
+        .toBe("Search");
+    });
+
+    it("rejects an action with no measure over its limit", () => {
+      expect(findingSchema.safeParse(found(120)).success).toBe(true);
+      expect(findingSchema.safeParse(found(110)).success).toBe(false);
+    });
   });
 
   describe("titleOf()", () => {
