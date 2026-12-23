@@ -20,9 +20,13 @@ use commonfabric_core_verify::VerifiedPlan;
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod reads;
+#[cfg(not(target_arch = "wasm32"))]
 mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reads::{Reads, markers, reads};
 #[cfg(not(target_arch = "wasm32"))]
 pub use rows::RowSteps;
 #[cfg(not(target_arch = "wasm32"))]

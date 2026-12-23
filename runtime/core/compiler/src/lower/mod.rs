@@ -562,6 +562,8 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        l.notices.sort();
+        l.notices.dedup();
         lowered.push((root, l.plan, l.pending, flows, l.notices));
     }
 
