@@ -70,7 +70,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// The changes to fields in `span`, and whether one is a call.
-    fn changes_in(&self, span: Span) -> Option<bool> {
+    pub(super) fn changes_in(&self, span: Span) -> Option<bool> {
         let place = |position| (self.file.clone(), position);
         let changes = self.changes.range(place(span.start)..place(span.end));
         changes.map(|(_, call)| *call).max()
@@ -115,8 +115,8 @@ impl<'a> Checker<'a, '_> {
     /// the end of every round. So the loop is checked again without what the
     /// end of a round does not keep, until it keeps everything. `rest` is what
     /// follows the body and each `continue`. The loop ends only at a `break`,
-    /// and `round` and `rest` add the other ways out as breaks. Reports whether
-    /// there is no way out.
+    /// and `round` and `rest` add the other exits as breaks. Reports whether
+    /// there is no exit.
     pub(super) fn repeat(
         &mut self,
         span: Span,

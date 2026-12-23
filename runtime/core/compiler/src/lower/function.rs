@@ -2841,12 +2841,39 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn body(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<Value>> {
-        for (index, st) in body.body.statements.iter().enumerate() {
-            if let Statement::ReturnStatement(r) = st {
-                if index + 1 != body.body.statements.len() {
-                    return Err(f.fail(UNREACHABLE));
-                }
-                if let Some(e) = &r.argument {
+        if body.expression
+            && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
+        {
+            if let Expression::CallExpression(c) = st.expression.get_inner_expression()
+                && self.graph.writes(&f.file, c)
+            {
+                self.action(f, &st.expression)?;
+                return Ok(None);
+            }
+            let v = self.expr(f, &st.expression)?;
+            f.block.exit = Exit::Return { value: Some(v.id) };
+            return Ok(Some(v));
+        }
+        match self.last_statements(f, &body.body.statements, true)? {
+            Some(result) => Ok(result),
+            None => self.end(f),
+        }
+    }
+
+    /// Lowers statements of a function outside its branches. Gives the result
+    /// of the function if one of them ends it. `last` says that no statement
+    /// of the function comes after them.
+    fn last_statements(
+        &mut self,
+        f: &mut Frame,
+        statements: &'a [Statement<'a>],
+        last: bool,
+    ) -> Result<Option<Option<Value>>> {
+        for (index, st) in statements.iter().enumerate() {
+            let last = last && index + 1 == statements.len();
+            let result = match st {
+                Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
+                Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
                         self.expected(f, e, ty)?
                     } else {
@@ -2854,49 +2881,43 @@ impl<'a> Lower<'a, '_> {
                     };
                     v.allocations.merge(&f.return_allocations);
                     f.block.exit = Exit::Return { value: Some(v.id) };
-                    return Ok(Some(v));
-                }
-            } else if let Statement::SwitchStatement(sw) = st
-                && let Some(ty) = f.returns
-                && index + 1 == body.body.statements.len()
-            {
-                if let Some(v) = self.returned_switch(f, sw, ty)? {
-                    f.block.exit = Exit::Return { value: Some(v.id) };
-                    return Ok(Some(v));
-                }
-            } else if let Statement::ThrowStatement(t) = st {
-                if index + 1 != body.body.statements.len() {
-                    return Err(f.fail(UNREACHABLE));
-                }
-                self.throw(f, t)
-                    .map_err(|error| self.locate(&f.file, t.span, error))?;
-                return Ok(f.returns.map(|ty| {
-                    Value::unreachable(ty).with_allocations(f.return_allocations.clone())
-                }));
-            } else if body.expression
-                && let Statement::ExpressionStatement(st) = st
-            {
-                if let Expression::CallExpression(c) = st.expression.get_inner_expression()
-                    && self.graph.writes(&f.file, c)
-                {
-                    self.action(f, &st.expression)?;
-                    return Ok(None);
+                    Some(v)
                 } else {
-                    let v = self.expr(f, &st.expression)?;
-                    f.block.exit = Exit::Return { value: Some(v.id) };
-                    return Ok(Some(v));
+                    self.end(f)?
+                }),
+                Statement::ThrowStatement(t) => {
+                    self.throw(f, t)
+                        .map_err(|error| self.locate(&f.file, t.span, error))?;
+                    Some(f.returns.map(|ty| {
+                        Value::unreachable(ty).with_allocations(f.return_allocations.clone())
+                    }))
                 }
-            } else {
-                self.statement(f, st)?
+                Statement::SwitchStatement(sw) if last => self
+                    .returned_switch(f, sw)
+                    .map_err(|error| self.locate(&f.file, sw.span, error))?
+                    .map(Some),
+                _ => {
+                    self.statement(f, st)?;
+                    None
+                }
+            };
+            if result.is_some() {
+                if let Some(next) = statements.get(index + 1) {
+                    return Err(self.plan_error(&f.file, next.span(), UNREACHABLE));
+                }
+                return Ok(result);
             }
         }
-        f.returns.map(|ty| self.end(f, ty)).transpose()
+        Ok(None)
     }
 
-    /// Ends a function that declares a result, after its last statement. The
-    /// type checker has found that this place is reached only where the result
-    /// can be `undefined`.
-    fn end(&mut self, f: &mut Frame, ty: TypeId) -> Result<Value> {
+    /// Ends a function where it returns no value. The type checker has found
+    /// that a function with a declared result reaches this place only where the
+    /// result can be `undefined`.
+    fn end(&mut self, f: &mut Frame) -> Result<Option<Value>> {
+        let Some(ty) = f.returns else {
+            return Ok(None);
+        };
         let mut value = Value::unreachable(ty);
         if let TypeDef::Optional { .. } = self.plan.types[ty.0 as usize] {
             value = f.push(ty, Operation::OptionalNone, Trace::new());
@@ -2907,7 +2928,7 @@ impl<'a> Lower<'a, '_> {
             f.block.exit = Exit::InvalidValue;
         }
         value.allocations.merge(&f.return_allocations);
-        Ok(value)
+        Ok(Some(value))
     }
 
     pub(super) fn statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
@@ -2957,8 +2978,13 @@ impl<'a> Lower<'a, '_> {
             Statement::ReturnStatement(_) if f.inline_callback => {
                 Err(f.fail("use a conditional expression or a final callback return"))
             }
-            Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
-                let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
+            Statement::ReturnStatement(r) if f.returns.is_some() => {
+                let ty = f.returns.unwrap();
+                let v = if let Some(value) = &r.argument {
+                    self.expected(f, value, ty)?
+                } else {
+                    f.push(ty, Operation::OptionalNone, Trace::new())
+                };
                 f.return_allocations.merge(&v.allocations);
                 if f.pure {
                     f.return_trace

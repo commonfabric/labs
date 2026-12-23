@@ -24,6 +24,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) use bodies::finite;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
