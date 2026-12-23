@@ -364,6 +364,39 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
 }
 
 #[test]
+fn requiring_direct_authorship_tightens_a_floor_that_a_delegate_could_meet() {
+    let lock = lock(&[(4, LockScope::Policy, Some("floor"))]);
+    let floor = |kind, who| {
+        let mut integrity = evidence(who);
+        let IntegrityExpr::Atom { atom } = &mut integrity else {
+            unreachable!()
+        };
+        atom.kind = kind;
+        labeled(FIELD, policy(&["a"], integrity))
+    };
+    let direct = floor(atom_kind::AUTHORED_BY, "a");
+    let either = floor(atom_kind::AUTHORED_FOR, "a");
+    // Stored rows still need the check. A delegate may have written them.
+    assert_eq!(
+        compare(&either, &direct, &lock, &lock).unwrap().changes,
+        [SchemaChange {
+            target: FIELD,
+            change: Change::RaisedIntegrityFloor
+        }]
+    );
+    for (from, to) in [
+        (&direct, &either),
+        (&either, &floor(atom_kind::AUTHORED_BY, "b")),
+        (&either, &floor(atom_kind::REPRESENTS_PRINCIPAL, "a")),
+    ] {
+        assert_eq!(
+            compare(from, to, &lock, &lock),
+            Err(LoosenedIntegrity(FIELD))
+        );
+    }
+}
+
+#[test]
 fn label_53_checks_both_axes_even_under_unchanged_policy_ids() {
     let lock = lock(&[(4, LockScope::Policy, Some("floor"))]);
     for target in [FIELD, Target::Relation(R), Target::Existence(R)] {
