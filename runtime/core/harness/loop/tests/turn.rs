@@ -13,9 +13,9 @@ use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
     Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, HeldValue, IngestSource,
-    Label, LimitName, LoopClass, LoopTool, NoticeBody, Owed, PartContent, ProfileChoice,
-    ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus, SessionId,
-    ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
+    Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed, PartContent, Profile,
+    ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus,
+    SessionId, ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -820,9 +820,55 @@ fn blank() -> Reply {
     respond(ModelResponse::default())
 }
 
+/// A profile of a run that ends when the model stops, and in no other way.
+fn without_an_ending_tool() -> Profile {
+    Profile {
+        loop_tools: Vec::new(),
+        ..profile()
+    }
+}
+
+/// A profile of a run that owes a result and is offered `submit_result`.
+fn submitting() -> Profile {
+    Profile {
+        loop_tools: vec![LoopTool::SubmitResult],
+        owes: vec![ProfileOwed::Result {
+            schema: json!({ "type": "integer" }),
+        }],
+        ..profile()
+    }
+}
+
+/// What the model is told after a blank response of a run it can end with
+/// `tool`.
+fn blank_notice(tool: &str) -> (PromptRole, String) {
+    (
+        PromptRole::Context,
+        format!(
+            "Host completion check: the last turn carried no words and no tool call. Call {tool} \
+             with the answer, or with why it cannot be given."
+        ),
+    )
+}
+
+/// The notices about a blank response that each request holds.
+fn blank_notices(world: &World) -> Vec<usize> {
+    world
+        .script
+        .seen()
+        .iter()
+        .map(|seen| {
+            prompts(&seen.context)
+                .iter()
+                .filter(|(_, text)| text.starts_with("Host completion check"))
+                .count()
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn agent_17_a_blank_response_is_a_failed_attempt_and_the_request_is_sent_again() {
-    let world = World::new(profile(), vec![]);
+    let world = World::new(without_an_ending_tool(), vec![]);
     world.script.push([blank(), says("done")]);
     let session = world.open("one").await;
 
@@ -891,7 +937,7 @@ async fn agent_17_a_run_whose_last_attempt_is_blank_fails_with_a_class_of_its_ow
         ),
     ];
     for (replies, sent, class) in cases {
-        let world = World::new(profile(), vec![look()]);
+        let world = World::new(without_an_ending_tool(), vec![look()]);
         world.script.push(replies);
         world.script.push([says("never sent")]);
         let session = world.open("one").await;
@@ -910,6 +956,253 @@ async fn agent_17_a_run_whose_last_attempt_is_blank_fails_with_a_class_of_its_ow
             assert_eq!(last, (3, Some("empty-response".into()), false));
         }
     }
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_of_a_run_that_owes_a_result_is_followed_by_one_notice() {
+    let world = World::new(submitting(), vec![look()]);
+    let thought = json!({ "blank": "what the service returned" });
+    world.script.push([
+        calls(&[("look", json!({}))]),
+        respond(ModelResponse {
+            continuation: Some(thought.clone()),
+            ..ModelResponse::default()
+        }),
+        calls(&[("submit_result", json!({ "result": 7 }))]),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: None,
+            ending: Ending::Completed,
+        }
+    );
+    // The blank response is a step of the run. The next request holds what
+    // the service returned with it, and then the notice.
+    assert_eq!(
+        attempts(&world, &session),
+        [(1, None, false), (1, None, false), (1, None, false)]
+    );
+    let seen = world.script.seen();
+    let (before, added) = seen[2].context.split_at(seen[1].context.len());
+    assert_eq!(before, seen[1].context);
+    assert!(
+        matches!(
+            &added[0],
+            ContextItem::Model { text: None, calls, continuation: Some(kept) }
+                if calls.is_empty() && *kept == thought
+        ),
+        "{added:?}"
+    );
+    assert_eq!(prompts(added), [blank_notice("submit_result")]);
+    assert_eq!(added.len(), 2);
+}
+
+#[tokio::test]
+async fn agent_17_the_notice_after_a_blank_response_names_the_tool_that_ends_the_run() {
+    let whitespace = respond(ModelResponse {
+        text: Some(" \n".into()),
+        ..ModelResponse::default()
+    });
+    let world = World::new(profile(), vec![]);
+    world.script.push([whitespace, says("done")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    let seen = world.script.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        prompts(&seen[1].context).last(),
+        Some(&blank_notice("finish"))
+    );
+    // A service may refuse a message that holds only whitespace, so the
+    // next request does not send it back.
+    assert!(
+        seen[1].context.iter().any(
+            |item| matches!(item, ContextItem::Model { text: None, calls, .. } if calls.is_empty())
+        ),
+        "{:?}",
+        seen[1].context
+    );
+}
+
+/// A profile that owes `owes` and is offered both tools that end a run.
+fn submitting_or_finishing(owes: Vec<ProfileOwed>) -> Profile {
+    Profile {
+        loop_tools: vec![LoopTool::Finish, LoopTool::SubmitResult],
+        owes,
+        ..profile()
+    }
+}
+
+#[tokio::test]
+async fn agent_17_the_notice_names_submit_result_only_while_a_result_is_owed() {
+    let result = ProfileOwed::Result {
+        schema: json!({ "type": "integer" }),
+    };
+    for (owes, tool) in [(vec![result], "submit_result"), (vec![], "finish")] {
+        let world = World::new(submitting_or_finishing(owes), vec![]);
+        world.script.push([
+            blank(),
+            calls(&[("finish", json!({ "message": "", "how": "gave-up" }))]),
+        ]);
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let seen = world.script.seen();
+        assert_eq!(prompts(&seen[1].context).last(), Some(&blank_notice(tool)));
+    }
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_after_an_accepted_result_completes_the_run() {
+    let profile = submitting_or_finishing(vec![ProfileOwed::Result {
+        schema: json!({ "type": "integer" }),
+    }]);
+    let world = World::new(profile, vec![]);
+    world.script.push([
+        calls(&[("submit_result", json!({ "result": 7 }))]),
+        blank(),
+        says("never sent"),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: None,
+            ending: Ending::Completed,
+        }
+    );
+    assert_eq!(blank_notices(&world), [0, 0]);
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_after_an_accepted_result_is_told_what_is_still_owed() {
+    let mut profile = submitting();
+    profile.owes.push(ProfileOwed::Receipt {
+        name: "saved".into(),
+    });
+    let world = World::new(profile, vec![]);
+    world
+        .script
+        .push([calls(&[("submit_result", json!({ "result": 7 }))]), blank()]);
+    world.script.push([says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let seen = world.script.seen();
+    assert!(blank_notices(&world).iter().all(|told| *told == 0));
+    let (_, last) = prompts(&seen[2].context).pop().unwrap();
+    assert!(last.contains("the receipt `saved`"), "{last}");
+    assert!(!last.contains("a result"), "{last}");
+}
+
+#[tokio::test]
+async fn agent_17_a_response_with_words_or_a_call_is_followed_by_no_notice() {
+    let world = World::new(submitting(), vec![look()]);
+    world.script.push([
+        calls(&[("look", json!({}))]),
+        says("I have looked."),
+        calls(&[("submit_result", json!({ "result": 7 }))]),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    assert_eq!(blank_notices(&world), [0, 0, 0]);
+}
+
+#[tokio::test]
+async fn agent_17_a_second_blank_response_of_a_run_fails_it() {
+    // One notice is all a run gets, wherever the second blank response is.
+    // The profile allows three attempts of a request, and a blank response
+    // is none of them.
+    let cases = [
+        (vec![blank(), blank()], vec![0, 1]),
+        (
+            vec![blank(), calls(&[("look", json!({}))]), blank()],
+            vec![0, 1, 1],
+        ),
+        (
+            vec![blank(), fails(Class::gateway(), true), blank()],
+            vec![0, 1, 1],
+        ),
+    ];
+    for (replies, notices) in cases {
+        let world = World::new(submitting(), vec![look()]);
+        world.script.push(replies);
+        world.script.push([says("never sent")]);
+        let session = world.open("one").await;
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let failure = failure_of(&report.outcome);
+        assert_eq!(failure.class, LoopClass::EmptyResponse);
+        assert_eq!(failure.boundary, Boundary::Run);
+        assert_eq!(blank_notices(&world), notices);
+    }
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_to_the_last_request_a_run_may_send_fails_it() {
+    let mut profile = submitting();
+    profile.limits.model_requests = 1;
+    let world = World::new(profile, vec![]);
+    world.script.push([blank(), says("never sent")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(failure_of(&report.outcome).class, LoopClass::EmptyResponse);
+    assert_eq!(blank_notices(&world), [0]);
+}
+
+#[tokio::test]
+async fn agent_17_the_notice_after_a_blank_response_is_no_reminder_of_what_the_run_owes() {
+    // The model is still reminded twice of what the run owes (AGENT-15).
+    let world = World::new(submitting(), vec![]);
+    world
+        .script
+        .push([blank(), says("one"), says("two"), says("three")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(failure_of(&report.outcome).class.as_str(), "owed");
+    assert_eq!(world.script.seen().len(), 4);
+    assert_eq!(blank_notices(&world), [0, 1, 1, 1]);
 }
 
 #[tokio::test]
@@ -1164,8 +1457,8 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
     );
 }
 
-async fn cancel_during_gateway_poll(reply: Reply) -> Vec<EventBody> {
-    let world = World::new(profile(), vec![]);
+async fn cancel_during_gateway_poll(profile: Profile, reply: Reply) -> Vec<EventBody> {
+    let world = World::new(profile, vec![]);
     world.script.push([reply]);
     let session = world.open("one").await;
     let accepted = Messages::default();
@@ -1197,7 +1490,7 @@ async fn cancel_during_gateway_poll(reply: Reply) -> Vec<EventBody> {
 
 #[tokio::test]
 async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
-    let events = cancel_during_gateway_poll(Reply::Hang).await;
+    let events = cancel_during_gateway_poll(without_an_ending_tool(), Reply::Hang).await;
     let kinds: Vec<_> = events.iter().map(EventBody::kind).collect();
     assert_eq!(
         kinds,
@@ -1207,6 +1500,18 @@ async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
             EventKind::CancelRequested,
             EventKind::RunCancelled
         ]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_the_gateway_poll_is_followed_by_no_notice_of_a_blank_response() {
+    let events = cancel_during_gateway_poll(submitting(), blank()).await;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            EventBody::TurnMessage(message) if message.source == MessageSource::Loop
+        )),
+        "{events:?}"
     );
 }
 
@@ -1232,7 +1537,7 @@ async fn cancellation_during_the_gateway_poll_keeps_completed_failures_without_r
         (broken, None, Class::gateway()),
         (blank(), None, LoopClass::EmptyResponse.into()),
     ] {
-        let events = cancel_during_gateway_poll(reply).await;
+        let events = cancel_during_gateway_poll(without_an_ending_tool(), reply).await;
         let [
             EventBody::SessionOpened(_),
             EventBody::TurnStarted(_),

@@ -45,6 +45,11 @@ use crate::{
 /// What the model is told at the request after which two remain (AGENT-10).
 const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
 
+/// How the notice begins that the model is sent after a blank response
+/// (AGENT-17).
+const BLANK_NOTICE: &str =
+    "Host completion check: the last turn carried no words and no tool call.";
+
 /// What a call's outcome says where the call was never sent because its run
 /// ended first.
 const NOT_RUN: &str = "The call was not run, because its run ended first.";
@@ -136,6 +141,8 @@ pub(crate) struct RunState {
     pub(crate) reminded_at: u64,
     /// Whether the model was told that two requests remain.
     pub(crate) warned: bool,
+    /// The step whose blank response the model was told of (AGENT-17).
+    pub(crate) blank_noticed_at: Option<u64>,
     pub(crate) awaiting: Vec<Awaited>,
     /// When the run began to wait on each call that was pending, from which
     /// the call's deadline is counted, also after a resume (TOOL-12).
@@ -185,11 +192,15 @@ impl RunState {
                 }
                 MessageSource::Loop => {
                     for note in &message.parts {
-                        if note.content.as_text() == Some(LIMIT_NOTE) {
-                            self.warned = true;
-                        } else {
-                            self.reminders += 1;
-                            self.reminded_at = self.step;
+                        match note.content.as_text() {
+                            Some(LIMIT_NOTE) => self.warned = true,
+                            Some(text) if text.starts_with(BLANK_NOTICE) => {
+                                self.blank_noticed_at = Some(self.step);
+                            }
+                            _ => {
+                                self.reminders += 1;
+                                self.reminded_at = self.step;
+                            }
                         }
                     }
                 }
@@ -999,6 +1010,10 @@ impl Run {
             return Ok(None);
         };
         let stopped = response.calls.is_empty();
+        // A model whose result was accepted may have nothing left to say.
+        if stopped && self.state.result.is_none() && blank(response.text.as_deref()) {
+            return self.after_blank();
+        }
         if !stopped
             && (self.state.result.is_none()
                 || self.live.profile().loop_tools.contains(&LoopTool::Finish)
@@ -1028,6 +1043,45 @@ impl Run {
         }
         self.note(owed_text(&owed))?;
         Ok(None)
+    }
+
+    /// The tool a model that said nothing is to call: `submit_result` where
+    /// the run owes a result, and `finish` otherwise. None where that tool is
+    /// not offered.
+    fn ending_tool(&self) -> Option<LoopTool> {
+        let offered = &self.live.profile().loop_tools;
+        let owes_result = self
+            .owed()
+            .iter()
+            .any(|owed| matches!(owed, Owed::Result { .. }));
+        if owes_result && offered.contains(&LoopTool::SubmitResult) {
+            return Some(LoopTool::SubmitResult);
+        }
+        offered
+            .contains(&LoopTool::Finish)
+            .then_some(LoopTool::Finish)
+    }
+
+    /// Goes on after a step whose response held no text and no tool call.
+    /// The model is told so once in a run, and a second such response fails
+    /// the run, as one does that used the last of its model requests
+    /// (AGENT-17).
+    fn after_blank(&mut self) -> Step<Option<RunOutcome>> {
+        // A run that is resumed here told the model before its process ended.
+        if self.state.blank_noticed_at == Some(self.state.step) {
+            return Ok(None);
+        }
+        let may_ask = self.state.step < self.live.profile().limits.model_requests;
+        match self.ending_tool() {
+            Some(tool) if may_ask && self.state.blank_noticed_at.is_none() => {
+                self.note(format!(
+                    "{BLANK_NOTICE} Call {} with the answer, or with why it cannot be given.",
+                    tool.name()
+                ))?;
+                Ok(None)
+            }
+            _ => Err(Stop::Fail(failure::empty_response())),
+        }
     }
 
     /// Records a note of the loop's own, which the model receives as
@@ -1454,10 +1508,18 @@ impl Run {
             self.model_destination(&attempt)?;
             let started = self.now();
             let failed = match self.send(&attempt, number, Purpose::Step).await? {
-                Ok(response) if blank(&response) => {
-                    // A response with no text and no tool call is a failed
-                    // attempt, and the request is sent again under the same
-                    // bound (AGENT-17).
+                Ok(mut response)
+                    if response.calls.is_empty() && blank(response.text.as_deref()) =>
+                {
+                    if self.state.result.is_some() || self.ending_tool().is_some() {
+                        // A service may refuse a message that holds only
+                        // whitespace, so the context does not keep one.
+                        response.text = None;
+                        return Ok((attempt, number, started, response));
+                    }
+                    // There is no tool to ask the model for, so the response
+                    // is a failed attempt, and the request is sent again
+                    // under the same bound (AGENT-17).
                     let retried = number < allowed && !self.flight.canceled.is_canceled();
                     let result = AttemptResult::Failed {
                         class: LoopClass::EmptyResponse.into(),
@@ -1472,11 +1534,7 @@ impl Run {
                         continue;
                     }
                     self.last_attempt = std::mem::take(&mut self.pending);
-                    return Err(Stop::Fail(failure::failure(
-                        LoopClass::EmptyResponse.into(),
-                        harness_records::Boundary::Run,
-                        "The model's response held no text and no tool call.",
-                    )));
+                    return Err(Stop::Fail(failure::empty_response()));
                 }
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
@@ -1793,13 +1851,9 @@ fn call_resources(outcome: &ToolCallOutcome) -> impl Iterator<Item = CallResourc
         })
 }
 
-/// Whether a response holds no text and no tool call (AGENT-17).
-fn blank(response: &ModelResponse) -> bool {
-    response.calls.is_empty()
-        && response
-            .text
-            .as_ref()
-            .is_none_or(|text| text.trim().is_empty())
+/// Whether the text of a response holds no words (AGENT-17).
+fn blank(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.trim().is_empty())
 }
 
 /// The terminal report of a session's last run, where the session's last
