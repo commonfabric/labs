@@ -305,7 +305,7 @@ impl<'a> Checker<'a, '_> {
                         if self.symbol(id).is_some_and(|k| self.defining.contains(&k))
                 );
                 if !recursive {
-                    self.change(effect, s);
+                    self.called(effect, s);
                 }
                 Ok((*r).clone())
             }
@@ -464,7 +464,7 @@ impl<'a> Checker<'a, '_> {
             self.require(&r, &t, e.span())?
         }
         let write = write.unwrap_or((w, e.span()));
-        Ok(((*r).clone(), (w != Effect::Pure).then_some(write)))
+        Ok(((*r).clone(), (w != Effect::PURE).then_some(write)))
     }
     fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
@@ -543,7 +543,7 @@ impl<'a> Checker<'a, '_> {
                 .calls
                 .get(&(self.file.clone(), site.start, site.end))
         else {
-            if effect != Effect::State {
+            if !effect.has(Effect::STATE) {
                 return local();
             }
             return self.error(
@@ -564,7 +564,7 @@ impl<'a> Checker<'a, '_> {
                 site,
                 "A view or derived expression cannot invoke a verb. Call it from a handler.",
             ),
-            _ if effect != Effect::State => local(),
+            _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
                 "A view or derived value cannot call a function that writes state. \
@@ -625,6 +625,17 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
+                let params = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
+                    Expression::FunctionExpression(f) => Some(&f.params),
+                    _ => None,
+                };
+                if let Some(first) = params.and_then(|params| params.items.first()) {
+                    for id in first.pattern.get_binding_identifiers() {
+                        let key = self.key(id)?;
+                        self.events.insert(key);
+                    }
+                }
                 let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
                 let opened =
                     direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
@@ -1113,7 +1124,7 @@ impl<'a> Checker<'a, '_> {
         if writes {
             let effect = match (obj, call.callee.as_member_expression()) {
                 (T::Array(_, Mode::Mutable), Some(m)) => self.changed_array(m.object()),
-                _ => Effect::State,
+                _ => Effect::STATE,
             };
             self.change(effect, s)
         }
@@ -1299,18 +1310,22 @@ impl<'a> Checker<'a, '_> {
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;
                         let (t, write) = callback?;
-                        if n == "forEach" {
-                            self.flow.facts.retain(|(key, _), _| {
-                                self.sources[key.0.as_str()].stable.contains(&key.1)
-                            });
-                        }
                         if let Some((effect, site)) = write {
-                            if effect == Effect::State {
+                            if effect.has(Effect::STATE) {
                                 self.facts
                                     .writes
                                     .insert((self.file.clone(), x.span().start));
                             }
-                            self.change(effect, site)
+                            if matches!(
+                                x.without_parentheses(),
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                self.change(effect, site);
+                                self.forget_changed(x.span());
+                            } else {
+                                self.called(effect, site);
+                            }
                         }
                         mapped = Some(t);
                     }
@@ -1484,7 +1499,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
-            let ty = c.function(f)?;
+            let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
             // Only a local alias can capture these parameters. Recursive

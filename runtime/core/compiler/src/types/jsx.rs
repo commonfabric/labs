@@ -121,10 +121,10 @@ impl<'a> Checker<'a, '_> {
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
-                let facts = std::mem::replace(&mut c.flow.facts, saved);
+                let yes_facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
                 let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
-                c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
+                meet(&mut c.flow.facts, &yes_facts);
                 return Ok(yes + no);
             }
             let ty = if let Expression::CallExpression(call) = expr {

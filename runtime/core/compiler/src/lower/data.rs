@@ -1258,6 +1258,9 @@ impl<'a> Lower<'a, '_> {
                 Ok(left)
             };
         }
+        if op == "||" && self.only_null(left.ty) {
+            return self.expr(f, right);
+        }
         let condition = if op == "??" {
             if !matches!(
                 self.plan.types[left.ty.0 as usize],
