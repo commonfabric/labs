@@ -169,6 +169,15 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
+  A request, and a child that is applied through a reference, are named by
+  the pattern, by the lists whose `map` contains them, by the innermost
+  constant or property whose value contains them, and by what they call. Two
+  with the same name are refused, and a constant for each one gives them
+  names. A lock can also number these sites by their order. Such a lock says
+  which entry a site continues only together with the source that it was made
+  from. A server has that source and gives the entries their names when it
+  saves the next one. Without it, only a single request of a kind continues
+  the single entry of that kind, and the author decides about several.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).

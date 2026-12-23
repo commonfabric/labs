@@ -1,7 +1,21 @@
 //! Collects durable declarations across the bundle before linking plan hashes.
 
+use super::sites::{self, Site};
 use super::*;
 use crate::frontend::Origin;
+
+/// The authoring functions that make a request in a pattern body.
+const REQUESTS: [&str; 9] = [
+    "agent",
+    "once",
+    "embed",
+    "generateText",
+    "generateObject",
+    "fetchText",
+    "fetchJson",
+    "fetch",
+    "llmDialog",
+];
 
 #[derive(Clone)]
 pub(super) struct Application {
@@ -471,6 +485,7 @@ pub(super) fn declarations<'a>(
         }
         let mut applications = Map::new();
         let mut sites = Map::new();
+        let mut references = Vec::new();
         let span = body.body.span;
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
@@ -489,9 +504,7 @@ pub(super) fn declarations<'a>(
             if !matches!(ty, Ty::Pattern(..)) || static_application(&position) {
                 continue;
             }
-            let site = format!("{root}/call:{}", sites.len());
-            decl.derived_sites.push(site.clone());
-            sites.insert(position, site);
+            references.push((position, sites::CALL));
         }
         for (position, _) in graph
             .facts
@@ -501,9 +514,22 @@ pub(super) fn declarations<'a>(
             if static_application(position) {
                 continue;
             }
-            let site = format!("{root}/slot:{}", sites.len());
+            references.push((position.clone(), sites::SLOT));
+        }
+        let named: Vec<_> = references
+            .iter()
+            .enumerate()
+            .map(|(number, ((_, start), prefix))| Site {
+                start: *start,
+                prefix,
+                number,
+                target: sites::reference_target(graph, &body_file, *start),
+            })
+            .collect();
+        let paths = sites::paths(graph, &root, &body_file, span, &named, decl)?;
+        for ((position, _), site) in references.into_iter().zip(paths) {
             decl.derived_sites.push(site.clone());
-            sites.insert(position.clone(), site);
+            sites.insert(position, site);
         }
         for ((_, start), key) in graph
             .facts
@@ -623,7 +649,26 @@ pub(super) fn declarations<'a>(
             );
         }
         let mut handlers = vec![];
-        let mut requests = 0;
+        let requests: Vec<_> = graph
+            .facts
+            .calls
+            .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
+            .filter_map(|((_, start, _), (call, op, _))| match op {
+                Ty::Author(name) if REQUESTS.contains(&name.as_str()) => {
+                    Some((*start, *call, name))
+                }
+                _ => None,
+            })
+            .enumerate()
+            .map(|(number, (start, call, name))| Site {
+                start,
+                prefix: sites::REQUEST,
+                number,
+                target: sites::request_target(graph, &body_file, call, name),
+            })
+            .collect();
+        let mut requests =
+            sites::paths(graph, &root, &body_file, span, &requests, decl)?.into_iter();
         for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
@@ -635,21 +680,9 @@ pub(super) fn declarations<'a>(
                 sites.insert((module.clone(), *start), path);
             }
             if let Ty::Author(name) = op
-                && matches!(
-                    name.as_str(),
-                    "agent"
-                        | "once"
-                        | "embed"
-                        | "generateText"
-                        | "generateObject"
-                        | "fetchText"
-                        | "fetchJson"
-                        | "fetch"
-                        | "llmDialog"
-                )
+                && REQUESTS.contains(&name.as_str())
+                && let Some(path) = requests.next()
             {
-                let path = format!("{root}/request/{requests}");
-                requests += 1;
                 decl.derived_sites.push(path.clone());
                 decl.relations.push((path.clone(), vec![]));
                 decl.handlers
@@ -661,11 +694,13 @@ pub(super) fn declarations<'a>(
                 // Only a dialog has an input for its response. A lock that lists
                 // one for another request keeps it while the request is there.
                 let response = format!("response:{path}");
+                let renamed = decl.renames.iter().find(|(_, to)| *to == path);
+                let locked = renamed.map(|(from, _)| format!("response:{from}"));
                 if name == "llmDialog"
-                    || req
-                        .lock
-                        .as_ref()
-                        .is_some_and(|lock| lock.exports.active.contains_key(&response))
+                    || req.lock.as_ref().is_some_and(|lock| {
+                        let locked = locked.as_ref().unwrap_or(&response);
+                        lock.exports.active.contains_key(locked)
+                    })
                 {
                     decl.exports.push(response);
                 }

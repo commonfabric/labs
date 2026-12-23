@@ -970,7 +970,7 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     };
     let fetch = "const page = fetchText({ url: s.path });";
     let plain = source(fetch, "text: page.result");
-    let name = "response:entry#default/request/0";
+    let name = "response:entry#default/const:page/fetchText";
     let number = 7;
     let recompile = |lock: &PlanLock, source: &str, lock_mode| {
         compile_in_process(&CompileRequest {
@@ -1020,7 +1020,8 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
         "pending: chat.pending",
     );
     let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
-    assert_ne!(with_dialog.exports.active[name], number);
+    let transcript = "response:entry#default/const:chat/llmDialog";
+    assert_ne!(with_dialog.exports.active[transcript], number);
 
     // A dialog does have the input, so dropping one is a change to the lock.
     assert!(matches!(

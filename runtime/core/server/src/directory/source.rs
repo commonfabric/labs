@@ -2,7 +2,7 @@
 //! before conditionally installing the result under the space writer.
 
 use super::{Peer, create::Live};
-use crate::auth::hex;
+use crate::auth::{decode_hex, hex};
 use crate::{
     HostResult,
     compile::{CompileError, CompilePool},
@@ -455,7 +455,7 @@ fn a_near_limit_receipt_always_leaves_room_for_the_session() {
 }
 
 pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;
-pub(crate) type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileError>;
+type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileError>;
 
 #[derive(Default)]
 pub(crate) struct Compilations {
@@ -465,20 +465,108 @@ pub(crate) struct Compilations {
 }
 
 pub(crate) enum Work {
-    Save(Submitted),
+    Save(Result<Save, CompileError>),
     Merge(usize, Vec<commonfabric_core_ir::bundle::SourceBundle>),
+}
+
+/// A save to compile.
+pub(crate) struct Save {
+    request: CompileRequest,
+
+    /// The stored source and lock that the save replaces. This is present only
+    /// if the lock in `request` numbers sites by their order.
+    stored: Option<CompileRequest>,
+}
+
+impl Save {
+    pub(super) fn new(
+        live: &Live,
+        peer: &Peer,
+        bundle: &wire::SourceBundle,
+        mode: wire::LockMode,
+        options: &Options,
+    ) -> Result<Self, CompileError> {
+        let request = request(bundle, mode, &options.edits)?;
+        let lineage = request
+            .lock
+            .as_ref()
+            .filter(|lock| lock.numbers_sites())
+            .and_then(|lock| decode_hex(&lock.lineage))
+            .map(LineageId);
+        // Without an earlier source the author decides.
+        let stored = lineage.and_then(|lineage| Self::stored(live, peer, lineage, options.branch));
+        Ok(Self { request, stored })
+    }
+
+    /// Returns the source and the lock that a save of `lineage` replaces. A
+    /// branch keeps only the lock of a version that it has saved itself, so
+    /// this finds nothing there.
+    fn stored(
+        live: &Live,
+        peer: &Peer,
+        lineage: LineageId,
+        branch: Option<u64>,
+    ) -> Option<CompileRequest> {
+        let actor = peer.session.principal;
+        let (_, source) = live.core.source(actor, lineage).ok()?;
+        if let Some(branch) = branch {
+            let image = super::branch::Image::load(live, live.branch(peer, branch)?).ok()?;
+            if image.version(lineage)?.bundle != Some(source.bundle_hash) {
+                return None;
+            }
+        }
+        crate::source::stored_request(&source).ok()
+    }
+
+    /// Compiles the source. Requests and children that the lock only numbers
+    /// first get their names from the source that the lock was made from.
+    async fn compile(self, pool: &CompilePool, peer: &Peer) -> Compilation {
+        let Self {
+            mut request,
+            stored,
+        } = self;
+        if let Some(mut stored) = stored
+            && let Some(lock) = &mut request.lock
+        {
+            let same = stored.lock.as_ref() == Some(&*lock)
+                && stored.entry == request.entry
+                && stored.modules == request.modules;
+            if request.lock_mode == LockMode::Check && same {
+                request.lock_mode = LockMode::Stored;
+            } else if request.lock_mode == LockMode::Update {
+                stored.lock_mode = LockMode::NameSites;
+                let (_, response) = wait(submit(pool, peer, &stored)).await?;
+                // An old source can fail with this compiler. The author then
+                // decides which site continues which number.
+                if let CompileResponse::Analyzed {
+                    executable: Some(plan),
+                    ..
+                } = response
+                {
+                    lock.take_site_names(&plan.updated_lock);
+                }
+            }
+        }
+        wait(submit(pool, peer, &request)).await
+    }
+}
+
+async fn wait(submitted: Submitted) -> Compilation {
+    submitted?
+        .await
+        .unwrap_or(Err(CompileError::CompilerFailed))
 }
 
 impl Work {
     pub(crate) async fn finish(self, pool: &CompilePool, peer: &Peer) -> Compilations {
-        async fn wait(submitted: Submitted) -> Compilation {
-            submitted?
-                .await
-                .unwrap_or(Err(CompileError::CompilerFailed))
-        }
         let mut results = Compilations::default();
         match self {
-            Self::Save(submitted) => results.save = Some(wait(submitted).await),
+            Self::Save(save) => {
+                results.save = Some(match save {
+                    Ok(save) => save.compile(pool, peer).await,
+                    Err(error) => Err(error),
+                });
+            }
             Self::Merge(len, bundles) => {
                 results.branch_len = Some(len);
                 for bundle in bundles {
@@ -493,8 +581,14 @@ impl Work {
                         modules: bundle.modules,
                         lock: bundle.lock,
                     };
-                    let result =
-                        wait(compile(pool, peer, &source, wire::LockMode::Check, &[])).await;
+                    let result = match request(&source, wire::LockMode::Check, &[]) {
+                        Ok(mut request) => {
+                            // The branch stored this lock with this source.
+                            request.lock_mode = LockMode::Stored;
+                            wait(submit(pool, peer, &request)).await
+                        }
+                        Err(error) => Err(error),
+                    };
                     results.replays.insert(hash.0, result);
                 }
             }
@@ -503,13 +597,11 @@ impl Work {
     }
 }
 
-pub(super) fn compile(
-    pool: &CompilePool,
-    peer: &Peer,
+fn request(
     bundle: &wire::SourceBundle,
     mode: wire::LockMode,
     decisions: &[commonfabric_core_abi::administration::LockEdit],
-) -> Submitted {
+) -> Result<CompileRequest, CompileError> {
     let lock = bundle
         .lock
         .as_deref()
@@ -528,7 +620,7 @@ pub(super) fn compile(
             None => scope.retire.push(edit.name.clone()),
         }
     }
-    let request = CompileRequest {
+    Ok(CompileRequest {
         entry: bundle.entry.clone(),
         modules: bundle.modules.clone(),
         lock,
@@ -539,7 +631,10 @@ pub(super) fn compile(
             wire::LockMode::Update => LockMode::Update,
         },
         limits: Default::default(),
-    };
+    })
+}
+
+fn submit(pool: &CompilePool, peer: &Peer, request: &CompileRequest) -> Submitted {
     let bytes = request.encode().map_err(|_| CompileError::InvalidRequest)?;
     pool.submit_with(peer.session.principal, &bytes, true, |request, result| {
         Ok((request, result))
@@ -972,7 +1067,7 @@ struct Prepared {
 }
 impl Prepared {
     fn new(request: &CompileRequest, compiled: Box<CompiledPlan>) -> HostResult<Self> {
-        if request.lock_mode == LockMode::Check
+        if request.lock_mode.keeps_numbers()
             && request.lock.as_ref() != Some(&compiled.updated_lock)
         {
             return Err("Compiler changed a checked lock".into());

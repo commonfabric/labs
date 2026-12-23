@@ -123,7 +123,7 @@ async function compareEntry(
   await Deno.copyFile(join(old, "root.lock"), shared);
   const later = (mode: string) =>
     run(after, [...args, "--out-dir", next, mode, shared]);
-  let compiled = await later("--check-lock");
+  let compiled = await later("--stored-lock");
   let relocked;
   if (!compiled.success) {
     relocked = { relocked: compiled.stderr.trim() };

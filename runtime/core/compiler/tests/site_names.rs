@@ -1,0 +1,285 @@
+//! Checks that a request, and a child applied through a reference, keep their
+//! identifiers when other sites are added, removed or moved (PLAN-12).
+#![cfg(not(target_arch = "wasm32"))]
+
+use commonfabric_core_compiler::*;
+use lock::Edits;
+use std::collections::BTreeMap;
+
+const NOTES: &str = r#"import {handler, llmDialog, once, pattern, UI, type Default, type PatternRef, type PatternState} from "@commonfabric/pattern-language";
+type Editor = PatternRef<{}, {title: string}>;
+type State = {left: Editor; right: Editor; log: Default<string, "">};
+const say = handler<{text: string}, State>(({text}, s) => { s.log = `${s.log}${text};`; });
+const keep = handler<{text: string}, State>(({text}, s) => { s.log = text; });
+export default pattern((s: PatternState<State>) => {
+  const speak = say(s);
+  const store = keep(s);
+  BODY
+});"#;
+
+/// The source of a pattern with these statements, which show `shown`.
+fn notes(statements: &[&str], shown: &str) -> String {
+    let result = format!("return {{speak, store, [UI]: <div>{shown}</div>}};");
+    let body = [statements, &[result.as_str()]].concat().join("\n  ");
+    NOTES.replace("BODY", &body)
+}
+
+const FIRST: &str = r#"const first = once(speak, {text: "one"});"#;
+const SECOND: &str = r#"const second = once(speak, {text: "two"});"#;
+const THIRD: &str = r#"const third = once(store, {text: "three"});"#;
+
+fn requests(statements: &[&str]) -> String {
+    let names = statements.iter().map(|s| s.split(' ').nth(1).unwrap());
+    let shown: String = names.map(|n| format!("{{{n}.pending}}")).collect();
+    notes(statements, &shown)
+}
+
+fn compile(source: &str, lock: Option<&PlanLock>, lock_mode: LockMode) -> CompileResponse {
+    compile_with(source, lock, lock_mode, &[])
+}
+
+fn compile_with(
+    source: &str,
+    lock: Option<&PlanLock>,
+    lock_mode: LockMode,
+    edits: &[(&str, Edits)],
+) -> CompileResponse {
+    compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: lock.cloned(),
+        edits: edits
+            .iter()
+            .map(|(section, edits)| (section.to_string(), edits.clone()))
+            .collect(),
+        lock_mode,
+        limits: Limits::default(),
+    })
+}
+
+fn compiled(response: CompileResponse) -> Box<CompiledPlan> {
+    match response {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            diagnostics,
+            ..
+        } if diagnostics.is_empty() => plan,
+        response => panic!("{response:?}"),
+    }
+}
+
+fn first(source: &str) -> Box<CompiledPlan> {
+    compiled(compile(source, None, LockMode::Init))
+}
+
+fn update(source: &str, lock: &PlanLock) -> PlanLock {
+    compiled(compile(source, Some(lock), LockMode::Update)).updated_lock
+}
+
+/// Returns the message of the only diagnostic, which must cite `rule`.
+fn refused(response: CompileResponse, rule: &str) -> String {
+    let CompileResponse::Rejected(errors) = response else {
+        panic!("{response:?}")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(error.rule, rule, "{}", error.message);
+    error.message.clone()
+}
+
+/// Every name in the lock that belongs to `site`, with its number.
+fn numbers(lock: &PlanLock, site: &str) -> BTreeMap<String, u32> {
+    let mut found = BTreeMap::new();
+    for (section, scope) in [
+        ("relation", &lock.relations),
+        ("site", &lock.derived_sites),
+        ("handler", &lock.handlers),
+        ("view", &lock.views),
+        ("export", &lock.exports),
+        ("policy", &lock.policies),
+    ] {
+        for (name, &id) in &scope.active {
+            if name.contains(site) {
+                found.insert(format!("{section} {name}"), id);
+            }
+        }
+    }
+    found
+}
+
+/// The same lock with sites that are numbered by their order.
+fn numbered(lock: &PlanLock, sites: &[(&str, &str)]) -> PlanLock {
+    let mut json = lock.to_json().unwrap();
+    for (name, number) in sites {
+        assert!(json.contains(name), "{name} is not in {json}");
+        json = json.replace(name, number);
+    }
+    PlanLock::parse(&json).unwrap()
+}
+
+const FIRST_SITE: &str = "/const:first/once:say";
+const SECOND_SITE: &str = "/const:second/once:say";
+const THIRD_SITE: &str = "/const:third/once:keep";
+
+#[test]
+fn a_request_keeps_its_numbers_when_others_come_go_or_move() {
+    let base = first(&requests(&[FIRST, SECOND])).updated_lock;
+    assert_eq!(numbers(&base, FIRST_SITE).len(), 5);
+    assert_eq!(numbers(&base, SECOND_SITE).len(), 5);
+    for others in [
+        [THIRD, FIRST, SECOND],
+        [FIRST, THIRD, SECOND],
+        [FIRST, SECOND, THIRD],
+    ] {
+        let next = update(&requests(&others), &base);
+        for site in [FIRST_SITE, SECOND_SITE] {
+            assert_eq!(numbers(&next, site), numbers(&base, site));
+        }
+        assert_eq!(numbers(&next, THIRD_SITE).len(), 5);
+    }
+    let swapped = requests(&[SECOND, FIRST]);
+    let swapped = compiled(compile(&swapped, Some(&base), LockMode::Check));
+    assert_eq!(swapped.updated_lock, base);
+}
+
+/// The marker of a request can be private. A later request that got its
+/// identifiers would read that marker.
+#[test]
+fn a_removed_request_leaves_its_numbers_to_no_other() {
+    let base = first(&requests(&[FIRST, SECOND])).updated_lock;
+    let next = update(&requests(&[SECOND]), &base);
+    assert_eq!(numbers(&next, SECOND_SITE), numbers(&base, SECOND_SITE));
+    assert!(numbers(&next, FIRST_SITE).is_empty());
+    let retired = [
+        &next.relations,
+        &next.derived_sites,
+        &next.handlers,
+        &next.views,
+    ]
+    .map(|scope| &scope.retired);
+    for id in numbers(&base, FIRST_SITE).values() {
+        assert!(retired.iter().any(|ids| ids.contains(id)), "{id}");
+    }
+}
+
+#[test]
+fn an_author_decides_once_for_a_request_that_is_replaced() {
+    let base = first(&requests(&[FIRST, SECOND])).updated_lock;
+    let source = requests(&[THIRD, SECOND]);
+    let message = refused(compile(&source, Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains(FIRST_SITE) && message.contains(THIRD_SITE));
+    assert!(!message.contains(SECOND_SITE), "{message}");
+
+    let [from, to] = [FIRST_SITE, THIRD_SITE].map(|site| format!("entry#default{site}"));
+    let decide = |edits: Edits| {
+        let edits = [("relations", edits)];
+        let response = compile_with(&source, Some(&base), LockMode::Update, &edits);
+        compiled(response).updated_lock
+    };
+    let renamed = decide(Edits {
+        renames: vec![(from.clone(), to)],
+        ..Default::default()
+    });
+    let values = |lock: &PlanLock, site| numbers(lock, site).into_values().collect::<Vec<_>>();
+    assert_eq!(values(&renamed, THIRD_SITE), values(&base, FIRST_SITE));
+
+    let retired = decide(Edits {
+        retire: vec![from],
+        ..Default::default()
+    });
+    let old = values(&base, FIRST_SITE);
+    assert!(
+        values(&retired, THIRD_SITE)
+            .iter()
+            .all(|id| !old.contains(id))
+    );
+}
+
+#[test]
+fn a_dialog_keeps_its_transcript_and_handlers_when_another_goes() {
+    let cook = r#"const cook = llmDialog({system: "cook"});"#;
+    let tax = r#"const tax = llmDialog({system: "tax"});"#;
+    let base = first(&requests(&[cook, tax])).updated_lock;
+    let next = update(&requests(&[tax]), &base);
+    let site = "/const:tax/llmDialog";
+    assert_eq!(numbers(&base, site).len(), 12);
+    assert_eq!(numbers(&next, site), numbers(&base, site));
+}
+
+#[test]
+fn requests_that_share_a_name_need_constants() {
+    let shown = r#"{once(speak, {text: "one"}).pending}{once(speak, {text: "two"}).pending}"#;
+    let message = refused(compile(&notes(&[], shown), None, LockMode::Init), "PLAN-12");
+    assert!(message.contains("constant of its own"), "{message}");
+}
+
+#[test]
+fn a_child_keeps_its_site_when_another_reference_is_applied() {
+    let one = notes(&[], "<s.right/>");
+    let two = notes(&[], "<s.left/><s.right/>");
+    let base = first(&one).updated_lock;
+    let site = "/key:[UI]/slot:right";
+    assert_eq!(numbers(&base, site).len(), 1);
+    assert_eq!(numbers(&update(&two, &base), site), numbers(&base, site));
+
+    let left = "const left = s.left({});";
+    let right = "const right = s.right({});";
+    let base = first(&notes(&[right], "{right.title}")).updated_lock;
+    let next = update(&notes(&[left, right], "{left.title}{right.title}"), &base);
+    let site = "/const:right/call:right";
+    assert_eq!(numbers(&base, site).len(), 1);
+    assert_eq!(numbers(&next, site), numbers(&base, site));
+}
+
+#[test]
+fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
+    let source = notes(
+        &[FIRST, SECOND, "const child = s.left({});"],
+        "{first.pending}{second.pending}{child.title}<s.right/>",
+    );
+    let plan = first(&source);
+    let named = &plan.updated_lock;
+    let old = numbered(
+        named,
+        &[
+            (FIRST_SITE, "/request/0"),
+            (SECOND_SITE, "/request/1"),
+            ("/const:child/call:left", "/call:0"),
+            ("/key:[UI]/slot:right", "/slot:1"),
+        ],
+    );
+    assert!(old.numbers_sites() && !named.numbers_sites());
+
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(stored.plan_hash, plan.plan_hash);
+
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites));
+    assert_eq!(&names.updated_lock, named);
+    assert_eq!(names.plan_hash, plan.plan_hash);
+    let mut taken = old.clone();
+    taken.take_site_names(named);
+    assert_eq!(&taken, named);
+
+    // Only the caller knows that a source belongs to the lock. Without that, the
+    // numbers can stand for other requests than the ones in the source.
+    let message = refused(compile(&source, Some(&old), LockMode::Check), "PLAN-11");
+    assert!(message.contains("Update it once"), "{message}");
+    let message = refused(compile(&source, Some(&old), LockMode::Update), "PLAN-11");
+    assert!(message.contains("/request/0"), "{message}");
+}
+
+#[test]
+fn the_only_request_continues_the_only_number() {
+    let source = requests(&[FIRST]);
+    let named = first(&source).updated_lock;
+    let old = numbered(&named, &[(FIRST_SITE, "/request/0")]);
+    let checked = compiled(compile(&source, Some(&old), LockMode::Check));
+    assert_eq!(checked.updated_lock, old);
+    assert_eq!(update(&source, &old), named);
+
+    // A dialog has another kind of number, so it does not continue one of `once`.
+    let dialog = requests(&[r#"const tax = llmDialog({system: "tax"});"#]);
+    refused(compile(&dialog, Some(&old), LockMode::Update), "PLAN-11");
+}

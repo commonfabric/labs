@@ -948,6 +948,13 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
+A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
+update recognizes each one by the constant that holds it and by what it calls,
+so adding, removing or moving a request leaves the others with their stored
+answers. After a new name for the constant or for the verb, the save asks whether
+the request is still the same one. Two requests that call the same thing outside
+of constants cannot be told apart, and the compiler asks for a constant for each.
+
 The call runs as the person whose change caused it. Members can share a list in
 which one of them may not read every row, or not every result of a call. Write
 the callback so that this does not stop the other rows:

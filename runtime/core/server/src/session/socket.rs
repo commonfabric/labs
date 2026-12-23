@@ -742,10 +742,9 @@ impl Routing {
         {
             let host = directory.clone();
             let sender = peer.clone();
-            let compiler = state.compiler.clone();
             let (request, extensions, work) = state
                 .lookup(move || {
-                    let work = host.prepare_source(turn, &sender, &request, &extensions, &compiler);
+                    let work = host.prepare_source(turn, &sender, &request, &extensions);
                     (request, extensions, work)
                 })
                 .await

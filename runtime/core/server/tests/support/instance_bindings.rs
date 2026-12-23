@@ -4179,3 +4179,78 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     shows(open(&server, 1, app, &page).await, "second");
     server.stop().await;
 }
+
+/// Subscribes to a view and waits until it shows `expected`.
+async fn sees(server: &Server, viewer: u8, app: Space, view: u32, expected: &str) {
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+    let (mut reader, first) = socket::subscription(reader, space, instance, false, view).await;
+    if !contains_value(&first.rows, text(expected)) {
+        updates(&mut reader, expected).await;
+    }
+}
+
+// PLAN-12. The marker of `hidden` is private to the owner, and the marker of
+// `open` is not. An update that removes one request leaves the other its own.
+#[tokio::test]
+async fn a_request_keeps_its_readers_when_an_update_removes_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = |hidden: &str, output: &str| {
+        format!(
+            r#"
+import {{handler,once,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+type State = {{secret:Private<Default<string,"">>;kept:Private<Default<string,"">>;log:Default<string,"">}};
+const keep = handler<{{text:string}},State>(({{text}},s)=>{{s.kept=text;}});
+const say = handler<{{text:string}},State>(({{text}},s)=>{{s.log=`${{s.log}}${{text}};`;}});
+export const Page = pattern((s:PatternState<State>)=>{{
+    const store = keep(s);
+    const speak = say(s);
+    {hidden}
+    const open = once(speak,{{text:"hello"}});
+    return {{store,speak,{output}open:open.pending?"waiting":"done",[UI]:<p>{{s.log}}</p>}};
+}});
+"#
+        )
+    };
+    let both = source(
+        "const hidden = once(store,{text:s.secret});",
+        r#"hidden:hidden.pending?"waiting":"done","#,
+    );
+    let before = pattern(&mut owner, target, &both, 1).await;
+    let app = instance(&mut owner, target, &before, 2, &[]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 3, grant).await;
+    let view = |lock: &PlanLock, name: &str| lock.views.active[&format!("entry#Page.{name}")];
+    let (hidden, open) = (view(&before, "hidden"), view(&before, "open"));
+    for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
+        sees(&server, viewer, app, view, "done").await;
+    }
+    let mut reader = server.connect(2).await;
+    assert_hidden(&mut reader, app, hidden).await;
+
+    let updated = upgrade(&mut owner, target, &source("", ""), &before, 4, 1).await;
+    let SaveResult::Accepted { lock, .. } = updated else {
+        panic!("{updated:?}")
+    };
+    let after = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let marker = |name: &str| format!("entry#Page/const:{name}");
+    let markers = |lock: &PlanLock, name: &str| {
+        let relations = lock.relations.active.iter();
+        let own = relations.filter(|(path, _)| path.starts_with(&marker(name)));
+        own.map(|(_, id)| *id).collect::<Vec<_>>()
+    };
+    assert_eq!(markers(&after, "open"), markers(&before, "open"));
+    assert!(markers(&after, "hidden").is_empty());
+    for id in markers(&before, "hidden") {
+        assert!(after.relations.retired.contains(&id));
+    }
+    for viewer in [1, 2] {
+        sees(&server, viewer, app, view(&after, "open"), "done").await;
+        sees(&server, viewer, app, view(&after, "[UI]"), "hello;").await;
+    }
+    assert_hidden(&mut reader, app, hidden).await;
+    server.stop().await;
+}
