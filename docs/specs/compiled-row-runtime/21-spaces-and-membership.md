@@ -81,10 +81,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
   space with no directory entry does not exist to any message. A server
   that stops before the entry is written removes the file when it starts,
-  so a second `create` finds nothing in its way. It removes only a file that
-  holds what these steps write and nothing later. A server that has to build
-  its index from the entries, and finds any other file without an entry, does
-  not start. It removes nothing and reports how many entries are missing.
+  so a second `create` finds nothing in its way. Without a recorded deletion
+  (SPACE-22) it removes only a file that holds what these steps write and
+  nothing later. A server that has to build its index from the entries, and
+  finds any other file without an entry, does not start. It removes nothing
+  and reports how many entries are missing.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
   with the same content and changes nothing. A server knows a genesis by
@@ -334,8 +335,13 @@ struct MembershipChange {
   entry with the `owner` role and its argument equals the space's
   identifier. It commits a last batch that marks the space deleted. The
   server then closes every subscription to the space, records the
-  identifier as deleted in the directory, and removes the file and its
-  backups within the deployment's retention time.
+  identifier as deleted in the directory, removes the file and what its
+  restore journal holds, and removes its backups within the deployment's
+  retention time. The revocations that the space issued stay, because
+  other spaces and hosts still ask for them. A server that stops on the way
+  completes the removal when it starts. If neither the file nor the journal
+  can be read for those revocations, the journal stays until it can, and the
+  server reports it at each start.
 - **SPACE-23.** A deleted space's identifier is never used again. A
   `create` with its genesis is refused, on this server and on any server
   the deployment later moves the directory to. Every other message that

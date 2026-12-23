@@ -19,7 +19,7 @@ use commonfabric_core_exec::space_instance::{
     self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject,
     space_review_signing_bytes,
 };
-use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
@@ -1197,6 +1197,99 @@ fn flat_directory_import_preserves_quota_wakes_and_deleted_ids() {
     );
 }
 
+/// The space has the revocations too, so a journal that cannot be read goes
+/// with it. After a stop that left only the journal, the catalog marks the
+/// space, and each start tries again.
+#[test]
+fn a_damaged_journal_does_not_keep_the_data_of_a_deleted_space() {
+    for (import, whole) in [(false, true), (true, true), (false, false), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let space = genesis(10, 1, 7).genesis;
+        let directory = Directory::open(root, policy()).unwrap();
+        directory.create(PrincipalId(id(1)), &space).unwrap();
+        drop(directory);
+        let [records, data, restore] = ["records", "data", "restore"]
+            .map(|tree| sharded_path(&root.join(tree), space.space_id));
+        let entries = restore.with_extension("entries");
+        fs::write(&records, br#""Deleted""#).unwrap();
+        fs::write(&entries, [b'x'; 4096]).unwrap();
+        if !whole {
+            fs::remove_file(data.join("space.sqlite")).unwrap();
+        }
+        let catalog = root.join("catalog.sqlite");
+        let marked = || {
+            rusqlite::Connection::open(&catalog)
+                .unwrap()
+                .query_row("SELECT count(*) FROM active", [], |r| r.get::<_, u64>(0))
+                .unwrap()
+        };
+        if import {
+            fs::remove_file(&catalog).unwrap();
+        } else {
+            // The stop came after the publication and before the cleanup.
+            rusqlite::Connection::open(&catalog)
+                .unwrap()
+                .execute(
+                    "INSERT OR IGNORE INTO active(space_id,owner) VALUES(?,?)",
+                    [space.space_id, id(1)],
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            drop(Directory::open(root, policy()).unwrap());
+            assert!(!data.exists());
+            assert_eq!(entries.exists(), !whole, "import {import}");
+            assert_eq!(marked(), u64::from(!whole), "import {import}");
+        }
+        if !whole {
+            fs::remove_file(&entries).unwrap();
+            drop(Directory::open(root, policy()).unwrap());
+            assert_eq!(marked(), 0, "import {import}");
+        }
+    }
+}
+
+/// Creates the journal's entries. A new space has none before it needs them.
+fn write_entries(path: &Path) -> rusqlite::Connection {
+    let log = rusqlite::Connection::open(path).unwrap();
+    log.execute_batch(include_str!("../src/directory/entries.sql"))
+        .unwrap();
+    log
+}
+
+/// Neither a missing data folder nor a missing registration says that a space
+/// was deleted.
+#[test]
+fn entries_stay_without_a_record_of_the_deletion() {
+    for missing in ["data", "records"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let space = genesis(10, 1, 7).genesis;
+        let directory = Directory::open(root, policy()).unwrap();
+        directory.create(PrincipalId(id(1)), &space).unwrap();
+        drop(directory);
+        let lost = sharded_path(&root.join(missing), space.space_id);
+        let entries = sharded_path(&root.join("restore"), space.space_id).with_extension("entries");
+        drop(write_entries(&entries));
+        let kept = fs::read(&entries).unwrap();
+        if missing == "data" {
+            fs::remove_dir_all(lost).unwrap();
+        } else {
+            fs::remove_file(lost).unwrap();
+        }
+        fs::remove_file(root.join("catalog.sqlite")).unwrap();
+        let data = sharded_path(&root.join("data"), space.space_id);
+        for _ in 0..2 {
+            let opened = Directory::open(root, policy());
+            assert_eq!(fs::read(&entries).unwrap(), kept, "without {missing}");
+            assert_eq!(data.exists(), missing != "data");
+            // A space without a registration keeps the directory closed.
+            assert_eq!(opened.is_err(), missing == "records");
+        }
+    }
+}
+
 #[test]
 fn tombstone_rename_before_cleanup_releases_one_charge_and_the_wake_indexes() {
     use commonfabric_core_ir::plan::LineageId;
@@ -1217,19 +1310,53 @@ fn tombstone_rename_before_cleanup_releases_one_charge_and_the_wake_indexes() {
     directory.replace_follows(a.space_id, &[follow]).unwrap();
     drop(directory);
 
-    // Stop immediately after publication, with both the data and quota intact.
     let key = hex(&a.space_id);
     let leaf = Path::new(&key[..2]).join(&key[2..4]).join(&key);
+    let journal = root.join("restore").join(&leaf);
+    let entries = journal.with_extension("entries");
+    let checkpoint =
+        || -> serde_json::Value { serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap() };
+    // A proof can be in the entries before the checkpoint has it.
+    let proof = Revocation::sign(
+        &self::key(10),
+        self::key(10).did().clone(),
+        Target::Id([4; 16]),
+    )
+    .unwrap();
+    let proof = proof.encode().unwrap();
+    write_entries(&entries)
+        .execute(
+            "INSERT INTO statements VALUES('revocations',?,?,?)",
+            rusqlite::params![a.space_id, [4u8; 16], proof],
+        )
+        .unwrap();
+    assert_eq!(checkpoint()["revocations"], json!([]));
+    assert_ne!(checkpoint()["authority"], json!([]));
+
+    // Stop immediately after publication, with both the data and quota intact.
     let data = root.join("data").join(&leaf);
     assert!(data.join("space.sqlite").is_file());
     fs::write(root.join("records").join(&leaf), br#""Deleted""#).unwrap();
-    for _ in 0..2 {
+    for start in 0..3 {
+        if start == 1 {
+            // The first start stopped with a part of the files removed.
+            fs::create_dir_all(&data).unwrap();
+            fs::write(&entries, "").unwrap();
+            fs::remove_file(root.join("catalog.sqlite")).unwrap();
+        }
         let directory = Directory::open(root, policy()).unwrap();
         assert!(!data.exists());
+        assert!(!entries.exists());
+        assert_eq!(checkpoint()["revocations"], json!([proof]));
+        assert_eq!(checkpoint()["authority"], json!([]));
         assert_eq!(directory.create(actor, &a).unwrap(), CreateResult::Refused);
         assert_eq!(directory.resident_slots(), 0);
         assert!(directory.follows(a.space_id).unwrap().is_empty());
         let db = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        let known: u64 = db
+            .query_row("SELECT count(*) FROM revocations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(known, 1);
         for table in ["next_due", "active", "creators"] {
             assert!(
                 !db.prepare(&format!("SELECT 1 FROM {table}"))

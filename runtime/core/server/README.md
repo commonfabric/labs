@@ -98,10 +98,15 @@ embedded files can serve sessions without a browser build.
 
 Under `data/spaces`, the first two bytes of a space ID select two levels of
 directories. For an ID starting with `abcd`, the registration lives at
-`records/ab/cd/<id>`, the database at `data/ab/cd/<id>/space.sqlite`, and the
-restore journal at `restore/ab/cd/<id>`. Each leaf uses the full 64-character
-lowercase hexadecimal ID. Readers also accept flat entries directly under each
-tree. A deleted space keeps its registration tombstone.
+`records/ab/cd/<id>` and the database at `data/ab/cd/<id>/space.sqlite`. The
+restore journal is two files that belong together: `restore/ab/cd/<id>.entries`
+with an entry for each thing that a restored space must not forget, among them
+the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
+which counts the entries. Back up and move both, with the files that SQLite
+keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
+64-character lowercase hexadecimal ID. Readers also accept flat entries directly
+under each tree. A deleted space keeps its registration tombstone and, in the
+checkpoint, the revocations that it signed.
 
 A backup of a stopped deployment holds the whole of `data/spaces`: `records`,
 `data`, `restore`, and `catalog.sqlite` with its SQLite sidecars. Restore them
@@ -121,12 +126,16 @@ The next start removes its files and logs this. With a catalog, the server
 starts, does not serve a space whose registration is missing, and keeps its
 files.
 
+A start also fails and removes nothing if `catalog.sqlite` cannot be read.
+Restore it from the backup. If you have none, move the file and its sidecars
+away.
+
 A directory without a catalog requires a one-time scan to import registrations
-and recover writers. Subsequent starts reconcile only marked writers,
-interrupted creations and deletions, and pending effects. Disabling connectors
-leaves pending effects marked for recovery. The catalog also holds creator
-counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
-the catalog loses schedules and subscriptions.
+and recover writers. The server logs this. Subsequent starts reconcile only
+marked writers, interrupted creations and deletions, and pending effects.
+Disabling connectors leaves pending effects marked for recovery. The catalog
+also holds creator counts, revocations, one-shot wake deadlines and follow
+subscriptions. Deleting the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates

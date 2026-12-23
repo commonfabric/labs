@@ -1148,8 +1148,7 @@ impl<'p> Machine<'p, '_, '_> {
             let mut matches = true;
             for (&field, arg) in fields.iter().zip(args) {
                 let value = self.read_field(&key, field, &link)?;
-                matches &= value.value.same_key(&arg.value)
-                    && !matches!(&*arg.value,Value::Number(n) if f64::from_bits(n.bits()).is_nan());
+                matches &= value.value.same_key(&arg.value) && !arg.value.is_nan();
             }
             // Observe all compared fields even after the result overflows.
             if matches && found.len() <= MAX_ELEMENTS && (!first || found.is_empty()) {

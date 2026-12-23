@@ -9,15 +9,19 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty},
+    types::{Field, Fields, Key, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
-use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    rc::Rc,
+};
 
 mod composition;
 mod data;
 mod derived;
 mod effects;
+mod first_rows;
 mod function;
 mod interface;
 mod issue;
@@ -31,6 +35,7 @@ mod view;
 use crate::LinkedPlan;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
+use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
@@ -50,6 +55,12 @@ struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
+    positions: Vec<usize>,
+    mounted: Set<SubPlanUseId>,
+    /// The collections each pattern takes as inputs, by the pattern's path.
+    collections: Rc<Map<String, Vec<schema::Row>>>,
+    /// The record types of the rows that a handler writes out for them.
+    first_rows: Map<TypeId, FirstRows>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -283,7 +294,7 @@ pub(crate) fn build(
             }
         }
     }
-    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -350,6 +361,7 @@ pub(crate) fn build(
                 .insert((h.at.file.as_str(), h.at.start), h);
         }
     }
+    let collections = Rc::new(first_rows::collections(&patterns));
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
@@ -375,6 +387,10 @@ pub(crate) fn build(
             entry: root == selected,
             graph,
             applications,
+            positions: Vec::new(),
+            mounted: Set::new(),
+            collections: collections.clone(),
+            first_rows: Map::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
@@ -416,7 +432,9 @@ pub(crate) fn build(
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows)?;
+        let declared = Span::new(origin.1, origin.1);
+        l.schema(&root, rows)
+            .map_err(|error| l.locate(&origin.0, declared, error))?;
         if let Some(attr) = l.graph.facts.record_policies.get(&origin).cloned() {
             if !handlers.is_empty() {
                 return Err(error(
@@ -698,7 +716,7 @@ impl Lower<'_, '_> {
     /// Attaches the innermost source location to failures from plan-only helpers.
     fn locate(&self, file: &str, span: Span, error: Error) -> Error {
         if (error.line, error.column) == (1, 1)
-            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14")
+            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14" | "PLAN-50")
             && (error.file.is_empty() || error.file == file)
         {
             self.graph.error(file, span, &error.rule, error.message)

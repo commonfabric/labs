@@ -319,6 +319,12 @@ For every other job, that test fails when a work step has no bound, when a job
 has none, when a bound is written as anything but an alias to an anchor, or when
 fewer than ten minutes separate the step's anchor from its job's.
 
+`compiled-row-publish.yml` has anchors of its own: the same two bounds, and a
+shorter one for the steps that install tools and browsers. A publication holds
+back the next one until it ends, so a step that hangs there would otherwise stop
+every later build from reaching Watershed for the six hours that GitHub allows a
+job.
+
 ## Serial Test Files
 
 Use `--serial` in the batch runner for files that need exclusive access to

@@ -479,33 +479,67 @@ async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations()
 }
 
 #[tokio::test]
-async fn t_space_1_a_creation_mark_does_not_remove_a_space_in_use() {
+async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("directory");
-    let spaces = two_stopped_spaces(dir.path()).await;
-    // A catalog copied during the creations, beside later databases.
-    let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
-    for (space, _) in spaces {
-        catalog
-            .execute(
-                "INSERT OR REPLACE INTO active VALUES(?,?,1)",
-                [space, id(1)],
-            )
-            .unwrap();
-        fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+    let [(kept, _), (deleted, _)] = two_stopped_spaces(dir.path()).await;
+    let data = [kept, deleted].map(|space| sharded_path(&root.join("data"), space));
+    fs::write(
+        sharded_path(&root.join("records"), deleted),
+        br#""Deleted""#,
+    )
+    .unwrap();
+    remove_catalog(&root);
+    fs::write(root.join("catalog.sqlite"), [b'x'; 4096]).unwrap();
+    for _ in 0..2 {
+        let Err(refusal) = Directory::open(&root, policy()) else {
+            panic!("The directory opened with an unreadable catalog");
+        };
+        assert!(refusal.to_string().contains("catalog.sqlite"), "{refusal}");
+        assert!(data.iter().all(|d| d.join("space.sqlite").is_file()));
     }
-    drop(catalog);
-    let directory = Directory::open(&root, policy()).unwrap();
-    for (n, space) in [10, 11].into_iter().zip(spaces) {
-        assert!(
-            sharded_path(&root.join("data"), space.0)
-                .join("space.sqlite")
-                .is_file()
-        );
-        assert!(sharded_path(&root.join("restore"), space.0).is_file());
-        let again = genesis(n, 1, u64::from(n) - 3).genesis;
-        let answer = directory.create(PrincipalId(id(1)), &again);
-        assert!(!matches!(answer, Ok(CreateResult::Created { .. })));
+
+    // The registrations give the catalog again, and with it the deletion that
+    // one of them records.
+    remove_catalog(&root);
+    for _ in 0..2 {
+        drop(Directory::open(&root, policy()).unwrap());
+        assert!(data[0].join("space.sqlite").is_file());
+        assert!(!data[1].exists());
+    }
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_with_a_catalog_keeps_spaces_without_a_registration() {
+    // The second catalog is a copy from the time of the creations.
+    for creating in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let spaces = two_stopped_spaces(dir.path()).await;
+        let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        for (space, _) in spaces {
+            if creating {
+                catalog
+                    .execute(
+                        "INSERT OR REPLACE INTO active VALUES(?,?,1)",
+                        [space, id(1)],
+                    )
+                    .unwrap();
+            }
+            fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+        }
+        drop(catalog);
+        for _ in 0..2 {
+            let directory = Directory::open(&root, policy()).unwrap();
+            for (n, space) in [10, 11].into_iter().zip(spaces) {
+                let data = sharded_path(&root.join("data"), space.0);
+                assert!(data.join("space.sqlite").is_file());
+                assert!(sharded_path(&root.join("restore"), space.0).is_file());
+                let again = genesis(n, 1, u64::from(n) - 3).genesis;
+                let answer = directory.create(PrincipalId(id(1)), &again);
+                assert!(!matches!(answer, Ok(CreateResult::Created { .. })));
+            }
+        }
     }
 }
 

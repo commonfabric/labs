@@ -1,6 +1,9 @@
 //! Runs an installed embedding site against the space writer and dispatcher.
 
-use std::{collections::BTreeMap, fs, process::Command, sync::OnceLock};
+#[path = "../../exec/tests/support/compiler.rs"]
+mod compiler;
+
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use commonfabric_core_exec::{
     effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingState, EmbeddingText},
@@ -60,10 +63,7 @@ pub fn row(n: u32, text: &str, class: u32) -> (Id, Option<EmbeddingText>) {
 fn plan() -> ExecutablePlan {
     static PLAN: OnceLock<Vec<u8>> = OnceLock::new();
     let bytes = PLAN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("main.ts");
-        fs::write(
-            &source,
+        compiler::compile(
             r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
             interface Input { text: PerSpace<string> }
             export const Search = pattern<Input, { waiting: boolean }>(s => {
@@ -71,29 +71,7 @@ fn plan() -> ExecutablePlan {
                 return {waiting: answer.pending};
             });"#,
         )
-        .unwrap();
-        let output = Command::new(env!("CARGO"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "run",
-                "--locked",
-                "--quiet",
-                "-p",
-                "commonfabric-core-compiler",
-                "--",
-                "--compile",
-            ])
-            .arg(source)
-            .arg("--out-dir")
-            .arg(dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::read(dir.path().join("root.plan")).unwrap()
+        .plan_bytes
     });
     let mut plan = decode_executable(bytes).unwrap();
     // Give this workload exactly one full batch per interval before verification.

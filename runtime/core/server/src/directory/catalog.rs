@@ -62,8 +62,16 @@ pub struct Active {
 impl Catalog {
     pub fn open(root: &Path, import: bool) -> HostResult<Self> {
         commonfabric_core_store::binding::initialize_sqlite()?;
-        let mut db = Connection::open(root.join("catalog.sqlite"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        let file = root.join("catalog.sqlite");
+        let mut db = Connection::open(&file)
+            .and_then(|db| {
+                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+                Ok(db)
+            })
+            .map_err(|error| {
+                let file = file.display();
+                format!("Cannot read {file}: {error}. Nothing was removed.")
+            })?;
         if !db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active'")?
             .exists([])?
@@ -89,6 +97,7 @@ impl Catalog {
             ",
             )?;
             if import {
+                eprintln!("Building {} from the registrations", file.display());
                 import_directory(root, &tx)?;
             }
             tx.commit()?;
@@ -538,10 +547,15 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
     }
     // Every space with content is registered, so the rest can go.
     for id in unpublished {
-        super::create::remove_unpublished(root, id)?;
+        super::create::abandon_creation(root, id)?;
     }
     for id in deleted {
-        super::create::remove_data(root, id)?;
+        let removed =
+            super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked));
+        if let Err(error) = removed {
+            crate::auth::log_error("Cannot remove a deleted space", error);
+            tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
+        }
     }
     Ok(())
 }
