@@ -86,12 +86,10 @@ Check these boundaries separately.
   The [compiler](../../../runtime/core/compiler/src/table.rs) accepts the
   fixed drawing and rejects each of those three variations. Use an HTML
   wrapper for motion and gestures.
-- **Native image.** The [URL check](../../../runtime/client/src/render/sinks.ts)
-  rejects data URLs. A relative `<img src="./sky.svg" alt="Sky" />` can compile.
-  Put the file beside the entry and deploy to a server with no matching
-  static route. Inspect the request and the image's natural width. A 404 and
-  zero width identify a missing server resource. The source file beside the
-  entry does not become an image attached to the saved pattern.
+- **Native image.** An `<img>` takes a stored file, so its `src` has the type
+  `BlobRef`. The compiler rejects `<img src="./sky.svg" alt="Sky" />` and every
+  other address, data URLs included. A source file beside the entry does not
+  become an image attached to the saved pattern.
 - **Guest image.** An existing guest can declare an assets directory. The
   [guest loader](../../../runtime/client/src/guest/document.ts) resolves
   `cf-asset:` references in the guest document. The

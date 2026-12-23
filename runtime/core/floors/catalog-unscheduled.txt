@@ -24,8 +24,8 @@ T-CLIENT-36
 # any package.
 T-CLIENT-37
 
-# Client and rendering: embedded space views, attribute lists and drawings. All have
-# tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
+# Client and rendering: embedded space views, attribute lists and drawings. All
+# have tests in runtime/shell/test, runtime/client/test and runtime/core/verify.
 T-CLIENT-38
 T-CLIENT-39
 T-CLIENT-40
@@ -58,3 +58,11 @@ T-XSPACE-19
 # Labels: what one row of a list reveals about another. Run by
 # exec/tests/execution/row_labels.rs.
 T-LABEL-44
+
+# Core execution: a core with later data versions (CORE-113).
+T-CORE-20
+
+# Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
+# LIFE-93), which are proposed and not built.
+T-LIFE-26
+T-LIFE-27
