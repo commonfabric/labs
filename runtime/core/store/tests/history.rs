@@ -911,8 +911,9 @@ fn owner_and_retention_bounds() {
     assert_eq!(undo(&mut s, 2, input(5)).unwrap().skipped.len(), 1);
 }
 
+/// Numbers new events after those that a test numbers by hand.
 fn outbox(s: Store) -> Outbox {
-    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 0, |_| Ok(())).unwrap())
+    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 100, |_| Ok(())).unwrap())
         .unwrap()
 }
 
