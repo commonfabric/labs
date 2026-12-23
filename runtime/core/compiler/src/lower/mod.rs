@@ -23,12 +23,13 @@ mod interface;
 mod issue;
 mod iteration;
 mod json;
+mod null;
 mod query;
 mod removal;
 mod schema;
 mod view;
 use crate::LinkedPlan;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use function::{Binding, Frame, Value};
 
@@ -49,6 +50,8 @@ struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
+    positions: Vec<usize>,
+    mounted: Set<SubPlanUseId>,
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
@@ -70,9 +73,12 @@ struct Lower<'a, 'b> {
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
+    private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
     loop_assignments: Option<LoopAssignments>,
+    /// The names that hold a copy of a stored collection's rows.
+    copies: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -82,6 +88,7 @@ struct Lower<'a, 'b> {
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
     regions: Map<(String, u32), Vec<[String; 2]>>,
     extra_arms: Option<view::ExtraArms>,
+    style_work: usize,
 }
 
 struct Slot {
@@ -90,6 +97,35 @@ struct Slot {
     writable: Option<InputId>,
     relation: RelationId,
     field: Option<FieldId>,
+}
+
+/// A private field that a text control shows, with the error for a control
+/// that always stays blank.
+#[derive(Clone)]
+struct PrivateText {
+    row_type: TypeId,
+    field: FieldId,
+    /// Only an editor in the scope of one person or tab shows its field.
+    personal: bool,
+    error: Error,
+}
+
+/// The first text control that never shows its private field (CLIENT-62). The
+/// arms of a conditional event hold the same control with different editors.
+fn blank_control(
+    controls: Vec<(TemplateId, HoleId, PrivateText)>,
+    plan: &VerifiedPlan,
+) -> Option<Error> {
+    let mut shown = Map::<Error, bool>::new();
+    for (template, hole, text) in controls {
+        let edited = plan
+            .text_editor(template, hole)
+            .is_some_and(|editor| (editor.row_type, editor.field) == (text.row_type, text.field));
+        *shown.entry(text.error).or_default() |= edited && text.personal;
+    }
+    shown
+        .into_iter()
+        .find_map(|(error, shown)| (!shown).then_some(error))
 }
 
 fn field_type(ty: TypeId) -> FieldType {
@@ -320,6 +356,7 @@ pub(crate) fn build(
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let mut style_work = view::STYLE_WORK;
     for root in sequence.into_iter().rev() {
         let Pattern {
             origin,
@@ -340,6 +377,8 @@ pub(crate) fn build(
             entry: root == selected,
             graph,
             applications,
+            positions: Vec::new(),
+            mounted: Set::new(),
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
@@ -361,9 +400,11 @@ pub(crate) fn build(
             member_handlers: Map::new(),
             sinks: vec![],
             guest_writes: vec![],
+            private_texts: vec![],
             notices: vec![],
             active: Set::new(),
             loop_assignments: None,
+            copies: Set::new(),
             sites,
             regions,
             lists,
@@ -373,6 +414,7 @@ pub(crate) fn build(
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
+            style_work,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -558,15 +600,16 @@ pub(crate) fn build(
         graph = l.graph;
         lock = l.lock;
         providers = l.providers;
+        style_work = l.style_work;
         l.notices.sort();
         l.notices.dedup();
-        lowered.push((root, l.plan, l.pending, flows, l.notices));
+        lowered.push((root, l.plan, l.pending, flows, l.notices, l.private_texts));
     }
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, diagnostics) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
             let hash = installed[&child.target].verified().hash();
@@ -613,8 +656,13 @@ pub(crate) fn build(
             });
         }
         let debug = flow::debug(&plan, &flows, &diagnostics);
-        let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports)
-            .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
+            blank_control(private_texts, verified)
+        })
+        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        if let Some(blank) = blank {
+            return Err(blank);
+        }
         let result = LinkedPlan {
             root: root.clone(),
             plan_bytes: artifact.bytes,

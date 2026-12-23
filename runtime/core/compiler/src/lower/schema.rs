@@ -1044,6 +1044,24 @@ impl Lower<'_, '_> {
         }
     }
 
+    /// Verb inputs and interface members use the handler's sparse argument row.
+    pub(super) fn verb_row(&mut self, event: &Ty) -> Result<(TypeId, Vec<String>)> {
+        let mut fields = Map::new();
+        let mut names = Vec::new();
+        if let Some(args) = event.fields() {
+            for (name, field) in args {
+                let ty = self.scalar(&field.ty)?;
+                fields.insert(FieldId(names.len() as u32), self.sparse_field(ty));
+                names.push(name.clone());
+            }
+        } else if !matches!(event, Ty::Void | Ty::Undefined) {
+            let ty = self.scalar(event)?;
+            fields.insert(FieldId(0), self.sparse_field(ty));
+            names.push("value".into());
+        }
+        Ok((self.ty(TypeDef::Row { fields }), names))
+    }
+
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
         t.check_collection_key(|id| self.row_types.contains_key(id))
             .map_err(|msg| Error::error("", "PLAN-14", msg))?;
@@ -1059,23 +1077,16 @@ impl Lower<'_, '_> {
                 }
             }
             Ty::Verb(event) => {
-                let mut fields = Map::new();
-                if !matches!(**event, Ty::Void | Ty::Undefined) {
-                    if let Some(fs) = event.fields() {
-                        for (i, f) in fs.values().enumerate() {
-                            if f.attributes
-                                .iter()
-                                .any(|(n, _)| n != "RequiresMemberIntegrity")
-                            {
-                                return Err(policy_error("unsupported verb argument policy"));
-                            }
-                            fields.insert(FieldId(i as u32), field_type(self.scalar(&f.ty)?));
-                        }
-                    } else {
-                        fields.insert(FieldId(0), field_type(self.scalar(event)?));
+                for (_, field) in event.fields().into_iter().flatten() {
+                    if field
+                        .attributes
+                        .iter()
+                        .any(|(n, _)| n != "RequiresMemberIntegrity")
+                    {
+                        return Err(policy_error("unsupported verb argument policy"));
                     }
                 }
-                let row = self.ty(TypeDef::Row { fields });
+                let (row, _) = self.verb_row(event)?;
                 let result = self.ty(TypeDef::Unit);
                 let signature = self.ty(TypeDef::Signature {
                     parameters: vec![row],
@@ -1088,6 +1099,11 @@ impl Lower<'_, '_> {
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
+            Ty::Null => return Ok(self.null_type()),
+            Ty::Nullable(inner) => {
+                let value = self.scalar(inner)?;
+                return Ok(self.nullable(value));
+            }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Literal(_))) => {
                 let names = items
                     .iter()
