@@ -13472,10 +13472,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// An event that waited sets its writer's own field, removes a row and
-    /// causes the event of another call, without the session that caused it.
-    /// The retry sends it also where the server stopped before it stored which
-    /// events the last attempt left. Returns whether its rule comes first.
+    /// An event that waited sets a field, removes a row and causes the event of
+    /// another call, without the session that caused it. The retry sends it also
+    /// where the server stopped before it stored which events the last attempt
+    /// left. Returns whether its rule comes first.
     async fn check_held_effects(name: &str, interrupted: bool) -> HostResult<bool> {
         use commonfabric_core_store::schema::Value;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -14285,8 +14285,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     Ok(store.write(|w| w.upsert(unread, &row))?)
                 })?;
             }
-            // The second event is held. The server sends it later without a
-            // session of its writer.
+            // The second event is held. The server sends it later without the
+            // session that caused it.
             rows.push(rows_loaded(|| {
                 turn.slot.update(|mut live| {
                     let deadlines = &live.application.issue_deadlines;
@@ -14996,8 +14996,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     )
                 )
             );
-            // Nothing states what the handler read, so only its writer may
-            // read the refusal.
+            // Nothing states what the handler read, so only the person it ran
+            // as may read the refusal.
             let labels = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
             let label = labels.class_shape(row.field_labels[&11]).unwrap();
             let user =
@@ -16189,7 +16189,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 );
                 assert_eq!(pending[0].writer.actor, first);
                 // The rule waits for its budget. Another space's recovery
-                // must not start it again without its writer's session.
+                // must not start it again without the person's session.
                 drop(turn);
                 shared
                     .hold_fences

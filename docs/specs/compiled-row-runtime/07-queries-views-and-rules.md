@@ -755,20 +755,27 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   fires for: the one whose commit caused it, or the one whose session's read
   caused it, in which case the firing is recorded with that session's
   principal as an event of that session is. An event of an `agent` call
-  (LANG-137) has the acting principal of the event whose commit caused it,
-  because a run works for one person. Where that event was itself a firing or
-  a response, the firing has the principal that event had. The record that
+  (LANG-137) has the principal of the person whose commit started the
+  evaluation, or whose request was answered, because a run works for one
+  person. That holds as well where an event that ran as the creator made the
+  agent's event due in the same evaluation. An evaluation that a sender's
+  commit started sends no event of an `agent` call. The record that
   fixes the principal (LABEL-99) is the record of the instance's creation, or
   the causing event's own record, beside which the firing is written
   (VIEW-65), so no party chooses it afterwards. The check of VIEW-67 is made
   for that principal when the firing runs. A person whose access ended between
   the write and the firing causes a refusal, which is recorded. Where the
-  instance's creator may no longer write to the space, an event that would run
-  as the creator is refused at the next commit of a person for whom the
-  trigger has it. The call then reads as the error `creator-lost-access`,
-  labeled with the trigger and with the space's member list (SPACE-16). As
-  after every refusal, that key sends nothing more, and events under other
-  keys are sent once the creator has access. Where the causing event of a
+  instance's creator may no longer write to the space or read the instance, an
+  event that would run as the creator is refused at the next evaluation that a
+  person who may write causes and in which the trigger has the event for that
+  person. The call then reads as the error `creator-lost-access`, labeled with
+  the trigger. Everyone who reads the space may read its member list
+  (SPACE-16), so the error needs no label for that. As after every refusal,
+  that key sends nothing more, and events under other keys are sent once the
+  creator has access. An event that runs as the creator does not depend on the
+  act that caused it: where it was held (VIEW-69) and its retry does not send
+  it, or a newer change in another space replaced the one that caused it, the
+  next evaluation of the instance sends it. Where the causing event of a
   person's firing came from a session with an `acts-for` link, the firing is
   bound by that chain as the event was (IDENT-14) and records the same
   delegate (IDENT-16).
@@ -829,7 +836,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   A retry (VIEW-69) that evaluates a row and gets no event for it no longer
   holds the row's event, whether the row failed or has no event to send. The
   next commit after which the row has an event sends it, as after a failure in a
-  first run. An event held for a change in another space is refused instead.
+  first run. An event of a person that was held for a change in another space is
+  refused instead.
   In every other case the query is evaluated as a whole: after a sort, a
   window, or a `flatMap`, where a callback reads its row's index, the array,
   another list, or a value of another instance, and where an exported list uses
@@ -1060,8 +1068,13 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   sends nothing, and one that only the creator may read sends an event whose
   result no other member reads. The creator's role is revoked: the next row
   gives a refusal that is recorded, and its call reads as
-  `creator-lost-access` for every reader. The role is granted again: the row
-  after that sends its event. Fifty rows added in one event send fifty events,
+  `creator-lost-access` for every reader, one who joined later included. The
+  role is granted again: the row after that sends its event. Two people each
+  make an instance, and each instance's events have its own creator. A member
+  who may not read an instance changes a row in another space that the
+  instance reads: its event is sent. An event is held, and its retry fails, or
+  a newer change replaces the one in the other space: a later evaluation sends
+  it. Fifty rows added in one event send fifty events,
   and one batch of fifty events does the same. A crash between a commit and
   its firing, and a replay of the log, each leave one event for each row. A
   change of the event under the same key sends nothing, a change of the key

@@ -325,9 +325,8 @@ impl Runner<'_> {
         }
         for (cause, mut markers) in due {
             let (_, index, view) = cause;
-            // Another session of the member can have sent some by now. An event
-            // whose rule cannot run now stays held for its member, and so do
-            // the events of the other members.
+            // Another evaluation can have sent some by now. An event whose rule
+            // cannot run now stays held.
             markers.retain(|&marker| {
                 let held = self.rules.held.get_mut(&(index, marker));
                 held.map(|held| held.due = i64::MAX).is_some()
