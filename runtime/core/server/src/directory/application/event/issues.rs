@@ -8,6 +8,7 @@ use crate::directory::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
     issues::{self, Failure, Sent},
     outbox::idempotency_key,

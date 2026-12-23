@@ -214,15 +214,9 @@ fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
 fn an_answer_and_its_event_have_the_label_of_their_own_row() {
     let length = CLASSIFY.replace(
         "{prompt: task.text}",
-        "{prompt: `${task.text} ${s.tasks.length}`}",
+        "{prompt: `${task.text} ${s.tasks.filter((t) => t.text !== \"z\").length}`}",
     );
-    let index = CLASSIFY
-        .replace("map((task) =>", "map((task, index) =>")
-        .replace(
-            "{prompt: task.text}",
-            "{prompt: index < 0 ? \"\" : task.text}",
-        );
-    for (source, whole) in [(CLASSIFY, false), (&length, true), (&index, true)] {
+    for (source, whole) in [(CLASSIFY, false), (&length, true)] {
         for private_row in [false, true] {
             let mut tasks = Tasks::new(source);
             let public = tasks.labels.public();
@@ -245,6 +239,41 @@ fn an_answer_and_its_event_have_the_label_of_their_own_row() {
                 asked[0].response == asked[1].response,
                 first == second,
                 "{source}"
+            );
+        }
+    }
+}
+
+/// The second task's text is private to Alice.
+#[test]
+fn a_page_asks_with_the_label_of_each_row() {
+    let ask = "map((t) => ({ busy: generateText({ prompt: t.text }).pending }))";
+    for (list, private_rows) in [
+        ("s.tasks", vec![2]),
+        ("s.tasks.filter((t) => t.rank > 1)", vec![2]),
+        // The filter reads the private text of a row that it keeps.
+        ("s.tasks.filter((t) => t.text !== \"c\")", vec![2]),
+        // A sort compares all rows with each other.
+        ("s.tasks.toSorted((a, b) => a.rank - b.rank)", vec![2]),
+        (
+            "s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1)",
+            vec![1, 2, 3, 4],
+        ),
+    ] {
+        let list = format!("{{ list: {list}.{ask} }}");
+        let mut tasks = row_labels::with_secret(&list, "secret");
+        let host = Rc::new(Requests::default());
+        tasks.world.requests = Some(host.clone());
+        tasks.list().unwrap();
+        let public = tasks.labels.public();
+        let asked = host.0.take();
+        assert!(!asked.is_empty(), "{list}");
+        for asked in asked {
+            let private = private_rows.iter().map(|id| Some(row_labels::row_id(*id)));
+            assert_eq!(
+                asked.label != public,
+                private.into_iter().any(|id| id == asked.owner),
+                "{list}"
             );
         }
     }

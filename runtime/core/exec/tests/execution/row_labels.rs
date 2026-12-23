@@ -31,7 +31,7 @@ impl Tasks {
     fn source(list: &str) -> String {
         format!(
             r#"
-import {{handler, once, pattern, principalOf, type Default, type PatternState}} from "@commonfabric/pattern-language";
+import {{generateText, handler, once, pattern, principalOf, type Default, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
@@ -109,7 +109,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
     /// reference interpreter, which have to agree.
-    fn list(&mut self) -> Result<QueryOutput, Refusal> {
+    pub fn list(&mut self) -> Result<QueryOutput, Refusal> {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);

@@ -202,7 +202,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<RequestProjection> {
         if !f.path.is_empty() || !f.pure || !f.calls.is_empty() {
             return Err(f.fail(
-                "declare a request in the pattern body or in a map over stored rows that does not use the index, outside a helper, an inner loop or an if statement",
+                "declare a request in the pattern body or in a map over stored rows, outside a helper, an inner loop or an if statement. The callback of the map does not use the index. In a returned list it does not use a value computed before the map either. Write that expression in the request",
             ));
         }
         let mut parameters = self.request_parameters.clone();

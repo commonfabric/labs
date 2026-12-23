@@ -654,6 +654,10 @@ fn a_request_outside_a_stored_list_says_what_to_write() {
             "does not use the index",
         ),
         (
+            "const all=s.reviews.map(r=>r.text).join(); return {rows:s.reviews.map(r=>generateText({prompt:`${r.text} ${all}`}).result ?? \"\")};",
+            "Write that expression in the request",
+        ),
+        (
             "return {rows:[...new Set(s.reviews.map(r=>r.text))].map(text=>generateText({prompt:text}).result ?? \"\")};",
             "directly over the stored list",
         ),

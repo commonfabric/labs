@@ -233,7 +233,8 @@ export default pattern((s: PatternState<State>) => {
     save,
     waiting: s.reviews.map((review) => {
       const answer = generateText({
-        prompt: `Name the topic of this review in one word: ${review.text}`,
+        system: "Name the topic of this review in one word.",
+        prompt: review.text,
       });
       const event = answer.result
         ? { review, topic: answer.result }
@@ -260,10 +261,19 @@ export default pattern((s: PatternState<State>) => {
   you set it. The rest follow in the next seconds. Nothing limits the number
   of requests per day. Importing 5,000 reviews sends 5,000 requests in about
   80 seconds.
+- Write the instruction in `system` and pass the stored text as `prompt`. The
+  rows of a long list share the work of one evaluation ("Send an event for each
+  row" below). With 1,000 reviews, a review of up to about 7,800 characters is
+  sent, and with 5,000 reviews one of up to about 1,400. A text that you build,
+  as in `` `Name the topic: ${review.text}` ``, costs four times as much. A
+  review that is too long sends nothing, and the server's log names the call.
 - Write the `map` directly over the stored list, or over its `filter`,
-  `toSorted` or `slice`. A pattern used as an element, such as
-  `<Card text={review.text} />`, cannot make a request. Make the request in
-  the outer pattern and pass the answer to the element.
+  `toSorted` or `slice`. In a list that the pattern returns, as `waiting`
+  above, the callback cannot use a constant that is computed before the `map`.
+  Write that expression in the request.
+- A pattern used as an element, such as `<Card text={review.text} />`, cannot
+  make a request. Make the request in the outer pattern and pass the answer to
+  the element.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,
