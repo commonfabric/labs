@@ -265,6 +265,7 @@ impl Evaluator<'_> {
         let mut read = Read {
             evaluator: self,
             observation: labels.public(),
+            shared: labels.public(),
             labels,
             counts: &mut EvalCounters::default(),
             fuel: Fuel::new(budget),
