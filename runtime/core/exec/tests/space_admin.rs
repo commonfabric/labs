@@ -404,18 +404,36 @@ fn save_with_lock(
     names: &LockSnapshot<'_>,
     current: impl FnOnce() -> bool,
 ) -> Result<SaveResult, AdminError> {
+    save_with_imports(space, actor, request, p, &[], text, names, current)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_with_imports(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    imports: &[ExecutablePlan],
+    text: &str,
+    names: &LockSnapshot<'_>,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
         lock: b"fixed".to_vec(),
     };
-    let plans = [SourcePlan {
-        plan: p,
-        entry: &files.entry,
-        export: "default",
-        debug: None,
-    }];
+    let plans = imports
+        .iter()
+        .chain([p])
+        .map(|plan| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        })
+        .collect::<Vec<_>>();
     let previous = lock(lineage);
     let previous_lock = space
         .lineages(OWNER)
@@ -539,7 +557,26 @@ fn t_client_39_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold(
         matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
         "{result:?}"
     );
-    install(&mut space, 2, &drawn("title"), "title");
+    let listed = drawn("title");
+    let names = lock_with_fields(LINEAGE, Some("amount"), Some("ready"));
+    let mut import = |id, plan| {
+        save_with_imports(
+            &mut space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &listed,
+            &[plan],
+            "import",
+            &names,
+            || true,
+        )
+    };
+    let result = import(2, refused);
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    import(3, listed.clone()).unwrap();
 }
 
 #[test]
