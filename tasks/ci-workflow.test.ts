@@ -702,6 +702,7 @@ interface Workflow {
   name: string;
   on: Record<string, unknown>;
   env?: Record<string, string | number>;
+  concurrency?: { group: string; "cancel-in-progress": boolean | string };
   jobs: Record<string, Job>;
 }
 
