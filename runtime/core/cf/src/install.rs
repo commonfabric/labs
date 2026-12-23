@@ -219,6 +219,14 @@ fn committed(reply: Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Whether the server's lock is the one in `text`. Two builds can write one
+/// lock in different ways, so the locks are compared and not their texts.
+fn same_lock(server: &Value, text: &str) -> Result<bool> {
+    let server = server.as_str().ok_or("Missing lock from the server")?;
+    let server = PlanLock::parse(server).map_err(|_| "Cannot read the server's lock")?;
+    Ok(server == parse_lock(text.as_bytes())?)
+}
+
 /// Whether an installed plan was compiled from this source under this lock.
 /// Two builds of the compiler can give one source two plans, so a plan that
 /// differs from the one this program compiles does not show other source.
@@ -232,7 +240,7 @@ async fn installed_from(
     let installed = client.source(base, hash).await?;
     Ok(installed["entry"] == source.entry
         && installed["modules"] == json!(source.modules)
-        && installed["lock"] == lock)
+        && same_lock(&installed["lock"], lock)?)
 }
 
 /// Returns the same instance on a repeat and resumes after a committed
@@ -303,7 +311,7 @@ pub async fn home(
                 )
                 .await?,
         )?;
-        if saved["lock"] != text {
+        if !same_lock(&saved["lock"], &text)? {
             return Err("Server and bundled proposals locks disagree".into());
         }
     }
@@ -469,7 +477,7 @@ async fn home_root(
         )?;
         // The server runs the plan that its own compiler made. The lock holds
         // the identities that this setup and the file at `path` use.
-        if saved["lock"] != text {
+        if !same_lock(&saved["lock"], &text)? {
             return Err("Server and local locks disagree".into());
         }
         revision = saved["revision"].as_u64();
@@ -515,4 +523,28 @@ async fn home_root(
     Ok(
         json!({"status":"committed","address":base.to_string(),"instance":result["instance"],"lineage":lock.lineage}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_is_the_same_however_it_is_written() {
+        let lock = &commonfabric_core_server::directory::system::PROPOSALS
+            .compiled
+            .updated_lock;
+        let text = lock.to_json().unwrap();
+        let compact = json!(serde_json::to_string(lock).unwrap());
+        assert_ne!(compact, text);
+        assert!(same_lock(&compact, &text).unwrap());
+        assert!(same_lock(&json!(text), &text).unwrap());
+
+        let mut other = lock.clone();
+        other.lineage = "11".repeat(32);
+        assert!(!same_lock(&json!(other.to_json().unwrap()), &text).unwrap());
+        // A lock that cannot be read is not one that differs.
+        assert!(same_lock(&json!("{}"), &text).is_err());
+        assert!(same_lock(&Value::Null, &text).is_err());
+    }
 }
