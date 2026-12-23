@@ -119,6 +119,11 @@ fn a_failure_takes_along_a_list_that_it_could_have_changed() {
             guarded,
             "2",
         ),
+        (
+            r#"switch (kind(list.length).type) { case "plain": list.push("a"); break; case "marked": list.push("b"); break; }"#,
+            guarded,
+            "2",
+        ),
     ] {
         let body = format!(r#"const list = ["a"]; {statement} return <i>{{list.length}}</i>;"#);
         let functions =
@@ -157,6 +162,87 @@ fn a_failure_leaves_a_list_that_it_only_read() {
             format!(r#"const list = ["a"]; {statement} return <i>{{list.length}}{{n}}</i>;"#);
         let shown = run(&functions, &body);
         assert_eq!(shown, [Some("1".into()), Some("1".into())], "{read}");
+    }
+}
+
+#[test]
+fn a_failure_takes_along_only_the_map_or_set_that_it_could_have_changed() {
+    for (change, shown, good, failed) in [
+        (r#"map.set("b", 2);"#, "map.keys()", "2", true),
+        (r#"map.set("b", 2);"#, "set.values()", "1", false),
+        (r#"map.delete("a");"#, "map.keys()", "0", true),
+        (r#"set.add("b");"#, "set.values()", "2", true),
+        (r#"set.add("b");"#, "map.keys()", "1", false),
+        (r#"set.delete("a");"#, "set.values()", "0", true),
+        (
+            r#"const n = map.has("a") && set.has("a");"#,
+            "map.keys()",
+            "1",
+            false,
+        ),
+    ] {
+        let functions = format!(
+            "const change = (map: Map<string, number>, set: Set<string>): number => {{ {change} return 0; }};"
+        );
+        let body = format!(
+            r#"const map = new Map<string, number>(); map.set("a", 1);
+            const set = new Set<string>(); set.add("a");
+            const n = first(t.text) === "f" ? change(map, set) : 0;
+            return <i>{{[...{shown}].length}}</i>;"#
+        );
+        let bad = (!failed).then(|| good.into());
+        assert_eq!(run(&functions, &body), [Some(good.into()), bad], "{change}");
+    }
+}
+
+/// Only the expression of a view goes on after a failure. A function ends at
+/// the first call that throws, as in any TypeScript.
+#[test]
+fn a_function_ends_where_a_call_in_it_throws() {
+    for (statements, good) in [
+        ("first(text); return 1;", "1"),
+        ("check(text); return 1;", "1"),
+        ("return isUnavailable(first(text)) ? 1 : 2;", "2"),
+        (
+            r#"let n = 1; if (first(text) === "f") n = 2; return n;"#,
+            "2",
+        ),
+        (
+            r#"const box = { list: ["a"] }; if (first(text) === "f") box.list.push("b"); return box.list.length;"#,
+            "2",
+        ),
+    ] {
+        let functions = format!(
+            r#"
+const check = (text: string): void => {{ if (text === "") throw new Error("empty"); }};
+const whole = (text: string): number => {{ {statements} }};
+"#
+        );
+        let shown = run(&functions, "return <i>{whole(t.text)}</i>;");
+        assert_eq!(shown, [Some(good.into()), None], "{statements}");
+    }
+    // A statement of the row function that only checks takes the row along.
+    let check =
+        r#"const check = (text: string): void => { if (text === "") throw new Error("empty"); };"#;
+    let shown = run(check, r#"check(t.text); return <i>{"ok"}</i>;"#);
+    assert_eq!(shown, [Some("ok".into()), None]);
+}
+
+/// A query inside a row function fails like any other part of its expression.
+#[test]
+fn a_query_that_fails_leaves_the_rest_of_its_row() {
+    let found = r#"s.tasks.filter((u) => first(u.text) === "f").length"#;
+    for (value, expected) in [
+        (found.to_string(), None),
+        (format!(r#"isUnavailable({found}) ? "?" : "ok""#), Some("?")),
+        ("s.tasks.filter((u) => u.rank > 1).length".into(), Some("1")),
+    ] {
+        let shown = run("", &format!("return <i>{{{value}}}</i>;"));
+        assert_eq!(
+            shown,
+            [expected; 2].map(|text| text.map(String::from)),
+            "{value}"
+        );
     }
 }
 

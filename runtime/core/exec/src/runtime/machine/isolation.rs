@@ -348,3 +348,6 @@ impl<'p> Changes<'p> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

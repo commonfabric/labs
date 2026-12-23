@@ -3096,6 +3096,89 @@ async fn an_oversized_list_is_unavailable_on_its_own() {
     server.stop().await;
 }
 
+// VIEW-79, VIEW-80. A row keeps its other fields when one of them failed. A
+// list of plain values with a failed element is unavailable as a whole, and so
+// is a selection that the failed value could decide.
+#[tokio::test]
+async fn a_list_from_another_instance_shows_which_part_of_it_failed() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const first=(text:string):string=>{ if(text==="")throw new Error("empty"); return text.slice(0,1); };
+export const Page=pattern((s:PatternState<{items:{title:string}[]}>)=>({
+    items:s.items.map(r=>({title:r.title,first:first(r.title)})),
+    marks:s.items.map(r=>first(r.title))
+}));
+"#;
+    let contract = "{items:{title:string,first:string}[],marks:string[]}";
+    let mut wrong = vec![];
+    let mut n = 1;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut cards = vec![];
+    for space in [near, middle] {
+        let leaf = pattern(&mut owner, space, source, next()).await;
+        let title = |title: &str| {
+            let Value::Array(one) = items(&leaf, title) else {
+                unreachable!()
+            };
+            one[0].clone()
+        };
+        let rows = Value::Array(vec![title("fig"), title("")]);
+        let made = instance(&mut owner, space, &leaf, next(), &[("items", rows)]).await;
+        cards.push(if space == near {
+            Value::Ref(made.1)
+        } else {
+            address(&server, made)
+        });
+    }
+    for (body, shown) in [
+        (
+            r#"<p>{isUnavailable(s.card.marks) ? "failed" : "ok"}</p>"#,
+            "failed",
+        ),
+        (
+            r#"<p>{isUnavailable(s.card.marks.slice(0,2)) ? "failed" : "ok"}</p>"#,
+            "failed",
+        ),
+        (r#"<p>{`${s.card.items.length} rows`}</p>"#, "2 rows"),
+        (
+            r#"<div>{s.card.items.map(r=><p>{isUnavailable(r.first) ? "no first" : r.first}</p>)}</div>"#,
+            "no first",
+        ),
+        (
+            r#"<div>{s.card.items.slice(0,2).map(r=><p>{isUnavailable(r.first) ? "no first" : r.first}</p>)}</div>"#,
+            "no first",
+        ),
+        (
+            r#"<p>{isUnavailable(s.card.items.filter(r=>r.first==="f").slice(0,2)) ? "undecided" : "ok"}</p>"#,
+            "undecided",
+        ),
+        (
+            r#"<p>{`${s.card.items.filter(r=>r.title==="fig").slice(0,2).length} match`}</p>"#,
+            "1 match",
+        ),
+    ] {
+        let lock = pattern(&mut owner, near, &page(contract, body), next()).await;
+        for card in &cards {
+            let inputs = [("card", card.clone())];
+            let app = instance(&mut owner, near, &lock, next(), &inputs).await;
+            let ServerMessage::First(first) = open(&server, 1, app, &lock).await else {
+                wrong.push((body, "refused"));
+                continue;
+            };
+            let table = [first.rows, first.dictionaries.identifiers].concat();
+            if !contains_value(&table, text(shown)) {
+                wrong.push((body, shown));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn query_results_follow_both_declarations_through_a_spread() {
     let dir = tempfile::tempdir().unwrap();

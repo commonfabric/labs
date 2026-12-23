@@ -527,7 +527,9 @@ impl Read<'_, '_> {
                 params.push((parameter.id, (parameter, value)));
                 continue;
             }
-            super::types::check(plan, parameter.ty, &value)?;
+            // A list can hold a record of which one field failed.
+            let isolated = self.evaluator.isolated;
+            super::types::check_bound(plan, parameter.ty, &value, None, isolated)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
                     return Err(Refusal::Refused);

@@ -64,7 +64,10 @@ impl Failure {
     /// The reason that a view gives where this failure ends an expression.
     fn reason(&self) -> Option<UnavailableReason> {
         match &*self.0 {
-            FailureKind::Unavailable(value) => value.reason(),
+            // A refused value refuses the view, as a refused read does.
+            FailureKind::Unavailable(value) => value
+                .reason()
+                .filter(|reason| *reason != UnavailableReason::Refused),
             FailureKind::Run(fault) if fault.is_computation() => Some(UnavailableReason::Error),
             _ => None,
         }
