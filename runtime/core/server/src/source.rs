@@ -6,6 +6,9 @@ pub mod succession;
 pub(crate) mod wire;
 
 pub use lower::NativeEmitter;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use lower::other_compiler;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -164,18 +167,7 @@ impl<'a> PatternService<'a> {
             32,
         )?;
         let stored = source.await.map_err(|_| SaveError::Busy)??;
-        let bundle = decode_bundle(&stored)?;
-        if bundle.lock.is_none() {
-            return Err(SaveError::InvalidSource);
-        }
-        let request = CompileRequest {
-            entry: bundle.entry,
-            modules: bundle.modules,
-            lock: bundle.lock,
-            edits: Default::default(),
-            lock_mode: LockMode::Check,
-            limits: Default::default(),
-        };
+        let request = stored_request(&stored)?;
         let frame = request.encode().map_err(|_| SaveError::InvalidSource)?;
         self.compile_and_install(actor, &frame, Some((hash, stored.bundle_hash)))
             .await
@@ -383,6 +375,24 @@ impl PatternCommand {
 
 fn read(store: &Store, hash: PlanHash) -> Result<StoredSourceBundle, SaveError> {
     store.source_bundle(hash)?.ok_or(SaveError::NoSource)
+}
+
+/// The request that compiles a stored bundle again with its stored lock
+/// (LIFE-61). A bundle without a lock is refused, because a fresh lock would
+/// give its declarations other identifiers.
+pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileRequest, SaveError> {
+    let bundle = decode_bundle(stored)?;
+    if bundle.lock.is_none() {
+        return Err(SaveError::InvalidSource);
+    }
+    Ok(CompileRequest {
+        entry: bundle.entry,
+        modules: bundle.modules,
+        lock: bundle.lock,
+        edits: Default::default(),
+        lock_mode: LockMode::Check,
+        limits: Default::default(),
+    })
 }
 
 /// Decodes both the compiler's canonical bundle and the store's file manifest.

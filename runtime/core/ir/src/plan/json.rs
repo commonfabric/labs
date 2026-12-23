@@ -1,8 +1,10 @@
 //! Converts between JSON text and the values of a type with a JSON shape.
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_oplib::{
     Fault, Fuel,
-    collections::{self, Data, Error, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES, steps},
+    collections::{self, Data, Error, Forms, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES, steps},
     numeric,
     text::MAX_STRING_UNITS,
     value::ScalarValue,
@@ -44,8 +46,26 @@ impl ExecutablePlan {
     /// Reads JSON text as a value of the type that `shape` describes. An object
     /// may hold fields that the type does not declare. They are not kept.
     pub fn parse_json(&self, shape: ConstantId, text: &Text, fuel: &mut Fuel) -> Result<Literal> {
-        let units = text.to_utf16();
-        let data = collections::read_json(&units, fuel).map_err(|(error, read)| {
+        self.read_json("JSON.parse", shape, &text.to_utf16(), fuel)
+    }
+
+    /// Reads a value of type `unknown`, which holds its JSON text.
+    pub fn decode_json(&self, shape: ConstantId, item: &Bytes, fuel: &mut Fuel) -> Result<Literal> {
+        self.read_json("decode", shape, &units(item)?, fuel)
+    }
+
+    /// Reads JSON for the function `name`, which the message of a refusal names.
+    fn read_json(
+        &self,
+        name: &str,
+        shape: ConstantId,
+        units: &[u16],
+        fuel: &mut Fuel,
+    ) -> Result<Literal> {
+        let text_places = TextPlaces { plan: self };
+        let holds = text_places.held_by(shape, &mut BTreeMap::new(), fuel)?;
+        let forms = holds.then_some((&text_places as &dyn Forms, shape.0));
+        let read = collections::read_json_as(units, forms, fuel).map_err(|(error, read)| {
             let problem = match error {
                 Error::Fault(Fault::Syntax) => "the text is not valid JSON".into(),
                 Error::Fault(Fault::Range) => format!(
@@ -55,7 +75,7 @@ impl ExecutablePlan {
                 ),
                 error => return JsonError::Operation(error),
             };
-            let mut message = Message::new();
+            let mut message = Message::new(name);
             message.push(&format!(": {problem} near "));
             message.push(&match read {
                 read if read < units.len() => format!("character {}", read + 1),
@@ -64,11 +84,13 @@ impl ExecutablePlan {
             JsonError::Refused(message.text.as_str().into())
         })?;
         Reader {
+            name,
             plan: self,
             fuel,
             path: vec![],
+            texts: read.texts,
         }
-        .read(shape, data)
+        .read(shape, read.data)
     }
 
     /// Writes a value of the type that `shape` describes as JSON text. The
@@ -176,6 +198,13 @@ impl ExecutablePlan {
                 Data::Null
             }
             (JsonShape::Scalar, Literal::Null) if is_null(ty) => Data::Null,
+            (JsonShape::Scalar, Literal::Opaque { value }) if *ty == TypeDef::Opaque => {
+                collections::read_json(&units(&value)?, fuel).map_err(|(error, _)| match error {
+                    // Only a value that no JSON text gave is not JSON.
+                    Error::Fault(Fault::Syntax) => Error::InvalidOperands,
+                    error => error,
+                })?
+            }
             (JsonShape::Scalar | JsonShape::Literals { .. }, value) => {
                 Data::Scalar(match (ty, value) {
                     (TypeDef::Bool, Literal::Bool { value }) => ScalarValue::Bool(value),
@@ -196,15 +225,98 @@ impl ExecutablePlan {
     }
 }
 
+/// The places in a shape whose values are read as text, because their type is
+/// `unknown`. In a tagged union the place of a value depends on the other
+/// fields, so such a value is first read as data.
+struct TextPlaces<'a> {
+    plan: &'a ExecutablePlan,
+}
+
+impl TextPlaces<'_> {
+    fn shape(&self, id: ConstantId) -> Option<(ConstantId, &TypeDef, &JsonShape)> {
+        let (ty, shape) = self.plan.json(id).ok()?;
+        match shape {
+            // An absent field has no text, and `null` holds none.
+            JsonShape::Optional { value } | JsonShape::Nullable { value } => self.shape(*value),
+            _ => Some((id, ty, shape)),
+        }
+    }
+
+    /// Whether a shape has such a place. Each shape is visited once.
+    fn held_by(
+        &self,
+        id: ConstantId,
+        known: &mut BTreeMap<ConstantId, bool>,
+        fuel: &mut Fuel,
+    ) -> Result<bool, Error> {
+        if let Some(&holds) = known.get(&id) {
+            return Ok(holds);
+        }
+        fuel.charge(1)?;
+        let mut holds = false;
+        match self.shape(id) {
+            Some((_, TypeDef::Opaque, JsonShape::Scalar)) => holds = true,
+            Some((_, _, JsonShape::Array { element })) => {
+                holds = self.held_by(*element, known, fuel)?;
+            }
+            Some((_, _, JsonShape::Tuple { elements })) => {
+                fuel.charge(elements.len() as u64)?;
+                for element in elements {
+                    holds |= self.held_by(*element, known, fuel)?;
+                }
+            }
+            Some((_, _, JsonShape::Record { fields })) => {
+                fuel.charge(fields.len() as u64)?;
+                for field in fields {
+                    holds |= self.held_by(field.shape, known, fuel)?;
+                }
+            }
+            _ => {}
+        }
+        known.insert(id, holds);
+        Ok(holds)
+    }
+}
+
+impl Forms for TextPlaces<'_> {
+    fn is_text(&self, form: u32) -> bool {
+        matches!(
+            self.shape(ConstantId(form)),
+            Some((_, TypeDef::Opaque, JsonShape::Scalar))
+        )
+    }
+
+    fn element(&self, form: u32, index: usize) -> Option<u32> {
+        match self.shape(ConstantId(form))?.2 {
+            JsonShape::Array { element } => Some(element.0),
+            JsonShape::Tuple { elements } => elements.get(index).map(|id| id.0),
+            _ => None,
+        }
+    }
+
+    fn field(&self, form: u32, name: &[u16], fuel: &mut Fuel) -> Result<Option<u32>, Error> {
+        let Some((_, _, JsonShape::Record { fields })) = self.shape(ConstantId(form)) else {
+            return Ok(None);
+        };
+        fuel.charge(steps(fields.len()) * (1 + name.len() as u64 / 8))?;
+        let name = Text::from_utf16(name);
+        let slot = fields.binary_search_by(|field| field.name.cmp(&name));
+        Ok(slot.ok().map(|slot| fields[slot].shape.0))
+    }
+}
+
 enum Step<'a> {
     Field(&'a Text),
     Element(usize),
 }
 
 struct Reader<'a, 'f> {
+    name: &'a str,
     plan: &'a ExecutablePlan,
     fuel: &'f mut Fuel,
     path: Vec<Step<'a>>,
+    /// The values that were read as text.
+    texts: Vec<Vec<u16>>,
 }
 
 impl<'a> Reader<'a, '_> {
@@ -231,6 +343,20 @@ impl<'a> Reader<'a, '_> {
                 payload: Box::new(self.read_as(whole, *value, data)?),
             },
             (JsonShape::Scalar, Data::Null) if is_null(ty) => Literal::Null,
+            (JsonShape::Scalar, data) if *ty == TypeDef::Opaque => {
+                // The writer escapes unpaired surrogates, so its text is UTF-8.
+                let text = match data {
+                    Data::Scalar(ScalarValue::Int(index)) => usize::try_from(index)
+                        .ok()
+                        .and_then(|index| self.texts.get_mut(index))
+                        .map(std::mem::take)
+                        .ok_or(Error::InvalidOperands)?,
+                    data => collections::canonical_json(data, self.fuel)?,
+                };
+                Literal::Opaque {
+                    value: Bytes(String::from_utf16_lossy(&text).into_bytes()),
+                }
+            }
             (JsonShape::Array { element }, Data::Array(items)) => Literal::Array {
                 elements: items
                     .into_iter()
@@ -431,7 +557,7 @@ impl<'a> Reader<'a, '_> {
     /// Names the place, the values that fit there, and the kind that was found.
     fn describe(&mut self, id: ConstantId, found: Option<&Data>) -> Result<Message> {
         self.fuel.charge(MAX_MESSAGE as u64)?;
-        let mut message = Message::new();
+        let mut message = Message::new(self.name);
         for (index, step) in self.path.iter().enumerate() {
             message.push(if index == 0 { " at " } else { "" });
             match step {
@@ -568,6 +694,7 @@ impl<'a> Expected<'a> {
         let (kind, article) = match ty {
             TypeDef::Bool => ("boolean", "a boolean"),
             TypeDef::Number => ("number", "a number"),
+            TypeDef::Opaque => ("value", "a value"),
             ty if is_null(ty) => ("null", "null"),
             _ => ("string", "a string"),
         };
@@ -591,12 +718,12 @@ struct Message {
 }
 
 impl Message {
-    fn new() -> Self {
+    fn new(name: &str) -> Self {
         let mut message = Self {
             text: String::new(),
             room: MAX_MESSAGE,
         };
-        message.push("JSON.parse");
+        message.push(name);
         message
     }
 
@@ -635,6 +762,13 @@ impl Message {
         self.push("\"");
         Ok(())
     }
+}
+
+/// Returns the text of a value of type `unknown`. Only a value that
+/// `JSON.parse` did not make can hold other bytes than UTF-8.
+fn units(item: &Bytes) -> Result<Vec<u16>, Error> {
+    let text = std::str::from_utf8(&item.0).map_err(|_| Error::InvalidOperands)?;
+    Ok(text.encode_utf16().collect())
 }
 
 fn is_null(ty: &TypeDef) -> bool {

@@ -121,11 +121,17 @@ modules declare, and a list of diagnostics.
   and a defect in the verifier are two defects.
 - **PLAN-96.** Each plan a compile emits has a _source record_: the
   identity of the bundle, the specifier of the module and the name of the
-  export that declare the plan's pattern, and the compiler's version. A
-  bundle that is stored holds the lock the compile returned. Compiling a
-  stored bundle again with the version its record names therefore changes
-  no lock and gives the plan the record belongs to, byte for byte, and
-  anyone who holds the bundle can check that.
+  export that declare the plan's pattern, and the compiler's version. The
+  version is a number. Every change after which the compiler can give
+  another plan for the same source adds a line to a list in the compiler,
+  and the version is the length of that list. No line is ever removed, and
+  a revert adds one. A bundle that is stored holds the lock the compile
+  returned. Compiling a stored bundle again with the version its record
+  names therefore changes no lock and gives the plan the record belongs
+  to, byte for byte, and anyone who holds the bundle can check that. Two
+  records name no single compiler and allow no such check: `0.0.0`, which
+  counts as 0 and as older than every other version, and the record of a
+  plan that came with a release, which has no version.
 
 ### The lock
 
@@ -530,7 +536,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed, decoded or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |

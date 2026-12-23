@@ -129,7 +129,7 @@ fn both_executors_agree_on_null() {
             r#"{"a":"b"}"#,
             r#"{"a":1}"#,
         ] {
-            assert!(app.compare_executors(text) > 0, "{body}");
+            assert!(!app.compare_executors(text).is_empty(), "{body}");
         }
     }
 }
