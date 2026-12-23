@@ -147,11 +147,6 @@ impl SpaceIdentity {
         Self(Hmac::new_from_slice(secret).expect("HMAC accepts every 32-byte key"))
     }
 
-    /// Checks an opaque identifier against its canonical cause.
-    pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
-        self.mac(cause).verify_slice(id.as_bytes()).is_ok()
-    }
-
     /// Domain-separated authentication for the host's canonical upload record.
     pub fn upload_code(&self, record: &[u8]) -> Hmac<Sha256> {
         let mut code = self.0.clone();

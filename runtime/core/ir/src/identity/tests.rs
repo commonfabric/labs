@@ -204,8 +204,7 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
         let id = mint(&space, &cause);
         assert_eq!(fixture["id"], id.to_string(), "{name} digest");
         assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
-        assert!(space.verifies(&cause, &id));
-        assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
+        assert_ne!(mint(&SpaceIdentity::new(&[0xff; 32]), &cause), id);
         assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
     }
 }
