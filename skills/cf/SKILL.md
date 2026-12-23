@@ -29,8 +29,7 @@ Use `cf describe ADDRESS` to find the views and verbs available to this
 principal. Use `cf read VIEW` to inspect state and `cf call VERB JSON` for an
 authorized operation. Use `cf agent ls` to find the principal's agent requests,
 `cf agent show ID` to read one, `cf agent cancel ID` to stop it and
-`cf agent remove ID` to delete it once it has ended. An agent's delegated
-session can list and show them but not cancel or remove. If a reply is
-interrupted, look up the journal and event outcome before deciding whether to
-retry. The manual covers signed delegations, branches, source locks and
-releases.
+`cf agent remove ID` to delete it once it has ended. A session with an acts-for
+delegation cannot use these commands. If a reply is interrupted, look up the
+journal and event outcome before deciding whether to retry. The manual covers
+signed delegations, branches, source locks and releases.

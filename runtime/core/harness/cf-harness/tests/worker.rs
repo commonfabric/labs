@@ -523,7 +523,7 @@ fn events(world: &World, kind: &str) -> usize {
 const LONG_LEASE: u64 = 45_000;
 
 #[test]
-fn t_run_16_a_canceled_request_stops_its_run() {
+fn t_run_17_a_canceled_request_stops_its_run() {
     let mut pattern = Pattern::new();
     let world = World::with_bakery(vec![held(calls("place_order", json!({})))]);
     let mut worker = run_leased(&mut pattern, &world, LONG_LEASE);
@@ -542,7 +542,7 @@ fn t_run_16_a_canceled_request_stops_its_run() {
 }
 
 #[test]
-fn t_run_16_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
+fn t_run_17_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
     let mut pattern = Pattern::new();
     let world = World::new(vec![], json!({}));
     let mut worker = pattern.start(&world, 2, LONG_LEASE);
@@ -558,7 +558,7 @@ fn t_run_16_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
 }
 
 #[test]
-fn t_run_16_a_result_that_loses_to_a_cancellation_is_refused() {
+fn t_run_17_a_result_that_loses_to_a_cancellation_is_refused() {
     // The refusal and the canceled row can reach the worker in either order.
     for row_first in [true, false] {
         let mut pattern = Pattern::new();
@@ -582,7 +582,7 @@ fn t_run_16_a_result_that_loses_to_a_cancellation_is_refused() {
 }
 
 #[test]
-fn t_run_16_restart_after_a_cancellation_ends_the_run_and_its_child() {
+fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
     let mut pattern = Pattern::new();
     let delegate = calls("delegate", json!({"goal":"Say hello.", "profile":"helper"}));
     let mut world = World::new(vec![delegate, held(says("never"))], json!({}));

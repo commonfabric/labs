@@ -185,7 +185,11 @@ const announceAgent = handler<
     : "Waiting for a harness";
   if (run === undefined) {
     state.runs.push({ title: requestId, status: label, space, queue });
-  } else run.status = label;
+  } else {
+    run.status = label;
+    run.space = space;
+    run.queue = queue;
+  }
 });
 
 const startSpaceAct = handler<

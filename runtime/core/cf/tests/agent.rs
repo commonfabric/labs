@@ -51,6 +51,11 @@ struct Cli {
 impl Cli {
     /// Runs `cf agent` as the person whose seed repeats `person`.
     fn run(&self, person: u8, args: &[&str], code: i32) -> Value {
+        self.run_as(person, &[], args, code)
+    }
+
+    /// Runs `cf agent` with the global options `session`.
+    fn run_as(&self, person: u8, session: &[&str], args: &[&str], code: i32) -> Value {
         let seed = self.dir.join(format!("seed-{person}"));
         fs::write(&seed, [person; 32]).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cf"));
@@ -65,6 +70,7 @@ impl Cli {
             .arg(&seed)
             .args(["--deployment", key(99).did().as_str(), "--journal-dir"])
             .arg(self.dir.join(format!("cf-journal-{person}")))
+            .args(session)
             .arg("agent")
             .args(args)
             .output()
@@ -279,6 +285,33 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     assert_eq!(theirs["requests"], json!([]));
     for command in ["show", "cancel", "remove"] {
         cli.run(4, &[command, id(0), "--queue", &named], 11);
+    }
+
+    // The person's own device uses them. An agent acting for them does not.
+    let now = commonfabric_core_client::now();
+    for (device, kind) in [(5, Kind::Represents), (6, Kind::ActsFor)] {
+        let link = Delegation::issue(
+            &key(1),
+            key(device).did().clone(),
+            kind,
+            Scope::ALL,
+            now - 1000,
+            Some(now + 600_000),
+        )
+        .unwrap();
+        let file = dir.join(format!("link-{device}"));
+        fs::write(&file, link.encode().unwrap()).unwrap();
+        let session = ["--delegation", file.to_str().unwrap()];
+        if kind == Kind::Represents {
+            assert_eq!(cli.run_as(device, &session, &["ls"], 0), all);
+            assert_eq!(cli.run_as(device, &session, &["show", id(0)], 0), shown);
+        } else {
+            for command in ["ls", "show", "cancel", "remove"] {
+                let args = &[command, id(0)][..if command == "ls" { 1 } else { 2 }];
+                let refused = cli.run_as(device, &session, args, 2);
+                assert_eq!(refused["status"], "usage", "{refused}");
+            }
+        }
     }
 
     // Removal waits for an end.

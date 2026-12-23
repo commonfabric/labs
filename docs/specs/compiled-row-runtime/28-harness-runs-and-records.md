@@ -445,13 +445,6 @@ Each test runs through
   second harness takes the request after the lease ends, its first prompt
   says an earlier run may have acted, and the pattern holds one result and
   both claimants.
-- **T-RUN-16. A canceled request.** The requester cancels a request while its
-  model request is open. The gateway sees the connection close, the run ends
-  `cancelled`, no tool call is sent and no result is recorded. A request
-  canceled before its claim commits starts no run. A result that reaches the
-  row after the cancellation is refused. With the harness killed during a run
-  that has a child and restarted after the cancellation, both end `cancelled`
-  with no further model request.
 - **T-RUN-13. Exit and failure.** `run` exits with the status of RUN-23 for
   each terminal state, and a failure at each boundary names that boundary
   and shows the model nothing of the operator's detail. A session in
@@ -476,6 +469,13 @@ Each test runs through
   init`, a stored credential and `run` complete a turn at the scripted gateway,
   and `config check` accepts the files. With either file present, `config init`
   writes nothing and the file is unchanged.
+- **T-RUN-17. A canceled request.** The requester cancels a request while its
+  model request is open. The gateway sees the connection close, the run ends
+  `cancelled`, no tool call is sent and no result is recorded. A request
+  canceled before its claim commits starts no run. A result that reaches the
+  row after the cancellation is refused. With the harness killed during a run
+  that has a child and restarted after the cancellation, both end `cancelled`
+  with no further model request.
 
 ## Interfaces to other modules
 

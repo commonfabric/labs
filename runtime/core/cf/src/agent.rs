@@ -7,13 +7,14 @@ use commonfabric_core_client::{
     Address, Client, ClientError, Confirmation, Entity, Id, Read, Result, TypedEdit, TypedValue,
     at, fixed, usage,
 };
+use commonfabric_core_identity::Kind;
 use commonfabric_core_ir::plan::Text;
 use serde_json::{Map, Value, json};
 
 use crate::{
     address,
     args::{Agent, AgentRequest, Cli},
-    event_id,
+    event_id, keys,
 };
 
 type Row = Map<String, Value>;
@@ -245,6 +246,11 @@ pub async fn run(
     action: &Agent,
     review: Confirmation<'_>,
 ) -> Result<Value> {
+    // Such a session is the agent's, whose home and requests are its own.
+    let links = keys::credentials(cli)?.chain.clone();
+    if links.iter().any(|link| link.kind == Kind::ActsFor) {
+        return Err(usage("A session with an acts-for delegation cannot use cf agent").into());
+    }
     let request: &AgentRequest = match action {
         Agent::Ls { queue: None } => {
             return Ok(json!({"status":"found","requests":listed(client).await?}));

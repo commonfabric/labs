@@ -1264,11 +1264,13 @@ impl Worker {
     }
 
     /// Follows every request of the queue, or `only` one that Home lists.
-    /// The latter returns once Home drops it and its follower has ended.
+    /// The latter returns once Home drops it, every page has been read and
+    /// its follower has ended.
     async fn watch(&self, only: Option<(Id, watch::Receiver<()>)>) -> Result<()> {
         let (only, mut listed) = only.unzip();
         let mut dropped = false;
-        let mut read_once = false;
+        // Pages opened and not yet read, one of which can hold `only`.
+        let mut unread = 1;
         let address = self.address("requests")?;
         let client = &self.engine.client;
         let count = client.limits.window;
@@ -1283,12 +1285,13 @@ impl Worker {
             )
         };
         let read = |after, stream: Option<client::FollowHandle>| async move {
+            let opened = stream.is_none();
             let mut stream = match stream {
                 Some(stream) => stream,
                 None => open(after).await?,
             };
             let delivery = stream.next().await?;
-            Ok::<_, client::ClientError>((stream, delivery))
+            Ok::<_, client::ClientError>((stream, delivery, opened))
         };
         let mut pages = FuturesUnordered::new();
         pages.push(read(None, None));
@@ -1296,7 +1299,7 @@ impl Worker {
         let mut rows = Rows::default();
         let mut followers = FuturesUnordered::new();
         loop {
-            if dropped && read_once && followers.is_empty() {
+            if dropped && unread == 0 && followers.is_empty() {
                 return Ok(());
             }
             let page = tokio::select! {
@@ -1316,8 +1319,8 @@ impl Worker {
                 Some(page) = pages.next() => page,
                 else => return Err("Request subscription ended".into()),
             };
-            let (stream, delivery) = page?;
-            read_once = true;
+            let (stream, delivery, opened) = page?;
+            unread -= usize::from(opened);
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
@@ -1326,6 +1329,7 @@ impl Worker {
                     TypedEdit::Place { id, at }
                         if at.checked_add(1) == Some(count) && cursors.insert(id) =>
                     {
+                        unread += 1;
                         pages.push(read(Some(id), None));
                     }
                     TypedEdit::Remove(id) => {

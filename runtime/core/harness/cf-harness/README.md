@@ -181,8 +181,9 @@ The requester can stop a request with the pattern's `cancel` verb or
 worker reads the canceled row, stops the model request, tool calls and child
 runs, and ends the run as `cancelled`. It never claims a canceled request. A
 worker that follows Home and is stopped at that moment does not see the row
-again after it restarts, because Home lists only active requests. The stored run
-then stays in flight and does nothing.
+again after it restarts, because it follows Home's `agentNotices` view, which
+lists only active requests. The stored run then stays in flight and does
+nothing.
 
 ## A Fabric provider
 

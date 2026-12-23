@@ -154,8 +154,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     agentNotices: state.agentNotices.map(
       (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
     ),
-    // Ended requests stay here until their requester removes them.
-    agentRuns: state.runs.map((r) => ({
+    // Ended requests stay here until their requester removes them. A worker
+    // needs only the notices, so this list is for the owner's own sessions.
+    agentRuns: state.runs.filter(() => viewer === state.owner).map((r) => ({
       queue: r.queue,
       requestId: r.title,
       space: r.space,

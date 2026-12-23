@@ -597,8 +597,9 @@ Pass `--queue INSTANCE` to any of them to use a queue directly, for example when
 there is no home. `cancel` and `remove` print the receipt of the call with a
 `request` object that gives the status afterwards, `removed` once the row is
 gone. An ID the caller has no request for returns `not-found` (exit 11). Only the
-requester can cancel or remove: a session with an acts-for delegation, another
-member and an owner of the space are refused.
+requester can cancel or remove: another member and an owner of the space are
+refused. The person's own devices can use these commands. A session with an
+acts-for delegation cannot use any of them (exit 2).
 
 ## Recover a lost reply
 

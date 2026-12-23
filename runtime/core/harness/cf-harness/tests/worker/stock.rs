@@ -139,7 +139,7 @@ enum Scenario {
 
 /// The held step can only be awaited while another thread serves the space.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_run_16_the_requester_stops_and_removes_a_running_request() {
+async fn t_run_17_the_requester_stops_and_removes_a_running_request() {
     run_stock(Scenario::Canceled).await;
 }
 
