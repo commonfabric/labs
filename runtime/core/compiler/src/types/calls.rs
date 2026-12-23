@@ -267,6 +267,7 @@ impl<'a> Checker<'a, '_> {
             (T::Builtin(n), [x]) => {
                 let t = self.expr(x, None)?;
                 match n.as_str() {
+                    _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
                     "Boolean" => Ok(T::Bool),
                     "Number" | "BigInt" | "String"
                         if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
@@ -319,7 +320,8 @@ impl<'a> Checker<'a, '_> {
                 Ok(T::Verb(event))
             }
             (T::Pattern(input, output), [x]) => {
-                self.checked(x, &self.creation(&input, s)?)?;
+                let arguments = self.instance_arguments(x, &input, s)?;
+                self.checked(x, &arguments)?;
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {
@@ -399,6 +401,60 @@ impl<'a> Checker<'a, '_> {
             }
         }
         Ok(T::Record(fs.into()))
+    }
+
+    /// The arguments of a new instance. A list input takes a stored
+    /// collection of the same row type, or the first rows as plain records,
+    /// which can leave out columns with a default (LANG-59, DATA-32).
+    fn instance_arguments(
+        &mut self,
+        argument: &'a Expression<'a>,
+        input: &Ty,
+        s: Span,
+    ) -> Result<Ty> {
+        let mut input = self.creation(input, s)?;
+        let (Expression::ObjectExpression(object), T::Record(fields)) =
+            (argument.get_inner_expression(), &mut input)
+        else {
+            return Ok(input);
+        };
+        for property in &object.properties {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                continue;
+            };
+            let name = self.property_key(&property.key)?;
+            let Some(T::Array(item, _)) = fields.get(&name).map(|field| field.ty.present()) else {
+                continue;
+            };
+            // Type arguments of `pattern` name the plain record of a row.
+            if !matches!(&*item, T::Row(..) | T::Record(_)) {
+                continue;
+            }
+            let stored = self.path(&property.value).is_some()
+                && matches!(self.expr(&property.value, None)?.present(),
+                    T::Array(item, _) if matches!(&*item, T::Row(..) | T::Ref(_)));
+            if !stored {
+                // The declarations of the columns stay with the collection.
+                let mut row = self.creation(&item, s)?;
+                if let T::Record(columns) = &mut row {
+                    for field in Rc::make_mut(columns).values_mut() {
+                        *field = Field::new(field.ty.clone());
+                    }
+                }
+                if let Expression::ArrayExpression(list) = property.value.get_inner_expression() {
+                    for row_value in list.elements.iter().filter_map(|e| e.as_expression()) {
+                        self.check_creation(row_value, &row)?;
+                    }
+                }
+                let rows = T::Array(row.into(), Mode::Readonly);
+                let field = Rc::make_mut(fields).get_mut(&name).unwrap();
+                field.ty = match field.ty {
+                    T::Optional(_) => rows.optional(),
+                    _ => rows,
+                };
+            }
+        }
+        Ok(input)
     }
 
     /// Checks the exact set of writable columns and locates errors on the row
@@ -605,11 +661,28 @@ impl<'a> Checker<'a, '_> {
                  assignment to a function at module scope that returns the result.",
             )
         };
-        let Some((call, target, _)) =
-            self.facts
-                .calls
-                .get(&(self.file.clone(), site.start, site.end))
-        else {
+        let call = self
+            .facts
+            .calls
+            .get(&(self.file.clone(), site.start, site.end));
+        if effect.has(Effect::SERVER) && !effect.has(Effect::STATE) {
+            return match call {
+                Some((_, T::Author(name), _)) => self.error(
+                    site,
+                    &format!(
+                        "{name} runs only on the server. Call it in a handler, and store what \
+                         the view shows."
+                    ),
+                ),
+                _ => self.error(
+                    site,
+                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
+                     which runs only on the server. Move the call to a handler, and store the \
+                     result.",
+                ),
+            };
+        }
+        let Some((call, target, _)) = call else {
             if !effect.has(Effect::STATE) {
                 return local();
             }
@@ -826,11 +899,11 @@ impl<'a> Checker<'a, '_> {
             }
             ("principalOf", [], [value, kind]) => {
                 self.expr(value, None)?;
-                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "represents-principal"))
+                if !matches!(kind.get_inner_expression(), Expression::StringLiteral(l) if matches!(l.value.as_str(), "authored-by" | "authored-for" | "represents-principal"))
                 {
                     return Err(self.error(
                         s,
-                        "principalOf expects the literal authored-by or represents-principal",
+                        "principalOf expects the literal authored-by, authored-for or represents-principal",
                     ));
                 }
                 T::Principal.optional()
@@ -850,9 +923,36 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
             }
+            ("htmlToMarkdown", [], [x]) => {
+                self.checked(x, &T::String)?;
+                self.change(Effect::SERVER, s);
+                T::String
+            }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
+            }
+            ("decode", [ty], [x]) => {
+                self.checked(x, &T::Opaque)?;
+                if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
+                    return Err(self.error(s, &format!("decode {JSON_TYPES}")));
+                }
+                T::Union(
+                    vec![
+                        T::record([
+                            ("status", T::Literal("fulfilled".into())),
+                            ("value", plain(ty)),
+                        ]),
+                        T::record([
+                            ("reason", T::String),
+                            ("status", T::Literal("rejected".into())),
+                        ]),
+                    ]
+                    .into(),
+                )
+            }
+            ("decode", [], [_]) => {
+                return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
             }
             ("unavailable", _, [x]) => {
                 let reasons = Self::reasons();
@@ -1509,10 +1609,7 @@ impl<'a> Checker<'a, '_> {
                     .cloned()
                     .ok_or_else(|| self.bad(s, "write the decoded type"))?;
                 if !json_input(&decoded) {
-                    return Err(self.error(
-                        s,
-                        "JSON.parse reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result",
-                    ));
+                    return Err(self.error(s, &format!("JSON.parse {JSON_TYPES}")));
                 }
                 decoded
             }
@@ -1665,11 +1762,34 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// The end of a message about a type that JSON text cannot hold.
+const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
+
+/// Returns the type of a decoded value. It holds copies of a row's fields, and
+/// no row.
+fn plain(t: &Ty) -> Ty {
+    match t {
+        T::Record(fields) | T::Row(_, fields) => {
+            let mut fields = Fields::clone(fields);
+            for field in fields.values_mut() {
+                field.ty = plain(&field.ty);
+            }
+            T::Record(fields.into())
+        }
+        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect::<Vec<_>>().into()),
+        T::Union(items) => T::Union(items.iter().map(plain).collect::<Vec<_>>().into()),
+        T::Array(t, mode) => T::Array(plain(t).into(), *mode),
+        T::Optional(t) => plain(t).optional(),
+        T::Nullable(t) => T::Nullable(plain(t).into()),
+        t => t.clone(),
+    }
+}
+
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
         // An absent field is left out. A `null` is written.
-        T::Undefined | T::Null => true,
+        T::Undefined | T::Null | T::Opaque => true,
         T::Record(fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
@@ -1689,7 +1809,7 @@ fn json_input(t: &Ty) -> bool {
             .values()
             .all(|f| f.attributes.is_empty() && json_input(&f.ty)),
         T::Tuple(items) | T::Union(items) => items.iter().all(json_input),
-        T::Null => true,
+        T::Null | T::Opaque => true,
         T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
             json_input(t)
         }

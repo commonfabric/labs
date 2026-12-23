@@ -356,6 +356,23 @@ fn a_list_that_reads_a_whole_collection_says_so_at_the_list() {
 }
 
 #[test]
+fn a_bound_that_can_be_absent_is_accepted_beside_a_value() {
+    for list in [
+        "s.items.slice(0,s.current===\"a\"?3:undefined).length",
+        "s.items.filter(i=>i.done).slice(0,s.current===\"a\"?3:undefined).length",
+    ] {
+        let alone = operators(&plan("", list));
+        for statement in BESIDE {
+            assert_eq!(
+                operators(&plan(statement, list)),
+                alone,
+                "{statement} {list}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_comparator_needs_two_parameters() {
     for statement in ["", "const other=s.tags.length;"] {
         let list = "s.items.toSorted((a)=>a.at).map(i=>i.text)";

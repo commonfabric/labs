@@ -1395,7 +1395,7 @@ impl<'a> Lower<'a, '_> {
         // count has no row to export.
         let captures = !count
             && f.block.instructions.is_empty()
-            && self.output_captures(f, e)? == Captures::Inputs;
+            && (self.contains_request(f, e) || self.output_captures(f, e)? == Captures::Inputs);
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {
@@ -1839,6 +1839,7 @@ impl<'a> Lower<'a, '_> {
             }
             | ViewInput::BindingRelation { relation, .. } = input
                 && !self.plan.relations[relation].allow_skip
+                && self.plan.reply(RuleId(relation.0)).is_none()
             {
                 let name = self
                     .lock
