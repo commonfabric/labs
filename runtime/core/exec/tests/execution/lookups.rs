@@ -88,10 +88,7 @@ impl Lookup {
             let null = |yes: bool, value: Value| {
                 let (tag, value) = if yes { (0, Value::Null) } else { (1, value) };
                 let payload = Datum::new(value, lookup.labels.public());
-                Value::Union {
-                    tag,
-                    payload: Box::new(payload),
-                }
+                Value::Union { tag, payload }
             };
             let other = id != FOUND;
             fields.push(("level", null(other, Value::Enum(0))));
@@ -481,6 +478,27 @@ fn a_lookup_reads_only_the_rows_it_returns() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn a_lookup_by_nan_finds_no_row() {
+    for field in ["number", "due", "size"] {
+        let handler = format!("({{ key }}, s) => s.tasks.filter((t) => t.{field} === key).length");
+        let mut lookup = Lookup::new("number", &handler, 8);
+        let nan = || Value::Number(Number::new(f64::NAN));
+        let payload = Datum::new(nan(), lookup.labels.public());
+        let size = Value::Union { tag: 1, payload };
+        lookup.insert(
+            "tasks",
+            8,
+            [("number", nan()), ("due", nan()), ("size", size)],
+        );
+        let expected = lookup.expected(nan()).result.unwrap();
+        let expected = matches!(&*expected.value, oracle::Value::Number(n) if n.bits() == 0);
+        let found = lookup.run(nan()).result.unwrap();
+        let found = matches!(&*found.value, Value::Number(n) if n.bits() == 0);
+        assert!(expected && found, "{field}: {expected} {found}");
+    }
 }
 
 #[test]

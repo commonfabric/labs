@@ -237,8 +237,9 @@ interface NullableDefaults {
 const nullableDefaults = pattern<NullableDefaults, { word: string | null }>(
   ({ word }) => ({ word }),
 );
-// The type of a field that is always null has no place for the default.
 export const omittedNulls = nullableDefaults({ only: null });
+// @ts-expect-error A field that is always null has to be given.
+nullableDefaults({});
 export const givenNulls = nullableDefaults({
   only: null,
   word: null,
@@ -264,8 +265,16 @@ interface NullableRow {
   details: { notes: readonly (string | null)[] };
 }
 
-export function nullableCollection(rows: Collection<NullableRow>) {
+export function nullableCollection(
+  rows: Collection<NullableRow>,
+  issues: Collection<{ title: string; gone: null; closed: string | null }>,
+) {
   rows.push({ details: { notes: [null] } });
+  issues.push({ title: "a", gone: null, closed: null });
+  // @ts-expect-error A field that is always null has to be given.
+  issues.push({ title: "a", closed: null });
+  // @ts-expect-error A field that allows null has to be given.
+  issues.push({ title: "a", gone: null });
 }
 
 export const nullableInput = pattern<{ row: NullableRow }, object>(

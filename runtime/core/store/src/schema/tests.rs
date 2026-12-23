@@ -233,23 +233,19 @@ fn keys_of_a_nullable_number_compare_the_two_zeros_as_equal() {
     let nullable = |tag, value| Value::Union(tag, Some(Box::new(value)));
     let number = |number| nullable(1, Value::number(number));
     let null = nullable(0, Value::Unit);
+    let [negative, zero, one, nan] = [-0.0, 0.0, 1.0, f64::NAN].map(number);
     for descending in [false, true] {
         let key = |value| encode(Kind::Compound, value, descending).unwrap();
-        assert_eq!(key(Some(&number(-0.0))), key(Some(&number(0.0))));
-        let keys = [
-            key(None),
-            key(Some(&null)),
-            key(Some(&number(0.0))),
-            key(Some(&number(1.0))),
-            key(Some(&number(f64::NAN))),
-        ];
+        assert_eq!(key(Some(&negative)), key(Some(&zero)));
+        let values = [None, Some(&null), Some(&zero), Some(&one), Some(&nan)];
+        let keys = values.map(key);
         let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len());
     }
     // The column keeps the sign.
-    let stored = Kind::Compound.store(&number(-0.0)).unwrap();
-    assert_eq!(Kind::Compound.load(&stored).unwrap(), number(-0.0));
-    assert_ne!(stored, Kind::Compound.store(&number(0.0)).unwrap());
+    let stored = Kind::Compound.store(&negative).unwrap();
+    assert_eq!(Kind::Compound.load(&stored).unwrap(), negative);
+    assert_ne!(stored, Kind::Compound.store(&zero).unwrap());
 }
 
 #[test]

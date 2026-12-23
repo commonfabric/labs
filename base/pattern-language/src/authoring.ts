@@ -179,7 +179,8 @@ type Explicit<T> = {
 
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
-    : [Row[Key]] extends [never] ? never
+    // A field that can only be null has no place for a marker.
+    : [Row[Key]] extends [null | Writable<null>] ? never
     : Row[Key] extends Writable<infer T>
       ? typeof defaultValue extends keyof NonNullable<T> ? Key : never
     : typeof wish extends keyof NonNullable<Row[Key]> ? Key

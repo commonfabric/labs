@@ -305,7 +305,7 @@ use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
     OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    ValueId, WindowAnchor,
+    TypeId, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
@@ -952,31 +952,38 @@ pub fn sorted_window_for(
     Some(selection(equality))
 }
 
-/// Whether every field of the relation is a scalar the index's reader
-/// materializes as the loader does.
+/// Whether every field of the relation is a scalar, or a union of scalars and
+/// `null`, which the index's reader materializes as the loader does.
 pub fn plain_columns(
     plan: &ExecutablePlan,
     definition: &commonfabric_core_ir::plan::RelationDef,
 ) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            plan.types[ty.0 as usize],
+            TypeDef::Int
+                | TypeDef::Unit
+                | TypeDef::Null
+                | TypeDef::Decimal { .. }
+                | TypeDef::Number
+                | TypeDef::Bool
+                | TypeDef::Time
+                | TypeDef::Date
+                | TypeDef::String
+                | TypeDef::Bytes
+                | TypeDef::Enum { .. }
+                | TypeDef::Opaque
+                | TypeDef::Principal
+        )
+    };
     definition.fields.values().all(|f| {
         f.ty.requires_integrity.is_none()
             && f.nested_path.is_none()
             && f.storage != commonfabric_core_ir::plan::StorageClass::CollaborativeText
-            && matches!(
-                plan.types[f.ty.ty.0 as usize],
-                TypeDef::Int
-                    | TypeDef::Unit
-                    | TypeDef::Decimal { .. }
-                    | TypeDef::Number
-                    | TypeDef::Bool
-                    | TypeDef::Time
-                    | TypeDef::Date
-                    | TypeDef::String
-                    | TypeDef::Bytes
-                    | TypeDef::Enum { .. }
-                    | TypeDef::Opaque
-                    | TypeDef::Principal
-            )
+            && match &plan.types[f.ty.ty.0 as usize] {
+                TypeDef::Union { cases } => cases.values().all(|&case| scalar(case)),
+                _ => scalar(f.ty.ty),
+            }
     })
 }
 

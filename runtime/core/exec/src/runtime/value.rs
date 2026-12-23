@@ -482,6 +482,16 @@ impl Value {
         }
     }
 
+    /// Whether the value is `NaN`, also as a case of a union. It has a key, but
+    /// `===` holds for no value beside it, not even for another `NaN`.
+    pub(super) fn is_nan(&self) -> bool {
+        match self.key_payload() {
+            Self::Number(n) => f64::from_bits(n.bits()).is_nan(),
+            Self::Union { payload, .. } => payload.value.is_nan(),
+            _ => false,
+        }
+    }
+
     /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
