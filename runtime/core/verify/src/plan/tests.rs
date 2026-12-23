@@ -6708,7 +6708,6 @@ fn a_json_shape_describes_exactly_the_type_it_names() {
     // A principal, a reference or a policy has no JSON form.
     for def in [
         TypeDef::Principal,
-        TypeDef::Opaque,
         TypeDef::Bytes,
         TypeDef::Reference {
             kind: RefKind::RowRef { row_type: ROW },

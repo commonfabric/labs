@@ -1693,7 +1693,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `status` depends on the item too.
   - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
     write for it. A record's fields are in the order of their names, and `-0`
-    is `0`. `decode` and `JSON.stringify` are the operations that read it.
+    is `0`. `decode` and `JSON.stringify` are the operations that read it. It
+    cannot be compared, stored, sent or shown.
   - The work follows the length of the item's text. `JSON.parse` and `decode`
     each read it once.
 

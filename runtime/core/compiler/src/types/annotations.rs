@@ -1269,6 +1269,15 @@ impl<'a> Checker<'a, '_> {
                         ),
                     ));
                 }
+                T::Opaque => {
+                    return Err(c.error(
+                        s,
+                        &format!(
+                            "`unknown` in {name} cannot be stored, sent or shown. Check it with \
+                             `decode<Order>(item)`, and use the value"
+                        ),
+                    ));
+                }
                 T::Array(x, _) => {
                     if matches!(&**x, T::Undefined | T::Optional(_)) {
                         return Err(c.error(

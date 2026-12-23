@@ -624,6 +624,11 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         match op {
+            "===" | "!==" if [&l, &r].iter().any(|t| t.present() == T::Opaque) => Err(self.error(
+                s,
+                "a value of type `unknown` cannot be compared. Check it with \
+                 `decode<Order>(item)`, and compare the value",
+            )),
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {

@@ -1565,8 +1565,8 @@ fn plain(t: &Ty) -> Ty {
             }
             T::Record(fields.into())
         }
-        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect()),
-        T::Union(items) => T::Union(items.iter().map(plain).collect()),
+        T::Tuple(items) => T::Tuple(items.iter().map(plain).collect::<Vec<_>>().into()),
+        T::Union(items) => T::Union(items.iter().map(plain).collect::<Vec<_>>().into()),
         T::Array(t, mode) => T::Array(plain(t).into(), *mode),
         T::Optional(t) => plain(t).optional(),
         T::Nullable(t) => T::Nullable(plain(t).into()),

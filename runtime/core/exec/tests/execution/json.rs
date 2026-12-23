@@ -314,7 +314,8 @@ fn stringified(body: &str, source: &str) -> Value {
 fn handled(body: &str, source: &str) -> (App, Run) {
     let pattern = r#"
         import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
-        interface Order { id: string; note?: string | null }
+        interface Line { id: string; note?: string }
+        type Order = { id: string; note?: string | null };
         type Shape = { kind: "round"; size: number } | { kind: "named"; name: string };
         type Mark = Shape | { kind: "bent"; name: string };
         type State = { out: Default<string, ""> };
@@ -446,6 +447,17 @@ fn decode_gives_a_value_or_a_reason_for_each_item() {
              decode: expected an object, found null; decode: expected an object, found an array; c!."
         ),
     );
+    // An item of a row type is a plain record.
+    let body = r#"
+        const item: unknown = JSON.parse(text);
+        const line = decode<Line>(item);
+        s.out = line.status === "fulfilled" ? JSON.stringify(line.value) : line.reason;
+    "#;
+    assert_eq!(stringified(body, r#"{"id":"a"}"#), text(r#"{"id":"a"}"#));
+    assert_eq!(
+        stringified(body, r#"{"id":"a","note":null}"#),
+        text("decode at note: expected a string, found null")
+    );
     // An unknown value keeps its contents.
     let item = r#"{"a":[null,true,-1.5,"\ud800\n\u00e9"],"b":{}}"#;
     let body = "const x: unknown = JSON.parse(text); s.out = JSON.stringify(x);";
@@ -489,23 +501,24 @@ fn a_decoded_value_a_reason_and_a_branch_on_them_carry_the_label_of_the_item() {
         })
         .unwrap();
     let raw = app.field("raw");
-    for (source, handler, field, shown) in [
-        (r#"{"id":"a"}"#, "load", "value", "a"),
-        (r#"{"id":"a"}"#, "look", "status", "yes"),
-        (
-            r#"{"id":1}"#,
-            "load",
-            "reason",
-            "decode at id: expected a string, found a number",
-        ),
-        (r#"{"id":1}"#, "look", "status", "no"),
+    // The fields that receive the results are public. The status alone tells
+    // whether the item matched, so a write that depends on it is refused too.
+    for (source, handler) in [
+        (r#"{"id":"a"}"#, "load"),
+        (r#"{"id":"a"}"#, "look"),
+        (r#"{"id":1}"#, "load"),
+        (r#"{"id":1}"#, "look"),
     ] {
         let row = app.world.rows.get_mut(&app.row).unwrap();
         let secret = Datum::new(text(source), private.clone());
         row.fields.insert(raw, secret);
         let (run, _) = app.send(handler, Value::Record(BTreeMap::new()), "alice");
-        let expected = Datum::new(text(shown), private.clone());
-        assert_eq!(app.stored(&run, field), expected, "{source} {handler}");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{source} {handler}: {refused:?}"
+        );
+        assert_eq!(refused.label, private, "{source} {handler}");
     }
 }
 

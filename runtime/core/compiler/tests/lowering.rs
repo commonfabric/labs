@@ -106,6 +106,73 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 }
 
 #[test]
+fn an_unknown_value_is_only_decoded_or_written_as_json() {
+    let source = |fields: &str, event: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type State = {{ text: Default<string, "">; {fields} }};
+type Page = {{ items: unknown[]; next?: unknown }};
+const read = (item: unknown): string => {{
+    const order = decode<{{ id: string }}>(item);
+    return order.status === "fulfilled" ? order.value.id : order.reason;
+}};
+const load = handler<{{ text: string; {event} }}, State>((event, s) => {{
+    const page: Page = JSON.parse(event.text);
+    const item = page.items[0];
+    {body}
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    for body in [
+        "s.text = page.items.map((entry) => read(entry)).join(' ');",
+        "for (const entry of page.items) s.text += read(entry);",
+        "s.text = page.next === undefined ? 'last' : read(page.next);",
+        "s.text = JSON.stringify([page.next, item, page]);",
+        "const whole: unknown = JSON.parse(event.text); s.text = read(whole);",
+    ] {
+        let compiled = parity(&source("", "", body));
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{body}: {compiled:?}"
+        );
+    }
+    let compared = "a value of type `unknown` cannot be compared";
+    let stored = "`unknown` in raw cannot be stored, sent or shown";
+    for (fields, event, body, message) in [
+        ("raw?: unknown", "", "", stored),
+        ("raw: unknown[]", "", "", stored),
+        ("", "raw: unknown", "", stored),
+        ("", "", "if (item === page.next) s.text = 'same';", compared),
+        ("", "", "if (item === 'a') s.text = 'a';", compared),
+        ("", "", "if (page.items.includes(item)) s.text = 'in';", "?"),
+        ("", "", "if (item) s.text = 'some';", "?"),
+        ("", "", "s.text = `${item}`;", "expected printable scalar"),
+        ("", "", "s.text = String(item);", "?"),
+        ("", "", "s.text = item;", "is not assignable to"),
+        ("", "", "const made: unknown = 1; s.text = read(made);", "?"),
+        ("", "", "s.text = read('a');", "?"),
+        ("", "", "const seen = new Set<unknown>();", "?"),
+        (
+            "",
+            "",
+            "s.text = [...page.items].sort().map(read).join(' ');",
+            "?",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = parity(&source(fields, event, body)) else {
+            panic!("accepted {fields} {event} {body}")
+        };
+        println!("{body}: {errors:?}");
+        assert!(
+            message == "?" || errors[0].message.contains(message),
+            "{fields} {event} {body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {
         let error = refused(
