@@ -303,7 +303,14 @@ pub(crate) fn check(
             });
         let local = if linked {
             // A dynamic argument must never mask a forbidden local flow.
-            let local = verdict(definitions, sink.clone(), guest, source, None, budget)?;
+            let local = verdict(
+                definitions,
+                sink.clone(),
+                guest,
+                source.as_ref(),
+                None,
+                budget,
+            )?;
             for trace in [
                 &mut sink.value,
                 &mut sink.branch,
@@ -312,7 +319,7 @@ pub(crate) fn check(
             ] {
                 expand(trace, bindings, budget)?;
             }
-            source.map(|_| local)
+            source.is_some().then_some(local)
         } else {
             None
         };
@@ -320,14 +327,17 @@ pub(crate) fn check(
             definitions,
             sink,
             guest,
-            source,
+            source.as_ref(),
             local.as_ref().map(|v| (v, bindings)),
             budget,
         )?;
         if write
             && result.decision == Decision::Allowed
             && let Some(batch) = batch
-            && (batch.live_admission || source.map_or(batch.restricted, |w| !w.admitted()))
+            && (batch.live_admission
+                || source
+                    .and_then(|write| write.admitted())
+                    .map_or(batch.restricted, |admitted| !admitted))
         {
             result.decision = Decision::DecidedAtRunTime;
         }
@@ -340,7 +350,7 @@ fn verdict(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sink: Sink,
     guest: bool,
-    source_write: Option<crate::explanation::CheckedWrite<'_>>,
+    source_write: Option<&crate::explanation::CheckedWrite<'_>>,
     linked: Option<(&Verdict, &BTreeMap<InputId, Trace>)>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {

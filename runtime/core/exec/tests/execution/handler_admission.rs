@@ -456,6 +456,41 @@ fn a_write_depends_on_the_test_and_on_the_update_of_a_loop() {
     }
 }
 
+/// Not every pass reads the secret before the write, so only admission can
+/// refuse it.
+#[test]
+fn a_write_in_every_pass_depends_on_the_reads_of_all_passes() {
+    for (body, closed, one) in [
+        (
+            "for (let i = 0; i < 2; i++) { s.visible = 1; if (s.secret > 0) break; }",
+            WriteRefused,
+            WriteRefused,
+        ),
+        (
+            "let n = 0; for (let i = 0; i < 2; i++) { s.visible = 1; if (s.gate) n = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "let i = 0; while (i < 2) { i++; const n = s.gate ? s.secret : 0; s.visible = n; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "for (const x of [1, 2]) { if (s.gate) { if (s.secret > 0) continue; } s.visible = x; }",
+            PublicWrites(2),
+            ReturnAfterRead,
+        ),
+        (
+            "let last = 0; for (const x of [1, 2]) { s.visible = last; if (s.gate) last = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+    ] {
+        Handler::guarded_by("Confidential", body).check_mixed(closed, WriteRefused, one);
+    }
+}
+
 #[test]
 fn a_value_depends_on_the_passes_that_did_not_leave_the_loop() {
     // The function returns the same number for every secret, but only because

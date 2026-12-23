@@ -190,11 +190,6 @@ fn a_public_write_after_a_jump_on_a_secret_is_refused() {
             assert_eq!(d.line, 6, "{body} {d:?}");
             assert!(d.message.contains("reads secret"), "{body} {d:?}");
         }
-        // The value of a local also depends on the jump.
-        for body in loops(&format!("s.visible = n; {guard}"), "n = 1;") {
-            let d = refused(&handler(&format!("let n = 0; {body}")), "D18");
-            assert!(d.message.contains("value reads secret"), "{body} {d:?}");
-        }
     }
     for body in [
         "while (s.secret > 0) {}\ns.visible = 1;",
@@ -226,31 +221,88 @@ fn a_read_in_a_helper_reaches_the_write_after_the_jump() {
     }
 }
 
+/// Checks that `body` compiles with a notice, and that the record of its write
+/// names the secret as an input of the `role`.
+#[track_caller]
+fn decided_at_run_time(body: &str, role: &str) {
+    let (compiled, _) = accepted(&handler(body));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{body}: {:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18", "{body}");
+    assert_eq!(notice.severity, Severity::Notice, "{body}");
+    let [write] = compiled.flows.as_slice() else {
+        panic!("{body}: {:?}", compiled.flows)
+    };
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
+    let reads = if role == "value" {
+        &write.value
+    } else {
+        &write.branch
+    };
+    let named = reads.iter().any(|read| read.read == "secret");
+    assert!(named, "{body}: {reads:?}");
+}
+
 /// The first pass writes before it reads the secret, so only admission can
 /// refuse the write.
 #[test]
 fn a_write_before_the_jump_depends_on_the_passes_before_it() {
     for jump in ["return", "break", "continue"] {
+        let jump = format!("if (s.secret > 0) {jump};");
         for body in [
-            format!("for (const x of [1, 2]) {{ s.visible = x; if (s.secret > 0) {jump}; }}"),
-            format!(
-                "let i = 0; do {{ i++; s.visible = 1; if (s.secret > 0) {jump}; }} while (i < 2);"
-            ),
-            format!(
-                "for (;;) {{ for (const x of [1]) {{ s.visible = x; }} if (s.secret > 0) {jump}; }}"
-            ),
+            format!("for (const x of [1, 2]) {{ s.visible = x; {jump} }}"),
+            format!("for (let i = 0; i < 2; i++) {{ s.visible = 1; {jump} }}"),
+            format!("let i = 0; while (i < 2) {{ i++; s.visible = 1; {jump} }}"),
+            format!("let i = 0; do {{ i++; s.visible = 1; {jump} }} while (i < 2);"),
+            format!("for (;;) {{ for (const x of [1]) {{ s.visible = x; }} {jump} }}"),
         ] {
-            let (compiled, _) = accepted(&handler(&body));
-            let [write] = compiled.flows.as_slice() else {
-                panic!("{body}: {:?}", compiled.flows)
-            };
-            assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
-            assert!(
-                write.branch.iter().any(|read| read.read == "secret"),
-                "{body}: {:?}",
-                write.branch
-            );
+            decided_at_run_time(&body, "branch");
         }
+        // The value of a local also depends on the jump.
+        for body in [
+            format!("for (const x of [1, 2]) {{ s.visible = n; {jump} n = 1; }}"),
+            format!("for (let i = 0; i < 2; i++) {{ s.visible = n; {jump} n = 1; }}"),
+            format!("while (s.gate) {{ s.visible = n; {jump} n = 1; }}"),
+        ] {
+            decided_at_run_time(&format!("let n = 0; {body}"), "value");
+        }
+    }
+    let put = "function put(s: PatternState<State>): void { s.visible = 1; }";
+    let body = "for (;;) { put(s); if (s.secret > 0) break; }";
+    let (compiled, _) = accepted(&handler_with(put, body));
+    let mut reads = compiled.flows[0].branch.iter();
+    assert!(reads.any(|read| read.read == "secret"));
+}
+
+/// Every form of a loop gives one answer: an error only where each pass reads
+/// the secret before it writes.
+#[test]
+fn a_write_that_some_passes_make_without_the_secret_is_decided_at_run_time() {
+    for body in [
+        "s.visible = 1; if (s.gate) { n = s.secret; }",
+        "const q = s.visible > 1 ? s.secret : 0; s.visible = 1;",
+        "const q = s.gate ? s.secret : 0; s.visible = 1;",
+        "if (s.gate) { if (s.secret > 0) continue; } s.visible = 1;",
+    ] {
+        for head in [
+            "for (const x of [1])",
+            "for (const x of [1, 2])",
+            "for (let i = 0; i < 2; i++)",
+            "for (let i = 0; i < s.visible; i++)",
+            "while (s.visible < 3)",
+        ] {
+            decided_at_run_time(&format!("let n = 0; {head} {{ {body} }}"), "branch");
+        }
+    }
+    for body in [
+        "for (const x of [1, 2]) { const q = s.secret; s.visible = 1; }",
+        "for (let i = 0; i < 2; i++) { const q = s.secret; s.visible = 1; }",
+        "while (s.gate) { const q = s.secret; s.visible = 1; }",
+        "const q = s.secret; for (let i = 0; i < 2; i++) { s.visible = 1; }",
+    ] {
+        let d = refused(&handler(body), "D18");
+        assert!(d.message.contains("every reaching path"), "{body} {d:?}");
     }
 }
 
