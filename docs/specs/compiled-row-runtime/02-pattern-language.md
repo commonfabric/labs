@@ -1292,7 +1292,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. No person's event is sent because another
+  the call's value while it has one. Nothing is sent for a user who may not
+  write to the space, until they may. No person's event is sent because another
   person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends

@@ -753,13 +753,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   ([EFFECT-61](10-effects-and-agents.md)) has the principal of the user it
   fires for: the one whose commit caused it, or the one whose session's read
   caused it, in which case the firing is recorded with that session's
-  principal as an event of that session is. The check of VIEW-67 is made for
-  that principal when the firing runs: a writer whose access ended between the
-  write and the firing causes a refusal, which is recorded. Where the causing
-  event came from a session with an `acts-for` link, the firing is bound by
-  that chain as the event was (IDENT-14) and records the same delegate
-  (IDENT-16). A rule runs as its writer only where the plan marks it as the
-  rule of an issue (PLAN-105).
+  principal as an event of that session is. No firing is due for a user whose
+  session may not write to the space, so none is refused or recorded when they
+  read. The check of VIEW-67 is made for that principal when the firing runs:
+  a writer whose access ended between the write and the firing causes a
+  refusal, which is recorded. Where the causing event came from a session with
+  an `acts-for` link, the firing is bound by that chain as the event was
+  (IDENT-14) and records the same delegate (IDENT-16). A rule runs as its
+  writer only where the plan marks it as the rule of an issue (PLAN-105).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

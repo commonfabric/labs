@@ -449,6 +449,10 @@ impl Live {
         (instance, installed, view): ([u8; 32], &InstancePlan, ViewId),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
+        // A refusal would be recorded, and the person could write later.
+        if !peer.access(&self).is_some_and(Role::can_write) {
+            return Ok((self, false, None));
+        }
         let (mut live, changed, held) = self.evaluate_issues(
             Some(peer),
             peer.session.principal,

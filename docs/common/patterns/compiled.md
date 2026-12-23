@@ -790,6 +790,7 @@ Write `once<PerUser<Result>>(verb, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
 sent the first time that the person opens a page that reads the call, or changes
 something themselves, while `event` has a value. It runs as that person.
+Nothing is sent for a person who may only read the space.
 
 Members can share a list in which one of them may not read every row, or not
 every result of a call. Write the callback so that this does not stop the other

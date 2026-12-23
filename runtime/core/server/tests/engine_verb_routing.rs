@@ -2264,6 +2264,45 @@ async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
     }
 }
 
+/// No event is due for a person who may only read. It is sent when they open
+/// the page after they may write (VIEW-90).
+#[tokio::test]
+async fn opening_a_page_sends_no_call_for_a_reader() {
+    let source = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}");
+    let (dir, hash, lock) = seed_pattern(&source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let set_role = |role| {
+        let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+        let person = Subject::Principal(PrincipalId(installed::id(3)));
+        store.set_member(person, Some(role)).unwrap();
+        store.park().unwrap();
+    };
+    set_role(Role::Reader);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut reader, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        let (_other, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        expect_visits(&mut reader, 1.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(1)]);
+
+    set_role(Role::Writer);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut writer, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        expect_visits(&mut writer, 2.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+}
+
 /// A list of a page has a query of its own.
 #[tokio::test]
 async fn opening_a_page_sends_the_calls_of_its_lists() {
