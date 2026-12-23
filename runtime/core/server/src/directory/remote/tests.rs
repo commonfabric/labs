@@ -27,6 +27,7 @@ use crate::{
     HostResult,
     directory::{
         CreationPolicy, Directory,
+        create::Turn,
         files::{Fetched, Location},
         routing::{
             Admission, DeliveryQueue,
@@ -382,6 +383,13 @@ impl std::ops::Deref for Host {
     }
 }
 
+/// Drops the answers that a space kept from earlier reads of other spaces. Such
+/// an answer stays valid until its space changes, and needs no turn.
+fn forget(turn: &Turn) {
+    let live = turn.slot.live.as_ref().unwrap();
+    live.application.foreign.borrow_mut().clear();
+}
+
 impl Host {
     async fn new(answer: RemoteLookup) -> HostResult<Self> {
         Self::with(PEOPLE, answer).await
@@ -450,13 +458,11 @@ impl Host {
         Ok((host, client, cover))
     }
 
-    /// Fetches the file at `at` without the answers kept from earlier reads. A
-    /// kept answer stays valid until its space changes, and needs no turn.
+    /// Fetches the file at `at` without the answers that its page kept.
     async fn fetch(&self, client: &Client, at: &Location) -> HostResult<Fetched> {
         let shared = &self.directory.shared;
         let mut page = shared.turn(self.home).await?;
-        let live = page.slot.live.as_ref().unwrap();
-        live.application.foreign.borrow_mut().clear();
+        forget(&page);
         Ok(shared.fetch(&mut page, Default::default(), &client.peer, at))
     }
 
@@ -1340,6 +1346,11 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
     let at = host.locate(&mut client, "picture").await?;
     let shared = &host.directory.shared;
     shared.hold_fences.store(true, Relaxed);
+    // The path to the file has two spaces that can keep an answer.
+    let fetch = async || -> HostResult<Fetched> {
+        forget(&shared.turn(outer.home).await?);
+        host.fetch(&client, &at).await
+    };
     let needs_inner = |fetched| match fetched {
         Fetched::Needs(spaces) => {
             assert!(spaces.contains(&inner.home), "{spaces:?}");
@@ -1347,14 +1358,14 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
         }
         other => panic!("the fetch named no space: {other:?}"),
     };
-    let fetched = host.fetch(&client, &at).await?;
+    let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
     let mut inner_turn = shared.turn(inner.home).await?;
-    needs_inner(host.fetch(&client, &at).await?);
+    needs_inner(fetch().await?);
     inner_turn.slot.fence(&crate::directory::fence::damage());
     drop(inner_turn);
-    needs_inner(host.fetch(&client, &at).await?);
+    needs_inner(fetch().await?);
     Ok(())
 }
 
@@ -1367,7 +1378,8 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
     let fetched = host.fetch(&client, &at).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
-    let mut turn = host.directory.shared.turn(cover.home).await?;
+    let shared = &host.directory.shared;
+    let mut turn = shared.turn(cover.home).await?;
     turn.slot.update(|mut live| {
         let mut store = live.core.into_store()?;
         let mut labels = LabelStore::open(&store)?;
@@ -1399,7 +1411,10 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
         live.core = SpaceInstance::open(store, false)?;
         Ok(live)
     })?;
-    drop(turn);
+    // An open space evaluates its image, which this write went past. It loads
+    // the row from the store when it opens again.
+    turn.slot.fence(&std::io::Error::other("test fault"));
+    shared.reopen_fenced(turn);
     let fetched = host.fetch(&client, &at).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())
@@ -1407,21 +1422,27 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
 
 #[tokio::test]
 async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> HostResult<()> {
-    let (host, mut owner, _cover) = Host::with_cover().await?;
+    let (mut host, mut owner, cover) = Host::with_cover().await?;
     let at = host.locate(&mut owner, "picture").await?;
     let mut delegate = host.open_session(AuthorityCase::Delegate);
     let seen = host.locate(&mut delegate, "picture").await?;
     let fetched = host.fetch(&delegate, &seen).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
-    let mut bound = host.open_session(AuthorityCase::Within(host.home));
-    host.request(&bound, host.output("picture")).await?;
-    let shown = bound.next().await;
-    let ServerMessage::First(first) = &shown else {
-        panic!("no first delivery: {shown:?}")
-    };
-    assert!(!format!("{:?}", decode_projection(&first.rows, false).unwrap()).contains("Blob"));
-    let fetched = host.fetch(&bound, &at).await?;
+    // A session that covers only the file's space gets the file on a page there.
+    let album = std::mem::replace(&mut host.place, cover);
+    let mut inside = host.open_session(AuthorityCase::Within(host.home));
+    let seen = host.locate(&mut inside, "picture").await?;
+    let fetched = host.fetch(&inside, &seen).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    // One that covers only the album's space cannot open a view of the file.
+    host.place = album;
+    let mut outside = host.open_session(AuthorityCase::Within(host.home));
+    host.request(&outside, host.output("picture")).await?;
+    let shown = outside.next().await;
+    assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+    let fetched = host.fetch(&outside, &at).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())
 }
