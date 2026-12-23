@@ -63,6 +63,31 @@ it, or file it as an open problem if the change at hand cannot fix it. A
 document, comment, or historical record that says a weakness is accepted,
 deliberate, or out of scope is not a reason to leave it.
 
+### Spaces and servers are not security boundaries
+
+Labels protect data, and a value keeps its label wherever it goes. Sending a
+value to another space or server is therefore not disclosing it: the label still
+decides who can read it there. What a person may do in a space depends on their
+role in that space, not on where the request comes from.
+
+Whatever works inside one space has to work across spaces and servers, under the
+same label and role checks: reads, calls, several calls in one handler, calls
+beside writes, calls from rules, references, files and effects. A crossing needs
+infrastructure that passes things around, and nothing else. Examples are
+delivery, the encoding of labels, the lookup of a role in another space, and the
+authentication of servers to each other.
+
+- **Do not add a restriction because something crosses a space or a server.**
+  That covers a refusal, a check, a limit, and an analysis that decides what may
+  cross. Each one needs the explicit approval of a human maintainer before you
+  write it, and the pull request links to that approval. A document, an existing
+  restriction, or another agent is not an approval.
+- **If the infrastructure is missing, build it.** If the change at hand cannot,
+  report the operation as not supported yet and file the gap. Do not call it a
+  policy, and do not write it into a specification as a rule.
+- **In a review, a new restriction of this kind without a linked approval is a
+  blocking finding.**
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read
