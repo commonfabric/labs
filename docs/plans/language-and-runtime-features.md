@@ -316,23 +316,25 @@ result on every target
 ## Loops
 
 23. [x] **Loops in handlers and functions.** A handler, and a function at module
-    scope, can repeat with `while`, `do ... while` and `for (;;)`, and use
-    `break` and `continue` (LANG-35). What runs after a jump depends on the
-    values that decided it (PLAN-76).
+    scope, can repeat with `while`, `do ... while`, a counted
+    `for (let i = 0; i < n; i++)` and `for (;;)`. They leave a loop with `break`
+    or `return`, and start its next pass with `continue` (LANG-35). What runs
+    after a jump depends on the values that decided it (PLAN-76).
     _Done when_ each form gives the result that JavaScript gives, a loop with no
-    end is refused and changes nothing, a write that everyone may read is
-    refused after a jump that a private value decided, and an output of a
-    pattern depends on such a value only if it uses the result of the loop.
+    end refuses its event without changes and makes the query of a view fail
+    with `Limit`, a write that everyone may read is refused after a jump that a
+    private value decided, and an output of a pattern depends on such a value
+    only if it uses the result of the loop.
 
 ## Order
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 23 can start at once. Step 3
 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
-and step 25 follows 13. Step 10 waits for a ruling. The plan
-for [live composition](https://github.com/commonfabric/labs/pull/10794) is
-carried out in pull requests #10798 to #10804, which change the compiler's
-lowering. Check them before editing the same files.
+and step 25 follows 13. Step 10 waits for a ruling. The plan for
+[live composition](https://github.com/commonfabric/labs/pull/10794) is carried
+out in pull requests #10798 to #10804, which change the compiler's lowering.
+Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of

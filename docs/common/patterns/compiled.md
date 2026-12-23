@@ -88,9 +88,14 @@ collection field.
 A handler or a function at module scope can use `for (const item of items)`,
 `for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
 leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
-`break` leaves the `switch` and `continue` goes on with the loop around it. The
-body of a pattern cannot assign a variable or have a `while`, `do ... while` or
-`for (;;)` loop, so a view calls a function that has one.
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
 
 ```tsx
 // Shown as a compiled pattern.
