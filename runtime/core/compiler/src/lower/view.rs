@@ -2928,6 +2928,7 @@ struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
     check_writes: bool,
+    check_faults: bool,
 }
 
 impl<'a> ProjectionEffects<'a> {
@@ -2936,6 +2937,15 @@ impl<'a> ProjectionEffects<'a> {
             functions,
             visiting: Set::new(),
             check_writes: true,
+            check_faults: true,
+        }
+    }
+
+    /// Reports only writes, for a computation that still runs elsewhere.
+    fn writes(functions: &'a [Function]) -> Self {
+        Self {
+            check_faults: false,
+            ..Self::new(functions)
         }
     }
 
@@ -2963,7 +2973,7 @@ impl<'a> ProjectionEffects<'a> {
         block: &Block,
         mut private: Set<ValueId>,
     ) -> std::ops::ControlFlow<(), bool> {
-        if matches!(block.exit, Exit::Fault { .. }) {
+        if self.check_faults && matches!(block.exit, Exit::Fault { .. }) {
             return std::ops::ControlFlow::Break(());
         }
         let mut next = block.parameters.len() as u32;

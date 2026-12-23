@@ -115,12 +115,18 @@ total or a lookup table made above the list. When that work contains a loop, a
 read of a collection or a search, the compiler moves everything that does not
 depend on the row into one function. The query calls it when it reaches the
 first row and passes its results to each row, so an empty list calculates
-nothing. Work written directly in the callback counts too, up to its first
-return that depends on the row.
+nothing. Work written directly in the callback counts too, up to the callback's
+first early return.
 
-The values and labels are the same as with a calculation per row. Every row
-joins the labels of everything the shared function read, and a fault in it fails
-the list even when no row uses the value.
+Each value reaches the row as if the row had calculated it. It keeps its label,
+and an array of references can hold more rows than an array value may. Every row
+joins the labels of everything the shared function read. A fault in the function
+fails the list even when no row uses the value. If a row would also have failed,
+the shared fault is the one reported.
+
+A step that can fail, such as `.find(...)!`, removes authorship from the values
+after it, because they depend on its success. When the rows share such a step,
+the row's function keeps a marker in its place, which has the same effect.
 
 These stay with the row:
 
@@ -129,6 +135,7 @@ These stay with the row:
 - Work written inside a condition, a loop or a nested callback that depends on
   the row.
 - A new array, map or set that the callback changes while it handles a row.
+- All work, when the pattern's body asks for an embedding or files an issue.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two
 of them use is calculated once for each.

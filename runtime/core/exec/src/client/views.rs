@@ -1863,8 +1863,8 @@ pub(super) fn overlay(
             };
             root = record;
         }
-        let shared = QueryArgument::shared_function(arguments)
-            .map(|id| &plan.functions[id.0 as usize].body);
+        let shared =
+            QueryArgument::shared_function(arguments).map(|id| &plan.functions[id.0 as usize].body);
         let mut drafts = Drafts {
             constants: &plan.constants,
             copies: PlanMap::new(),

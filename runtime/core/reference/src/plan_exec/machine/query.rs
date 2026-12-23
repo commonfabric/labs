@@ -320,6 +320,7 @@ impl<'p> Machine<'p, '_, '_> {
                     // Recalculate the shared values for each row, so that
                     // comparison tests check the evaluator that reuses them.
                     if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
+                        self.hands_over = true;
                         let values = self.query_function(*function, args.clone(), calls)?;
                         let Value::Record(fields) = &*values.value else {
                             return Err(RunFault::InvalidPlan.into());

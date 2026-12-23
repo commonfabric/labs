@@ -299,10 +299,17 @@ struct Machine<'p, 'e, 'k> {
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
+    handed: Option<Handed>,
 }
+
+/// Receives the fields of the record that ends a function. A record would
+/// refuse a long list and drop the evidence of a value from before an exit.
+#[derive(Default, Clone)]
+pub(crate) struct Handed(pub Rc<RefCell<Vec<(Datum, Option<ScanRows>)>>>);
 
 #[derive(Default, Clone)]
 pub(crate) struct QueryInputs {
+    pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -395,6 +402,7 @@ pub(crate) fn execute(
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
+        handed: query.handed,
         legacy_reasons,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -417,7 +425,9 @@ pub(crate) fn execute(
         let mut inputs = crate::map_vec(args, Slot::immutable);
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
+            let selected = arg.datum.selected;
             *arg = Slot::scan(rows, arg.datum.label.clone());
+            arg.datum.selected = selected;
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
@@ -802,6 +812,22 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(snapshot)
     }
 
+    /// Keeps a value's label and a scan's rows for another function's frame.
+    fn hand_over(&mut self, slot: &Slot) -> Step<(Datum, Option<ScanRows>)> {
+        if let Some(cell) = &slot.mutable
+            && let local = cell.borrow()
+            && let Some(rows) = &local.rows
+        {
+            self.observe_scan(slot, &local)?;
+            let mut value = slot.datum.clone();
+            value.replace_data(&Datum::new(Value::Array(Vec::new()), self.labels.public()));
+            value.label = Self::join(self.labels, &value.label, &local.datum.label)?;
+            return Ok((value, Some(rows.clone())));
+        }
+        let value = self.datum(slot)?;
+        Ok((self.freeze(value, 0)?, None))
+    }
+
     /// Selection belongs to this path. Other aliases still see the same data.
     fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
         self.strip_authorship(&mut value)?;
@@ -972,6 +998,7 @@ impl<'p> Machine<'p, '_, '_> {
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
         let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
         root.control_dependent = caller_control_dependent;
+        let handed = self.handed.take();
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
@@ -1051,6 +1078,16 @@ impl<'p> Machine<'p, '_, '_> {
                     self.charge(1)?;
                     stack.push(child);
                     continue;
+                }
+                if let (Some(handed), Operation::RecordNew { fields }) =
+                    (&handed, &instruction.operation)
+                    && top.path.is_empty()
+                    && top.next == top.block.instructions.len()
+                {
+                    self.charge(fields.len() as u64)?;
+                    *handed.0.borrow_mut() =
+                        try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
+                    return Ok(Datum::new(Value::Undefined, self.operation_label()?));
                 }
                 let output = if let Operation::Call {
                     function: callee,

@@ -4376,6 +4376,7 @@ fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
     let row_function = FunctionId(plan.functions.len() as u32);
     plan.functions.push(row);
     let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.evaluation = Evaluation::Recompute;
     query.nodes[1].operator = Operator::Project {
         from: QueryEdge {
             node: NodeId(0),

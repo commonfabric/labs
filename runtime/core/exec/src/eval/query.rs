@@ -253,10 +253,14 @@ impl Evaluator<'_> {
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if [Some(function), shared].into_iter().flatten().any(|function| {
-                let effects = &self.plan.functions[function.0 as usize].effects;
-                !effects.reads.queries.is_empty()
-            }) {
+            if [Some(function), shared]
+                .into_iter()
+                .flatten()
+                .any(|function| {
+                    let effects = &self.plan.functions[function.0 as usize].effects;
+                    !effects.reads.queries.is_empty()
+                })
+            {
                 return None;
             }
         }
@@ -1566,11 +1570,11 @@ impl Read<'_, '_> {
                 arguments,
                 ..
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
-                let guarded = self.append_arguments(&mut args, fixed, params)?;
+                let mut guarded = self.append_arguments(&mut args, fixed, params)?;
                 if !input.is_empty() {
-                    self.append_shared(&mut args, shared, &guarded, &inputs)?;
+                    self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
@@ -1800,27 +1804,37 @@ impl Read<'_, '_> {
         Ok(guarded)
     }
 
-    /// Calculates the values that every row of a projection reads. The labels
-    /// and faults are those the first row would have had. A projection without
+    /// Calculates the values that every row of a projection reads. Each keeps
+    /// the label it would have in the row's own function. A projection without
     /// rows skips this, so it observes nothing on their behalf.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn append_shared(
         &mut self,
         args: &mut Vec<Datum>,
         shared: &[QueryArgument],
-        guarded: &[usize],
-        inputs: &QueryInputs,
+        checked: &mut Vec<usize>,
+        inputs: &mut QueryInputs,
     ) -> Result<(), Refusal> {
         let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
             return Ok(());
         };
-        let (values, _) = self.call_observed(*function, args.clone(), guarded, inputs.clone())?;
-        let fields = record(&values)?;
+        let handed = crate::runtime::Handed::default();
+        let calculation = QueryInputs {
+            handed: Some(handed.clone()),
+            ..inputs.clone()
+        };
+        self.call_observed(*function, args.clone(), checked, calculation)?;
+        let values = handed.0.take();
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
                 return Err(Refusal::InvalidInput);
             };
-            args.push(fields.get(field).ok_or(Refusal::InvalidInput)?.clone());
+            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
+            let (value, rows) = value.clone();
+            inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
+            // The verifier fixed the type that this function returns.
+            checked.push(args.len());
+            args.push(value);
         }
         Ok(())
     }

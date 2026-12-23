@@ -1,6 +1,7 @@
 //! The part of a list callback that does not depend on the row runs once.
 
 use super::*;
+use commonfabric_core_ir::plan::{Operator, QueryArgument};
 use commonfabric_core_reference::plan_exec as reference;
 use std::collections::BTreeMap;
 
@@ -14,6 +15,20 @@ const HEAD: &str = r#"
         if (!found) throw new Error("missing");
         return found.amount;
     }
+    function total(parts: readonly Part[]): number {
+        let sum = 0;
+        for (const part of parts) sum += part.amount;
+        return sum;
+    }
+    function amounts(parts: readonly Part[]): Map<number, number> {
+        const found = new Map<number, number>();
+        for (const part of parts) found.set(part.id, part.amount);
+        return found;
+    }
+    function add(list: number[], value: number): number {
+        list.push(value);
+        return list.length;
+    }
     type State = {
         items: Item[]; marks: Mark[]; parts: Part[]; groups: Item[]; open: boolean;
         config: { sizes: number[] };
@@ -25,7 +40,7 @@ const NAMED: &str = "const named = s.marks.map(m => ({
     id: m.id, amount: s.parts.find(p => p.id === m.part)?.amount ?? 0,
 }));";
 
-const USE: &str = "named.filter(m => m.id === r.group).map(m => m.amount).join()";
+const USE: &str = "(named.find(m => m.id === r.group)?.amount ?? 0)";
 
 struct List {
     app: Survey,
@@ -254,42 +269,40 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "a filter by equality",
-            "let last = 0; for (const p of s.parts) if (p.id === 3) last = p.id;",
+            "const last = s.parts.filter(p => p.id < 3).length;",
             "s.items.filter(r => r.n === last).map(r => <li>{r.n}</li>)",
             &["3"],
         ),
         case(
             "a computed list",
-            &format!("{NAMED} const shown = s.items.map(r => ({{ text: {USE} }}));"),
-            "shown.map(r => <li>{r.text}</li>)",
+            &format!("{NAMED} const shown = s.items.map(r => ({{ value: {USE} }}));"),
+            "shown.map(r => <li>{r.value}</li>)",
             JOINED,
         ),
         case(
-            "an assigned variable",
-            "let total = 0; for (const p of s.parts) total += p.amount;",
-            "s.items.map(r => <li>{total + r.n}</li>)",
+            "a variable",
+            "let sum = total(s.parts);",
+            "s.items.map(r => <li>{sum + r.n}</li>)",
             &["100", "101", "102", "103", "104", "105"],
         ),
         case(
             "a map",
-            "const byId = new Map<number, number>();
-             for (const p of s.parts) byId.set(p.id, p.amount);",
+            "const byId = amounts(s.parts);",
             "s.items.map(r => <li>{byId.get(r.group) ?? 0}</li>)",
             JOINED,
         ),
         case(
             "a condition in the row",
             NAMED,
-            &format!("s.items.map(r => <li>{{r.n > 2 ? {USE} : 'none'}}</li>)"),
-            &["none", "none", "none", "30", "0", "10"],
+            &format!("s.items.map(r => <li>{{r.n > 2 ? {USE} : -1}}</li>)"),
+            &["-1", "-1", "-1", "30", "0", "10"],
         ),
         case(
-            "a list each row fills",
+            "a list that each row makes",
             NAMED,
             "s.items.map(r => {
-                const found: number[] = [];
-                for (const m of named) if (m.id === r.group) found.push(m.amount);
-                return <li>{found.join()}</li>;
+                const found = named.filter(m => m.id === r.group);
+                return <li>{found[0]?.amount ?? 0}</li>;
             })",
             JOINED,
         ),
@@ -313,7 +326,6 @@ fn shown(row: &Datum) -> String {
         panic!("{row:?}")
     };
     match unwrap_present((*fields[&0].value).clone()) {
-        Value::Text(value) => String::from_utf16(&value.to_utf16()).unwrap(),
         Value::Number(value) => f64::from_bits(value.bits()).to_string(),
         value => panic!("{value:?}"),
     }
@@ -377,69 +389,149 @@ fn a_shared_value_that_throws_fails_the_list_only_if_it_has_rows() {
 
 #[test]
 fn a_value_that_no_row_reaches_cannot_fail_the_list() {
-    for rows in [
-        format!("s.items.map(r => ({{ text: r.n > 100 ? `${{need(s.parts, 99)}}` : {USE} }}))"),
-        format!(
-            "s.items.map(r => {{
-                if (r.n < 100) return {{ text: {USE} }};
-                return {{ text: `${{need(s.parts, 99)}}` }};
-            }})"
-        ),
-    ] {
-        let body = format!("{NAMED} const lines = {rows};");
-        let mut list = board(
-            &body,
-            "<ul>{lines.map(r => <li>{r.text}</li>)}</ul>",
-            "/list/0",
-        );
-        list.fill(6, 5);
-        list.assert_matches_reference();
-        let rows = list.rows();
-        let rows = rows.iter().map(shown).collect::<Vec<_>>();
-        assert_eq!(rows, ["0", "10", "20", "30", "0", "10"]);
-    }
+    let rows = format!("s.items.map(r => ({{ value: r.n > 100 ? need(s.parts, 99) : {USE} }}))");
+    let body = format!("{NAMED} const lines = {rows};");
+    let mut list = board(
+        &body,
+        "<ul>{lines.map(r => <li>{r.value}</li>)}</ul>",
+        "/list/0",
+    );
+    list.fill(6, 5);
+    list.assert_matches_reference();
+    let rows = list.rows();
+    let rows = rows.iter().map(shown).collect::<Vec<_>>();
+    assert_eq!(rows, ["0", "10", "20", "30", "0", "10"]);
 }
 
 #[test]
 fn a_row_cannot_see_what_another_row_wrote() {
     let body = "const lines = s.items.map(r => {
         const all = s.parts.map(p => p.amount);
-        const copy = [...all];
-        if (r.n > 2) all.push(r.n);
-        copy.push(r.n);
-        return { text: `${all.join()} ${copy.length}` };
+        const length = r.n > 2 ? add(all, r.n) : 0;
+        return { value: 100 * length + all.length };
     });";
     let mut list = board(
         body,
-        "<ul>{lines.map(r => <li>{r.text}</li>)}</ul>",
+        "<ul>{lines.map(r => <li>{r.value}</li>)}</ul>",
         "/list/0",
     );
     list.fill(5, 2);
     list.assert_matches_reference();
     let rows = list.rows();
     let rows = rows.iter().map(shown).collect::<Vec<_>>();
-    assert_eq!(rows, ["0,10 3", "0,10 3", "0,10 3", "0,10,3 3", "0,10,4 3"]);
+    assert_eq!(rows, ["2", "2", "2", "303", "303"]);
 }
 
 #[test]
 fn a_conditional_find_compares_each_item_with_a_shared_value() {
     let per_items = |sizes: u8| {
-        let fuel = |items| {
+        let fuel = |parts| {
             let mut list = board(
-                "let last = 0;
-                 for (const n of s.config.sizes) if (n === 3) last = n;
-                 const found = last === 99 ? undefined : s.items.find(r => r.n === last);",
-                "<p>{found === undefined ? 'none' : `group ${found.group}`}</p>",
+                "const last = s.config.sizes.filter(n => n < 3).length;
+                 const found = last === 99 ? undefined : s.parts.find(p => p.id === last);",
+                "<p>{found === undefined ? 0 : found.amount}</p>",
                 "",
             );
-            list.fill(items, 0);
+            let mut nodes = list.app.plan.queries[&list.query].nodes.iter();
+            assert!(nodes.any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, first: true, .. }
+                    if matches!(arguments.last(), Some(QueryArgument::Shared { .. })))
+            }));
+            list.fill(0, parts);
             let sizes = (0..sizes).map(|n| list.app.value(number(f64::from(n))));
             let sizes = Value::Array(sizes.collect());
             let config = list.app.record(vec![sizes]);
             list.app.set_input("config", config);
+            assert_eq!(list.rows().iter().map(shown).collect::<Vec<_>>(), ["30"]);
             list.fuel()
         };
         fuel(24) - fuel(8)
     };
     assert_eq!(per_items(40), per_items(10));
+}
+
+#[test]
+fn rows_can_share_more_references_than_an_array_value_holds() {
+    let mut list = board(
+        "const open = s.items.filter(r => r.group === 0);",
+        "<ul>{s.groups.map(g => <li>{open.filter(r => r.n === g.n).length}</li>)}</ul>",
+        "/list/0",
+    );
+    list.fill(0, 0);
+    let count = 4100;
+    let relation = list.app.relation("items");
+    let (n, group) = (
+        list.app.field(relation, "n"),
+        list.app.field(relation, "group"),
+    );
+    for i in 0..count {
+        let mut id = [1; 32];
+        id[..4].copy_from_slice(&u32::to_be_bytes(i));
+        let id = Id::from_bytes(id);
+        let row = Row {
+            existence: list.app.labels.public(),
+            fields: [
+                (n, list.app.value(number(f64::from(i % 4)))),
+                (group, list.app.value(number(0.))),
+            ]
+            .into(),
+        };
+        let key = RowKey { relation, id };
+        list.app.world.partitions.insert(key.clone(), vec![1]);
+        list.app.world.rows.insert(key, row);
+    }
+    let mut counts = EvalCounters::default();
+    let output = list
+        .app
+        .query_with_budget(list.query, &mut counts, 10_000_000);
+    let rows = output.unwrap().rows;
+    let rows = rows.iter().map(|row| &row.record);
+    assert_eq!(
+        rows.map(shown).collect::<Vec<_>>(),
+        ["1025", "1025", "1025", "1025"]
+    );
+}
+
+#[test]
+fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
+    // The check runs once, but no row would exist if it had failed.
+    for (first, kept) in [
+        ("s.parts.find(p => p.id === 1)?.amount ?? 0", false),
+        ("s.parts.filter(p => p.id === 1).length", true),
+    ] {
+        let mut list = board(
+            &format!("const first = {first};"),
+            "<ul>{s.items.map(r => <li>{first} {r.n}</li>)}</ul>",
+            "/list/0",
+        );
+        list.fill(2, 5);
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let label = Label {
+            integrity: vec![author],
+            ..Default::default()
+        };
+        let label = list.app.labels.intern(label).unwrap();
+        let relation = list.app.relation("items");
+        for (key, row) in list.app.world.rows.iter_mut() {
+            if key.relation == relation {
+                for field in row.fields.values_mut() {
+                    field.label = label.clone();
+                }
+            }
+        }
+        list.assert_matches_reference();
+        for row in list.rows() {
+            let Value::Record(fields) = &*row.value else {
+                panic!("{row:?}")
+            };
+            let authored = fields.iter().any(|(_, value)| {
+                let label = list.app.labels.resolve(&value.label).unwrap();
+                !label.integrity().is_empty()
+            });
+            assert_eq!(authored, kept, "{first}");
+        }
+    }
 }

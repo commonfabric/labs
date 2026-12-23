@@ -69,6 +69,19 @@ fn locals(op: &Operation) -> (Set<LocalId>, Set<LocalId>) {
     (reads, writes)
 }
 
+/// The verifier learns from these steps which case of an optional value or a
+/// union a nested block receives. It learns nothing from a value passed in.
+fn names_case(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::OptionalSome { .. }
+            | Operation::OptionalNone
+            | Operation::OptionalIsSome { .. }
+            | Operation::UnionNew { .. }
+            | Operation::Copy { .. }
+    )
+}
+
 struct Costs<'p> {
     plan: &'p ExecutablePlan,
     functions: Map<FunctionId, Work>,
@@ -273,7 +286,7 @@ impl Lower<'_, '_> {
                 let Some(id) = result.filter(|id| needed.contains(id)) else {
                     continue;
                 };
-                if !direct.contains(&id) {
+                if !direct.contains(&id) && !names_case(&f.block.instructions[i].operation) {
                     passed.push(id);
                     continue;
                 }
@@ -338,6 +351,7 @@ impl Lower<'_, '_> {
             });
         }
         let mut row_next = inputs + count + 1;
+        let mut row_exits = false;
         let mut once_next = inputs;
         let renumber = |ins: &mut Instruction, ids: &Map<ValueId, ValueId>| {
             operands(&mut ins.operation, |id| *id = ids[id])
@@ -346,6 +360,13 @@ impl Lower<'_, '_> {
             .into_iter()
             .enumerate()
         {
+            if !row_exits && ins.operation.merges_values() && ins.operation.may_exit_function() {
+                row_exits = true;
+                if shared[i] && !repeated[i] {
+                    row.extend(self.passed_exit(row_next));
+                    row_next += 1;
+                }
+            }
             if repeated[i] || !shared[i] {
                 let mut ins = ins.clone();
                 renumber(&mut ins, &row_ids)?;
@@ -400,6 +421,39 @@ impl Lower<'_, '_> {
         Ok(Some(function))
     }
 
+    /// Marks where a row passed a step that can leave the function and that
+    /// the rows share. A value that a row produces after such a step depends
+    /// on not having left, and so it cannot count as written by its author.
+    fn passed_exit(&mut self, next: u32) -> [Instruction; 2] {
+        let ty = self.ty(TypeDef::Bool);
+        let constant = self.constant(ty, Literal::Bool { value: false });
+        let arm = |exit| {
+            Box::new(Arm {
+                arguments: vec![],
+                body: Block {
+                    parameters: vec![],
+                    result: None,
+                    instructions: vec![],
+                    exit,
+                },
+            })
+        };
+        [
+            Instruction {
+                result: Some(ty),
+                operation: Operation::Constant { constant },
+            },
+            Instruction {
+                result: None,
+                operation: Operation::If {
+                    condition: ValueId(next),
+                    yes: arm(Exit::InvalidValue),
+                    no: arm(Exit::Yield { value: None }),
+                },
+            },
+        ]
+    }
+
     /// Chooses the instructions to share, or pins what prevents this choice.
     /// Instructions from `limit` on stay with the row.
     fn split(
@@ -409,7 +463,7 @@ impl Lower<'_, '_> {
         (callback, limit): (usize, usize),
         pinned: &mut Pinned,
     ) -> Option<Split> {
-        let mut effects = ProjectionEffects::new(&self.plan.functions);
+        let mut effects = ProjectionEffects::writes(&self.plan.functions);
         let item = block.parameters.len() as u32 - 1;
         let mut next = item + 1;
         let mut row_values = Set::from([ValueId(item)]);
