@@ -22,7 +22,9 @@ export default pattern((s: PatternState<State>) => {
     [UI]: (
       <section>
         <p>{s.path}</p>
-        <button onClick={press(s)}>Pressed {s.clicks} times</button>
+        <button type="button" onClick={press(s)}>
+          Pressed {s.clicks} times
+        </button>
         <p>{page.pending ? "waiting" : "done"}</p>
         <p>{page.error ?? "no error"}</p>
       </section>
