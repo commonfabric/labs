@@ -132,23 +132,6 @@ impl<'a> Lower<'a, '_> {
                     self.member(f, std::rc::Rc::unwrap_or_clone(v), &name, open.span)?
                 }
                 (Binding::Local(v), None) => std::rc::Rc::unwrap_or_clone(v),
-                (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
-                    if p.item =>
-                {
-                    let field = FieldId(
-                        *self.lock.fields[&rel.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("missing pattern field"))?,
-                    );
-                    let def = self.plan.relations[&rel].fields[&field].clone();
-                    let ty = self.read_type(&def.ty);
-                    f.push(
-                        ty,
-                        Operation::RowGet { row, field },
-                        [self.influence(f, &name, open.span, def.floor, true)].into(),
-                    )
-                }
                 _ => return Err(f.fail("expected a pattern reference path")),
             };
             return self.reference_site(f, p, &path, value, args);
@@ -544,20 +527,30 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         args: Vec<(String, ArgumentValue<'a>)>,
     ) -> Result<TemplateNode> {
-        let app = self
-            .applications
-            .remove(&(f.file.clone(), span.start))
-            .ok_or_else(|| {
-                self.graph
-                    .error(&f.file, span, "PLAN-4", "missing child application site")
-            })?;
+        let key = (f.file.clone(), span.start);
+        let app = if self.positions.is_empty() {
+            self.applications.remove(&key)
+        } else {
+            self.applications.get(&key).cloned()
+        }
+        .ok_or_else(|| {
+            self.graph
+                .error(&f.file, span, "PLAN-4", "missing child application site")
+        })?;
         if !app.has_view {
             return Err(f.fail("a mounted child must export a view"));
         }
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
+        let path = composition::positioned_site(&app.site, &self.positions);
+        let Some(&id) = self.lock.derived_sites.active.get(&path) else {
+            return Err(f.fail("missing position for a mapped child"));
+        };
+        let sub_plan = SubPlanUseId(id);
+        if !self.mounted.insert(sub_plan) {
+            return Err(f.fail("duplicate mounted child position"));
+        }
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let mut bindings = Map::new();
         for (name, arg) in args {
