@@ -21,8 +21,8 @@ impl<'a> Lower<'a, '_> {
             let RulePrincipal::Writer { scope, agent, .. } = self.plan.rules[&id].principal else {
                 continue;
             };
-            // Only an exported verb keeps its identity across versions, and a
-            // sent event names it. Exports are known only once all are lowered.
+            // The verifier refuses such a rule without naming its place in the
+            // source. Exports are known only once all are lowered.
             if !agent
                 && self.plan.handlers[&self.plan.rules[&id].handler]
                     .exported_verb
