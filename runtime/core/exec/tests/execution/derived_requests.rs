@@ -4,6 +4,7 @@ use commonfabric_core_exec::{
     issues::{self, Event, Failure, Sent},
     outbox::{DerivedRequestKey, derived::request_digest, native::Request},
     requests::{Asked, Host},
+    runtime,
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -202,7 +203,7 @@ export const Work = pattern((s: PatternState<State>) => {
             let [staged] = &run.unwrap().changes[..] else {
                 panic!("expected one write")
             };
-            let Change::Set(_, _, value) = &staged.change else {
+            let runtime::Change::Set(_, _, value) = &staged.change else {
                 panic!("expected an assignment")
             };
             (*value.value).clone()
