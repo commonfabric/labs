@@ -267,12 +267,14 @@ impl Datum {
         }
     }
 
-    /// The same occurrence, with the same label, holding other data.
+    /// The same occurrence, with the same label, sharing the data of another
+    /// value.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_data(&self, value: Value) -> Self {
+    pub(crate) fn with_data(&self, other: Self) -> Self {
         Self {
             query_cursor: self.query_cursor.clone(),
-            ..Self::new(value, self.label.clone())
+            label: self.label.clone(),
+            ..other
         }
     }
 

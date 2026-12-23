@@ -3,7 +3,11 @@
 
 use super::*;
 use commonfabric_core_verify::{MemberResult, Translation};
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 /// Methods and plain fields use independent ordinal spaces.
 #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -236,8 +240,9 @@ pub fn bare_fields(
     if !has_optional_fields(&plan.types, row_type) {
         return Ok(());
     }
+    let mut bare = Bare::new(&plan.types, labels);
     for row in &mut output.rows {
-        if let Some(record) = bare(&plan.types, row_type, &row.record, labels)? {
+        if let Some(record) = bare.datum(row_type, &row.record)? {
             row.record = record;
         }
     }
@@ -269,96 +274,126 @@ fn has_optional_fields(types: &[TypeDef], root: TypeId) -> bool {
     false
 }
 
-/// Returns `None` for a value that has the form already.
-fn bare(
-    types: &[TypeDef],
-    ty: TypeId,
-    value: &Datum,
-    labels: &mut LabelDictionary,
-) -> Result<Option<Datum>, Refusal> {
-    let list = |element, items: &[Datum], labels: &mut LabelDictionary| {
+struct Bare<'a> {
+    types: &'a [TypeDef],
+    labels: &'a mut LabelDictionary,
+    /// The results for values that several places share. A few nested records
+    /// can hold one value at exponentially many places. Each entry keeps its
+    /// source, so that no other value takes the same address.
+    shared: BTreeMap<(TypeId, *const Value), (Rc<Value>, Option<Datum>)>,
+}
+
+impl<'a> Bare<'a> {
+    fn new(types: &'a [TypeDef], labels: &'a mut LabelDictionary) -> Self {
+        Self {
+            types,
+            labels,
+            shared: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `None` for a value that has the form already.
+    fn datum(&mut self, ty: TypeId, value: &Datum) -> Result<Option<Datum>, Refusal> {
+        let key = (ty, Rc::as_ptr(&value.value));
+        let changed = if let Some((_, changed)) = self.shared.get(&key) {
+            changed.clone()
+        } else {
+            let changed = self
+                .data(ty, &value.value)?
+                .map(|data| Datum::new(data, value.label.clone()));
+            if Rc::strong_count(&value.value) > 1 {
+                let entry = (value.value.clone(), changed.clone());
+                self.shared.insert(key, entry);
+            }
+            changed
+        };
+        Ok(changed.map(|changed| value.with_data(changed)))
+    }
+
+    fn list(&mut self, element: TypeId, items: &[Datum]) -> Result<Option<Vec<Datum>>, Refusal> {
         let mut changed = None;
         for (i, item) in items.iter().enumerate() {
-            if let Some(item) = bare(types, element, item, labels)? {
+            if let Some(item) = self.datum(element, item)? {
                 changed.get_or_insert_with(|| items.to_vec())[i] = item;
             }
         }
-        Ok::<_, Refusal>(changed)
-    };
-    let data = match (&types[ty.0 as usize], &*value.value) {
-        (
-            TypeDef::Optional { value: ty } | TypeDef::Available { value: ty },
-            Value::Some(inner),
-        ) => bare(types, *ty, inner, labels)?.map(Value::Some),
-        // An optional column of a row keeps its wrapper.
-        (_, Value::Some(inner)) => bare(types, ty, inner, labels)?.map(Value::Some),
-        (TypeDef::Row { fields }, Value::Record(values)) => {
-            let mut changed = None;
-            for (&id, value) in values {
-                let Some(field) = fields.get(&FieldId(id)) else {
-                    continue;
-                };
-                if let Some(value) = bare(types, field.ty, value, labels)? {
-                    changed
-                        .get_or_insert_with(|| values.clone())
-                        .insert(id, value);
-                }
-            }
-            changed.map(Value::Record)
-        }
-        (TypeDef::Record { fields }, Value::Record(values)) => {
-            let mut changed = None;
-            for (id, value) in values {
-                let Some(field) = fields.get(id) else {
-                    continue;
-                };
-                let wrapped = matches!(types[field.ty.0 as usize], TypeDef::Optional { .. });
-                let next = match &*value.value {
-                    Value::Some(inner) if field.optional && !wrapped => {
-                        let next = bare(types, field.ty, inner, labels)?;
-                        let mut next = next.unwrap_or_else(|| inner.clone());
-                        next.label = join(labels, &next.label, &value.label)?;
-                        Some(next)
+        Ok(changed)
+    }
+
+    fn data(&mut self, ty: TypeId, value: &Value) -> Result<Option<Value>, Refusal> {
+        let types = self.types;
+        Ok(match (&types[ty.0 as usize], value) {
+            (
+                TypeDef::Optional { value: ty } | TypeDef::Available { value: ty },
+                Value::Some(inner),
+            ) => self.datum(*ty, inner)?.map(Value::Some),
+            // An optional column of a row keeps its wrapper.
+            (_, Value::Some(inner)) => self.datum(ty, inner)?.map(Value::Some),
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                let mut changed = None;
+                for (&id, value) in values {
+                    let Some(field) = fields.get(&FieldId(id)) else {
+                        continue;
+                    };
+                    if let Some(value) = self.datum(field.ty, value)? {
+                        changed
+                            .get_or_insert_with(|| values.clone())
+                            .insert(id, value);
                     }
-                    _ => bare(types, field.ty, value, labels)?,
-                };
-                if let Some(next) = next {
-                    changed
-                        .get_or_insert_with(|| values.clone())
-                        .insert(*id, next);
                 }
+                changed.map(Value::Record)
             }
-            changed.map(Value::Record)
-        }
-        (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
-            let ty = cases.get(tag).ok_or(Refusal::InvalidInput)?;
-            bare(types, *ty, payload, labels)?.map(|payload| Value::Union { tag: *tag, payload })
-        }
-        (TypeDef::Array { element }, Value::Array(items)) => {
-            list(*element, items, labels)?.map(Value::Array)
-        }
-        (TypeDef::Set { element }, Value::Set(items)) => {
-            list(*element, items, labels)?.map(Value::Set)
-        }
-        (TypeDef::Map { key, value }, Value::Map(entries)) => {
-            let mut changed = None;
-            for (i, (k, v)) in entries.iter().enumerate() {
-                let next = (
-                    bare(types, *key, k, labels)?,
-                    bare(types, *value, v, labels)?,
-                );
-                if let (None, None) = next {
-                    continue;
+            (TypeDef::Record { fields }, Value::Record(values)) => {
+                let mut changed = None;
+                for (id, value) in values {
+                    let Some(field) = fields.get(id) else {
+                        continue;
+                    };
+                    let wrapped = matches!(types[field.ty.0 as usize], TypeDef::Optional { .. });
+                    let next = match &*value.value {
+                        Value::Some(inner) if field.optional && !wrapped => {
+                            let next = self.datum(field.ty, inner)?;
+                            let mut next = next.unwrap_or_else(|| inner.clone());
+                            next.label = join(self.labels, &next.label, &value.label)?;
+                            Some(next)
+                        }
+                        _ => self.datum(field.ty, value)?,
+                    };
+                    if let Some(next) = next {
+                        changed
+                            .get_or_insert_with(|| values.clone())
+                            .insert(*id, next);
+                    }
                 }
-                let entry = &mut changed.get_or_insert_with(|| entries.clone())[i];
-                entry.0 = next.0.unwrap_or_else(|| k.clone());
-                entry.1 = next.1.unwrap_or_else(|| v.clone());
+                changed.map(Value::Record)
             }
-            changed.map(Value::Map)
-        }
-        _ => None,
-    };
-    Ok(data.map(|data| value.with_data(data)))
+            (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+                let ty = cases.get(tag).ok_or(Refusal::InvalidInput)?;
+                self.datum(*ty, payload)?
+                    .map(|payload| Value::Union { tag: *tag, payload })
+            }
+            (TypeDef::Array { element }, Value::Array(items)) => {
+                self.list(*element, items)?.map(Value::Array)
+            }
+            (TypeDef::Set { element }, Value::Set(items)) => {
+                self.list(*element, items)?.map(Value::Set)
+            }
+            (TypeDef::Map { key, value }, Value::Map(entries)) => {
+                let mut changed = None;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    let next = (self.datum(*key, k)?, self.datum(*value, v)?);
+                    if let (None, None) = next {
+                        continue;
+                    }
+                    let entry = &mut changed.get_or_insert_with(|| entries.clone())[i];
+                    entry.0 = next.0.unwrap_or_else(|| k.clone());
+                    entry.1 = next.1.unwrap_or_else(|| v.clone());
+                }
+                changed.map(Value::Map)
+            }
+            _ => None,
+        })
+    }
 }
 
 /// The rows that one projected list can hold.
@@ -530,7 +565,8 @@ impl QuerySource {
                 let [parameter] = query.parameters.as_slice() else {
                     return Err(Refusal::InvalidInput);
                 };
-                let changed = bare(&reader.plan.types, parameter.ty, &args[0], labels)?;
+                let changed =
+                    Bare::new(&reader.plan.types, labels).datum(parameter.ty, &args[0])?;
                 let argument = changed.as_ref().unwrap_or(&args[0]);
                 let argument = translate(argument, &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
@@ -742,7 +778,9 @@ mod tests {
             };
             // Only a computed value that is present changes.
             let given = source(given);
-            let changed = bare(&types, TypeId(2), &given, &mut labels).unwrap();
+            let changed = Bare::new(&types, &mut labels)
+                .datum(TypeId(2), &given)
+                .unwrap();
             assert_eq!(changed, input.map(|v| source(Some(v))));
             let expected = read.map(|v| (0, v)).into_iter().collect();
             let expected = record(expected, &bare_whole);
@@ -751,6 +789,44 @@ mod tests {
                 assert_eq!(result, expected);
             }
         }
+    }
+
+    // Forty records hold the first one at 2^40 places.
+    #[test]
+    fn a_value_that_many_places_share_is_changed_once() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let new = |value| Datum::new(value, public.clone());
+        let field = |ty, optional| FieldType {
+            ty: TypeId(ty),
+            optional,
+            requires_integrity: None,
+        };
+        let mut types = vec![
+            TypeDef::Int,
+            TypeDef::Record {
+                fields: [(0, field(0, true))].into(),
+            },
+        ];
+        let some = new(Value::Some(new(Value::Int(7))));
+        let mut value = new(Value::Record([(0, some)].into()));
+        for ty in 1..=40 {
+            types.push(TypeDef::Record {
+                fields: [(0, field(ty, false)), (1, field(ty, false))].into(),
+            });
+            value = new(Value::Record([(0, value.clone()), (1, value)].into()));
+        }
+        let mut bare = Bare::new(&types, &mut labels);
+        let mut value = bare.datum(TypeId(41), &value).unwrap().unwrap();
+        for _ in 1..=40 {
+            let Value::Record(fields) = &*value.value else {
+                panic!("not a record");
+            };
+            assert!(Rc::ptr_eq(&fields[&0].value, &fields[&1].value));
+            let next = fields[&0].clone();
+            value = next;
+        }
+        assert_eq!(value, new(Value::Record([(0, new(Value::Int(7)))].into())));
     }
 
     #[test]

@@ -518,7 +518,8 @@ impl Frame {
             .map_err(|_| "Unavailable export".into())
     }
 
-    /// Resolve both representations of an array in the provider's dictionary.
+    /// Resolve both representations of an array in the provider's dictionary,
+    /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
     /// A failed translation must abort the read before anything can be cached.
     pub fn export_member(
