@@ -791,8 +791,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
   naming the row, and the record of the request says that the rule ran. A row
-  that passes a bound is reported for one principal only, where the rule does not
-  run again for another one because nothing that it reads has changed.
+  that passes a bound is reported for one principal only, where the rule does
+  not run again for another one because nothing that it reads has changed.
 - **VIEW-110.** A trigger query that sends an event for each row of a stored
   collection is evaluated one row at a time, where the event of one row cannot
   depend on another row. This holds where the call is in the callback of a
@@ -801,8 +801,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   values, and where the call belongs to the row, so that no two rows can send
   under one key (LANG-136). A row that the principal of the rule may not read,
   that faults, or that reaches a bound sends nothing. This is the same where the
-  page leaves out such a row (LABEL-40). Every other row sends its event all the same, in a
-  first run, after a change of a single value, and in a retry.
+  page leaves out such a row (LABEL-40). Every other row sends its event all the
+  same, in a first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
   fuel of eight, so that one evaluation takes less than the second after which
   held events are tried again. The rows of a collection with more than eight
