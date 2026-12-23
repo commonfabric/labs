@@ -3257,13 +3257,6 @@ fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
     Rc::new(QueryOrder::Tuple { keys, direction })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
-    let mut edges = Vec::new();
-    visit_inputs(operator, |edge| edges.push(edge));
-    edges
-}
-
 /// Whether a function reads only the length of its one source. No later
 /// instruction can read the array, an element, or the source relation.
 fn counts(plan: &ExecutablePlan, function: FunctionId, sources: &[QueryEdge]) -> bool {
@@ -3306,7 +3299,7 @@ fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
                     | Operator::ApplyWithArguments { sources, function, .. }
                     if counts(plan, *function, sources))
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-            visit_inputs(op, |edge| {
+            op.visit_inputs(|edge| {
                 let source = &mut demand[edge.node.0 as usize];
                 source.uses += 1;
                 source.windowed &= windowed;
@@ -3314,43 +3307,6 @@ fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
         }
     }
     demand
-}
-
-/// Visits dependencies in declaration order without a per-node allocation.
-fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
-    match operator {
-        Operator::Project { from, sources, .. } => {
-            visit(from);
-            sources.iter().for_each(visit);
-        }
-        Operator::FirstRows { from, .. }
-        | Operator::Sort { from, .. }
-        | Operator::Lookup { from, .. }
-        | Operator::Filter { from, .. }
-        | Operator::Map { from, .. }
-        | Operator::Group { from, .. }
-        | Operator::Window { from, .. }
-        | Operator::Distinct { from, .. }
-        | Operator::PerRow { from, .. }
-        | Operator::PerRowRef { from, .. }
-        | Operator::Members { from, .. }
-        | Operator::TextSearch { from, .. }
-        | Operator::Nearest { from, .. }
-        | Operator::RecomputedSearch { from, .. } => visit(from),
-        Operator::Join { left, right, .. } => {
-            visit(left);
-            visit(right);
-        }
-        Operator::Union { sources }
-        | Operator::Apply { sources, .. }
-        | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
-        Operator::IndexedSearch { sources, .. } => {
-            for source in sources {
-                visit(&source.from);
-            }
-        }
-        _ => {}
-    }
 }
 
 impl Evaluator<'_> {

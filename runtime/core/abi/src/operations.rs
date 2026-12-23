@@ -63,7 +63,7 @@ fn run(bytes: &[u8]) -> Result<Writer> {
 fn collection_error(error: collections::Error) -> Error {
     match error {
         collections::Error::Fault(fault) => Error::ScalarFault(fault),
-        collections::Error::InvalidOperands => Error::Arguments,
+        collections::Error::InvalidOperands | collections::Error::Refused(_) => Error::Arguments,
         collections::Error::UnknownOperation => Error::UnknownOperation,
     }
 }
