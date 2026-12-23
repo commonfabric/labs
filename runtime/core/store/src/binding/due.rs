@@ -105,16 +105,21 @@ impl Store {
         Ok(self.db.query(sql, [], |r| r.get::<_, bool>(0))? == [true])
     }
 
-    /// Returns the instances whose calls still have to be evaluated.
-    pub fn unevaluated_instances(&self) -> Result<Vec<[u8; 32]>> {
-        let sql = "SELECT id FROM unevaluated_instances ORDER BY id";
-        self.db.query(sql, [], |r| r.get(0))
+    /// Returns the instances whose calls still have to be evaluated, each with
+    /// the count of the changes that ask for it.
+    pub fn unevaluated_instances(&self) -> Result<Vec<([u8; 32], i64)>> {
+        let sql = "SELECT id,changes FROM unevaluated_instances ORDER BY id";
+        self.db.query(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
-    /// Records that the calls of `instance` were evaluated.
-    pub fn evaluated_instance(&mut self, instance: [u8; 32]) -> Result<()> {
+    /// Records that the calls of `instance` were evaluated after `changes`. A
+    /// change since then keeps the note.
+    pub fn evaluated_instance(&mut self, instance: [u8; 32], changes: i64) -> Result<()> {
         self.transact(|db, _| {
-            db.execute("DELETE FROM unevaluated_instances WHERE id=?", [instance])?;
+            db.execute(
+                "DELETE FROM unevaluated_instances WHERE id=? AND changes=?",
+                params![instance, changes],
+            )?;
             Ok(())
         })
     }
@@ -174,17 +179,21 @@ impl Writer<'_> {
     /// Notes every instance with calls, where an undo, a rewind or a merge
     /// writes rows that no event of the instance wrote.
     pub(crate) fn note_restored(&self) -> Result<()> {
-        self.write_op(|db| {
-            if installed(db)? {
-                db.execute(
-                    "INSERT OR IGNORE INTO unevaluated_instances
-                     SELECT id FROM instances WHERE plan IN (SELECT hash FROM issue_plans)",
-                    [],
-                )?;
-            }
-            Ok(())
+        self.write_op(|db| match installed(db)? {
+            true => note_all(db),
+            false => Ok(()),
         })
     }
+}
+
+fn note_all(db: &Database) -> Result<()> {
+    db.execute(
+        "INSERT INTO unevaluated_instances SELECT id,1 FROM instances
+         WHERE plan IN (SELECT hash FROM issue_plans)
+         ON CONFLICT(id) DO UPDATE SET changes=changes+1",
+        [],
+    )?;
+    Ok(())
 }
 
 fn installed(db: &Database) -> Result<bool> {
@@ -209,12 +218,7 @@ pub(super) fn install(db: &Database) -> Result<()> {
             note_calls(db, hash, &decode_retained_plan(hash, &bytes)?)?;
         }
     }
-    db.execute(
-        "INSERT INTO unevaluated_instances
-         SELECT id FROM instances WHERE plan IN (SELECT hash FROM issue_plans)",
-        [],
-    )?;
-    Ok(())
+    note_all(db)
 }
 
 /// The trigger removes a due time in the transaction that sends its event, so
@@ -223,9 +227,10 @@ pub(super) fn install(db: &Database) -> Result<()> {
 ///
 /// A commit leaves a scan for its own instance only. The other triggers note, in
 /// the transaction of the change, each instance that something else can give an
-/// event: the act that made it, an upgrade, or another input. A member who gets
-/// access back can be the creator of a call whose time passed meanwhile.
-/// `Writer::note_restored` does this for the operations on the history.
+/// event: the act that made it, an upgrade, or another input. Where the members
+/// change, a creator can have the access again that a call needs.
+/// `Writer::note_restored` does this for the operations on the history. The count
+/// tells a change that is made during an evaluation from those before it.
 const DUE_EVENTS: &str = "
       CREATE TABLE IF NOT EXISTS due_events(
         target BLOB PRIMARY KEY,instance BLOB NOT NULL,handler INTEGER NOT NULL,
@@ -238,24 +243,30 @@ const DUE_EVENTS: &str = "
       BEGIN DELETE FROM due_events
         WHERE target=NEW.target AND period IS NULL; END;
       CREATE TABLE IF NOT EXISTS issue_plans(hash BLOB PRIMARY KEY) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS unevaluated_instances(id BLOB PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS unevaluated_instances(
+        id BLOB PRIMARY KEY, changes INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS evaluate_made_instance AFTER INSERT ON instances
       WHEN NEW.plan IN (SELECT hash FROM issue_plans)
-      BEGIN INSERT OR IGNORE INTO unevaluated_instances VALUES(NEW.id); END;
+      BEGIN INSERT INTO unevaluated_instances VALUES(NEW.id,1)
+        ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;
       CREATE TRIGGER IF NOT EXISTS evaluate_upgraded_instance AFTER UPDATE OF plan ON instances
       WHEN NEW.plan<>OLD.plan AND NEW.plan IN (SELECT hash FROM issue_plans)
-      BEGIN INSERT OR IGNORE INTO unevaluated_instances VALUES(NEW.id); END;
+      BEGIN INSERT INTO unevaluated_instances VALUES(NEW.id,1)
+        ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;
       CREATE TRIGGER IF NOT EXISTS evaluate_bound_instance AFTER INSERT ON bindings
-      BEGIN INSERT OR IGNORE INTO unevaluated_instances SELECT id FROM instances
-        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans); END;
+      BEGIN INSERT INTO unevaluated_instances SELECT id,1 FROM instances
+        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans)
+        ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;
       CREATE TRIGGER IF NOT EXISTS evaluate_rebound_instance AFTER UPDATE OF payload ON bindings
       WHEN NEW.payload<>OLD.payload
-      BEGIN INSERT OR IGNORE INTO unevaluated_instances SELECT id FROM instances
-        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans); END;
+      BEGIN INSERT INTO unevaluated_instances SELECT id,1 FROM instances
+        WHERE id=NEW.instance AND plan IN (SELECT hash FROM issue_plans)
+        ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;
       CREATE TRIGGER IF NOT EXISTS evaluate_after_member_change AFTER INSERT ON authority_log
       WHEN NEW.detail IS NOT NULL
-      BEGIN INSERT OR IGNORE INTO unevaluated_instances
-        SELECT DISTINCT instance FROM due_events; END;";
+      BEGIN INSERT INTO unevaluated_instances SELECT id,1 FROM instances
+        WHERE plan IN (SELECT hash FROM issue_plans)
+        ON CONFLICT(id) DO UPDATE SET changes=changes+1; END;";
 
 /// The names of the tables, indexes and triggers above.
 pub(super) const DUE_NAMES: [&str; 11] = [
@@ -376,10 +387,17 @@ mod tests {
         Ok((dir, store))
     }
 
+    fn evaluated(store: &mut Store) -> Result<()> {
+        for (instance, changes) in store.unevaluated_instances()? {
+            store.evaluated_instance(instance, changes)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn each_change_that_can_give_a_call_another_value_notes_the_instance() -> Result<()> {
         let (dir, mut store) = two_instances()?;
-        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        assert_eq!(store.unevaluated_instances()?, [([1; 32], 1)]);
         let bind = "INSERT INTO bindings VALUES(?,0,x'01')";
         let changes = [
             (bind, true),
@@ -392,36 +410,37 @@ mod tests {
             ),
         ];
         for (sql, noted) in changes {
-            store.evaluated_instance([1; 32])?;
+            evaluated(&mut store)?;
             assert!(!store.has_unevaluated()?);
             store.transact(|db, _| db.execute(sql, [[1u8; 32]]))?;
             assert_eq!(store.has_unevaluated()?, noted, "{sql}");
         }
         // An instance without calls is never noted.
-        store.evaluated_instance([1; 32])?;
+        evaluated(&mut store)?;
         store.transact(|db, _| db.execute(bind, [[2u8; 32]]))?;
         assert!(!store.has_unevaluated()?);
 
         let file = dir.path().join("space.sqlite");
         assert_eq!(next_due_at(&file)?, None);
         store.write(|w| w.note_restored())?;
-        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        store.write(|w| w.note_restored())?;
+        assert_eq!(store.unevaluated_instances()?, [([1; 32], 2)]);
+        // The first change was evaluated before the second was made.
+        store.evaluated_instance([1; 32], 1)?;
+        assert!(store.has_unevaluated()?);
         store.park()?;
         assert_eq!(next_due_at(&file)?, Some(0));
         Ok(())
     }
 
     #[test]
-    fn a_change_of_the_members_notes_the_instances_with_a_time() -> Result<()> {
+    fn a_change_of_the_members_notes_the_instances_with_calls() -> Result<()> {
         use crate::members::{Role, Subject};
         let (_dir, mut store) = two_instances()?;
-        store.evaluated_instance([1; 32])?;
+        evaluated(&mut store)?;
         let person = Subject::Principal(crate::events::PrincipalId([4; 32]));
         store.set_member(person, Some(Role::Writer))?;
-        assert!(!store.has_unevaluated()?);
-        store.set_due_events(&[due(1, 50)], &[])?;
-        store.set_member(person, Some(Role::Owner))?;
-        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        assert_eq!(store.unevaluated_instances()?, [([1; 32], 1)]);
         Ok(())
     }
 
@@ -451,9 +470,9 @@ mod tests {
             )?;
         }
         store.install_origins()?;
-        assert_eq!(store.unevaluated_instances()?, [[1; 32]]);
+        assert_eq!(store.unevaluated_instances()?, [([1; 32], 1)]);
         // A second opening notes nothing, and an installed plan is known.
-        store.evaluated_instance([1; 32])?;
+        evaluated(&mut store)?;
         store.install_origins()?;
         store.install_plan(&plan(true))?;
         assert!(!store.has_unevaluated()?);

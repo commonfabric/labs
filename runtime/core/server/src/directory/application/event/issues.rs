@@ -551,7 +551,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<u64>)> {
         let mut next = None;
-        for instance in self.core.store().unevaluated_instances()? {
+        for (instance, changes) in self.core.store().unevaluated_instances()? {
             let id = Id::from_bytes(instance);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
@@ -569,8 +569,9 @@ impl Live {
                 }
             }
             if retry.is_none() {
-                self =
-                    self.change_store(settings, |store| Ok(store.evaluated_instance(instance)?))?;
+                self = self.change_store(settings, |store| {
+                    Ok(store.evaluated_instance(instance, changes)?)
+                })?;
             }
             next = next.into_iter().chain(retry).min();
         }
