@@ -1037,6 +1037,10 @@ export default pattern((s: PatternState<State>) => {
   whoever set the time. If the creator may no longer write in the space, the
   event is not sent, and after the next change by a verb of the instance the
   call reads as the error `creator-lost-access`.
+- **An `agent` call that becomes due by the event works for the creator.** It is
+  the only run that the event starts. A run that was due before, such as one for
+  a row of a person who may only send, still waits for a change by somebody who
+  may write.
 - **A call that reads the date starts with the next change.** A call whose event
   depends on today's date is evaluated after a change by a verb of the instance,
   and not at midnight. To look at the date by itself, use `every`.

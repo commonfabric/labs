@@ -2925,6 +2925,49 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The event of a period starts the runs that it makes due, also through an
+/// answer. The run of a sender's row waits for the next change of a member.
+#[test]
+fn a_time_starts_only_the_agents_that_it_makes_due() {
+    let source = r#"import {agent, every, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { rows: Default<{ topic: string }[], []>; asks: Default<{ text: string }[], []> };
+const add = handler<AdmitsSender<{ topic: string }>, State>(({ topic }, s) => { s.rows.push({ topic }); });
+const check = handler<{}, State>((_, s) => { s.rows.push({ topic: "now" }); s.asks.push({ text: "ask" }); });
+const save = handler<{ topic: string }, State>(({ topic }, s) => { s.rows.push({ topic }); });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const saveTopic = save(s);
+  return { add: add(s), checkAll, saveTopic, topics: s.rows.map(row => row.topic),
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    asked: s.asks.map(ask => {
+      const topic = generateText({ prompt: ask.text }).result;
+      return once(saveTopic, topic ? { topic } : undefined, ask.text).pending;
+    }),
+    runs: s.rows.map(row => agent<string>({ prompt: row.topic }).result ?? "none") };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  const done = mock("harness", { ok: '"done"' });
+  return [
+    mock("model", { ok: "later" }), done, done, done, done,
+    eve.sends(app.add, { topic: "offered" }),
+    wait(60_000),
+    wait(1),
+    ada.sees(app.topics, ["offered", "now", "later"]),
+    ada.sees(app.runs, ["none", "done", "done"]),
+    ada.sends(app.add, { topic: "mine" }),
+    wait(1),
+    ada.sees(app.runs, ["done", "done", "done", "done"]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// Ben reads `copied` and never `finished`, whose calls stay unsent for them.
 #[test]
 fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {

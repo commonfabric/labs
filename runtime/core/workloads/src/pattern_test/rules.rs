@@ -43,11 +43,16 @@ pub(super) struct Rules {
     timed: Map<(usize, Id), Timed>,
     /// The calls with a period, by instance and rule.
     periods: Map<(usize, RuleId), Period>,
-    /// When a cause whose rules have a request over the rate runs them again.
-    asking: Map<Causing, i64>,
-    /// The sessions whose acts led to a request that has no answer, by the
-    /// identifier of the stored response or of the request.
-    causes: Map<Id, Vec<usize>>,
+    /// When a cause whose rules have a request over the rate runs them again,
+    /// by whether a time began its chain.
+    asking: Map<(Causing, bool), i64>,
+    /// Who or what began the chains that wait for an answer, by the identifier
+    /// of the stored response or of the request.
+    causes: Map<Id, Vec<Began>>,
+    /// Set while a chain runs that a time began: the `agent` runs that were due
+    /// before it, and the requests they wait for. They wait for a person's
+    /// change (VIEW-90).
+    pub(super) before: Option<BTreeSet<Id>>,
     fired: usize,
     /// What the rules could not do, for the report of a later failure.
     pub(super) notes: Vec<String>,
@@ -56,10 +61,20 @@ pub(super) struct Rules {
 /// The actor and the instance of an act, and the view whose read it was.
 type Causing = (usize, usize, Option<ViewId>);
 
+/// The beginner of a chain: the act of `session`, or a time whose event ran in
+/// that session.
+#[derive(Clone, Copy)]
+pub(super) struct Began {
+    pub(super) session: usize,
+    pub(super) by_time: bool,
+}
+
 struct Held {
     rule: RuleId,
     depth: u32,
     actor: usize,
+    /// Whether a time began the chain.
+    by_time: bool,
     /// The view whose read caused the event, where no commit did.
     view: Option<ViewId>,
     due: i64,
@@ -128,11 +143,14 @@ impl Rules {
         }
     }
 
-    /// Records that a chain that `cause` began waits for the answer to `request`.
-    pub(super) fn wait(&mut self, request: Id, cause: usize) {
+    /// Records that the running chain, whose beginner is `session`, waits for
+    /// the answer to `request`. An act counts more than a time.
+    pub(super) fn wait(&mut self, request: Id, session: usize) {
+        let by_time = self.before.is_some();
         let causes = self.causes.entry(request).or_default();
-        if !causes.contains(&cause) {
-            causes.push(cause);
+        match causes.iter_mut().find(|began| began.session == session) {
+            Some(began) => began.by_time &= by_time,
+            None => causes.push(Began { session, by_time }),
         }
     }
 
@@ -274,6 +292,11 @@ fn agent(plan: &ExecutablePlan, rule: RuleId) -> Option<TypeId> {
     }
 }
 
+/// Whether the rule `id` of a consumer is that of an `agent` call.
+pub(super) fn agent_rule(plan: &ExecutablePlan, id: u64) -> bool {
+    u32::try_from(id).is_ok_and(|id| agent(plan, RuleId(id)).is_some())
+}
+
 /// Whether the rows of `relation` record the events that a rule sent.
 pub(super) fn records_firing(plan: &ExecutablePlan, relation: RelationId) -> bool {
     plan.rules
@@ -406,26 +429,77 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// As `fire`, for the first member who may write of those whose acts led to
-    /// the request that was answered. One that only views read belongs to nobody's
-    /// act and counts for its own principal.
-    pub(super) fn fire_for(&mut self, request: &Request, index: usize) -> Result<()> {
+    /// The chain that goes on with the answer to `request`: that of the first
+    /// person who may write, else one that a time began, else the first. A
+    /// request that only views read belongs to nobody's act and counts for its
+    /// own principal.
+    pub(super) fn began(&mut self, request: &Request) -> Result<Began> {
         let keys = [Some(request.request_id), request.binding.owning_row];
         let mut causes = vec![];
         for key in keys.into_iter().flatten() {
             causes.extend(self.rules.causes.remove(&key).unwrap_or_default());
         }
-        let writes = |&&session: &&usize| self.role(session).is_some_and(space::Role::can_write);
-        if let Some(&actor) = causes.iter().find(writes).or(causes.first()) {
-            return self.fire(actor, index, None);
+        let writes = |b: &Began| self.role(b.session).is_some_and(space::Role::can_write);
+        let person = causes.iter().find(|b| !b.by_time && writes(b));
+        let began = person.or_else(|| causes.iter().find(|b| b.by_time));
+        if let Some(&began) = began.or(causes.first()) {
+            return Ok(began);
         }
         let principal = request.principal;
-        let actor = self
+        let session = self
             .session_principals
             .iter()
             .rposition(|&p| self.actors[p].session.principal == principal)
             .ok_or("missing requester")?;
-        self.fire(actor, index, None)
+        Ok(Began {
+            session,
+            by_time: false,
+        })
+    }
+
+    /// The `agent` runs that are due for `session` now, and the answers that
+    /// they wait for. A run that was sent can be among them.
+    pub(super) fn due_runs(&mut self, session: usize, index: usize) -> Result<BTreeSet<Id>> {
+        let plan = self.instances[index].plan.verified();
+        let mut due = BTreeSet::new();
+        for rule in caused(&plan, None) {
+            if agent(&plan, rule).is_none() {
+                continue;
+            }
+            let mut snap = self.snapshot(session, index)?;
+            let host = self.requests(index, Default::default())?;
+            snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
+            let sent = issues::trigger(
+                &plan,
+                &mut snap.world,
+                &snap.session,
+                &snap.identity,
+                rule,
+                &mut self.labels,
+            );
+            if let Some(host) = host {
+                due.extend(self.awaited(&snap, &host)?);
+            }
+            // The evaluation that sends the events reports a failure.
+            let events = sent.map_or_else(|_| vec![], |sent| sent.events);
+            due.extend(events.iter().map(|event| *event.marker.as_bytes()));
+        }
+        Ok(due)
+    }
+
+    /// Runs the rules after an answer or a wait. Where a time began the chain,
+    /// `before` has the `agent` runs that wait for a person's change.
+    pub(super) fn run_chain(
+        &mut self,
+        cause: Causing,
+        before: Option<BTreeSet<Id>>,
+        held: Option<&BTreeSet<Id>>,
+    ) -> Result<()> {
+        let rules = caused(&self.instances[cause.1].plan.verified(), cause.2);
+        self.rules.before = before;
+        let result = self.run_rules(cause, &rules, held);
+        self.rules.before = None;
+        result
     }
 
     /// Sends the events and requests whose allowance renewed, or whose time
@@ -433,9 +507,12 @@ impl Runner<'_> {
     pub(super) fn send_held(&mut self) -> Result<()> {
         let now = self.time;
         let asking = self.rules.asking.extract_if(.., |_, due| *due <= now);
-        for (cause, _) in Vec::from_iter(asking) {
-            let rules = caused(&self.instances[cause.1].plan.verified(), cause.2);
-            self.run_rules(cause, &rules, None)?;
+        for ((cause, by_time), _) in Vec::from_iter(asking) {
+            let before = match by_time {
+                true => Some(self.due_runs(cause.0, cause.1)?),
+                false => None,
+            };
+            self.run_chain(cause, before, None)?;
         }
         let mut due: Map<_, BTreeSet<Id>> = Map::new();
         let mut came = vec![];
@@ -462,17 +539,17 @@ impl Runner<'_> {
                 && self.role(runner).is_some_and(space::Role::can_write)
             {
                 let cause = (runner, cause.1, cause.2);
-                due.entry(cause).or_default().insert(marker);
+                due.entry((cause, true)).or_default().insert(marker);
             }
         }
         for (&(index, marker), held) in &self.rules.held {
             if held.due <= self.time {
                 let cause = (held.actor, index, held.view);
-                due.entry(cause).or_default().insert(marker);
+                due.entry((cause, held.by_time)).or_default().insert(marker);
             }
         }
-        for (cause, mut markers) in due {
-            let (_, index, view) = cause;
+        for ((cause, by_time), mut markers) in due {
+            let index = cause.1;
             // Another evaluation can have sent some by now. An event whose rule
             // cannot run now stays held.
             markers.retain(|&marker| {
@@ -486,8 +563,22 @@ impl Runner<'_> {
             if markers.is_empty() {
                 continue;
             }
-            let rules = caused(&self.instances[index].plan.verified(), view);
-            self.run_rules(cause, &rules, Some(&markers))?;
+            let before = match by_time {
+                true => Some(&self.due_runs(cause.0, index)? - &markers),
+                false => None,
+            };
+            let known = BTreeSet::from_iter(self.rules.held.keys().copied());
+            let timed = by_time
+                && !markers
+                    .iter()
+                    .any(|&marker| known.contains(&(index, marker)));
+            self.run_chain(cause, before, Some(&markers))?;
+            if timed {
+                // No commit holds what is over its allowance in this chain. It
+                // waits for a later change.
+                let own = |key: &(usize, Id)| known.contains(key) || markers.contains(&key.1);
+                self.rules.held.retain(|key, _| own(key));
+            }
         }
         Ok(())
     }
@@ -569,7 +660,8 @@ impl Runner<'_> {
             let (over, never): (effects::Refused, _) =
                 asked.into_iter().partition(|(_, error)| *error == "Budget");
             if !over.is_empty() {
-                self.rules.asking.insert(cause, due as i64);
+                let by_time = self.rules.before.is_some();
+                self.rules.asking.insert((cause, by_time), due as i64);
             }
             // The rule reads the error of a request that is never sent, and
             // waits for one over the rate.
@@ -689,6 +781,16 @@ impl Runner<'_> {
             {
                 continue;
             }
+            if self
+                .rules
+                .before
+                .as_ref()
+                .is_some_and(|b| b.contains(&marker))
+                && agent(&plan, rule).is_some()
+            {
+                done = false;
+                continue;
+            }
             let waiting = self.rules.held.get(&(index, marker));
             let depth = waiting.map_or(passes.depth().max(1), |held| held.depth);
             let firing = Firing {
@@ -716,6 +818,7 @@ impl Runner<'_> {
                     rule,
                     depth,
                     actor: cause,
+                    by_time: self.rules.before.is_some(),
                     view,
                     due,
                 });

@@ -226,7 +226,9 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   pending, as it does in a space that no harness serves. Runs that one step
   starts for the rows of a list get their replies in row order. Any person in
   the test who may write can start a run. A sender's step starts none, and the
-  next step of a person who may write starts it for that person. A test cannot
+  next step of a person who may write starts it for that person. An event that a
+  `wait` sends at its time starts the runs that it makes due itself, and no
+  earlier ones. A test cannot
   show the label that a run's own reading would add to its result, or that a
   deployment refuses to send a labeled prompt to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
