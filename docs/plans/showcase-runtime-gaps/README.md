@@ -8,24 +8,53 @@ This branch holds the plan and its status. Discussion happens in the Topic [top/
 
 ## Status
 
-The builder fills in *Built*, *PR*, *Commit* and *Builder's note*. The confirmer fills in *Confirmed* and *Confirmer's note*.
-Whoever merges ticks *Merged*. Replace ☐ by ✅. States for the notes: not started, reproducing, building, in review, handed over, waiting for
-an answer (say for whom), returned, confirmed.
+This table is the only place where these items are ticked off. The builder fills in *Owner*, *Branch*, *Built*, *PR* and
+*Commit*. The confirmer fills in *Confirmed*. Whoever merges ticks *Merged*. Replace ☐ by ✅. States for the notes: not
+started, reproducing, building, in review, handed over, waiting for an answer (say for whom), returned, confirmed.
 
-| # | Item | Built | PR | Commit handed over | Confirmed | Merged | Builder's note | Confirmer's note |
-| - | - | - | - | - | - | - | - | - |
-| 1 | Let every visitor in | ☐ | | | ☐ | ☐ | not started | |
-| 2 | Keep buttons working after an update that adds a field | ☐ | | | ☐ | ☐ | not started; compare with #10898 first | |
-| 3 | Show a stored file on a page that knows its reader's profile | ☐ | | | ☐ | ☐ | not started | |
-| 4 | Shapes and colors in a drawing follow data | ☐ | | | ☐ | ☐ | not started | |
-| 5 | Turn, move and scale | ☐ | | | ☐ | ☐ | not started; after 4 | |
-| 6 | An event arrow can use what the event sends | ☐ | | | ☐ | ☐ | not started; after 5 | |
-| 7 | Where a press or a drop happened | ☐ | | | ☐ | ☐ | not started; after 6 | |
+*Id* is the number in the ledger of the runtime review, whose session keeps its own list of findings.
+
+| # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
+| - | - | - | - | - | - | - | - | - | - | - |
+| 1 | Let every visitor in | SHOW-36 | | | ☐ | | | ☐ | ☐ | not started |
+| 2 | Keep buttons working after an update that adds a field | SHOW-37 | | | ☐ | | | ☐ | ☐ | not started; compare with #10898 first |
+| 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | | | ☐ | | | ☐ | ☐ | not started |
+| 4 | Shapes and colors in a drawing follow data |  | | | ☐ | | | ☐ | ☐ | not started; see the files below |
+| 5 | Turn, move and scale |  | | | ☐ | | | ☐ | ☐ | not started; after 4 |
+| 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
+| 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
+
+### Items that already have an owner
+
+Fix sessions started before this plan keep these. Do not start them.
+
+| Id | What | Owner | PR | State on 23 December |
+| - | - | - | - | - |
+| SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
+| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Green |
+| SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Limit being added |
+| SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Green, draft |
+| SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
+| SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | | In work |
+| SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
+| SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
+| SHOW-23, SHOW-24 | A file of another space: not shown, and it stops the space when stored | fix session "removed instances" | | Tests failing, not pushed |
+| SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | After #10891 |
+| SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
+| SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Open |
+| | A stored list passed to a child pattern | fix session "pages" | #10908 | Open |
+| SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
+| | A daily budget for model calls | "model call budgets" | | Specification being written |
+
+The runtime review's own work that touches the same places: page leaks (#10891: `lower/data.rs`, `lower/view.rs`, verify,
+`render/targets.rs`, shell), agent text (#10852: labels, server events), the clock and the removal of the effects engine
+(`store/src/log/mod.rs`, server), the device key (shell, sign-in), and SIDE-17 (server directory).
 
 ## How we work
 
-1. **Claim** an item by writing "reproducing" in its row and pushing. Work in a worktree from current `origin/main`, not on
-   this branch. First run the item's test patterns on `main`. If the fault is gone, write the commit in the note and take the
+1. **Claim** an item before any work: write its owner and branch in the table and the files you expect to change under
+   *Files* of the item, set the note to "reproducing", and push. Work in a worktree from current `origin/main`, not on this
+   branch. First run the item's test patterns on `main`. If the fault is gone, write the commit in the note and take the
    next item.
 2. Follow `AGENTS.md` and the `writing-code` skill. One item is one pull request, unless the item says otherwise. The
    specification, `docs/common/patterns/compiled.md` and the tests change in the same pull request.
@@ -64,6 +93,8 @@ after another. Items 1 to 3 can run beside them.
 
 Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
 
+**Files:** to be named by the owner. From reading only: `server/src/exec_core/projection.rs`.
+
 **Fault.** In a pattern with one `PerUser` value that has a default, the first new visitor sees the page and later ones get
 "Pattern subscription refused", also after a reload and a restart. A page with a profile wish and no `PerUser` value refused
 all five visitors, the first included. This stops every pattern that is shared by a link.
@@ -83,6 +114,8 @@ all five visitors, the first included. This stops every pattern that is shared b
 ### 2. Keep buttons working after an update that adds a field
 
 Test patterns and steps: [`cases/2-new-field`](cases/2-new-field).
+
+**Files:** as in #10898: `server/src/exec_core/install.rs`, `seed.rs`, `roots.rs`, and `server/src/directory/application/`.
 
 **Fault.** An update adds one stored field with a default, and `cf save` answers `committed`. From then on every handler that
 writes the field answers `not-found`, for everybody and for good. A new instance works.
@@ -105,6 +138,8 @@ all three scopes. Instances that are already broken work again without another s
 
 Test patterns: [`cases/3-stored-file`](cases/3-stored-file).
 
+**Files:** to be named by the owner. From reading only: `server/src/directory/files.rs`.
+
 **Fault.** A page with a profile wish shows the person's name, and every stored picture and sound on it stays empty:
 `/api/fetch` answers 404. Most patterns that show people also store files.
 
@@ -121,6 +156,8 @@ the check has succeeded. A file of *another* space is other work and not part of
 ### 4. Shapes and colors in a drawing follow data
 
 Test patterns: [`cases/4-drawing`](cases/4-drawing).
+
+**Files:** `compiler/src/types/jsx.rs`, `compiler/src/lower/view.rs`, `verify/src/plan/sections.rs`, `client/src/render/renderer.ts`, `base/pattern-language/src/jsx-runtime.ts`, `client/src/render/svg.ts`, `verify/vectors/svg.json`. #10891 and #10953 change most of these, and #10875 changes `lower/view.rs`. Start from their branches or after they are merged, and say which in the note.
 
 **Why.** Seven patterns. Two Sleeves draws 1,586 fixed drawings for one chart. The compiler now says that a drawing is static
 (#10937), so the change is deliberate and starts from there.
@@ -158,6 +195,8 @@ Test patterns: [`cases/4-drawing`](cases/4-drawing).
 
 Test patterns: [`cases/5-transform`](cases/5-transform).
 
+**Files:** those of item 4, and `client/src/render/css.ts`.
+
 **Why.** Nine-Part Machine shows a crank as eight drawings. Line 4 cannot turn its labels.
 
 **Build.**
@@ -189,6 +228,8 @@ Test patterns: [`cases/5-transform`](cases/5-transform).
 
 Test patterns: [`cases/6-event-arrow`](cases/6-event-arrow).
 
+**Files:** `compiler/src/lower/view.rs`, `compiler/src/types/jsx.rs`, `client/src/render/renderer.ts`, `base/pattern-language/src/jsx-runtime.ts`.
+
 **Why.** `onClick={(e) => …}` answers "use a parameterless event arrow" (`lower/view.rs:510`). So an author cannot combine
 what the person entered with what the view shows. Bar 42 lost the bar number of an uploaded file, and Two Sleeves and Nine
 Assumptions could not send a typed text with a value of the row.
@@ -217,6 +258,8 @@ Assumptions could not send a typed text with a value of the row.
 ### 7. Where a press or a drop happened
 
 Test patterns: [`cases/7-position`](cases/7-position).
+
+**Files:** those of item 6, and the test runner.
 
 **Why.** This removes the invisible frame of Oven 2 and the 31 invisible drop zones of Line 4. It needs item 6.
 
@@ -256,8 +299,8 @@ Not to be started yet. The confirmer writes a spec for each when batch 1 is unde
 
 | # | Item | Patterns | Before it can start |
 | - | - | - | - |
-| 8 | Pages that are open during an update subscribe again by themselves, and keep what was typed | Do You Know Anyone, Oat Milk Court | A small pattern that shows it |
-| 9 | A reference to a removed row reads as absent, as DATA-15 says. Today the page answers `not-found`, in two of three cases for good. [`cases/9-removed-row`](cases/9-removed-row) | Line 4 | |
+| 8 | SHOW-31. Pages that are open during an update subscribe again by themselves, and keep what was typed | Do You Know Anyone, Oat Milk Court | A small pattern that shows it |
+| 9 | SHOW-30. A reference to a removed row reads as absent, as DATA-15 says. Today the page answers `not-found`, in two of three cases for good. [`cases/9-removed-row`](cases/9-removed-row) | Line 4 | |
 | 10 | What a choice in the tab changes is shown at once, computed in the browser from values it already has. First step: `field === literal`, `field === row`, and a choice between two constants | Line 4, Nine Assumptions, Two Sleeves, Laundry, Snowed | A decision on which values may be sent for a comparison, because the page would then hold more than it shows |
 | 11 | `cf-strokes`: draws by itself while the finger moves and sends one event for each stroke; can be used with the keyboard | Mika's Shop (removes its frame) | Item 7 |
 | 12 | Words in a drawing, and `<use href="#…">` within the same drawing | Line 4, Bar 42, Two Sleeves | Item 4 |
@@ -291,11 +334,8 @@ same builder as batch 1.
 5. Every compiler error has a place in the source.
 6. The same component twice in one view says what to do, and not "use separate declarations".
 
-## Already with other sessions: do not start
+## To be run again by the confirmer
 
-- Pages that end or lose typed text without a reason: #10908, #10909, #10911.
-- Busy profiles, and plans that are loaded on each press: #10959, #10886.
-- Private text in components: #10953. Removed instances that lock their space: #10888.
-- A file of another space: it is not shown, and storing one stops the space until the server restarts. Both are being fixed.
-- Calls into another space, and the text of a refusal: #10875, #10952. Added fields in exported records: #10872.
-- Views that follow the clock: #10932. A daily budget for model calls is being specified.
+SHOW-4, 5, 6, 27, 28, 29, 32 (a refused signature replaces the page), 33 (no waiting state inside labeled groups), 34 (a board
+called from another view finds no profile of the caller) and 35 (a reader's button cannot send a verb that `cf call` can).
+What is still broken on `main` gets an item here.
