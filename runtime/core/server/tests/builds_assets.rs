@@ -335,6 +335,7 @@ async fn t_addr_11_serves_the_shell_for_both_forms_of_a_space_link() {
         "/did:peer:3zQm/~root",
         "/did:peer:3zQm/orders/release.plan",
         "/did%3Apeer%3A3zQm/~root?panel=history",
+        "/did%3apeer%3a3zQm",
         "/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm%2F~root",
         "/.embed/did:peer:3zQm/~root",
         "/.embed/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm",

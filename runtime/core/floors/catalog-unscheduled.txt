@@ -52,3 +52,8 @@ T-XSPACE-19
 # Labels: what one row of a list reveals about another. Run by
 # exec/tests/execution/row_labels.rs.
 T-LABEL-44
+
+# Addresses: the two forms of a link's path (ADDR-21). Written in
+# runtime/client/src/address/address.test.ts, in the shell's row-shell tests
+# and in server/tests/builds_assets.rs, outside any package.
+T-ADDR-11

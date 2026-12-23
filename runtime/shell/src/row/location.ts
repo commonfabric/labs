@@ -48,9 +48,9 @@ export function rowLocation(base: URL, state: RowLocation) {
 
 /**
  * Reads only a location in a form of SHARE-29: the one `rowLocation()` writes,
- * or the one that names the page's own deployment. The path and query are
- * compared after percent-decoding, since a chat app or a carrier may escape a
- * character such as `~` that the writer leaves bare.
+ * or the one that names the page's own deployment. `readRowPath()` checks the
+ * path. The query has to equal the written one after percent-decoding, since a
+ * chat app or another carrier may escape more characters than the writer.
  */
 export function readLocation(url: URL): RowLocation {
   const panel = url.searchParams.get("panel");
