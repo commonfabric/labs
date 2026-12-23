@@ -311,10 +311,13 @@ channel and a pinned fetch. All tags are bytes.
 
 A render batch is a list of template registrations then a list of commands. Each
 registration carries plan hash, u32 template number, u32 view number, the root
-node, a list of holes, and a list of constants. Each hole is u32 hole number,
-u32 field number, u32 type number, and sink tag. Sink tags are 0 text, 1
-attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5 component property
-with property text. A constant is a u32 constant number and a value.
+node, a list of holes, a list of constants, and a list of case names. Each hole
+is u32 hole number, u32 field number, u32 type number, and sink tag. Sink tags
+are 0 text, 1 attribute, 2 URL, 3 style, 4 trusted with u32 policy, and 5
+component property with property text. A constant is a u32 constant number and a
+value. A case name is u32 hole number, u32 tag, and name text, for each case of
+a hole whose type is a string literal union. The host uses it to compare a
+confirmed tag with the name a person read.
 
 The browser ABI uses these template node tags.
 

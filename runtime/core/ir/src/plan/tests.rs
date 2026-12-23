@@ -1,3 +1,5 @@
+use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
+
 use super::*;
 
 mod golden;
@@ -225,6 +227,42 @@ fn generated_plan(seed: u32) -> Plan {
             multiline: false,
             dot_all: false,
             unicode: true,
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: JsonShape::Literals {
+                values: vec![Literal::Number {
+                    value: Number::new(f64::from(seed)),
+                }],
+            },
+        },
+        Constant::Json {
+            ty: TypeId(2),
+            shape: match seed % 7 {
+                0 => JsonShape::Scalar,
+                1 => JsonShape::Array {
+                    element: ConstantId(3),
+                },
+                2 => JsonShape::Optional {
+                    value: ConstantId(3),
+                },
+                3 => JsonShape::Record {
+                    fields: vec![JsonField {
+                        name: Text::from_utf16(&[seed as u16, 0xd800]),
+                        shape: ConstantId(3),
+                    }],
+                },
+                4 => JsonShape::Tuple {
+                    elements: vec![ConstantId(3); 2],
+                },
+                5 => JsonShape::Union {
+                    cases: vec![ConstantId(3)],
+                },
+                _ => JsonShape::Tagged {
+                    tag: "kind".into(),
+                    cases: vec![ConstantId(3)],
+                },
+            },
         },
     ];
     let relation = RelationDef {
@@ -1740,4 +1778,821 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
         SuccessionStatement::decode(&frame),
         Err(CodecError::InvalidMagic)
     );
+}
+
+/// A plan whose last constant is the shape of
+/// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
+fn json_plan() -> (ExecutablePlan, ConstantId) {
+    let mut plan = empty_plan().executable;
+    let optional = |ty| FieldType {
+        optional: true,
+        ..typed(ty)
+    };
+    let record = |fields: Vec<FieldType>| TypeDef::Record {
+        fields: (0..).zip(fields).collect(),
+    };
+    plan.types = vec![
+        TypeDef::Bool,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Enum {
+            cases: [(0, "x".into()), (1, "y".into())].into_iter().collect(),
+        },
+        TypeDef::Array { element: TypeId(1) },
+        record(vec![typed(2), optional(4), optional(0)]),
+        record(vec![typed(2), typed(3)]),
+        record(vec![typed(2), typed(6)]),
+        TypeDef::Union {
+            cases: [(0, TypeId(5)), (1, TypeId(7))].into_iter().collect(),
+        },
+    ];
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let tag = |value: &str| JsonShape::Literals {
+        values: vec![Literal::String {
+            value: value.into(),
+        }],
+    };
+    plan.constants = [
+        (1, JsonShape::Scalar),
+        (2, JsonShape::Scalar),
+        (3, JsonShape::Scalar),
+        (2, tag("a")),
+        (2, tag("b")),
+        (
+            0,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+        ),
+        (4, JsonShape::Array { element: shape(0) }),
+        (
+            5,
+            JsonShape::Record {
+                fields: vec![named("kind", 3), named("list", 6), named("mark", 5)],
+            },
+        ),
+        (
+            6,
+            JsonShape::Tuple {
+                elements: vec![shape(1), shape(2)],
+            },
+        ),
+        (
+            7,
+            JsonShape::Record {
+                fields: vec![named("kind", 4), named("é.", 8)],
+            },
+        ),
+        (
+            8,
+            JsonShape::Tagged {
+                tag: "kind".into(),
+                cases: vec![shape(7), shape(9)],
+            },
+        ),
+    ]
+    .map(|(ty, shape)| Constant::Json {
+        ty: TypeId(ty),
+        shape,
+    })
+    .into();
+    (plan, shape(10))
+}
+
+#[test]
+fn json_text_round_trips_through_its_shape() {
+    let (plan, shape) = json_plan();
+    for (source, written) in [
+        (r#"{"kind":"a"}"#, r#"{"kind":"a"}"#),
+        (
+            r#" { "mark" : true, "list" : [ 1.50, -0, 1e21 ], "kind" : "a" } "#,
+            r#"{"kind":"a","list":[1.5,0,1e+21],"mark":true}"#,
+        ),
+        // The last of two equal names decides, and undeclared names are dropped.
+        (
+            r#"{"kind":"b","kind":"a","list":[],"other":{"deep":[null]}}"#,
+            r#"{"kind":"a","list":[]}"#,
+        ),
+        (
+            r#"{"\u00e9.":["\ud800\n","y"],"kind":"b"}"#,
+            r#"{"kind":"b","é.":["\ud800\n","y"]}"#,
+        ),
+    ] {
+        let mut fuel = Fuel::new(1_000_000);
+        let value = plan.parse_json(shape, &source.into(), &mut fuel).unwrap();
+        assert_eq!(
+            plan.stringify_json(shape, value, &mut fuel).unwrap(),
+            written.into(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn json_that_does_not_match_its_shape_names_the_place_and_not_the_text() {
+    let (plan, shape) = json_plan();
+    let refused =
+        |source: &str| match plan.parse_json(shape, &source.into(), &mut Fuel::new(100_000_000)) {
+            Err(JsonError::Refused(message)) => String::from_utf16(&message.to_utf16()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+    for (source, message) in [
+        (
+            r#"{"kind":"secret"}"#,
+            r#": expected an object with "kind" set to "a" or "b", found another object"#,
+        ),
+        // An optional literal field does not take part in choosing the case.
+        (
+            r#"{"kind":"a","mark":false}"#,
+            " at mark: expected true, found another boolean",
+        ),
+        (
+            r#"{"kind":"a","list":[1,"secret"]}"#,
+            " at list[1]: expected a number, found a string",
+        ),
+        (
+            r#"{"kind":"b"}"#,
+            r#" at ["é."]: expected an array of length 2, found nothing"#,
+        ),
+        (
+            r#"{"kind":"b","é.":["","z"]}"#,
+            r#" at ["é."][1]: expected "x" or "y", found another string"#,
+        ),
+        ("", ": the text is not valid JSON near the end"),
+        (r#"{"kind":"#, ": the text is not valid JSON near the end"),
+        ("[secret]", ": the text is not valid JSON near character 2"),
+        ("[] []", ": the text is not valid JSON near character 4"),
+    ] {
+        assert_eq!(refused(source), format!("JSON.parse{message}"), "{source}");
+    }
+    let limit = "exceeds a limit of 1048576 characters, 4096 entries in one array or object, 32 levels of nesting, or 32 MiB near character";
+    for source in [
+        format!(r#"{{"kind":"a","list":[{}0]}}"#, "0,".repeat(4096)),
+        "[".repeat(40),
+        " ".repeat(1_048_577),
+    ] {
+        assert!(refused(&source).contains(limit), "{}", refused(&source));
+    }
+}
+
+/// Returns the message of a refusal.
+fn json_refusal(plan: &ExecutablePlan, shape: ConstantId, source: &str) -> String {
+    match plan.parse_json(shape, &source.into(), &mut Fuel::new(1_000_000)) {
+        Err(JsonError::Refused(message)) => String::from_utf16(&message.to_utf16()).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Returns a plan with these types and shapes, and the last shape.
+fn json_shapes(types: Vec<TypeDef>, shapes: Vec<(u32, JsonShape)>) -> (ExecutablePlan, ConstantId) {
+    let mut plan = empty_plan().executable;
+    plan.types = types;
+    plan.constants = shapes
+        .into_iter()
+        .map(|(ty, shape)| Constant::Json {
+            ty: TypeId(ty),
+            shape,
+        })
+        .collect();
+    let last = ConstantId(plan.constants.len() as u32 - 1);
+    (plan, last)
+}
+
+fn json_texts(values: impl IntoIterator<Item = String>) -> JsonShape {
+    let literal = |value: String| Literal::String {
+        value: value.as_str().into(),
+    };
+    JsonShape::Literals {
+        values: values.into_iter().map(literal).collect(),
+    }
+}
+
+#[test]
+fn json_keeps_the_place_of_an_absent_element() {
+    let array = |element| JsonShape::Array {
+        element: ConstantId(element),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::Number,
+            TypeDef::Optional { value: TypeId(0) },
+            TypeDef::Array { element: TypeId(1) },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Optional {
+                    value: ConstantId(0),
+                },
+            ),
+            (2, array(1)),
+        ],
+    );
+    let mut fuel = Fuel::new(1_000_000);
+    let number = |value| Literal::Number {
+        value: Number::new(value),
+    };
+    let some = |value| Literal::Some {
+        value: Box::new(number(value)),
+    };
+    assert_eq!(
+        plan.parse_json(shape, &"[1]".into(), &mut fuel),
+        Ok(Literal::Array {
+            elements: vec![some(1.0)]
+        })
+    );
+    // A present element can come with or without its wrapper.
+    let elements = vec![some(1.0), Literal::None, number(2.0)];
+    assert_eq!(
+        plan.stringify_json(shape, Literal::Array { elements }, &mut fuel),
+        Ok("[1,null,2]".into())
+    );
+    assert_eq!(
+        json_refusal(&plan, shape, "[null]"),
+        "JSON.parse at [0]: expected a number, found null"
+    );
+}
+
+#[test]
+fn json_names_an_array_or_object_that_it_expected_or_found() {
+    let shapes = |last| {
+        json_shapes(
+            vec![
+                TypeDef::Bool,
+                TypeDef::Array { element: TypeId(0) },
+                TypeDef::Record {
+                    fields: PlanTable::new(),
+                },
+            ],
+            vec![
+                (0, JsonShape::Scalar),
+                (
+                    1,
+                    JsonShape::Array {
+                        element: ConstantId(0),
+                    },
+                ),
+                (2, JsonShape::Record { fields: vec![] }),
+            ][..=last]
+                .to_vec(),
+        )
+    };
+    for (last, source, message) in [
+        (0, "[]", "expected a boolean, found an array"),
+        (0, "{}", "expected a boolean, found an object"),
+        (1, "true", "expected an array, found a boolean"),
+        (1, "{}", "expected an array, found an object"),
+        (2, "[1]", "expected an object, found an array"),
+        (2, "2", "expected an object, found a number"),
+    ] {
+        let (plan, shape) = shapes(last);
+        assert_eq!(
+            json_refusal(&plan, shape, source),
+            format!("JSON.parse: {message}")
+        );
+    }
+}
+
+#[test]
+fn json_escapes_the_names_and_texts_in_its_message() {
+    let (plan, shape) = json_tagged("a\"b\n", vec!["\\ or \"c".into()]);
+    assert_eq!(
+        json_refusal(&plan, shape, "{}"),
+        r#"JSON.parse: expected an object with "a\"b\u000a" set to "\\ or \"c", found another object"#
+    );
+}
+
+#[test]
+fn json_refuses_a_shape_that_its_type_or_value_contradicts() {
+    let scalar = || JsonShape::Scalar;
+    let zero = || vec![ConstantId(0)];
+    let field = || JsonField {
+        name: "a".into(),
+        shape: ConstantId(0),
+    };
+    let tagged = |tag: &str| JsonShape::Tagged {
+        tag: tag.into(),
+        cases: zero(),
+    };
+    // The verifier refuses each of these plans. A caller that skips it gets an
+    // error and no value.
+    for (types, shapes, source) in [
+        (
+            vec![TypeDef::Number],
+            vec![
+                (0, scalar()),
+                (
+                    0,
+                    JsonShape::Record {
+                        fields: vec![field()],
+                    },
+                ),
+            ],
+            "{}",
+        ),
+        (
+            vec![TypeDef::Number],
+            vec![(0, scalar()), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, scalar()), (9, scalar())],
+            "true",
+        ),
+        (
+            vec![TypeDef::Bool],
+            vec![(0, JsonShape::Record { fields: vec![] }), (0, tagged("a"))],
+            r#"{"a":"b"}"#,
+        ),
+    ] {
+        let (plan, shape) = json_shapes(types, shapes);
+        let mut fuel = Fuel::new(1_000_000);
+        assert_eq!(
+            plan.parse_json(shape, &source.into(), &mut fuel),
+            Err(JsonError::Operation(Error::InvalidOperands)),
+            "{source}"
+        );
+    }
+    let (plan, shape) = json_plan();
+    let write = |shape, value| plan.stringify_json(shape, value, &mut Fuel::new(1_000_000));
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let wrong = Literal::Bool { value: true };
+    let record = Literal::Record {
+        fields: vec![LiteralField {
+            field: 9,
+            value: wrong.clone(),
+        }],
+    };
+    for (shape, value) in [
+        (shape, union(9, wrong.clone())),
+        (shape, union(0, record.clone())),
+        (shape, wrong.clone()),
+        (ConstantId(0), wrong),
+        // A tuple has no tenth element.
+        (ConstantId(8), record),
+        (ConstantId(99), Literal::None),
+    ] {
+        assert_eq!(
+            write(shape, value.clone()),
+            Err(Error::InvalidOperands),
+            "{value:?}"
+        );
+    }
+}
+
+/// Returns a union of records that one field tells apart.
+fn json_tagged(tag: &str, values: Vec<String>) -> (ExecutablePlan, ConstantId) {
+    let count = values.len() as u32;
+    let record = TypeDef::Record {
+        fields: [(0, typed(0))].into(),
+    };
+    let cases = (0..count).map(|case| (case, TypeId(1))).collect();
+    let mut shapes = vec![];
+    for value in values {
+        let value_shape = ConstantId(shapes.len() as u32);
+        shapes.push((0, json_texts([value])));
+        let field = JsonField {
+            name: tag.into(),
+            shape: value_shape,
+        };
+        shapes.push((
+            1,
+            JsonShape::Record {
+                fields: vec![field],
+            },
+        ));
+    }
+    let cases_of = (0..count).map(|case| ConstantId(2 * case + 1)).collect();
+    shapes.push((
+        2,
+        JsonShape::Tagged {
+            tag: tag.into(),
+            cases: cases_of,
+        },
+    ));
+    json_shapes(
+        vec![TypeDef::String, record, TypeDef::Union { cases }],
+        shapes,
+    )
+}
+
+#[test]
+fn json_refusals_list_few_values_and_have_a_limited_length() {
+    let names = |count: u32| (0..count).map(|id| format!("v{id}")).collect::<Vec<_>>();
+    let eight = r#""v0" or "v1" or "v2" or "v3" or "v4" or "v5" or "v6" or "v7""#;
+    for (count, listed) in [(8, eight.to_string()), (20, format!("{eight} or 12 more"))] {
+        let (plan, shape) = json_shapes(vec![TypeDef::String], vec![(0, json_texts(names(count)))]);
+        assert_eq!(
+            json_refusal(&plan, shape, r#""w""#),
+            format!("JSON.parse: expected {listed}, found another string")
+        );
+        let (plan, shape) = json_tagged("kind", names(count));
+        assert_eq!(
+            json_refusal(&plan, shape, r#"{"kind":"w"}"#),
+            format!(
+                r#"JSON.parse: expected an object with "kind" set to {listed}, found another object"#
+            )
+        );
+    }
+    let (plan, shape) = json_shapes(
+        vec![TypeDef::String],
+        vec![(0, json_texts(["a".repeat(100_000), "b".into()]))],
+    );
+    let message = json_refusal(&plan, shape, "1");
+    assert!(message.starts_with(r#"JSON.parse: expected "aaa"#));
+    assert_eq!(message.len(), 500);
+}
+
+#[test]
+fn json_unions_choose_a_case_by_value() {
+    let number = |value| Literal::Number {
+        value: Number::new(value),
+    };
+    let union = TypeDef::Union {
+        cases: [(0, TypeId(0)), (1, TypeId(1)), (2, TypeId(2))].into(),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::Enum {
+                cases: [(3, "all".into()), (5, "none".into())].into(),
+            },
+            TypeDef::Number,
+            TypeDef::Bool,
+            union,
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Literals {
+                    values: vec![number(0.), number(1.5)],
+                },
+            ),
+            (2, JsonShape::Scalar),
+            (
+                3,
+                JsonShape::Union {
+                    cases: vec![ConstantId(0), ConstantId(1), ConstantId(2)],
+                },
+            ),
+        ],
+    );
+    for (source, tag, payload) in [
+        (r#""none""#, 0, Literal::Enum { tag: 5 }),
+        ("1.5", 1, number(1.5)),
+        // The two zeros are equal, and the value keeps its sign.
+        ("-0", 1, number(-0.)),
+        ("false", 2, Literal::Bool { value: false }),
+    ] {
+        let value = plan.parse_json(shape, &source.into(), &mut Fuel::new(1000));
+        let expected = Literal::Union {
+            tag,
+            payload: Box::new(payload),
+        };
+        assert_eq!(value, Ok(expected), "{source}");
+    }
+    assert_eq!(
+        json_refusal(&plan, shape, "2"),
+        r#"JSON.parse: expected "all" or "none" or 0 or 1.5 or a boolean, found a number"#
+    );
+}
+
+#[test]
+fn json_writes_null_for_an_absent_element() {
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::String,
+            TypeDef::Optional { value: TypeId(0) },
+            TypeDef::Record {
+                fields: [(0, typed(1)), (1, typed(0)), (2, typed(1))].into(),
+            },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (
+                1,
+                JsonShape::Optional {
+                    value: ConstantId(0),
+                },
+            ),
+            (
+                2,
+                JsonShape::Tuple {
+                    elements: vec![ConstantId(1), ConstantId(0), ConstantId(1)],
+                },
+            ),
+        ],
+    );
+    let text = Literal::String { value: "a".into() };
+    let element = |field| LiteralField {
+        field,
+        value: text.clone(),
+    };
+    let written =
+        |fields| plan.stringify_json(shape, Literal::Record { fields }, &mut Fuel::new(1000));
+    assert_eq!(written(vec![element(1)]), Ok(r#"[null,"a",null]"#.into()));
+    assert_eq!(
+        written(vec![element(0), element(1)]),
+        Ok(r#"["a","a",null]"#.into())
+    );
+    assert_eq!(
+        written(vec![element(1), element(3)]),
+        Err(Error::InvalidOperands)
+    );
+}
+
+/// Returns the fuel that a conversion of this text uses.
+fn json_fuel(plan: &ExecutablePlan, shape: ConstantId, source: &str) -> u64 {
+    let mut fuel = Fuel::new(1_000_000_000);
+    let _ = plan.parse_json(shape, &source.into(), &mut fuel);
+    1_000_000_000 - fuel.remaining()
+}
+
+#[test]
+fn json_charges_for_each_case_and_each_character_that_it_compares() {
+    let more =
+        |(plan, shape): (ExecutablePlan, ConstantId), source: &str| json_fuel(&plan, shape, source);
+    let names = |count: usize, length: usize| {
+        (0..count)
+            .map(|id| format!("{id:0>length$}"))
+            .collect::<Vec<_>>()
+    };
+    let source = |length: usize| format!(r#"{{"kind":"{}"}}"#, "x".repeat(length));
+    // A thousand more cases, then texts of the same length to compare.
+    let few = more(json_tagged("kind", names(10, 9)), &source(8));
+    let many = more(json_tagged("kind", names(1010, 9)), &source(8));
+    assert!(many - few >= 1000, "{few} {many}");
+    let short = more(json_tagged("kind", names(100, 8)), &source(8));
+    let long = more(json_tagged("kind", names(100, 8000)), &source(8000));
+    assert!(long - short >= 100 * 8000 / 8, "{short} {long}");
+    // The values of one literal type, and of an enum.
+    for shape in [
+        |values: Vec<String>| json_shapes(vec![TypeDef::String], vec![(0, json_texts(values))]),
+        |values: Vec<String>| {
+            let cases = (0..)
+                .zip(values.iter().map(|value| value.as_str().into()))
+                .collect();
+            json_shapes(vec![TypeDef::Enum { cases }], vec![(0, JsonShape::Scalar)])
+        },
+    ] {
+        let few = more(shape(names(10, 9)), r#""x""#);
+        let many = more(shape(names(1010, 9)), r#""x""#);
+        assert!(many - few >= 1000, "{few} {many}");
+    }
+    // Each case finds the tag among its own fields.
+    let short = more(json_tagged("k", names(100, 1)), r#"{"k":"x"}"#);
+    let long = "k".repeat(8000);
+    let long = more(
+        json_tagged(&long, names(100, 1)),
+        &format!(r#"{{"{long}":"x"}}"#),
+    );
+    assert!(long - short >= 100 * 8000 / 8, "{short} {long}");
+    // The tag is looked up by name in every object.
+    let objects = |name: usize| {
+        let (mut plan, shape) = json_tagged(&"n".repeat(name), names(1, 1));
+        plan.types.push(TypeDef::Array { element: TypeId(2) });
+        plan.constants.push(Constant::Json {
+            ty: TypeId(3),
+            shape: JsonShape::Array { element: shape },
+        });
+        let object = format!(r#"{{"{}":"0"}}"#, "n".repeat(name));
+        let source = format!("[{}{object}]", format!("{object},").repeat(9));
+        json_fuel(&plan, ConstantId(shape.0 + 1), &source) - source.len() as u64
+    };
+    assert!(objects(1000) - objects(10) >= 10 * 990);
+}
+
+#[test]
+fn json_reads_a_thousand_records_with_a_fraction_of_a_handler_s_fuel() {
+    let text = |shape: usize| JsonField {
+        name: ["id", "loaves", "note"][shape].into(),
+        shape: ConstantId(shape as u32 % 2),
+    };
+    let (plan, shape) = json_shapes(
+        vec![
+            TypeDef::String,
+            TypeDef::Number,
+            TypeDef::Record {
+                fields: [(0, typed(0)), (1, typed(1)), (2, typed(0))].into(),
+            },
+            TypeDef::Array { element: TypeId(2) },
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (
+                2,
+                JsonShape::Record {
+                    fields: vec![text(0), text(1), text(2)],
+                },
+            ),
+            (
+                3,
+                JsonShape::Array {
+                    element: ConstantId(2),
+                },
+            ),
+        ],
+    );
+    let page = |count: usize| {
+        let order = |id| {
+            format!(
+                r#"{{"id":"order-{id}","loaves":{},"note":"by noon"}}"#,
+                id % 7
+            )
+        };
+        format!("[{}]", (0..count).map(order).collect::<Vec<_>>().join(","))
+    };
+    // A handler has 1,000,000 units.
+    let (small, large) = (
+        json_fuel(&plan, shape, &page(1000)),
+        json_fuel(&plan, shape, &page(4000)),
+    );
+    assert!(small < 220_000 && large < 800_000, "{small} {large}");
+    let long = json_fuel(
+        &plan,
+        ConstantId(0),
+        &format!("\"{}\"", "a".repeat(400_000)),
+    );
+    assert!(long < 1_000_000, "{long}");
+}
+
+#[test]
+fn json_work_follows_the_length_of_the_text() {
+    let (plan, shape) = json_plan();
+    let used = |items: usize| {
+        let source = format!(r#"{{"kind":"a","list":[{}1]}}"#, "1,".repeat(items - 1));
+        let mut fuel = Fuel::new(1_000_000_000);
+        let value = plan
+            .parse_json(shape, &source.as_str().into(), &mut fuel)
+            .unwrap();
+        let read = 1_000_000_000 - fuel.remaining();
+        plan.stringify_json(shape, value, &mut fuel).unwrap();
+        (read, 1_000_000_000 - read - fuel.remaining())
+    };
+    let (small, large) = (used(100), used(4_000));
+    assert!(
+        large.0 < small.0 * 40 && large.1 < small.1 * 40,
+        "{small:?} {large:?}"
+    );
+    // Each run ends when its fuel does.
+    let text = r#"{"kind":"a","list":[1,2,3]}"#.into();
+    let mut fuel = Fuel::new(1_000_000);
+    plan.parse_json(shape, &text, &mut fuel).unwrap();
+    for available in 0..1_000_000 - fuel.remaining() {
+        assert_eq!(
+            plan.parse_json(shape, &text, &mut Fuel::new(available)),
+            Err(JsonError::Operation(Error::Fault(Fault::Fuel)))
+        );
+    }
+}
+
+#[test]
+fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
+    const OPEN: PolicyId = PolicyId(0);
+    const CLAIMED: PolicyId = PolicyId(1);
+    const LINKED: PolicyId = PolicyId(2);
+    let atom = |kind| PolicyAtom {
+        kind,
+        parameters: vec![],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let policy = |kind| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [atom(kind)].into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let policies = PlanTable::from([
+        (OPEN, policy(0)),
+        (
+            CLAIMED,
+            PolicyDef {
+                integrity: IntegrityExpr::Atom { atom: atom(0) },
+                ..policy(0)
+            },
+        ),
+        (LINKED, policy(atom_kind::MODULE_POLICY)),
+    ]);
+    let field = |storage, floor| FieldDef {
+        ty: typed(0),
+        nested_path: None,
+        storage,
+        default: None,
+        floor,
+        write_ceiling: None,
+    };
+    let relation = |scope, fields: Vec<FieldDef>, declared_floor| RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope,
+        fields: (0..).map(FieldId).zip(fields).collect(),
+        owner_column: None,
+        policies: RelationPolicies {
+            declared_floor,
+            ..Default::default()
+        },
+        allow_skip: false,
+        indexes: PlanTable::new(),
+        source: RelationSource::Stored,
+    };
+    let packed = |floor| field(StorageClass::Packed, floor);
+    let presence = || field(StorageClass::Presence, None);
+    let ceiling = FieldDef {
+        write_ceiling: Some(OPEN),
+        ..packed(None)
+    };
+    let required = FieldDef {
+        ty: FieldType {
+            requires_integrity: Some(OPEN),
+            ..typed(0)
+        },
+        ..packed(None)
+    };
+    use Scope::{PerSession, PerSpace, PerUser};
+    for (relation, name, local) in [
+        (
+            relation(PerSpace, vec![packed(None)], None),
+            "PerSpace",
+            false,
+        ),
+        (
+            relation(PerUser, vec![packed(None)], None),
+            "PerUser",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        (relation(PerSession, vec![], None), "PerSession", true),
+        (
+            relation(PerSession, vec![presence()], None),
+            "Presence",
+            true,
+        ),
+        // One other field makes the relation an ordinary one.
+        (
+            relation(PerSession, vec![presence(), packed(None)], None),
+            "PerSession",
+            true,
+        ),
+        // A rule on readers can be applied in the browser.
+        (
+            relation(PerSession, vec![packed(Some(OPEN))], Some(OPEN)),
+            "PerSession",
+            true,
+        ),
+        // A claim, a policy of a module and a rule on writers need the server.
+        (
+            relation(PerSession, vec![packed(Some(CLAIMED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(None)], Some(CLAIMED)),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(LINKED))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![packed(Some(PolicyId(9)))], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![ceiling], None),
+            "PerSession",
+            false,
+        ),
+        (
+            relation(PerSession, vec![required], None),
+            "PerSession",
+            false,
+        ),
+    ] {
+        assert_eq!(relation.scope_name(), name, "{relation:?}");
+        assert_eq!(relation.session_local(&policies), local, "{relation:?}");
+    }
 }

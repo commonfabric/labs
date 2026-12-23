@@ -522,6 +522,9 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
+                    self.parses(text);
+                }
                 for argument in &arguments {
                     self.inspect(argument, false)?;
                 }
@@ -644,6 +647,21 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
+                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                    let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
+                        return Err(Failure::invalid_plan());
+                    };
+                    let label = self.operation_label()?;
+                    let value = crate::eval::library::json(
+                        self.plan,
+                        *op,
+                        value,
+                        *shape,
+                        &label,
+                        &mut self.fuel,
+                    )?;
+                    return self.library_result(value);
+                }
                 let regex = regex
                     .map(|id| {
                         self.plan
@@ -652,13 +670,14 @@ impl Machine<'_, '_, '_> {
                             .ok_or(RunFault::InvalidPlan)
                     })
                     .transpose()?;
-                crate::eval::library::run(
+                let value = crate::eval::library::run(
                     *op,
                     &arguments,
                     regex,
                     &self.operation_label()?,
                     &mut self.fuel,
-                )?
+                )?;
+                return self.library_result(value);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
