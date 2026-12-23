@@ -234,8 +234,9 @@ const typeErrors = new Set([
   "stdlib-JSON replacer",
 ]);
 // TypeScript consumes the controls fixture's @ts-expect-error directives.
-// The native checker reports the invalid tone. The board survey and the
-// mutating collection probe also have specific native diagnostics.
+// The native checker reports the invalid tone. The board survey, the loop over
+// property names, the label and the mutating collection probe also have specific
+// native diagnostics.
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
@@ -248,6 +249,18 @@ const rejections = new Map([
     message: "the event sends no detail",
     line: 260,
     column: 23,
+  }],
+  ["syntax-48", {
+    rule: "LANG-35",
+    message: "`for … in` is not supported",
+    line: 1,
+    column: 41,
+  }],
+  ["syntax-50", {
+    rule: "LANG-35",
+    message: "a label is not supported",
+    line: 1,
+    column: 19,
   }],
   ["stdlib-bulk collection rewrites", {
     rule: "EFFECT-21",
