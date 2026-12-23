@@ -11719,7 +11719,7 @@ fn collection_defaults_reject_linked_children() {
 /// A shop whose handler creates a bakery with the arguments `call`.
 fn bakery(list: &str, call: &str) -> CompileRequest {
     request(
-        &r#"import { type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+        &r#"import { type Confidential, type CurrentPrincipal, type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, type PerUser, type Statement, UI } from "@commonfabric/pattern-language";
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 interface Shown { total: number }
 interface Review { text: string }
@@ -11730,6 +11730,7 @@ interface Menu { title: string }
 interface Dish { text: string; menu?: Menu }
 interface Course { text: string; from?: { menus: Menu[] } }
 interface Reply { text: string; parent?: Reply }
+interface Said extends Statement { text: string }
 interface Rating { text: string; stars: Default<number, 3>; by?: string; at?: { place: string } }
 type Inner = { name: string; menus: Default<Menu[], []>; reviews: LIST };
 export const Bakery = pattern((s: PatternState<Inner>) => ({ total: s.reviews.length, [UI]: <p>{s.name}</p> }));
@@ -12023,6 +12024,18 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "a pattern reference cannot hold a list input, neither written out nor shared. Leave `reviews` out".into(),
         ),
         (
+            "Default<Said[], []>",
+            create("[{ text }]"),
+            "PLAN-61",
+            format!("because its rows are statements. {verb}"),
+        ),
+        (
+            "Default<Review[], []>",
+            format!("const rows: Review[] = [{{ text }}]; {}", create("rows")),
+            "PLAN-61",
+            "names a stored row, which only a collection creates".into(),
+        ),
+        (
             "Default<Review[], []>",
             create("[{}]"),
             "Type error",
@@ -12031,7 +12044,7 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     ] {
         let diagnostic = refused(&bakery(list, &call), rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
-        assert_eq!(diagnostic.line, 18, "{diagnostic:?}");
+        assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
     }
 
     // A list without a default takes the identity of the creator's list of the
@@ -12042,7 +12055,19 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let diagnostic = refused(&shop, "PLAN-50");
     let message = "ambiguous row provider: `mine` and `old` hold rows of the same type";
     assert!(diagnostic.message.contains(message), "{diagnostic:?}");
-    assert_eq!(diagnostic.line, 14, "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 15, "{diagnostic:?}");
+
+    // A view shows an instance and cannot give it rows.
+    let mut shop = bakery("Default<Review[], []>", "s.mine.push({ text });");
+    let source = shop.modules.values_mut().next().unwrap();
+    *source = source.replace(
+        "mine: s.mine.length",
+        r#"[UI]: <Bakery name="Rye" reviews={[{ text: "Good" }]} />, mine: s.mine.length"#,
+    );
+    let diagnostic = refused(&shop, "PLAN-61");
+    let message = "a view passes a stored collection here";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
 }
 
 #[test]
