@@ -2,7 +2,7 @@
 
 use commonfabric_core_oplib::{
     Fault, Fuel,
-    collections::{self, Data, Error, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
+    collections::{self, Data, Error, MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES, steps},
     numeric,
     text::MAX_STRING_UNITS,
     value::ScalarValue,
@@ -71,7 +71,11 @@ impl ExecutablePlan {
                 error => return JsonError::Operation(error),
             };
             let mut message = Message::new(name);
-            message.push(&format!(": {problem} near character {}", read + 1));
+            message.push(&format!(": {problem} near "));
+            message.push(&match read {
+                read if read < units.len() => format!("character {}", read + 1),
+                _ => "the end".into(),
+            });
             JsonError::Refused(message.text.as_str().into())
         })?;
         Reader {
@@ -213,11 +217,6 @@ impl ExecutablePlan {
             _ => return Err(Error::InvalidOperands),
         })
     }
-}
-
-/// The comparisons of a binary search among this many names.
-fn steps(names: usize) -> u64 {
-    1 + u64::from(usize::BITS - names.leading_zeros())
 }
 
 enum Step<'a> {
@@ -371,8 +370,9 @@ impl<'a> Reader<'a, '_> {
         self.fuel.charge(fields.len() as u64)?;
         let mut found: Vec<Option<Data>> = fields.iter().map(|_| None).collect();
         for (name, data) in entries {
+            // The charge for the document covers one copy of the name.
             self.fuel
-                .charge(steps(fields.len()) * (1 + name.len() as u64))?;
+                .charge(steps(fields.len()) * (1 + name.len() as u64 / 8))?;
             let name = Text::from_utf16(&name);
             if let Ok(slot) = fields.binary_search_by(|field| field.name.cmp(&name)) {
                 found[slot] = Some(data);
@@ -467,6 +467,7 @@ impl<'a> Reader<'a, '_> {
             message.push(if index == 0 { " at " } else { "" });
             match step {
                 Step::Element(index) => message.push(&format!("[{index}]")),
+                Step::Field(_) if message.room == 0 => break,
                 Step::Field(name) if simple(name) => {
                     message.push(if index == 0 { "" } else { "." });
                     message.name(name, self.fuel)?;
@@ -495,7 +496,9 @@ impl<'a> Reader<'a, '_> {
                     }
                     message.quote(text, self.fuel)?;
                 }
-                Name::Literal(Literal::Bool { value }) => message.push(&value.to_string()),
+                Name::Literal(Literal::Bool { value }) => {
+                    message.push(if *value { "true" } else { "false" })
+                }
                 Name::Literal(Literal::Number { value }) => {
                     let value = f64::from_bits(value.bits());
                     message.name(&numeric::to_decimal(value, self.fuel)?, self.fuel)?;

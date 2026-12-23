@@ -386,6 +386,7 @@ impl<'a> Lower<'a, '_> {
                     Some(Binding::Row(_, id)) => Some(id),
                     _ => {
                         let value = self.expr(f, arg)?;
+                        let value = self.present(f, value)?;
                         let value = if self.is_instance(value.ty) {
                             self.instance(f, value)?.0
                         } else {

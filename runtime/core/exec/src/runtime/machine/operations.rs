@@ -522,6 +522,9 @@ impl Machine<'_, '_, '_> {
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
+                    self.parses(text);
+                }
                 for argument in &arguments {
                     self.inspect(argument, false)?;
                 }

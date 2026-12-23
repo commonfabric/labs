@@ -107,9 +107,10 @@ also leave the field out, declare `note?: string | null`. A `null` in a field
 declared `note?: string` does not match.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
-more than 1,048,576 characters. The work of an event is limited too. Reading 1,000
-records with three short fields each takes about a fifth of it. Ask a service
-for small pages if it can send more.
+more than 1,048,576 characters. The work of an event is limited too. Reading
+1,000 records with twenty fields each takes about two thirds of it, and a field
+that you do not declare counts as well. Ask a service for small pages, or for
+only the fields that you use, if it can send more.
 
 One item that does not match refuses the whole text. To keep the others, declare
 the items as `unknown` and check each one with `decode`:

@@ -78,6 +78,58 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn a_tagged_union_converts_to_a_record_only_after_a_guard() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Shape = {{ kind: "round"; size: number }} | {{ kind: "named"; name: string; size: number }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ shape: Shape }}, State>(({{ shape }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        ))
+    };
+    let read =
+        "const plain: { kind: string; size: number } = shape; s.text = JSON.stringify(plain);";
+    let wide = refused(&source(read), "PLAN-61");
+    assert!(wide.message.starts_with("Incompatible values"), "{wide:?}");
+    let guarded = format!("if (shape.kind === 'round') {{ {read} }}");
+    let compiled = parity(&source(&guarded));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // Only the case with the same fields is the wider record.
+    let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
+    refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn json_names_the_way_to_declare_a_union_of_records() {
+    for ty in ["Round | Named", "Round | { kind: 'other' }"] {
+        let error = refused(
+            &request(&format!(
+                r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+interface Round {{ kind: "round"; size: number }}
+interface Named {{ kind: "named"; size: number }}
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const value: {ty} = JSON.parse(text);
+    s.text = [value].length === 1 ? "read" : "";
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+            )),
+            "PLAN-61",
+        );
+        assert!(
+            error.message.contains("Declare each record with `type`"),
+            "{ty}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn event_names_belong_to_the_verb_even_when_the_row_type_is_shared() {
     let mut req = request(
         r#"
@@ -5591,6 +5643,61 @@ fn space_actions_accept_everyone_without_making_it_a_principal() {
             "{element}"
         );
     }
+}
+
+#[test]
+fn only_handlers_replacing_an_instance_need_its_writable_input() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+
+    let source = r#"
+        import {pattern, handler, type PatternState, type InstanceRef, type PerSpace, type Default} from "@commonfabric/pattern-language";
+        type Board = InstanceRef<{revision:number}>;
+        type State = {board:PerSpace<Board>, count:PerSpace<Default<number,0>>};
+        function change(s:State, next:Board) { s.count++; }
+        const update=handler<{next:Board},State>(({next}, s)=>{
+            const alias=s;
+            change(alias, next);
+            s.count=s.board.revision;
+        });
+        export const App=pattern((s:PatternState<State>)=>({update:update(s)}));
+    "#;
+    for (action, direct) in [("s.count++;", true), ("s.board=next;", false)] {
+        let (_, plan) = accepted(&request(&source.replace("s.count++;", action)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(
+            handler.state.values().any(|id| matches!(
+                plan.types[plan.inputs[id].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )),
+            direct
+        );
+    }
+}
+
+#[test]
+fn viewer_queries_require_a_guard_on_an_optional_board() {
+    let source = r#"
+        import {pattern, myRole, members, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+        type State = {board?:InstanceRef<{revision:number}>};
+        export default pattern((s:PatternState<State>)=>{
+            const board=s.board;
+            return {
+                role:s.board !== undefined ? myRole(s.board) : "reader",
+                count:board !== undefined ? members(board).length : 0,
+            };
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    refused(
+        &request(&source.replace(
+            "s.board !== undefined ? myRole(s.board) : \"reader\"",
+            "myRole(s.board)",
+        )),
+        "Type error",
+    );
 }
 
 // T-LANG-26

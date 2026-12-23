@@ -330,6 +330,16 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(x.span, "private field"));
             }
         };
+        if write
+            && matches!(ty.present(), T::Instance(_))
+            && let Some((_, name)) = m.static_property_info()
+            && let Expression::Identifier(owner) = m.object().get_inner_expression()
+            && let Some(key) = self.symbol(owner)
+        {
+            self.facts
+                .instance_writes
+                .insert((self.file.clone(), m.span().start), (key, name.to_owned()));
+        }
         Ok(ty)
     }
     // Only a let owned by the enclosing function can be accumulated
