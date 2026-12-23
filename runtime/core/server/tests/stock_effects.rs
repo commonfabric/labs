@@ -1243,12 +1243,13 @@ async fn branch_effect(granted: bool) {
     assert!(delta.windows(32).any(|v| v == row));
 }
 
-/// One request receives the largest response, and one a byte more. The third
-/// waits behind both, and a fourth follows a restart. Another person has the
-/// space open all the while.
+/// One request receives a response at the sink's limit, and one a byte more.
+/// The third waits behind both, and a fourth follows a restart. Another person
+/// has the space open all the while.
 #[tokio::test]
-async fn a_response_of_any_size_holds_back_no_other() {
-    use commonfabric_core_store::outbox::largest_response;
+async fn a_response_larger_than_a_write_holds_back_no_other() {
+    // A write by the server alone has room for 2 MiB.
+    const LIMIT_BYTES: usize = 3 << 20;
     timeout(LIMIT * 4, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1258,7 +1259,7 @@ async fn a_response_of_any_size_holds_back_no_other() {
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let config_sink = &mut config["sinks"][0];
-        config_sink["max_response_bytes"] = json!(largest_response());
+        config_sink["max_response_bytes"] = json!(LIMIT_BYTES);
         // All requests are sent before the first response arrives.
         config_sink["timeout_ms"] = json!(600_000);
         config_sink["bindings"][0]["lifetime_ms"] = json!(600_000);
@@ -1301,7 +1302,7 @@ async fn a_response_of_any_size_holds_back_no_other() {
             headers: Default::default(),
         };
         let framing = serde_json::to_vec(&head).unwrap().len() + 1;
-        let largest = largest_response() - framing;
+        let largest = LIMIT_BYTES - framing;
         for (mut stream, size) in streams.into_iter().zip([largest, largest + 1, 4]) {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
             stream.write_all(head.as_bytes()).await.unwrap();
@@ -1348,7 +1349,7 @@ async fn a_response_of_any_size_holds_back_no_other() {
         assert_eq!(
             sizes.collect::<Vec<_>>(),
             [
-                Ok(largest_response()),
+                Ok(LIMIT_BYTES),
                 Err(Failure::Decode),
                 Ok(framing + 4),
                 Ok(framing + 4)
