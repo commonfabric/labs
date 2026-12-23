@@ -321,6 +321,7 @@ pub(crate) mod application;
 pub use application::{Child, attach};
 pub mod catalog;
 pub mod catchup;
+mod clock;
 #[path = "../config.rs"]
 pub mod config;
 mod create;

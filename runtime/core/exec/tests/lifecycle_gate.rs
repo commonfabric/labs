@@ -1590,7 +1590,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     let compiled = compiler::compile(
         r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
     export const Lookup=pattern<{ text: PerSpace<string> },{ pending:boolean }>(state=>({
-      pending:embed({sink:"encoder",text:state.text,freshness_interval_ms:1000}).pending
+      pending:embed({sink:"encoder",text:state.text,freshness_interval_ms:60000}).pending
     }));"#,
     );
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();

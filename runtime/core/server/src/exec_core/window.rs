@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     describe::Delivery,
-    directory::Peer,
+    directory::{Peer, application::ProviderExpiry},
     protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, call},
 };
 use commonfabric_core_exec::{
@@ -388,6 +388,8 @@ impl Window {
 #[derive(Clone)]
 pub(crate) struct Rendered {
     pub missing_requests: Vec<crate::directory::application::Missing>,
+    /// The last whole second for which every input is current.
+    pub expiry: ProviderExpiry,
     pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,
