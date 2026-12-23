@@ -1783,7 +1783,7 @@ impl Schema<'_> {
             TemplateNode::Hole { hole } => {
                 let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
-                    !matches!(self.ty(hole.ty)?, TypeDef::Principal)
+                    !matches!(self.ty(hole.ty)?, TypeDef::Principal | TypeDef::Opaque)
                         && matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
                 )?;

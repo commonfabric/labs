@@ -15,6 +15,11 @@ impl<'a> Checker<'a, '_> {
                     };
                     let shown = self.expr(x, None)?;
                     let value = shown.present();
+                    if matches!(&value, T::Array(item, _) if item.present() == T::Opaque)
+                        || value == T::Opaque
+                    {
+                        return Err(self.error(x.span(), UNKNOWN));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }

@@ -1,5 +1,5 @@
-//! Lowers `JSON.parse` and `JSON.stringify` with the shape of the declared
-//! type. Plan types omit the field names and literal values that JSON needs.
+//! Lowers `JSON.parse`, `decode` and `JSON.stringify` with the shape of the
+//! declared type. Plan types omit the field names and literal values that JSON needs.
 
 use super::*;
 
@@ -49,7 +49,8 @@ impl<'a> Lower<'a, '_> {
         let value = value.ok_or_else(|| f.fail("expected the result of decode"))?;
         let (shape, _) = self.json_shape(f, &value.ty)?;
         let ty = self.scalar(&declared)?;
-        let item = self.expr(f, argument)?;
+        let unknown = self.ty(TypeDef::Opaque);
+        let item = self.expected(f, argument, unknown)?;
         Ok(f.push(
             ty,
             Operation::Library {

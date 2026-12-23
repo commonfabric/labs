@@ -624,11 +624,15 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         match op {
-            "===" | "!==" if [&l, &r].iter().any(|t| t.present() == T::Opaque) => Err(self.error(
-                s,
-                "a value of type `unknown` cannot be compared. Check it with \
-                 `decode<Order>(item)`, and compare the value",
-            )),
+            "===" | "!=="
+                if [&l, &r].iter().any(|t| t.present() == T::Opaque)
+                    && !matches!(
+                        (&l, &r),
+                        (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+                    ) =>
+            {
+                Err(self.error(s, UNKNOWN))
+            }
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
@@ -714,11 +718,14 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = if ty.present() == T::Opaque {
+                            UNKNOWN
+                        } else {
+                            "expected printable scalar. Use cf-principal to display a principal"
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String

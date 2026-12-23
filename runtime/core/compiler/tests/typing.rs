@@ -511,7 +511,8 @@ fn json_parse_reads_only_types_that_json_can_write() {
 fn decode_reads_an_unknown_value_as_a_written_type() {
     let prefix = "import {decode, type Principal} from '@commonfabric/pattern-language'; \
         interface Item { name: string; note?: string } ";
-    let unknown = "decode reads a value of type `unknown`";
+    let unknown = "Only a value from parsed JSON can have the type `unknown`";
+    let absent = "This value of type `unknown` can be absent. Compare it with `undefined` first.";
     let types = "decode reads booleans, numbers, strings, and arrays";
     for (body, message) in [
         (
@@ -533,6 +534,28 @@ fn decode_reads_an_unknown_value_as_a_written_type() {
         ),
         ("return decode<Item>('{}')", Some(unknown)),
         ("return decode<Item>([x])", Some(unknown)),
+        ("return decode<Item>([x].at(0))", Some(absent)),
+        (
+            "const made: unknown = 1; return JSON.stringify(made)",
+            Some(unknown),
+        ),
+        (
+            "const both: unknown[] = [x, 1]; return JSON.stringify(both)",
+            Some("`unknown` covers every value"),
+        ),
+        ("return x ?? 1", Some("`unknown` covers every value")),
+        (
+            "return decode<unknown | null>(x)",
+            Some("`unknown` covers every value"),
+        ),
+        (
+            "return decode<string | unknown>(x)",
+            Some("`unknown` covers every value"),
+        ),
+        (
+            "const first = [x].at(0); return first === undefined ? 'none' : JSON.stringify(first)",
+            None,
+        ),
         ("return decode<Principal>(x)", Some(types)),
         ("return decode<Item | undefined>(x)", Some(types)),
         ("return decode<bigint>(x)", Some(types)),

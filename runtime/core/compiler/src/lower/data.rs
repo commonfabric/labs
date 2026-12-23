@@ -1235,6 +1235,7 @@ impl<'a> Lower<'a, '_> {
                 yes.trace = v.trace;
                 Ok(yes)
             }
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("unsupported truth value")),
         }
     }

@@ -612,7 +612,7 @@ impl<'a> Schema<'a> {
                             shape: JsonShape::Nullable { .. },
                             ..
                         }
-                    ),
+                    ) && !matches!(self.ty(types[&1])?, TypeDef::Opaque),
                     InvalidConstant,
                 )
             }
@@ -650,8 +650,10 @@ impl<'a> Schema<'a> {
                     let Constant::Json { shape, .. } = self.constant(*id)? else {
                         return Err(InvalidConstant);
                     };
+                    // An opaque case would match every value.
                     require(
-                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. })
+                            && !matches!(self.ty(*ty)?, TypeDef::Opaque),
                         InvalidConstant,
                     )
                 })

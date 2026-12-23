@@ -143,7 +143,9 @@ a service for small pages, or for only the fields that you use, if it can send
 more.
 
 One item that does not match refuses the whole text. To keep the others, declare
-the items as `unknown` and check each one with `decode`:
+the items as `unknown` and check each one with `decode`. Nothing else can be
+done with an `unknown` value, except to write it with `JSON.stringify` or, if it
+can be absent, to compare it with `undefined`:
 
 ```tsx
 // Shown as a compiled pattern.

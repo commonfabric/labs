@@ -129,7 +129,9 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
         "s.text = page.items.map((entry) => read(entry)).join(' ');",
         "for (const entry of page.items) s.text += read(entry);",
         "s.text = page.next === undefined ? 'last' : read(page.next);",
-        "s.text = JSON.stringify([page.next, item, page]);",
+        "s.text = JSON.stringify([page.next, item]) + JSON.stringify({ item, page });",
+        "const last = page.items.at(-1); s.text = last === undefined ? 'none' : read(last);",
+        "const found = page.items.find((entry) => read(entry) === 'a'); if (found !== undefined) s.text = read(found);",
         "const whole: unknown = JSON.parse(event.text); s.text = read(whole);",
     ] {
         let compiled = parity(&source("", "", body));
@@ -138,38 +140,100 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
             "{body}: {compiled:?}"
         );
     }
-    let compared = "a value of type `unknown` cannot be compared";
-    let stored = "`unknown` in raw cannot be stored, sent or shown";
-    for (fields, event, body, message) in [
-        ("raw?: unknown", "", "", stored),
-        ("raw: unknown[]", "", "", stored),
-        ("", "raw: unknown", "", stored),
-        ("", "", "if (item === page.next) s.text = 'same';", compared),
-        ("", "", "if (item === 'a') s.text = 'a';", compared),
-        ("", "", "if (page.items.includes(item)) s.text = 'in';", "?"),
-        ("", "", "if (item) s.text = 'some';", "?"),
-        ("", "", "s.text = `${item}`;", "expected printable scalar"),
-        ("", "", "s.text = String(item);", "?"),
-        ("", "", "s.text = item;", "is not assignable to"),
-        ("", "", "const made: unknown = 1; s.text = read(made);", "?"),
-        ("", "", "s.text = read('a');", "?"),
-        ("", "", "const seen = new Set<unknown>();", "?"),
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    let made = "Only a value from parsed JSON can have the type `unknown`";
+    for body in [
+        "if (item === page.next) s.text = 'same';",
+        "if (item === 'a') s.text = 'a';",
+        "if (page.items.includes(item)) s.text = 'in';",
+        "if (item) s.text = 'some';",
+        "if (page.next) s.text = 'some';",
+        "s.text = `${item}`;",
+        "s.text = String(item);",
+        "s.text = item;",
+        "s.text = page.items.join(' ');",
+        "s.text = [...page.items].sort().map(read).join(' ');",
+    ] {
+        refused_with(&source("", "", body), check, body);
+    }
+    for (body, message) in [
+        ("const made: unknown = 1; s.text = read(made);", made),
+        ("s.text = read('a');", made),
+        ("s.text = read(page.next);", "can be absent"),
         (
-            "",
-            "",
-            "s.text = [...page.items].sort().map(read).join(' ');",
-            "?",
+            "s.text = JSON.stringify([item, page]);",
+            "`unknown` covers every value",
+        ),
+        (
+            "const seen = new Set<unknown>(); s.text = String(seen.size);",
+            check,
         ),
     ] {
-        let CompileResponse::Rejected(errors) = parity(&source(fields, event, body)) else {
-            panic!("accepted {fields} {event} {body}")
-        };
-        println!("{body}: {errors:?}");
-        assert!(
-            message == "?" || errors[0].message.contains(message),
-            "{fields} {event} {body}: {errors:?}"
-        );
+        refused_with(&source("", "", body), message, body);
     }
+    for (fields, event) in [
+        ("raw?: unknown", ""),
+        ("raw: unknown[]", ""),
+        ("", "raw: unknown"),
+    ] {
+        let stored = "`unknown` in raw cannot be stored, sent or shown";
+        refused_with(&source(fields, event, ""), stored, fields);
+    }
+}
+
+#[test]
+fn an_unknown_value_is_not_shown_exported_or_requested() {
+    let source = |types: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{decode,fetchJson,pattern,type PatternState,UI}} from '@commonfabric/pattern-language';
+type State = {{ text: string }};
+{types}
+export default pattern((s: PatternState<State>) => {{
+    const page: Page = JSON.parse(s.text);
+    return {{ {body} }};
+}});"#
+        ))
+    };
+    let page = "type Page = { items: unknown[]; first: unknown };";
+    let check = "Check a value of type `unknown` with `decode<Order>(item)`";
+    for body in [
+        "[UI]: <p>{page.first}</p>",
+        "[UI]: <p>{page.items}</p>",
+        "[UI]: <p>{page.items.at(0)}</p>",
+        "[UI]: <p title={page.first}>a</p>",
+        "[UI]: <ul>{page.items.map((item) => <li>{item}</li>)}</ul>",
+        "first: page.first",
+        "items: page.items",
+        "answer: fetchJson<unknown>({ url: '/a' }).error ?? ''",
+        "answer: fetchJson<{ items: unknown[] }>({ url: '/a' }).error ?? ''",
+    ] {
+        refused_with(&source(page, body), check, body);
+    }
+    let shown = "[UI]: <ul>{page.items.map((item) => {
+        const read = decode<{ id: string }>(item);
+        return <li>{read.status === 'fulfilled' ? read.value.id : read.reason}</li>;
+    })}</ul>";
+    let compiled = parity(&source(page, shown));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+    // An interface declares a row, whose fields are stored.
+    let row = page.replace("type Page =", "interface Page");
+    refused_with(
+        &source(&row, "count: page.items.length"),
+        "with `type`",
+        "interface",
+    );
+}
+
+#[track_caller]
+fn refused_with(request: &CompileRequest, message: &str, case: &str) {
+    let CompileResponse::Rejected(errors) = parity(request) else {
+        panic!("accepted {case}")
+    };
+    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
 }
 
 #[test]

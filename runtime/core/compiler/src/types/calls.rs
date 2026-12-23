@@ -273,6 +273,7 @@ impl<'a> Checker<'a, '_> {
                     "String" if matches!(t, T::Principal) => {
                         Err(self.error(s, "use cf-principal to display a principal"))
                     }
+                    _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
                     _ => Err(self.error(s, "invalid scalar conversion")),
                 }
             }
@@ -759,12 +760,7 @@ impl<'a> Checker<'a, '_> {
                 T::Vector(T::Literal("numbers".into()).into())
             }
             ("decode", [ty], [x]) => {
-                if self.expr(x, None)? != T::Opaque {
-                    return Err(self.error(
-                        s,
-                        "decode reads a value of type `unknown`. Give the items that you check this type, as in `{ items: unknown[] }`",
-                    ));
-                }
+                self.checked(x, &T::Opaque)?;
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }

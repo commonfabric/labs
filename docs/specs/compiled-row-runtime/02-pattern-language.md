@@ -371,8 +371,9 @@ State is declared by TypeScript types, and by nothing else.
   `orders.find((o) => o.number === typed)`. The number is a field like any
   other, and uniqueness is kept by the handler that assigns it.
 - **LANG-21.** A value from outside, such as a fetched document, is decoded
-  against a declared type where it enters, or kept as an opaque value. An
-  opaque value holds no reference, and no query selects on its content.
+  against a declared type where it enters. An item of parsed JSON can have the
+  type `unknown` until `decode` checks it (LANG-142). It holds no reference,
+  and it is not stored, so no query selects on its content.
 - **LANG-22.** A reference into another space is typed by the row type or
   the exported interface it refers to. The consumer does not restate the
   provider's fields. A pattern's module does not change the declarations of
@@ -1694,9 +1695,15 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - A value of type `unknown` keeps the JSON text that `JSON.stringify` would
     write for it. A record's fields are in the order of their names, and `-0`
     is `0`. `decode` and `JSON.stringify` are the operations that read it. It
-    cannot be compared, stored, sent or shown.
+    cannot be compared, stored, sent or shown, except that a value which can be
+    absent is compared with `undefined`.
+  - Only `JSON.parse` and `decode` make a value of type `unknown`. No other
+    value converts to it, and it covers `null`, so a union does not contain it.
+    The compiler applies these rules. A plan gives such a value the type
+    `Opaque`, whose content no instruction but the two operations reads.
   - The work follows the length of the item's text. `JSON.parse` and `decode`
-    each read it once.
+    each read it once. One event can decode 4,096 items with three short fields
+    each.
 
 ### The standard library
 

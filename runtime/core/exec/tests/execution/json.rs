@@ -139,10 +139,9 @@ impl App {
             .0
     }
 
-    /// Runs each function from text to text on a private text in both
-    /// executors, which give one result, label and use of fuel. Returns the
-    /// number of functions.
-    pub(super) fn compare_executors(&mut self, source: &str) -> usize {
+    /// Runs each function of one text on a private text in both executors,
+    /// which give one result, label and use of fuel. Returns the results.
+    pub(super) fn compare_executors(&mut self, source: &str) -> Vec<Result<Datum, String>> {
         let verified = self.installed.verified();
         let plan = verified.executable();
         let is_text = |ty: TypeId| plan.types[ty.0 as usize] == TypeDef::String;
@@ -152,8 +151,8 @@ impl App {
                 let signature = plan.functions[id.0 as usize].signature;
                 matches!(
                     &plan.types[signature.0 as usize],
-                    TypeDef::Signature { parameters, result }
-                        if matches!(parameters.as_slice(), [ty] if is_text(*ty)) && is_text(*result)
+                    TypeDef::Signature { parameters, .. }
+                        if matches!(parameters.as_slice(), [ty] if is_text(*ty))
                 )
             })
             .collect();
@@ -173,7 +172,8 @@ impl App {
             &bindings,
             &authority,
         );
-        for &id in &functions {
+        let mut results = vec![];
+        for id in functions {
             let args = vec![Datum::new(text(source), private.clone())];
             let expected = oracle_run(&evaluator, id, &args, &mut self.labels);
             let actual = evaluator
@@ -186,8 +186,9 @@ impl App {
             );
             assert_eq!(actual.fuel_used, expected.fuel_used);
             assert_eq!(actual.fuel_label, expected.fuel_label);
+            results.push(actual.result.map_err(|error| format!("{error:?}")));
         }
-        functions.len()
+        results
     }
 
     /// The text that a run wrote to a field.
@@ -472,6 +473,95 @@ fn decode_gives_a_value_or_a_reason_for_each_item() {
         run.result.unwrap_err().fault,
         RunFault::FailedAssertion("JSON.parse at item: expected a value, found nothing".into())
     );
+}
+
+#[test]
+fn both_executors_decode_an_item_and_label_every_part_of_the_result() {
+    let mut app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        const order = (text: string) => {
+            const item: unknown = JSON.parse(text);
+            return decode<{ id: string; lines: (number | null)[] }>(item);
+        };
+        const copy = (text: string): string => {
+            const page: { items: unknown[]; next?: unknown } = JSON.parse(text);
+            return JSON.stringify(page) + page.items.length + (page.next === undefined);
+        };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const read = order(text);
+            s.out = read.status === "fulfilled" ? read.value.id : copy(text) + read.reason;
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    fn labels(datum: &Datum, found: &mut Vec<TimedLabel>) {
+        found.push(datum.label.clone());
+        match &*datum.value {
+            Value::Union { payload, .. } => labels(payload, found),
+            Value::Record(fields) => fields.values().for_each(|field| labels(field, found)),
+            Value::Array(items) => items.iter().for_each(|item| labels(item, found)),
+            _ => {}
+        }
+    }
+    // The union, its record, the status, and the value with its parts or the reason.
+    for (source, parts, copied) in [
+        (r#"{"id":"a","lines":[1,null]}"#, 8, false),
+        (r#"{"id":1,"items":[{"b":1,"a":-0},null]}"#, 4, true),
+        (r#"{"items":[],"next":null}"#, 4, true),
+        ("[", 0, false),
+    ] {
+        let results = app.compare_executors(source);
+        assert_eq!(results.len(), 2, "{source}");
+        let mut found = vec![];
+        for result in results.iter().flatten() {
+            if matches!(&*result.value, Value::Union { .. }) {
+                labels(result, &mut found);
+            }
+        }
+        assert_eq!(found.len(), parts, "{source}");
+        for label in found {
+            let label = app.labels.resolve(&label).unwrap();
+            assert_eq!(
+                label.confidentiality(),
+                &[vec![Atom::User("alice".into())]],
+                "{source}"
+            );
+        }
+        let texts = results.iter().flatten();
+        let texts = texts.filter(|result| matches!(&*result.value, Value::Text(_)));
+        assert_eq!(texts.count(), usize::from(copied), "{source}");
+    }
+}
+
+#[test]
+fn a_handler_decodes_a_page_of_the_most_items() {
+    let item = |id| format!(r#"{{"id":"order-{id:04}","loaves":2,"note":"by noon today"}}"#);
+    let items: Vec<_> = (0..4096).map(item).collect();
+    let source = format!(r#"{{"items":[{}]}}"#, items.join(","));
+    let mut app = App::new(
+        r#"
+        import {decode, handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, "">; loaves: Default<number, 0> };
+        type Order = { id: string; loaves: number; note: string };
+        const load = handler<{text: string}, State>(({text}, s) => {
+            const page: { items: unknown[] } = JSON.parse(text);
+            let loaves = 0;
+            for (const item of page.items) {
+                const order = decode<Order>(item);
+                if (order.status === "fulfilled") loaves += order.value.loaves;
+            }
+            s.out = String(loaves);
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, loaves: s.loaves, load: load(s)}));
+        "#,
+    );
+    let run = app.load(&source);
+    let used = run.fuel_used - 2 * source.len() as u64;
+    assert!(run.result.is_ok(), "{used}: {:?}", run.result);
+    assert_eq!(app.written(&run, "out"), text("8192"));
+    assert!(used < 900_000, "{used} for {}", source.len());
 }
 
 #[test]
