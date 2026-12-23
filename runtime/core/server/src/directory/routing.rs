@@ -6505,13 +6505,14 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
         let (_browser_lease, mut browser, mut view_out) = connect(&host);
         Arc::get_mut(&mut browser).unwrap().engine = true;
         let dir = tempfile::tempdir()?;
-        let space = SigningKey::from_seed(&[3; 32]).did().digest();
+        let key = SigningKey::from_seed(&[3; 32]);
+        let id = key.did().digest();
         let gate = Arc::new(RecordingGate {
             table: GateTable::default(),
-            file: super::super::sharded_path(&dir.path().join("data"), space).join("space.sqlite"),
+            file: super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite"),
             finished: Default::default(),
         });
-        gate.table.open(&crate::auth::did(&space), 1);
+        gate.table.open(&crate::auth::did(&id), 1);
         let directory = super::super::Directory::gated(
             dir.path(),
             super::super::CreationPolicy {
@@ -6520,29 +6521,39 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
             },
             Some(gate.clone()),
         )?;
-        let (id, _) = create_seeded(&directory, &owner, 3)?;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), PLAN.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("failed to compile PLAN");
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        let lineage = plan.header.lineage;
+        // A space accepts a root of the lineage that its genesis names.
+        let mut genesis = commonfabric_core_abi::space::Genesis {
+            space_id: id,
+            first_owner: owner.session.principal.0,
+            root: Some(lineage),
+            created_at_ms: 0,
+            space_key: vec![],
+            signature: vec![],
+        };
+        genesis.sign(&key).unwrap();
+        directory.create(owner.session.principal, &genesis)?;
         let shared = &directory.shared;
         let (instance, view) = {
             let mut turn = shared.turn(id).await?;
             turn.slot.wake(shared, id)?;
             let live = turn.slot.live.as_mut().unwrap();
-            let request = CompileRequest {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), PLAN.into())].into(),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            };
-            let CompileResponse::Analyzed {
-                executable: Some(compiled),
-                ..
-            } = compile_in_process(&request)
-            else {
-                panic!("failed to compile PLAN");
-            };
-            let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
-            let lineage = plan.header.lineage;
             live.save_system(owner.session, lineage, request, compiled)?;
             let instance = *live
                 .core

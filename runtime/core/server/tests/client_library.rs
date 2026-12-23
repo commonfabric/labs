@@ -581,11 +581,12 @@ async fn an_engine_session_calls_an_export_after_another_session_saves_a_version
 
 /// The commits that leave an open view's engine attached. Each call leaves the
 /// image at the durable head, so each commit in turn is the only one the next
-/// call must account for.
+/// call must account for. The refused verb comes first, because one that
+/// follows a row write closes the open view.
 const OUTSIDE: [Outside; 4] = [
+    Outside::RefusedVerb,
     Outside::Root,
     Outside::NewLineage,
-    Outside::RefusedVerb,
     Outside::SourceOnlySave,
 ];
 
