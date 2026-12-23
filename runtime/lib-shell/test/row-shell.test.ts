@@ -872,6 +872,26 @@ describe("Compiled-row shell", () => {
     expect(sent).toEqual(burst.map(encodeMessage));
   });
 
+  it("reports a failure to send the waiting events of a closing tab", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: unknown[] = [];
+    peer.report = (error) => reported.push(error);
+    const closed = new Error("The socket is closed");
+    let sent = 0;
+    peer.send = () => {
+      if (++sent > 16) throw closed;
+      return true;
+    };
+    await original.boot();
+    for (let i = 0; i < 20; i++) {
+      const clientEventId = i.toString(16).padStart(2, "0");
+      original.submit({ ...events[0], clientEventId }, "Step");
+    }
+    expect(reported).toEqual([]);
+    original.close();
+    expect(reported).toEqual([closed]);
+  });
+
   it("requires a fresh gesture for a review queued behind a busy write", async () => {
     const { original, peer, events, sent } = run(disk());
     const queries: string[] = [];
