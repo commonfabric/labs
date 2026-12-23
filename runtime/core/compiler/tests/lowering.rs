@@ -2923,7 +2923,7 @@ fn for_each_does_not_authorize_state_writes_in_a_projection() {
 }
 
 #[test]
-fn indexed_query_results_require_an_explicit_snapshot() {
+fn a_callback_with_an_index_reads_the_whole_collection() {
     let source = r#"
         import {pattern,type PatternState} from '@commonfabric/pattern-language';
         interface Item {n:number}
@@ -2931,11 +2931,18 @@ fn indexed_query_results_require_an_explicit_snapshot() {
             result:s.items.slice(1).map((x,i)=>i+x.n)
         }));
     "#;
-    let diagnostic = refused(&request(source), "PLAN-61");
-    assert!(diagnostic.message.contains("Array.from"));
-    accepted(&request(
-        &source.replace("s.items.slice", "Array.from(s.items).slice"),
-    ));
+    let operators = |source: &str| {
+        let (analyzed, plan) = accepted(&request(source));
+        assert!(analyzed.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        nodes
+            .map(|node| std::mem::discriminant(&node.operator))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        operators(source),
+        operators(&source.replace("s.items.slice", "Array.from(s.items).slice"))
+    );
 }
 
 #[test]
@@ -8157,7 +8164,7 @@ fn assert_separate_equality_index(plan: &ExecutablePlan) {
 
 #[test]
 fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
-    use commonfabric_core_ir::plan::TypeDef;
+    use commonfabric_core_ir::plan::{Operator, Text};
 
     let (_, plan) = accepted(&request(
         r#"import {pattern,type PatternState,type Default,type PerSpace,type Principal,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
@@ -8172,20 +8179,19 @@ fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
             };
         });"#,
     ));
-    let view = plan
-        .views
-        .values()
-        .find(|view| {
-            matches!(
-                &plan.types[view.row_type.0 as usize],
-                TypeDef::Row { fields } if fields.values().any(|f| matches!(&plan.types[f.ty.0 as usize], TypeDef::Array { .. }))
-            )
-        })
-        .expect("expected spaceActReceipts singleton array export");
-    let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
-        panic!("expected row type");
-    };
-    assert_eq!(fields.len(), 1);
+    let (view, _) = plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, output)| output.name.current == Text::from("spaceActReceipts"))
+        .unwrap();
+    let query = &plan.queries[&plan.views[view].query];
+    assert!(
+        query
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::Scan { .. }))
+    );
     assert!(plan.interface.index_reads.is_empty());
 }
 
