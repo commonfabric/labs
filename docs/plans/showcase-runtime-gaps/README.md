@@ -21,7 +21,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
-| 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ✅ | #10891 | `51d3b8feec` | ☐ | ☐ | the browser cases pass; not confirmed yet, because the server does not compile at this commit (`follow/stage.rs:251`) |
+| 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ✅ | #10891 | `25cb7e1188` | ✅ | ☐ | `6eb0cd55a5` only merges `main` into it |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | in review; contains #10891, which has to merge first |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | answered (Topic, comment 6): refuse every gesture while something around the embedded view is scaled, turned or skewed, and allow only a plain move. Free to build; merges after #10891 and item 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
@@ -258,8 +258,9 @@ covers the pattern around it and takes its presses. `main` has the fault too, in
 - [x] A browser test in which the inner button is larger than its view and the outer pattern gets its own press. The test
   fails without the clip.
 - [x] The same with `position:fixed`, and with a view inside an embedded view.
-- [ ] A select, a menu, a popover, a dialog and a review dialog inside an embedded view open where they should and can be used,
-  both the kind drawn in the page and the kind in the top layer. What is cut off is listed.
+- [x] A select, a menu, a popover, a dialog and a review dialog inside an embedded view open where they should and can be used,
+  both the kind drawn in the page and the kind in the top layer. What is cut off is listed. (Select and dialog: run in Chrome.
+  Review dialog: checked by reading. A menu drawn in the page is cut off at the edge, as #10891 says.)
 
 ### 4. Shapes and colors in a drawing follow data
 
