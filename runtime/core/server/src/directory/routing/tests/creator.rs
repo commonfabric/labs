@@ -108,7 +108,8 @@ impl Shelves {
         peer.ids.lock().unwrap().sent(space, instance);
         let shelf = Argument::ExternalInstance { space, instance };
         let link = (n, "link", Some(shelf));
-        reader.call(&self.directory.shared, &mut turn, link, peer)
+        reader.call(&self.directory.shared, &mut turn, link, peer)?;
+        finish(&self.directory.shared, &mut turn)
     }
 
     /// Adds a row to the other space.
