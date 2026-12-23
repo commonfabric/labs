@@ -24,8 +24,10 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+mod temporal;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
+pub(crate) use temporal::{DateUse, Temporal};
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
@@ -132,6 +134,9 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+    /// A value of the standard `Temporal` object, and the constructor of one.
+    Temporal(Temporal),
+    Constructor(Temporal),
 }
 /// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -443,6 +448,8 @@ impl Ty {
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+            Self::Temporal(kind) => kind.name(),
+            Self::Constructor(_) => "Binding",
         }
     }
 }
@@ -636,7 +643,8 @@ pub(crate) struct Facts<'a> {
     pub expressions: Map<(String, u32, u32), Ty>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    /// Calls and properties that `dates.ts` answers, by their place.
+    pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
