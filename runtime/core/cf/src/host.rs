@@ -125,13 +125,10 @@ pub fn init(args: &Init, development: bool) -> Result<Value> {
         keys::private(&dir.join(".gitignore"), b"*\n")?;
     }
     let did = keys::generate(&seed)?;
-    let mut settings = json!({
+    let settings = json!({
         "listen":args.listen, "data_dir":"data", "server":did,
         "signing_seed_file":"deployment.seed"
     });
-    if development {
-        settings["acts_for_ms"] = json!(DAY);
-    }
     keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
     keys::private(&config, &serde_json::to_vec_pretty(&settings)?)?;
     Ok(json!({"status":"committed","config":config,"deployment":did}))
@@ -316,12 +313,6 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// When an agent link issued at `issued` ends. `init` caps an acts-for link's
-/// lifetime at one day, counted from when the link becomes valid.
-fn agent_expiry(issued: u64) -> u64 {
-    space::valid_from(issued) + DAY
-}
-
 /// The entry a harness profile lists under `providers` to act on the home's
 /// root as the delegated agent. It holds paths to the key and link, and
 /// neither one's content. It allows only the tools that every target offers.
@@ -387,7 +378,7 @@ async fn setup(
             home: home.clone(),
             delegate: keys::signer(Some(&agent))?.did().to_string(),
             acts_for: true,
-            expires: Some(agent_expiry(now())),
+            expires: Some(space::valid_from(now()) + ready.acts_for_ms),
             no_expiry: false,
             grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
             out: out.clone(),
@@ -440,18 +431,6 @@ mod tests {
         fs::remove_file(dir.path().join("assets/map.js")).unwrap();
         assert!(!complete(&build, dir.path()));
         assert!(!complete(&json!({"files":[]}), dir.path()));
-    }
-
-    #[test]
-    fn an_agent_link_lives_no_longer_than_dev_admits() {
-        let dir = tempfile::tempdir().unwrap();
-        init(&sample_init(dir.path().to_owned()), true).unwrap();
-        let settings: Value =
-            serde_json::from_slice(&fs::read(dir.path().join("server.json")).unwrap()).unwrap();
-        let issued = 1_766_000_123_456;
-        let lifetime = agent_expiry(issued) - space::valid_from(issued);
-        assert!(lifetime <= settings["acts_for_ms"].as_u64().unwrap());
-        assert!(agent_expiry(issued) > issued + DAY - 120_000);
     }
 
     #[test]

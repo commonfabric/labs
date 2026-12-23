@@ -38,6 +38,11 @@ pub trait Revocations: Send + Sync {
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
+/// The longest lifetime of a delegation of any kind that a server accepts by
+/// default, 30 days in milliseconds. A revocation ends a delegation sooner
+/// (IDENT-18).
+pub const DEFAULT_LIFETIME_MS: u64 = 30 * 86_400_000;
+
 /// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
 #[derive(Clone)]
 pub struct Policy {
@@ -85,9 +90,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 30 * 86_400_000,
-            acts_for_ms: 3_600_000,
-            reads_for_ms: 30 * 86_400_000,
+            represents_ms: DEFAULT_LIFETIME_MS,
+            acts_for_ms: DEFAULT_LIFETIME_MS,
+            reads_for_ms: DEFAULT_LIFETIME_MS,
             revocations: Arc::new(Local::default()),
         }
     }

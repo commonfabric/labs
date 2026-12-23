@@ -892,6 +892,32 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
 }
 
 #[test]
+fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let agent = did(2);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ]);
+    let link = Delegation::decode(&fs::read(s.dir.path().join("agent.link")).unwrap()).unwrap();
+    assert_eq!(link.kind, Kind::ActsFor);
+    assert_eq!(link.expires, Some(link.not_before + 30 * 86_400_000));
+    let read = ["members", home, "--delegation", "agent.link"];
+    s.run(2, &read, 0);
+    s.ok(&["delegation", "revoke", home, &hex::encode(link.id)]);
+    let refused = s.command(2, &read).output().unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();

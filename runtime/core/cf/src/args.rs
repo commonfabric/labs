@@ -147,8 +147,9 @@ pub enum Delegation {
     Issue {
         home: String,
         delegate: String,
-        /// Absolute Unix time in milliseconds for a device or agent link
-        #[arg(long, required_unless_present = "no_expiry")]
+        /// Absolute Unix time in milliseconds for a device or agent link.
+        /// An agent link lasts 30 days by default.
+        #[arg(long, required_unless_present_any = ["no_expiry", "acts_for"])]
         expires: Option<u64>,
         /// Give a person full control of a new profile until revocation.
         /// Verify access before discarding the profile key.
@@ -285,7 +286,7 @@ pub struct Serve {
 
 #[derive(Args)]
 pub struct Dev {
-    /// Issue a one-day delegation to a local agent
+    /// Issue a delegation to a local agent
     #[arg(long)]
     pub agent: bool,
     #[arg(long, default_value_t = 8090)]

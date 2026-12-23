@@ -6,6 +6,7 @@ use commonfabric_core_client::{
 use commonfabric_core_identity::{
     Delegation as Link, Kind, Revocation, Scope, Target, parse_mldsa65_did,
 };
+use commonfabric_core_server::lifecycle::chain::DEFAULT_LIFETIME_MS;
 use serde_json::{Value, json};
 
 use crate::{
@@ -106,6 +107,8 @@ pub(crate) async fn delegate(
             }
             // The home writer checks uses at the server's one-second event time.
             let issued = now();
+            let expires =
+                expires.or_else(|| acts_for.then(|| valid_from(issued) + DEFAULT_LIFETIME_MS));
             if expires.is_none() && (!no_expiry || kind != Kind::Represents || scope != Scope::ALL)
             {
                 return Err(usage("Only a full profile control statement may omit expiry").into());
@@ -120,7 +123,7 @@ pub(crate) async fn delegate(
                 kind,
                 scope,
                 valid_from(issued),
-                *expires,
+                expires,
             )?;
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;

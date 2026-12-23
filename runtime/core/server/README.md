@@ -171,10 +171,12 @@ Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
 `acts_for_ms` and `reads_for_ms`. Each has the same environment override
 convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`. The
-`represents_ms` and `reads_for_ms` caps each default to 2,592,000,000 ms (30
-days). The browser shell issues device and profile read grants for that
-lifetime. A lower cap rejects the corresponding grants. `lifetime_ms` controls
-the session renewal schedule separately.
+`represents_ms`, `acts_for_ms` and `reads_for_ms` caps each default to
+2,592,000,000 ms (30 days). The browser shell issues device and profile read
+grants for that lifetime, and `cf delegation issue --acts-for` issues agent
+links for it. A lower cap rejects the corresponding grants. A person who revokes
+a delegation ends its sessions at once, whatever its remaining lifetime.
+`lifetime_ms` controls the session renewal schedule separately.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.

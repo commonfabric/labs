@@ -201,10 +201,10 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
-  accepts for each kind. A statement is tested against the time of the
-  event or the read it is used for
-  ([SERVER-16](11-server-host.md#sessions)), not against
-  the time the session opened.
+  accepts for each kind. The bound is 30 days where the configuration states
+  none. A statement is tested against the time of the event or the read it is
+  used for ([SERVER-16](11-server-host.md#sessions)), not against the time
+  the session opened.
 - **IDENT-30.** Every delegation except a control statement names one
   server, by the identity its deployment signs with
   ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
@@ -622,8 +622,11 @@ social space, and a profile exists so that it does not.
   receives `closing` with the reason `authority`, the event is refused,
   and a new session with the same chain is refused, before and after a
   restart of the server and after a restore of a backup taken before the
-  revocation. A delegation that expires while its session is open stops
-  at the first use after the expiry, by the event's time.
+  revocation. An idle agent's session under an `acts-for` delegation of 30
+  days, which a server accepts by default, ends in the same way, and a new
+  one is refused before and after a restart. A longer delegation is refused.
+  A delegation that expires while its session is open stops at the first use
+  after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
@@ -815,5 +818,3 @@ them: the owner has ruled on it (D37), and it is a row of
   the length of one request is a rule of
   [Effects and agents](10-effects-and-agents.md#open-questions) and of the
   specification.
-- **The lifetime a server accepts** for each kind of delegation is
-  configuration with no default.

@@ -21,8 +21,10 @@ Restarts reuse the deployment and the installed root. Keep the deployment
 seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
-and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. It writes the matching
+and issues an acts-for delegation in `~/.cf/agent.link`, scoped to
+the home space with further delegation disabled. The delegation lasts as
+long as the deployment accepts, which is 30 days unless `acts_for_ms` in
+`.cf/dev/server.json` states another limit. The command writes the matching
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
@@ -771,7 +773,7 @@ confirmation prevents submission.
 
 ## Delegation
 
-`delegation issue HOME DID --out FILE --expires MS [--acts-for]
+`delegation issue HOME DID --out FILE [--expires MS] [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
 private binary file before asking the home space to record it. The link
 names the server the command is connected to, and no other server accepts it
@@ -789,17 +791,20 @@ the chain. The session acts only as the profile. Verify that the person can
 open the profile, then discard the profile key. The command does not delete
 your key file.
 
-Use `--expires` for devices and agents. The server checks its lifetime
-limits on each finite link. To accommodate clock skew, the command sets
-`notBefore` one minute before issuance, rounded down to a whole second.
-This margin counts toward the lifetime limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`, `--acts-for`
-and `--grant-scope`.
+A device link requires `--expires`. An agent link, which `--acts-for`
+selects, lasts 30 days without it. The server checks its lifetime limits
+on each finite link, and each limit is 30 days by default. To accommodate
+clock skew, the command sets `notBefore` one minute before issuance,
+rounded down to a whole second. This margin counts toward the lifetime
+limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`,
+`--acts-for` and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate. Run it on the server that the
-link names. A profile control statement names none, so revoke it at the
-profile's home on every server that has one. Release statements that the
-delegate signed before the revocation stay valid.
+signs a revocation for a link or delegate. The server then closes the
+sessions that use the link and opens no new one with it. Run the command on
+the server that the link names. A profile control statement names none, so
+revoke it at the profile's home on every server that has one. Release
+statements that the delegate signed before the revocation stay valid.
 
 An issued file can still authorize
 a session even if recording failed. Treat it as an active delegation.
