@@ -1423,6 +1423,7 @@ async fn only_a_space_the_gate_refuses_is_evicted() {
     let mut route = Route::open(&connection, 1, 10, 1).await;
     let target = (id(10), created(&mut route, 10).await);
     commit(&mut route, target, 1, grant(3)).await;
+    #[cfg(target_os = "linux")]
     let data = &host.own_files(10)[1];
     #[cfg(target_os = "linux")]
     let open = open_files(data);
