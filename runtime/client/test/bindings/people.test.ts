@@ -47,6 +47,14 @@ function host(answer: (reference: PersonReference) => unknown) {
 const settled = () => new Promise((resolve) => setTimeout(resolve));
 
 describe("person references", () => {
+  it("reads the record a compiled template sends by position", () => {
+    expect(personReference({ 0: did })).toEqual({ principal: did });
+    expect(personReference({ 0: "ada@example.com" })).toEqual(ada);
+    expect(personReference({ 0: "" })).toBeUndefined();
+    expect(personReference({ 0: 7 })).toBeUndefined();
+    expect(personReference({ 0: did, 1: "Ada" })).toBeUndefined();
+  });
+
   it("reads a principal or an address and nothing else", () => {
     expect(personReference({ principal: did })).toEqual({ principal: did });
     expect(personReference(ada)).toEqual(ada);

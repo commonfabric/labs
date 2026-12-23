@@ -93,6 +93,15 @@ export function personReference(value: unknown): PersonReference | undefined {
   if (!isPlainObject(value)) return;
   const keys = Object.keys(value);
   if (keys.length !== 1) return;
+  // A compiled template sends a record by position, so both forms arrive as
+  // one unnamed text. A principal's identifier names a principal; any other
+  // text is an address as written. The host's answer decides what is drawn
+  // either way.
+  const sent = ownString(value, "0");
+  if (sent !== undefined) {
+    if (parseDid(sent)) return { principal: sent };
+    return sent && sent.length <= ADDRESS_LIMIT ? { address: sent } : undefined;
+  }
   const principal = ownString(value, "principal");
   if (principal !== undefined) {
     return parseDid(principal) ? { principal } : undefined;
