@@ -2634,14 +2634,16 @@ impl<'a> Lower<'a, '_> {
                     if let Some(param) = body.params.items.get(values.len()) {
                         self.copies_rows(f, arg, &key.0, &param.pattern);
                     }
-                    let nullable = parameter(values.len()).filter(|ty| {
-                        ty.admits_null()
-                            && self
-                                .graph
-                                .checked(&f.file, arg.get_inner_expression().span())
-                                .is_ok_and(Ty::admits_null)
+                    // `undefined` and `null` have no type of their own here.
+                    let declared = parameter(values.len()).filter(|ty| {
+                        self.undefined(f, arg)
+                            || ty.admits_null()
+                                && self
+                                    .graph
+                                    .checked(&f.file, arg.get_inner_expression().span())
+                                    .is_ok_and(Ty::admits_null)
                     });
-                    let v = match nullable {
+                    let v = match declared {
                         Some(ty) => {
                             let ty = self.scalar(ty)?;
                             self.expected(f, arg, ty)?
