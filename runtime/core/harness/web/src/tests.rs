@@ -278,3 +278,62 @@ async fn cancellation_and_deadline_close_the_inflight_socket() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_providers_read_names_the_client_and_returns_other_statuses_without_a_body() {
+    let stub = Stub::new(vec![vec![PUBLIC]; 3]).await;
+    for (reply, expected) in [
+        (
+            "200 OK\r\nContent-Type: application/octet-stream\r\n\r\n\0\u{1}",
+            (200, b"\0\x01".to_vec()),
+        ),
+        (
+            "301 Moved Permanently\r\nLocation: http://127.0.0.1/\r\n\r\nmoved",
+            (301, vec![]),
+        ),
+        (
+            "403 Forbidden\r\nContent-Length: 9\r\n\r\nToo often",
+            (403, vec![]),
+        ),
+    ] {
+        let serve = async {
+            let mut stream = stub.request().await;
+            stream
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (read, ()) = tokio::join!(http::read(&stub, URL, "text/plain", 2), serve);
+        assert_eq!(read.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_providers_read_stays_within_its_reach() {
+    for url in [
+        "http://example.org/",
+        "https://127.0.0.1/",
+        "https://localhost/",
+        "https://169.254.169.254/",
+        "https://user@example.org/",
+    ] {
+        assert_eq!(
+            read(url, "text/plain", 1, Reach::Internet).await,
+            Err(ReadError::Blocked),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://127.0.0.1/",
+        "http://localhost:80/",
+        "http://10.0.0.1:80/",
+        "http://127.0.0.1:80@example.org/",
+        "http://127.0.0.1:0/",
+    ] {
+        assert_eq!(
+            read(url, "text/plain", 1, Reach::Loopback).await,
+            Err(ReadError::Blocked),
+            "{url}"
+        );
+    }
+}

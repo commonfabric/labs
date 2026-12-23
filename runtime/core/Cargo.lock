@@ -1224,11 +1224,13 @@ dependencies = [
  "commonfabric-core-kernel",
  "harness-loop",
  "harness-records",
+ "harness-web",
  "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
+ "time",
  "tokio",
 ]
 

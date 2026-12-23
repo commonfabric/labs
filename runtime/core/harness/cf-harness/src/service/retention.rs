@@ -12,6 +12,7 @@ use crate::{export, private};
 impl Service {
     /// Catch up after downtime before serving requests (RUN-20).
     pub(crate) async fn retain(self: &Arc<Self>) -> Result<(), String> {
+        self.sweep_skills();
         let Some(policy) = &self.retention else {
             return Ok(());
         };
@@ -49,6 +50,21 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// Removes acquired skills that no session of the store still names. A
+    /// failure keeps them for a later attempt and stops nothing.
+    fn sweep_skills(&self) {
+        let (home, work) = &self.skills;
+        let swept = harness_skills::sweep(home, work, |session| {
+            self.store
+                .session(session)
+                .map(|held| held.is_some())
+                .map_err(std::io::Error::other)
+        });
+        if let Err(error) = swept {
+            eprintln!("cf-harness: acquired skills were not removed: {error}");
+        }
     }
 
     pub(super) fn expire_after(self: &Arc<Self>, id: SessionId, ms: u64) {
@@ -106,6 +122,7 @@ impl Service {
             })
             .await
             .map_err(|e| e.to_string())?;
+        self.sweep_skills();
         self.harness.forget(id).await;
         super::lock(&self.sessions).remove(id);
         Ok(())

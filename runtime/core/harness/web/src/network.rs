@@ -59,6 +59,39 @@ pub(crate) trait Network: Sync {
     ) -> impl Future<Output = Result<Vec<SocketAddr>, Error>> + Send;
     fn connect(&self, address: SocketAddr)
     -> impl Future<Output = Result<TcpStream, Error>> + Send;
+
+    /// The one address a request to `host` may dial.
+    fn address(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = Result<SocketAddr, Error>> + Send
+    where
+        Self: Sized,
+    {
+        checked(self, host, port)
+    }
+}
+
+/// This machine, for a service that its operator runs beside the harness.
+/// It dials the literal IPv4 loopback address and resolves no name.
+pub(crate) struct Loopback;
+
+impl Network for Loopback {
+    async fn resolve(&self, _: &str, _: u16) -> Result<Vec<SocketAddr>, Error> {
+        Err(Error::Blocked)
+    }
+
+    async fn connect(&self, address: SocketAddr) -> Result<TcpStream, Error> {
+        Internet.connect(address).await
+    }
+
+    async fn address(&self, host: &str, port: u16) -> Result<SocketAddr, Error> {
+        if host != "127.0.0.1" {
+            return Err(Error::Blocked);
+        }
+        Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
 }
 
 pub(crate) struct Internet;

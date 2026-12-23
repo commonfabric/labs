@@ -1,5 +1,7 @@
 //! One anonymous GET. The checked socket carries the original host's TLS
 //! identity and Host header. Dropping the future drops the connection.
+//! `get` is the fetch of a page for a model, which admits text alone.
+//! `read` is a provider's own request to an address its settings name.
 
 use std::sync::{Arc, OnceLock};
 
@@ -17,10 +19,7 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, client::Resumption, pki_types::ServerName},
 };
 
-use crate::{
-    Error,
-    network::{self, Network},
-};
+use crate::{Error, network::Network};
 
 pub(crate) enum Reply {
     Redirect(String),
@@ -55,17 +54,38 @@ fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
     Ok(value)
 }
 
+/// A response whose head `admit` accepted, with its bounded body.
+struct Received {
+    status: u16,
+    headers: HeaderMap,
+    bytes: Vec<u8>,
+}
+
+/// Whether the content arrives as it was sent, with no encoding to undo.
+fn plain(headers: &HeaderMap) -> Result<bool, Error> {
+    Ok(!headers.contains_key(header::CONTENT_ENCODING)
+        || single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
+}
+
+/// Sends one request. `admit` reads the head of the response before any of
+/// the body, and says whether to read the body at all.
 async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + 'static,
     uri: &Uri,
+    extra: &[(HeaderName, &'static str)],
     max: usize,
-) -> Result<Reply, Error> {
-    let request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+    admit: impl Fn(u16, &HeaderMap) -> Result<bool, Error>,
+) -> Result<Received, Error> {
+    let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header(
             header::HOST,
             uri.authority().ok_or(Error::Blocked)?.as_str(),
         )
-        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::ACCEPT_ENCODING, "identity");
+    for (name, value) in extra {
+        request = request.header(name, *value);
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| Error::Blocked)?;
     let (mut sender, connection) = http1::Builder::new()
@@ -79,33 +99,17 @@ async fn exchange(
             .await
             .map_err(|_| Error::Network)?;
         let status = response.status().as_u16();
-        let headers = response.headers();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Ok(Reply::Redirect(
-                single(headers, header::LOCATION)?.to_owned(),
-            ));
-        }
-        let media = single(headers, header::CONTENT_TYPE)?
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_ascii_lowercase();
-        if !(matches!(
-            media.as_str(),
-            "text/plain"
-                | "text/html"
-                | "text/markdown"
-                | "application/xhtml+xml"
-                | "application/json"
-        ) || json_media(&media))
-            || (headers.contains_key(header::CONTENT_ENCODING)
-                && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
-        {
-            return Err(Error::Type);
+        let headers = response.headers().clone();
+        let mut bytes = Vec::new();
+        if !admit(status, &headers)? {
+            return Ok(Received {
+                status,
+                headers,
+                bytes,
+            });
         }
         if headers.contains_key(header::CONTENT_LENGTH)
-            && single(headers, header::CONTENT_LENGTH)?
+            && single(&headers, header::CONTENT_LENGTH)?
                 .parse::<usize>()
                 .map_err(|_| Error::Size)?
                 > max
@@ -113,7 +117,6 @@ async fn exchange(
             return Err(Error::Size);
         }
         let mut body = response.into_body();
-        let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
             if let Ok(chunk) = frame.map_err(|_| Error::Network)?.into_data() {
                 if chunk.len() > max - bytes.len() {
@@ -122,14 +125,10 @@ async fn exchange(
                 bytes.extend_from_slice(&chunk);
             }
         }
-        let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
-        if text.contains('\0') {
-            return Err(Error::Type);
-        }
-        Ok(Reply::Body {
+        Ok(Received {
             status,
-            media,
-            text,
+            headers,
+            bytes,
         })
     };
     tokio::pin!(read);
@@ -137,6 +136,29 @@ async fn exchange(
         result = &mut read => result,
         _ = connection => read.await,
     }
+}
+
+fn redirects(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn media(headers: &HeaderMap) -> Result<String, Error> {
+    Ok(single(headers, header::CONTENT_TYPE)?
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_ascii_lowercase())
+}
+
+/// Whether a response holds text a model may be shown.
+fn textual(headers: &HeaderMap) -> Result<bool, Error> {
+    let media = media(headers)?;
+    Ok((matches!(
+        media.as_str(),
+        "text/plain" | "text/html" | "text/markdown" | "application/xhtml+xml" | "application/json"
+    ) || json_media(&media))
+        && plain(headers)?)
 }
 
 /// Returns the TLS configuration shared by anonymous HTTPS requests.
@@ -161,6 +183,61 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
 }
 
 pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
+    let received = request(network, url, &[], max, |status, headers| {
+        if redirects(status) {
+            return Ok(false);
+        }
+        textual(headers)?.then_some(true).ok_or(Error::Type)
+    })
+    .await?;
+    if redirects(received.status) {
+        return Ok(Reply::Redirect(
+            single(&received.headers, header::LOCATION)?.to_owned(),
+        ));
+    }
+    let text = String::from_utf8(received.bytes).map_err(|_| Error::Type)?;
+    if text.contains('\0') {
+        return Err(Error::Type);
+    }
+    Ok(Reply::Body {
+        status: received.status,
+        media: media(&received.headers)?,
+        text,
+    })
+}
+
+/// Reads `url` for a provider whose settings name its host. A redirect is a
+/// response like any other and is never followed. Only a status of 200 has a
+/// body here, since an error's body may be larger than `max` and would hide
+/// the status. The bytes are returned as they arrived.
+pub(crate) async fn read(
+    network: &impl Network,
+    url: &str,
+    accept: &'static str,
+    max: usize,
+) -> Result<(u16, Vec<u8>), Error> {
+    let extra = [
+        (header::ACCEPT, accept),
+        // Some public APIs refuse a request that names no client.
+        (header::USER_AGENT, "cf-harness"),
+    ];
+    let received = request(network, url, &extra, max, |status, headers| {
+        if status != 200 {
+            return Ok(false);
+        }
+        plain(headers)?.then_some(true).ok_or(Error::Type)
+    })
+    .await?;
+    Ok((received.status, received.bytes))
+}
+
+async fn request(
+    network: &impl Network,
+    url: &str,
+    extra: &[(HeaderName, &'static str)],
+    max: usize,
+    admit: impl Fn(u16, &HeaderMap) -> Result<bool, Error>,
+) -> Result<Received, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -193,7 +270,7 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
         return Err(Error::Blocked);
     }
     let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let address = network::checked(network, &host, port).await?;
+    let address = network.address(&host, port).await?;
     let stream = network.connect(address).await?;
     if tls {
         let server = ServerName::try_from(host).map_err(|_| Error::Blocked)?;
@@ -201,9 +278,9 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
-        exchange(io, &uri, max).await
+        exchange(io, &uri, extra, max, admit).await
     } else {
-        exchange(stream, &uri, max).await
+        exchange(stream, &uri, extra, max, admit).await
     }
 }
 

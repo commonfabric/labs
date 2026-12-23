@@ -29,6 +29,63 @@ pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAdd
     network::checked(&network::Internet, host, port).await.ok()
 }
 
+/// Where a provider's configured address may lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// HTTPS to a host whose every address is on the open internet.
+    Internet,
+    /// HTTP to `127.0.0.1`, for a service on this machine.
+    Loopback,
+}
+
+impl Reach {
+    /// Whether `url` has the scheme and, on this machine, the host that a
+    /// request of this reach may use. The request checks the address again.
+    pub fn admits(self, url: &str) -> bool {
+        match self {
+            Self::Internet => url.starts_with("https://"),
+            Self::Loopback => {
+                url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
+            }
+        }
+    }
+}
+
+/// Why a provider's own request has no response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The address, or what it resolved to, may not be dialed.
+    Blocked,
+    /// The response is larger than the caller's bound.
+    Size,
+    /// No usable response arrived.
+    Unreachable,
+}
+
+/// One anonymous GET of an address that a provider's settings name. It sends
+/// no credential, follows no redirect and returns the status, with the body
+/// where the status is 200.
+/// The caller bounds the time by dropping the future.
+pub async fn read(
+    url: &str,
+    accept: &'static str,
+    max: usize,
+    reach: Reach,
+) -> Result<(u16, Vec<u8>), ReadError> {
+    if !reach.admits(url) {
+        return Err(ReadError::Blocked);
+    }
+    match reach {
+        Reach::Internet => http::read(&network::Internet, url, accept, max).await,
+        Reach::Loopback => http::read(&network::Loopback, url, accept, max).await,
+    }
+    .map_err(|error| match error {
+        Error::Blocked => ReadError::Blocked,
+        Error::Size => ReadError::Size,
+        _ => ReadError::Unreachable,
+    })
+}
+
 const MAX_BYTES: usize = 1_000_000;
 const MAX_MS: u64 = 60_000;
 const REDIRECTS: usize = 5;
