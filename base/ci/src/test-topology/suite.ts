@@ -198,11 +198,12 @@ export interface Suite {
   sources?: readonly string[];
 
   /**
-   * Which units a change makes mandatory. Absent where a unit is a path,
-   * because the diff naming that path is the whole of the question. A
+   * Which units a change makes mandatory. Absent where a unit is a path
+   * and the diff naming that path is the whole of the question. A
    * suite whose units are not paths — a type-check group, a repository
    * gate, a binary — answers it here, from a {@link ReachedBy} for each
-   * of them, and a suite that answers it wrongly runs too much or too
+   * of them. So does a suite with a test that reads files it does not
+   * import, such as the sources of a program it starts. A suite that answers it wrongly runs too much or too
    * little rather than reporting anything, so the answer errs toward
    * running.
    *
