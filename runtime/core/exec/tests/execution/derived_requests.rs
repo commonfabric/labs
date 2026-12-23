@@ -2,11 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     issues::{self, Event, Failure, Sent},
-    outbox::{
-        DerivedRequestKey,
-        derived::request_digest,
-        native::{self, Request},
-    },
+    outbox::{DerivedRequestKey, derived::request_digest, native::Request},
     requests::{Asked, Host},
 };
 use commonfabric_core_ir::identity::Id;
@@ -439,38 +435,25 @@ fn a_row_by_another_author_leaves_the_other_requests_unchanged() {
     }
 }
 
-/// A page of an installed plan that reads the response through an input. A
-/// compiler from before `Operation::Request` made the plan from this source:
-///
-/// ```tsx
-/// type State = { path: Default<string, "/api/example">; clicks: Default<number, 0> };
-/// const press = handler<{}, State>((_, s) => { s.clicks += 1; });
-/// export const Child = pattern((s: PatternState<State>) => {
-///   const page = fetchText({ url: s.path });
-///   return { clicks: s.clicks, press: press(s), [UI]: <section>
-///     <h2>child-heading</h2>
-///     <p>{s.path}</p>
-///     <button onClick={press(s)}>child-press</button>
-///     <p>{page.pending ? "child-waiting" : "child-done"}</p>
-///     <p>{page.error ?? "child-no-error"}</p>
-///     <footer>child-end</footer>
-///   </section> };
-/// });
-/// ```
-const RESPONSE_INPUT: &str = include_str!("../fixtures/response-input.hex");
-
+/// `plan.hex` is what a compiler from before `Operation::Request` made of
+/// `main.tsx`. Its page reads the response through an input.
 #[test]
 fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
-    let digits = RESPONSE_INPUT.split_whitespace().collect::<String>();
+    let digits = include_str!("../fixtures/response-input/plan.hex");
+    let digits = digits.split_whitespace().collect::<String>();
     let bytes = (0..digits.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
         .collect::<Vec<_>>();
     let plan = decode_executable(&bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
-    let page = plan.views[&ViewId(2_680_870_920)].query;
-    let state = RelationId(2_154_361_547);
-    let path = FieldId(3_756_349_250);
+    let lock = include_str!("../fixtures/response-input/root.lock");
+    let lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    let page = plan.views[&ViewId(lock.views.active["entry#default.[UI]"])].query;
+    let state = lock.relations.active["entry#default/PerSpace"];
+    let fields = &lock.fields[&state].active;
+    let [path, clicks] = ["path", "clicks"].map(|name| FieldId(fields[name]));
+    let state = RelationId(state);
     let mut labels = LabelDictionary::new();
     let public = labels.public();
     let bobs = labels
@@ -495,16 +478,20 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
             key.clone(),
             Row {
                 existence: public.clone(),
-                fields: [(path, text)].into(),
+                fields: [
+                    (path, text),
+                    (
+                        clicks,
+                        Datum::new(Value::Number(Number::new(2.0)), public.clone()),
+                    ),
+                ]
+                .into(),
             },
         );
         if bound {
-            for input in plan.queries[&page].parameters.iter() {
-                if let ParameterSource::Input { input } = input.source
-                    && !native::is_response_input(&plan, input)
-                {
-                    world.inputs.insert(input, (key.clone(), path));
-                }
+            for (name, field) in [("path", path), ("clicks", clicks)] {
+                let input = lock.exports.active[&format!("state:entry#default.{name}")];
+                world.inputs.insert(InputId(input), (key.clone(), field));
             }
         }
         let (bindings, authority) = Default::default();
@@ -519,11 +506,15 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
     let Value::Record(shown) = &*shown else {
         panic!("{shown:?}")
     };
-    let texts = shown.values().map(|field| (*field.value).clone());
-    let expected = ["/api/example", "child-waiting", "child-no-error"];
-    assert!(
-        texts.eq(expected.map(|text| Value::Text(text.into()))),
-        "{shown:?}"
+    let shown = shown.values().map(|field| (*field.value).clone());
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [
+            Value::Text("/api/example".into()),
+            Value::Number(Number::new(2.0)),
+            Value::Text("waiting".into()),
+            Value::Text("no error".into()),
+        ]
     );
     // The value of another input is still required, and its label still counts.
     assert_eq!(read(false, &public).err(), Some(Refusal::InvalidInput));

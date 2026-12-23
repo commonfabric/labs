@@ -2407,29 +2407,33 @@ async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
     exercise_generation(&source).await;
 }
 
-/// Reads the page of the plan `response-input.hex`, whose source is beside
-/// `RESPONSE_INPUT` in the tests of the engine.
+/// Reads the page of a plan that has an input for a response. The tests of the
+/// engine say how the plan was made.
 #[tokio::test]
 async fn a_plan_that_reads_a_response_through_an_input_shows_its_page() {
     use commonfabric_core_ir::plan::{PlanHash, executable_hash};
-    let digits = include_str!("../../exec/tests/fixtures/response-input.hex");
+    let source = include_str!("../../exec/tests/fixtures/response-input/main.tsx");
+    let lock = include_str!("../../exec/tests/fixtures/response-input/root.lock");
+    let digits = include_str!("../../exec/tests/fixtures/response-input/plan.hex");
     let digits = digits.split_whitespace().collect::<String>();
-    let mut compiled = compile(GENERATION);
+    let mut compiled = compile(source);
     compiled.plan_bytes = (0..digits.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
         .collect();
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let hash = PlanHash(executable_hash(&plan).unwrap().0);
+    assert_ne!(compiled.plan_hash, hash.0);
     compiled.plan_hash = hash.0;
+    compiled.updated_lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    let page = compiled.updated_lock.views.active["entry#default.[UI]"];
+
     let dir = tempfile::tempdir().unwrap();
-    installed::synthetic(dir.path(), 7, &plan);
     let connector = json!({"http":{"methods":["GET"]}});
-    let served = serve_requests(dir.path(), &compiled, "http", connector).await;
-    let page = plan.templates.values().next().unwrap().view.0;
+    let served = serve_demand(dir.path(), source, &compiled, "http", connector).await;
     let (_browser, first) =
         socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
-    for text in ["/api/example", "child-waiting", "child-no-error"] {
+    for text in ["/api/example", "waiting", "no error"] {
         assert!(has_text(&first.rows, text), "{text}");
     }
     served.ready.stop.send(()).unwrap();
