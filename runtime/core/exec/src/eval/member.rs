@@ -450,9 +450,9 @@ impl QuerySource {
                     .plan
                     .member_query(query, &plan)
                     .ok_or(Refusal::InvalidInput)?;
-                let [parameter] = query.parameters.as_slice() else {
+                if query.parameters.len() != 1 {
                     return Err(Refusal::InvalidInput);
-                };
+                }
                 let argument = translate(&args[0], &binding.argument, labels, remaining)?;
                 (binding.result, Some(argument), None)
             }
