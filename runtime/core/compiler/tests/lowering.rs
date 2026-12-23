@@ -9705,6 +9705,13 @@ export default pattern((s: PatternState<State>) => ({{ open: s.open, go: go(s) }
     let write = &compiled.flows[0];
     assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
     assert!(write.value.iter().any(|read| read.read == "secret"));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(notice.severity, Severity::Notice);
+    let refused = "refused at commit after a later observation";
+    assert!(notice.message.contains(refused), "{notice:?}");
 }
 
 /// Exports evaluate independently, so none can observe another's change.

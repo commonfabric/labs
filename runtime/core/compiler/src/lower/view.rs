@@ -196,7 +196,7 @@ impl<'a> Lower<'a, '_> {
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();

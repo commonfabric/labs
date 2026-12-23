@@ -33,6 +33,32 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
+impl Influence {
+    /// Whether this read, made on every path, is the read that `other` makes on
+    /// some of them. The two are neighbors in the order of influences, because
+    /// `dynamic` is the last field.
+    fn covers(&self, other: &Self) -> bool {
+        let Self {
+            file,
+            start,
+            length,
+            function,
+            read,
+            location,
+            calls,
+            input,
+            policy,
+            dynamic,
+        } = self;
+        !dynamic
+            && other.dynamic
+            && (start, length, function) == (&other.start, &other.length, &other.function)
+            && (input, policy) == (&other.input, &other.policy)
+            && (file, read, location, calls)
+                == (&other.file, &other.read, &other.location, &other.calls)
+    }
+}
+
 // Branches share immutable read locations and call paths. The work
 // budget counts one 64-bit reference per copied entry on every target.
 // Verdict construction charges the full strings when it materializes them.
@@ -42,14 +68,19 @@ pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
 /// Joins the branch at a site with that of the earlier passes of its loops. A
 /// read made on every path covers the same read made on some of them.
-pub(crate) fn control(branch: &Trace, earlier: &Trace) -> Trace {
-    let certain = |read: &Influence| Influence {
-        dynamic: false,
-        ..read.clone()
+pub(crate) fn control(
+    branch: &Trace,
+    earlier: &Trace,
+    file: &str,
+    budget: &mut Budget,
+) -> Result<Trace, Error> {
+    budget.charge(file, TRACE_ENTRY_WORK * (branch.len() + earlier.len()))?;
+    let covered = |read: &Rc<Influence>| {
+        let before = branch.range::<Rc<Influence>, _>(..read).next_back();
+        before.is_some_and(|certain| certain.covers(read))
     };
-    let covered = |read: &&Rc<Influence>| read.dynamic && branch.contains(&certain(read));
     let earlier = earlier.iter().filter(|read| !covered(read));
-    branch.iter().chain(earlier).cloned().collect()
+    Ok(branch.iter().chain(earlier).cloned().collect())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,7 +129,8 @@ pub(crate) struct Sink {
 
 /// All the writes of a handler, including its helper invocations, share
 /// admission. A handler without a path report still has a final branch
-/// trace and the operands of its staged changes.
+/// trace and the operands of its staged changes. The final branch also holds
+/// what the earlier passes of each loop read.
 #[derive(Clone, Copy)]
 pub(crate) struct Batch<'a> {
     report: Option<&'a Report>,
@@ -366,7 +398,7 @@ fn verdict(
         .chain(&sink.branch)
         .chain(&sink.destination);
     let mut work = 0usize;
-    for read in inputs.clone() {
+    for read in inputs.clone().chain(&sink.earlier) {
         work = work.saturating_add(
             128 + read.file.len()
                 + read.read.len()
@@ -535,6 +567,7 @@ fn verdict(
         at.severity = Severity::Error;
         return Err(at);
     }
+    let branch = control(&sink.branch, &sink.earlier, &at.file, budget)?;
     Ok(Verdict {
         function: sink.site.function.0,
         block_path: sink.site.block_path,
@@ -547,10 +580,7 @@ fn verdict(
             .into_iter()
             .map(Rc::unwrap_or_clone)
             .collect(),
-        branch: control(&sink.branch, &sink.earlier)
-            .into_iter()
-            .map(Rc::unwrap_or_clone)
-            .collect(),
+        branch: branch.into_iter().map(Rc::unwrap_or_clone).collect(),
         decision,
     })
 }

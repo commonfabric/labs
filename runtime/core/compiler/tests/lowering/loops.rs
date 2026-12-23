@@ -309,6 +309,35 @@ fn a_write_that_some_passes_make_without_the_secret_is_decided_at_run_time() {
     }
 }
 
+/// The first pass adds a row without the secret, and admission checks that row
+/// against the reads of all passes.
+#[test]
+fn a_row_added_before_a_later_pass_reads_the_secret_is_decided_at_run_time() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type State = {{ rows: {{ n: number }}[]; secret: Confidential<number, Team>; gate: boolean }};
+const run = handler<void, State>((_, s) => {{ for (const n of [1, 2]) {{ s.rows.push({{ n }}); {body} }} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"#
+        ))
+    };
+    for body in [
+        "if (s.secret > n) break;",
+        "if (s.secret > n) return;",
+        "if (s.gate) { if (s.secret > n) continue; }",
+        "for (;;) { if (s.secret > n) break; if (s.gate) return; }",
+    ] {
+        let (compiled, _) = accepted(&source(body));
+        let [write] = compiled.flows.as_slice() else {
+            panic!("{body}: {:?}", compiled.flows)
+        };
+        assert_eq!(write.decision, flow::Decision::DecidedAtRunTime, "{body}");
+        let named = write.branch.iter().any(|read| read.read == "secret");
+        assert!(named, "{body}: {:?}", write.branch);
+    }
+}
+
 /// The record of a write in a child names what the parent bound to the input
 /// that an earlier pass read.
 #[test]
@@ -345,7 +374,24 @@ fn a_jump_carries_a_removal_only_to_the_code_that_follows_it() {
     ] {
         accepted(&removal("", &each(body)));
     }
+    // A read of `it` ends the run where the row is absent. The statements after
+    // it still run in the same pass and in the later ones.
+    let (_, plan) = accepted(&removal(
+        "",
+        &each("const old = it.name;\ns.items.remove(row);\ns.log.push({ text: old });"),
+    ));
+    assert!(format!("{:?}", plan.functions).contains("InvalidValue"));
     for (body, line, message) in [
+        (
+            "const old = it.name;\ns.items.remove(row);\ns.log.push({ text: row.name + old });",
+            11,
+            "before the removal",
+        ),
+        (
+            "if (it.group === row.group) continue;\ns.items.remove(it);",
+            9,
+            "after the loop",
+        ),
         (
             "for (const n of ['a', 'b']) {\nif (row.name === n) {\ns.items.remove(row);\nbreak;\n}\n}\ns.log.push({ text: row.name });",
             15,
@@ -728,10 +774,16 @@ find: (name: string) => {{ {find} return s.items.filter((i) => i.name === name);
 }});"
         ))
     };
-    accepted(&source(
-        "for (const i of s.items) { if (i.n < 0) continue; totals.set(i.name, i.n); }",
-        "",
-    ));
+    for filled in [
+        "if (i.n < 0) continue; totals.set(i.name, i.n);",
+        "totals.set(i.name, i.n); if (i.n > 3) totals.delete(i.name);",
+        "const seen = new Set<string>(); seen.add(i.name); seen.delete('b');",
+    ] {
+        accepted(&source(
+            &format!("for (const i of s.items) {{ {filled} }}"),
+            "",
+        ));
+    }
     for looped in [
         "while (true) {}",
         "while (s.count > 1) { break; }",
@@ -745,4 +797,61 @@ find: (name: string) => {{ {find} return s.items.filter((i) => i.name === name);
             assert!(d.message.contains("a function at module scope"), "{d:?}");
         }
     }
+}
+
+/// Every export depends on the list and the conditions of a loop in the body. A
+/// function keeps them out of the exports that do not use its result.
+#[test]
+fn a_loop_in_the_body_of_a_pattern_is_read_by_every_export() {
+    let count = "function count(items: Item[]): number { const seen = new Set<string>(); for (const i of items) { if (i.n > 0) seen.add(i.name); } return seen.has('a') ? 1 : 0; }";
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
+type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Item = {{ name: string; n: Confidential<number, Team> }}; {count}
+export default pattern((s: PatternState<{{ items: Item[]; open: number }}>) => {{
+{body}
+return {{ open: s.open }}; }});"#
+        ))
+    };
+    let looped = |body: &str| {
+        source(&format!(
+            "const m = new Map<string, number>(); for (const i of s.items) {{ {body} }}"
+        ))
+    };
+    let d = refused(&looped("if (i.n > 0) m.set(i.name, 1);"), "D18");
+    assert_eq!(d.line, 6, "{d:?}");
+    assert!(d.message.contains("branch reads n"), "{d:?}");
+    // Only an export that reads the `Map` depends on the values in it.
+    accepted(&looped("m.set(i.name, i.n);"));
+    accepted(&source("const m = count(s.items);"));
+}
+
+/// The record of a write in a loop names every read of the passes before it, so
+/// the compiler charges those reads to its work budget.
+#[test]
+fn a_write_in_a_loop_charges_the_reads_of_the_passes_before_it() {
+    let source = |first: &str, second: &str| {
+        request(&format!(
+            "import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ flag: boolean; rows: {{ n: number }}[] }};
+const run = handler<void, State>((_, s) => {{
+for (const row of s.rows) {{ {first} }}
+for (const row of s.rows) {{ {second} }}
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
+        ))
+    };
+    let writes = "row.n = 1;\n".repeat(40);
+    let reads = "if (s.flag) continue;\n".repeat(40);
+    let mut apart = source(&writes, &reads);
+    let mut together = source(&format!("{writes}{reads}"), "");
+    for request in [&mut apart, &mut together] {
+        request.limits.work_budget = 450_000;
+    }
+    accepted(&apart);
+    let d = refused(&together, "D16");
+    assert_eq!(d.message, "work budget exhausted");
+    together.limits.work_budget = 700_000;
+    accepted(&together);
 }

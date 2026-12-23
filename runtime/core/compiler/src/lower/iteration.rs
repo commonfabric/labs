@@ -665,7 +665,7 @@ impl<'a> Lower<'a, '_> {
         // where the statements before it let the callback return.
         if let Some(entry) = entry {
             let decided = f.branch.difference(&entry).cloned().collect();
-            value.trace = flow::control(&value.trace, &decided);
+            value.trace = flow::control(&value.trace, &decided, &f.file, self.graph.budget)?;
         }
         Ok(value)
     }

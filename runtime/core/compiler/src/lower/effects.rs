@@ -482,7 +482,7 @@ impl<'a> Lower<'a, '_> {
             .labels
             .insert(LabelTarget::EffectRequest { effect }, LabelExpr::Dynamic);
         let dest = self.influence(f, &sink, c.span, None, true);
-        let flow = self.sink(f, c.span, &sink, payload.trace, &Default::default(), None);
+        let flow = self.sink(f, c.span, &sink, payload.trace, &Default::default(), None)?;
         flow.dynamic = true;
         flow.destination.insert(dest);
         f.effect(Operation::Enqueue {

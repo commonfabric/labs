@@ -1214,8 +1214,9 @@ impl<'a> Lower<'a, '_> {
         value: Trace,
         policies: &RelationPolicies,
         def: Option<&FieldDef>,
-    ) -> &mut Sink {
+    ) -> Result<&mut Sink> {
         let sink = self.write_flow(f, span, name, value, policies, def);
+        let control = flow::control(&sink.branch, &sink.earlier, &f.file, self.graph.budget)?;
         let site = &sink.site;
         let labels = [
             (
@@ -1224,7 +1225,7 @@ impl<'a> Lower<'a, '_> {
             ),
             (
                 LabelTarget::SinkBranch { site: site.clone() },
-                self.read_label(&flow::control(&sink.branch, &sink.earlier)),
+                self.read_label(&control),
             ),
             (
                 LabelTarget::SinkDestination { site: site.clone() },
@@ -1233,7 +1234,7 @@ impl<'a> Lower<'a, '_> {
         ];
         self.plan.labels.extend(labels);
         self.sinks.push(sink);
-        self.sinks.last_mut().unwrap()
+        Ok(self.sinks.last_mut().unwrap())
     }
 
     fn write_value(
@@ -1279,7 +1280,7 @@ impl<'a> Lower<'a, '_> {
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
-        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def));
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -2830,7 +2831,7 @@ impl<'a> Lower<'a, '_> {
         if inner.pure
             && let Some(value) = &mut result
         {
-            value.trace = flow::control(&value.trace, &decided);
+            value.trace = flow::control(&value.trace, &decided, &f.file, self.graph.budget)?;
         }
         // Statements that run after the call depend on its return as well.
         if f.in_turn || result.is_none() {
@@ -3267,7 +3268,7 @@ impl<'a> Lower<'a, '_> {
             value.trace,
             &self.plan.relations[&relation].policies.clone(),
             Some(&def),
-        )
+        )?
         .destination = row.trace;
         f.effect(Operation::RowSet {
             row: row.id,
@@ -3423,7 +3424,7 @@ impl<'a> Lower<'a, '_> {
                         event.trace,
                         &RelationPolicies::default(),
                         None,
-                    );
+                    )?;
                     sink.dynamic = true;
                     sink.destination = target.trace;
                     f.effect(Operation::SendVerb {
@@ -3440,7 +3441,7 @@ impl<'a> Lower<'a, '_> {
                     self.member_verb(f, receiver, m.property.name.as_str())?;
                 let args = self.event_values(f, interface, verb, ty, c)?;
                 let event = self.event_record(f, ty, args);
-                self.send_member(f, c.span, receiver, interface, verb, event);
+                self.send_member(f, c.span, receiver, interface, verb, event)?;
                 Ok(())
             }
             Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
@@ -3518,7 +3519,7 @@ impl<'a> Lower<'a, '_> {
                             {
                                 return Err(f.fail("ambiguous writable export"));
                             }
-                            self.send_member(f, c.span, member, interface, verb, event);
+                            self.send_member(f, c.span, member, interface, verb, event)?;
                             return Ok(());
                         }
                         return self.write_column(
@@ -3569,7 +3570,7 @@ impl<'a> Lower<'a, '_> {
                             .policies
                             .clone(),
                         None,
-                    )
+                    )?
                     .destination = destination;
                     f.effect(op);
                     if !move_after && let Some(row) = c.arguments[0].as_expression() {
@@ -3816,7 +3817,7 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(path)
             .map_err(|_| f.fail("missing allocation site"))?;
-        self.sink(f, span, name, trace, &rel.policies.clone(), None)
+        self.sink(f, span, name, trace, &rel.policies.clone(), None)?
             .dynamic |= field_checks;
         let ty = self.ty(TypeDef::Reference {
             kind: RefKind::RowRef { row_type },

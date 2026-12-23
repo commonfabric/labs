@@ -493,7 +493,7 @@ impl<'a> Lower<'a, '_> {
         interface: InterfaceId,
         verb: VerbId,
         event: Value,
-    ) {
+    ) -> Result<()> {
         let sink = self.sink(
             f,
             span,
@@ -501,7 +501,7 @@ impl<'a> Lower<'a, '_> {
             event.trace,
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         sink.dynamic = true;
         sink.destination = member.trace;
         f.effect(Operation::SendMember {
@@ -510,6 +510,7 @@ impl<'a> Lower<'a, '_> {
             verb,
             event: event.id,
         });
+        Ok(())
     }
 }
 
