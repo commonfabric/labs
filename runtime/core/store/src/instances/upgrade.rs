@@ -305,7 +305,7 @@ impl Writer<'_> {
     /// the instances themselves in the plan publication transaction.
     pub fn advance_instances(&self, plan: &ExecutablePlan, hash: PlanHash) -> Result<()> {
         // Writes under this executable can skip the postings of another.
-        self.reset_text(plan.header.lineage, |other| Ok(other != hash.0))?;
+        self.reset_text(plan.header.lineage, |site| Ok(!site.starts_with(&hash.0)))?;
         self.write_op(|db| {
             if db
                 .query(

@@ -14,7 +14,8 @@ pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 /// Binds publication to the source lineage so a directory writer can find
 /// its projections without loading unrelated plans. A definition without a
 /// lineage cannot establish that directory writes reached the index. The
-/// store reads the lineage and the hash when another plan takes over.
+/// store reads the lineage, the hash and the query to find the projections
+/// that a plan or a commit leaves behind.
 fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
     let mut bytes = lineage.0.to_vec();
     bytes.extend(hash.0);

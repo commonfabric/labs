@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, IndexDef, PlanHash, RelationId, decode_executable,
+    ExecutablePlan, Operator, PlanHash, QueryId, RelationId, decode_executable,
 };
 use rusqlite::params;
 use sha2::{Digest, Sha256};
@@ -223,8 +223,12 @@ impl PreparedBatch {
                     .or_default()
                     .insert(key.relation);
             }
+            let mut plans = BTreeMap::new();
             for (lineage, relations) in lineages {
-                writer.reset_text(lineage, |hash| searches(writer.db(), hash, &relations))?;
+                writer.reset_text(lineage, |site| {
+                    Ok(searched(writer.db(), &mut plans, site)?
+                        .is_none_or(|relation| relations.contains(&relation)))
+                })?;
             }
         }
         writer.space_changes.replace(settlement);
@@ -416,24 +420,38 @@ pub(super) fn holds_head(
         && read("space_position")? == positions.space_position)
 }
 
-/// Reports whether an executable declares a text index over any of these
-/// relations. One that does not load might.
-fn searches(db: &Database, hash: &[u8], relations: &BTreeSet<RelationId>) -> Result<bool> {
-    let bytes: Option<Vec<u8>> = db
-        .query(
-            "SELECT executable FROM plans WHERE hash = ?",
-            [hash],
-            |row| row.get(0),
-        )?
-        .pop();
-    let Some(plan) = bytes.and_then(|bytes| decode_executable(&bytes).ok()) else {
-        return Ok(true);
+/// Finds the relation that a text index covers, which its query scans first.
+/// `site` is the part of the index's definition after the lineage. The
+/// result is absent for an executable or a query that cannot be read.
+fn searched(
+    db: &Database,
+    plans: &mut BTreeMap<[u8; 32], Option<ExecutablePlan>>,
+    site: &[u8],
+) -> Result<Option<RelationId>> {
+    let Some((&hash, query)) = site.split_first_chunk() else {
+        return Ok(None);
     };
-    Ok(relations
-        .iter()
-        .filter_map(|id| plan.relations.get(id))
-        .flat_map(|relation| relation.indexes.values())
-        .any(|index| matches!(index, IndexDef::Text { .. } | IndexDef::Search { .. })))
+    let plan = match plans.entry(hash) {
+        Entry::Occupied(plan) => plan.into_mut(),
+        Entry::Vacant(entry) => {
+            let bytes: Option<Vec<u8>> = db
+                .query(
+                    "SELECT executable FROM plans WHERE hash = ?",
+                    [hash],
+                    |row| row.get(0),
+                )?
+                .pop();
+            entry.insert(bytes.and_then(|bytes| decode_executable(&bytes).ok()))
+        }
+    };
+    let scan = plan.as_ref().and_then(|plan| {
+        let id = QueryId(u32::from_le_bytes(*query.first_chunk()?));
+        plan.queries.get(&id)?.nodes.first()
+    });
+    Ok(scan.and_then(|node| match node.operator {
+        Operator::Scan { relation } => Some(relation),
+        _ => None,
+    }))
 }
 
 /// Loads the relation catalog entry shared by row writes and index maintenance.
