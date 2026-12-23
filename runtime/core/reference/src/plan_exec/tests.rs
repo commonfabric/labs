@@ -2173,6 +2173,79 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
 }
 
 #[test]
+fn a_handler_runs_only_over_state_inputs_with_the_required_integrity() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let optional = add_type(&mut plan, TypeDef::Optional { value: INT });
+    let mut body = Body::new(&[UNIT, optional]);
+    let present = body.add(Operation::OptionalIsSome { value: v(1) }, Some(BOOL));
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(present.0)),
+        BOOL,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let main = typed_handler(&mut plan, function, BOOL);
+    let input = plan.handlers[&main].state[&ParameterId(1)];
+    let floor = IntegrityPattern::PolicyCertified {
+        policy_id: Some("signed".into()),
+        enforcer: None,
+    };
+    fixture.world.integrity.insert(
+        PolicyId(0),
+        Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+    );
+    let signed = fixture
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "signed".into(),
+                enforcer: None,
+            }],
+            ..Label::default()
+        })
+        .unwrap();
+    let some = |label: &TimedLabel| {
+        let value = Datum::new(Value::Int(3), label.clone());
+        Datum::new(Value::Some(value), label.clone())
+    };
+    let values = [
+        some(&fixture.public),
+        some(&signed),
+        fixture.public(Value::Undefined),
+    ];
+    let mut run = |plan: &ExecutablePlan, bound: bool| {
+        values.clone().map(|value| {
+            let mut world = fixture.world.clone();
+            if bound {
+                world.inputs.insert(input, value.clone());
+            }
+            let args = vec![fixture.public(Value::Record(BTreeMap::new())), value];
+            let run = fixture.run_in(plan, main, args, 128, &world, false);
+            run.result
+                .map(|value| (*value.value).clone())
+                .map_err(|e| e.fault)
+        })
+    };
+    let answer = |present| Ok(Value::Bool(present));
+    let unchecked = [answer(true), answer(true), answer(false)];
+    let checked = [Err(RunFault::ReadRefused), answer(true), answer(false)];
+    assert_eq!(run(&plan, false), unchecked);
+    plan.inputs.get_mut(&input).unwrap().requires_integrity = Some(PolicyId(0));
+    assert_eq!(run(&plan, false), checked);
+    // An unbound wish was checked when it resolved.
+    plan.inputs.get_mut(&input).unwrap().wish = Some(WishSpec {
+        source: WishSource::Home,
+        name: "count".into(),
+    });
+    assert_eq!(run(&plan, false), unchecked);
+    assert_eq!(run(&plan, true), checked);
+}
+
+#[test]
 fn moving_then_removing_the_anchor_keeps_the_staged_and_committed_order_identical() {
     let mut fixture = Fixture::new();
     let mut plan = plan();

@@ -424,6 +424,7 @@ pub(crate) fn execute(
                 vm.handler_inputs = Some(vm.witness_inputs(args.iter().cloned())?);
             }
             vm.check_event(id, args.first())?;
+            vm.check_state(id, args.get(1..).unwrap_or_default())?;
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
         for (index, rows) in query.scans {

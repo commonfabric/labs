@@ -431,6 +431,55 @@ export const members = test("reads the members of a board", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// LABEL-93. Only a reviewed score carries what the app requires, for an event
+/// that a person sends and for one that a rule sends.
+#[test]
+fn a_handler_runs_over_a_member_with_the_integrity_that_it_requires() {
+    let board = r#"import {handler, pattern, type AddIntegrity, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State = { score: WriteAuthorizedBy<AddIntegrity<Default<number, 3>, "review">, typeof review> };
+const review = handler<void, State>((_, s) => { s.score = 5; });
+export const Board = pattern((s: PatternState<State>) => ({ review: review(s), score: s.score }));"#;
+    let app = r#"import {handler, once, pattern, type Default, type InstanceRef, type PatternState, type RequiresIntegrity} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{ score: RequiresIntegrity<number, ["review"]> }>;
+type State = {
+  board: Board; score: Default<number, 0>;
+  names: Default<{ name: string }[], []>; copies: Default<{ name: string; score: number }[], []>;
+};
+function current(board: Board): number { return board.score; }
+const copy = handler<void, State>((_, s) => { s.score = s.board.score; });
+const help = handler<void, State>((_, s) => { s.score = current(s.board); });
+const add = handler<{ name: string }, State>(({ name }, s) => { s.names.push({ name }); });
+const copyName = handler<{ name: string }, State>(({ name }, s) => {
+  s.copies.push({ name, score: s.board.score });
+});
+export const App = pattern((s: PatternState<State>) => {
+  const send = copyName(s);
+  return {
+    copy: copy(s), help: help(s), add: add(s), send, score: s.score, copies: s.copies,
+    sent: s.names.map(row => once(send, { name: row.name })),
+  };
+});"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const members = test("requires a reviewed score", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({ board });
+  return [
+    ada.sends(app.copy, undefined).refused("not-found"),
+    ada.sends(app.help, undefined).refused("not-found"),
+    ada.sends(app.add, { name: "fig" }), ada.sees(app.copies, []), ada.sees(app.score, 0),
+    ada.sends(board.review, undefined),
+    ada.sends(app.copy, undefined), ada.sees(app.score, 5),
+    ada.sends(app.help, undefined),
+    ada.sends(app.add, { name: "plum" }), ada.sees(app.copies, [{ name: "plum", score: 5 }]),
+  ];
+});"#;
+    let report = app_report(app, board, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn an_optional_singleton_array_keeps_one_wrapper() {
     let app = r#"import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";

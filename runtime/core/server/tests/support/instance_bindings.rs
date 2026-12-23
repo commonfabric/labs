@@ -3603,6 +3603,53 @@ export const Page=pattern((s:PatternState<State>)=>({check:check(s), stop:stop(s
     server.stop().await;
 }
 
+/// LABEL-93. Only a reviewed score carries what the reader requires.
+#[tokio::test]
+async fn a_handler_runs_over_a_member_with_the_integrity_that_it_requires() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State={score:WriteAuthorizedBy<AddIntegrity<Default<number,3>,"review">,typeof review>};
+const review=handler<{},State>((_,s)=>{s.score=5;});
+export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
+"#;
+    let reader = r#"
+import {pattern,handler,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{score:RequiresIntegrity<number,["review"]>}>;count:Default<number,0>};
+const copy=handler<{},State>((_,s)=>{s.count=s.board.score;});
+export const Page=pattern((s:PatternState<State>)=>({copy:copy(s), [UI]:<p>{`${s.count}`}</p>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type State={reader:InstanceRef<{copy:Verb<{}>}>};
+const send=handler<{},State>((_,s)=>{s.reader.copy({});});
+export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let direct = instance(&mut owner, space, &page, 4, &inputs).await;
+    let through = instance(&mut owner, space, &page, 5, &inputs).await;
+    let lock = pattern(&mut owner, space, caller, 6).await;
+    let inputs = [("reader", Value::Ref(through.1))];
+    let sender = instance(&mut owner, space, &lock, 7, &inputs).await;
+    for (n, app, target, verb) in [(8, direct, direct, "copy"), (9, through, sender, "send")] {
+        let event = unit_event(&mut owner, target, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        assert_eq!(refusal(&reply).class(), ReasonClass::NotFound, "{verb}");
+        shows(open(&server, 1, app, &page).await, "0");
+    }
+    invoke_unit(&mut owner, board, "review", 10).await;
+    for (n, app, target, verb) in [(11, direct, direct, "copy"), (12, through, sender, "send")] {
+        invoke_unit(&mut owner, target, verb, n).await;
+        shows(open(&server, 1, app, &page).await, "5");
+    }
+    server.stop().await;
+}
+
 fn refusal(frame: &FrameMessage) -> &call::Reason {
     match &frame.replies[0].kind {
         Outcome::Rejected { reason } => reason,

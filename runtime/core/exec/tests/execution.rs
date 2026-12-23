@@ -6416,6 +6416,9 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
+#[path = "execution/handler_inputs.rs"]
+mod handler_inputs;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;

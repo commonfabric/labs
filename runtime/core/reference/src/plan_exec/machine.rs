@@ -206,6 +206,7 @@ pub(super) fn execute(
         Entry::Handler(id) => match plan.handlers.get(&id) {
             Some(handler) => machine
                 .check_event(id, handler, arguments.first_mut())
+                .and_then(|()| machine.check_state(handler, arguments.get(1..).unwrap_or_default()))
                 .and_then(|()| {
                     machine.evaluate(
                         handler.function,

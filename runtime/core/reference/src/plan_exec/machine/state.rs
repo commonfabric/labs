@@ -211,6 +211,28 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Checks what each state input requires before any user code runs, as a
+    /// view checks its parameters. An absent optional input meets every
+    /// requirement, and a wish with no binding was checked when it resolved.
+    pub(super) fn check_state(&mut self, handler: &HandlerDef, values: &[Datum]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, value) in handler.state.values().zip(values) {
+            let def = plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
+            if def.requires_integrity.is_none()
+                || def.wish.is_some() && !world.inputs.contains_key(input)
+            {
+                continue;
+            }
+            // RULING-PENDING(LABEL-93) Absence is an observation too.
+            self.operand(&value.label)?;
+            self.branch_on()?;
+            if !matches!(*value.value, Value::Undefined) {
+                self.check_integrity(def.requires_integrity, &value.label)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
         let Some(value) = value else {
             return if field.optional {
