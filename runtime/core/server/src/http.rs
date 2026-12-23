@@ -1102,7 +1102,14 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
     match segments.next().unwrap_or_default() {
         "" | "join" => true,
         ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
-        target if target.starts_with("cf%3A%2F%2F") => true,
+        // The two forms of a space link (ADDR-21). A carrier can escape the
+        // colons of the second, in either case of the hexadecimal digit.
+        link if ["cf%3A%2F%2F", "did:", "did%3A", "did%3a"]
+            .iter()
+            .any(|start| link.starts_with(start)) =>
+        {
+            true
+        }
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"
@@ -1144,7 +1151,7 @@ pub(crate) struct HttpState {
 pub async fn serve_directory(
     listener: TcpListener,
     static_dir: PathBuf,
-    auth: Auth,
+    mut auth: Auth,
     data: PathBuf,
     policy: crate::directory::CreationPolicy,
     compile: CompileConfig,
@@ -1157,8 +1164,14 @@ pub async fn serve_directory(
         return Err("Space files must be private".into());
     }
     let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let remote = auth.remote_view.take();
     let directory = tokio::task::spawn_blocking(move || {
-        crate::directory::Directory::gated(&data, policy, gate)
+        use crate::directory::Directory;
+        match (gate, remote) {
+            (Some(gate), Some(remote)) => Directory::with_remote_view(&data, policy, gate, remote),
+            (None, Some(_)) => Err("A remote view needs a directory with a gate".into()),
+            (gate, None) => Directory::gated(&data, policy, gate),
+        }
     })
     .await??;
     serve(listener, public, auth, directory, compile, shutdown).await

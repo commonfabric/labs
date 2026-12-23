@@ -1,6 +1,9 @@
-//! Projects search keys, invokes the profile ranker and joins positions to
-//! their original rows. Query operators also need the position for identity.
+//! Lowers the functions of the authoring module that the operation library
+//! computes. For a search it projects the keys, invokes the profile ranker and
+//! joins positions to their original rows. Query operators also need the
+//! position for identity.
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
 pub(super) fn options<'a>(
     f: &Frame,
@@ -30,14 +33,20 @@ pub(super) fn options<'a>(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// A tuple has no field names, so it does not share the type of a record
+    /// that has some.
     pub(super) fn layout(&mut self, fields: &[TypeId]) -> TypeId {
-        self.ty(TypeDef::Record {
-            fields: fields
-                .iter()
-                .enumerate()
-                .map(|(i, &ty)| (i as u32, field_type(ty)))
-                .collect(),
-        })
+        let fields = (0..).zip(fields.iter().map(|&ty| field_type(ty))).collect();
+        let layout = TypeDef::Record { fields };
+        let types = (0..).map(TypeId).zip(&self.plan.types);
+        for (id, ty) in types {
+            if *ty == layout && !self.names.contains_key(&id) {
+                return id;
+            }
+        }
+        let id = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(layout);
+        id
     }
 
     pub(super) fn value_record(&self, f: &mut Frame, ty: TypeId, values: &[Value]) -> Value {
@@ -382,15 +391,20 @@ impl<'a> Lower<'a, '_> {
                 true,
             ));
             let reference = if let [arg] = args {
-                let value = self.expr(f, arg)?;
-                let value = self.present(f, value)?;
-                let value = if self.is_instance(value.ty) {
-                    self.instance(f, value)?.0
-                } else {
-                    value
-                };
-                trace.extend(value.trace);
-                Some(value.id)
+                match self.binding(f, arg) {
+                    Some(Binding::Row(_, id)) => Some(id),
+                    _ => {
+                        let value = self.expr(f, arg)?;
+                        let value = self.present(f, value)?;
+                        let value = if self.is_instance(value.ty) {
+                            self.instance(f, value)?.0
+                        } else {
+                            value
+                        };
+                        trace.extend(value.trace);
+                        Some(value.id)
+                    }
+                }
             } else {
                 None
             };
@@ -416,14 +430,22 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
         if name == "principalOf" {
-            let source = self.expr(f, args[0])?;
+            let source = match self.binding(f, args[0]) {
+                Some(Binding::Row(relation, id)) => Value {
+                    id,
+                    ty: self.plan.relations[&relation].row_type,
+                    trace: Trace::new(),
+                    allocations: Default::default(),
+                },
+                _ => self.expr(f, args[0])?,
+            };
             let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
                 return Err(f.fail("expected a literal principal kind"));
             };
-            let kind = if literal.value == "authored-by" {
-                atom_kind::AUTHORED_BY
-            } else {
-                atom_kind::REPRESENTS_PRINCIPAL
+            let kind = match literal.value.as_str() {
+                "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
+                _ => atom_kind::REPRESENTS_PRINCIPAL,
             };
             let mut trace = source.trace.clone();
             let mut values = vec![];
@@ -457,8 +479,7 @@ impl<'a> Lower<'a, '_> {
                 self.graph.checked(&f.file, member.object().span()),
                 Ok(Ty::Row(..) | Ty::Ref(_))
             )
-            && !matches!(self.binding(f, member.object()), Some(Binding::Local(row))
-                if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Row { .. }))
+            && !matches!(self.binding(f, member.object()), Some(Binding::Row(..)))
         {
             let link = self.expr(f, member.object())?;
             let relation = self.relation(link.ty)?;
@@ -632,6 +653,13 @@ impl<'a> Lower<'a, '_> {
                 value.trace,
             ));
         }
+        if name == "htmlToMarkdown" {
+            let html = self.expr(f, args[0])?;
+            return Ok(self.library(f, Op::HtmlToMarkdown, TypeDef::String, vec![html]));
+        }
+        if name == "decode" {
+            return self.decode(f, c, args[0]);
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {
@@ -655,24 +683,15 @@ impl<'a> Lower<'a, '_> {
             let sink = std::str::from_utf8(crate::frontend::literal(s).index_key())
                 .map_err(|_| f.fail("invalid embedding sink"))?
                 .to_owned();
-            let interval = match opts.get("freshness_interval_ms") {
-                None => 0,
-                Some(Expression::NumericLiteral(n))
-                    if n.value.fract() == 0.0
-                        && (1.0..=9_007_199_254_740_991.0).contains(&n.value) =>
-                {
-                    n.value as i64
-                }
-                _ => {
-                    return Err(self.graph.error(
-                        &f.file,
-                        c.span,
-                        "EFFECT-27",
-                        "Use a positive integer freshness interval in milliseconds",
-                    ));
-                }
-            };
-            self.derived_request(f, c.span, &sink, &text, interval, None)?;
+            let interval = self.freshness_interval(f, &opts)?;
+            self.derived_request(
+                f,
+                c.span,
+                &sink,
+                &text,
+                interval,
+                effects::Response::Embedding,
+            )?;
             return Ok(f.push(
                 ty,
                 Operation::Embedding {

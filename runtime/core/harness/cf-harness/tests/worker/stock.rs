@@ -117,7 +117,7 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
 
 #[tokio::test]
 async fn t_effect_21() {
-    run_stock(Scenario::Direct).await;
+    run_stock(Scenario::Authored).await;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -125,7 +125,7 @@ enum Scenario {
     AboveCeiling,
     PrivateKey,
     Inputs,
-    Direct,
+    Authored,
     Composed,
     OtherAuthor,
     MissingTool,
@@ -135,6 +135,9 @@ enum Scenario {
     PerUser,
     Fired,
     PassedOn,
+    Delegated,
+    /// As `Delegated`, where the server records who wrote the text.
+    Recorded,
     Canceled,
 }
 
@@ -150,8 +153,18 @@ async fn a_rule_gives_another_persons_text_no_command() {
 }
 
 #[tokio::test]
-async fn a_rule_passes_on_the_requesters_own_command() {
+async fn a_rule_passes_on_the_requesters_own_text_as_context() {
     run_stock(Scenario::PassedOn).await;
+}
+
+#[tokio::test]
+async fn text_an_agent_stored_for_the_requester_is_only_context() {
+    run_stock(Scenario::Delegated).await;
+}
+
+#[tokio::test]
+async fn text_recorded_as_an_agents_is_only_context() {
+    run_stock(Scenario::Recorded).await;
 }
 
 #[tokio::test]
@@ -160,7 +173,7 @@ async fn composed_context_cannot_authorize_a_change() {
 }
 
 #[tokio::test]
-async fn another_authors_task_is_only_context() {
+async fn another_authors_task_is_quoted() {
     run_stock(Scenario::OtherAuthor).await;
 }
 
@@ -271,8 +284,8 @@ async fn read_inputs(world: &World, mut command: std::process::Command) {
 }
 
 async fn run_stock(scenario: Scenario) {
-    // LABEL-108 preserves the author's command on direct field copies.
-    // A lookup or a conditional prompt turns the selected text into context.
+    // LABEL-108 keeps the author on direct field copies. A lookup or a
+    // conditional prompt drops the author.
     let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
 interface State {
@@ -320,6 +333,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
+                // The owner's later act on the topic issues the second request.
+                Scenario::Delegated | Scenario::Recorded => {
+                    r#",key:s.topic===""?0:1,ceiling:[]"#
+                }
                 _ => ",ceiling:[]",
             };
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
@@ -401,7 +418,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             }],
         )
         .unwrap();
-    let mut policy = commonfabric_core_server::directory::CreationPolicy::default();
+    let mut policy = commonfabric_core_server::directory::CreationPolicy {
+        record_delegate_authors: scenario == Scenario::Recorded,
+        ..Default::default()
+    };
     let verb = plan
         .interface
         .verbs
@@ -494,6 +514,11 @@ export const Work=pattern((s:PatternState<State>)=>{
             1.0
         };
         assert_eq!(fields(&copies)["0"], expected, "{copies}");
+    } else if matches!(scenario, Scenario::Delegated | Scenario::Recorded) {
+        // The harness's tools send events through a session like this one.
+        let mut agent = connect(dir, addr, 2, 1, &[]).await;
+        let added = call(&mut agent, view("add"), json!({"text":"first"}), 20).await;
+        assert_eq!(added["status"], "committed", "{added}");
     } else {
         let added = call(&mut owner, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
@@ -548,12 +573,25 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed | Scenario::Fired | Scenario::Inputs => {
+        Scenario::Composed
+        | Scenario::Fired
+        | Scenario::Inputs
+        | Scenario::Delegated
+        | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
         _ => assert_eq!(authors, [key(1).did().as_str()], "{parts:?}"),
     }
+    let written_for = IntegrityAtom::AuthoredFor {
+        principal: key(1).did().to_string(),
+        delegate: key(2).did().to_string(),
+    };
+    assert_eq!(
+        parts[1].1.integrity.contains(&written_for),
+        scenario == Scenario::Recorded,
+        "{parts:?}"
+    );
     assert!(
         !parts[2]
             .1
@@ -619,7 +657,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             "{result}"
         );
     }
-    let read_note = matches!(scenario, Scenario::Direct | Scenario::Private);
+    let read_note = matches!(scenario, Scenario::Authored | Scenario::Private);
     let mut steps = vec![
         calls("report_progress", json!({"message":"started"})),
         held(calls("report_progress", json!({"message":"reading"}))),
@@ -632,11 +670,13 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     let change = matches!(
         scenario,
-        Scenario::Direct
+        Scenario::Authored
             | Scenario::OtherAuthor
             | Scenario::Composed
             | Scenario::Fired
             | Scenario::PassedOn
+            | Scenario::Delegated
+            | Scenario::Recorded
     );
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
@@ -679,8 +719,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     // The configured target is the Home root. Only its notice can locate
     // the request queue in the originating space.
     let target = commonfabric_core_client::at(&base, Entity::Root, vec![]).unwrap();
-    world.configure(&json!({"surfaces":{"worker":[key(1).did().as_str()]},"requests":[{
-        "home":true,"profile":"main","surface":"worker","progress_ms":50,
+    world.configure(&json!({"requests":[{
+        "home":true,"profile":"main","progress_ms":50,
         "fabric":{"target":target.to_string(),"identity":path.join("agent"),
             "delegation":[path.join("link")],"deployment":key(99).did().as_str(),"journal":path.join("journal")}
     }]}));
@@ -864,10 +904,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             if index == 0 && change {
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
+                assert!(!saved.to_string().contains("acted"), "{saved}");
+                world.refused(1, "this turn holds no direct command");
+                let asked = String::from_utf8_lossy(&world.gateway.recorded()[0].body).into_owned();
                 assert_eq!(
-                    saved.to_string().contains("acted"),
-                    matches!(scenario, Scenario::Direct | Scenario::PassedOn),
-                    "{saved}"
+                    asked.contains("material to read"),
+                    scenario == Scenario::OtherAuthor,
+                    "{asked}"
                 );
             }
             world
@@ -952,24 +995,13 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         .encode();
         let events = logged(&store);
-        let delegated = events
-            .iter()
-            .filter(|e| e.target == target)
-            .filter_map(|e| {
-                store
-                    .event_provenance(e.ingress)
-                    .unwrap()
-                    .map(|p| (e.principal, p.delegate))
-            })
-            .collect::<Vec<_>>();
-        if matches!(scenario, Scenario::Direct | Scenario::PassedOn) {
-            assert_eq!(
-                delegated,
-                [(installed::id(1), PrincipalId(installed::id(2)))]
-            );
-        } else {
-            assert!(delegated.is_empty());
-        }
+        assert!(
+            !events
+                .iter()
+                .filter(|e| e.target == target)
+                .any(|e| store.event_provenance(e.ingress).unwrap().is_some()),
+            "The run sent an event of its own"
+        );
     }
 }
 

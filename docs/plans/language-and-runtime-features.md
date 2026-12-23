@@ -90,13 +90,13 @@ the same pull request.
 
 ## Model calls and lookups
 
-5. [ ] **Model calls over rows.** Accept `generateObject` and `generateText`
-   inside `.map`, with fields of stored rows in the prompt, and accept the
-   response as the event of `once`. EFFECT-28 defines the first and
-   [LANG-65](../specs/compiled-row-runtime/02-pattern-language.md) the second.
-   For the third, EFFECT-19 names a rule as a consumer of a request, and
-   LANG-136 defines the event. One commit enqueues the requests of all rows that
-   lack a response. The response keeps the label of the rows it was made from.
+5. [x] **Model calls over rows.** `generateObject` and `generateText` can stand
+   inside a `.map` over stored rows, with fields of the row in the prompt
+   (EFFECT-28, LANG-150), and the response can be the event of `once`
+   (EFFECT-19, LANG-136). One commit enqueues the requests of the rows that lack
+   a response, up to the call site's rate, and the next interval sends more
+   (EFFECT-29). A request and its response have the label of their row
+   (LABEL-119).
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
@@ -159,23 +159,21 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+11. [x] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
     declared type, on the server and in the browser
     ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
-    faults on the first value that does not match, so one malformed item refuses
-    a whole page. Add a form that checks one item at a time and gives its value,
-    or the reason that it does not match.
+    faults on the first value that does not match. `decode` checks one item at a
+    time and gives its value, or the reason that it does not match
+    ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
     limit.
-13. [ ] **A response with its status and headers.** An author's `fetch` gives
-    the text of the response alone. The connector keeps six headers that never
-    reach the pattern, and drops the rest, among them `Link` and `Retry-After`.
-    Give the author the status and headers, following the standard `Response`
-    where it fits. The sink's binding lists the headers it may return, and a
-    request chooses among them. `Set-Cookie` and authentication headers cannot
-    be listed.
+13. [x] **A response with its status and headers.** An author's `fetch` gives
+    the status, the text and the headers of the response, following the standard
+    `Response` where it fits. The sink's binding lists the headers it may
+    return, and a request chooses among them. `Set-Cookie` and authentication
+    headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
 14. [ ] **Dates and time zones.** Parse the common written forms, convert
@@ -184,10 +182,12 @@ bytes from outside keep the label they arrived with.
     the pinned snapshot that the execution profile already names. Repeating
     events are out of scope: a library in the pattern language can expand them
     with this step.
-15. [ ] **HTML to Markdown.** One built-in function converts the visible content
-    of an HTML document or fragment. It drops scripts, styles and comments. It
-    does not guess which part of a page is the main content. Tools differ in
-    that, so it stays a choice of the author.
+15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
+    an HTML document or fragment
+    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    scripts, styles and comments. It does not guess which part of a page is the
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts
@@ -226,26 +226,26 @@ result on every target
 ## Cost of naming a collection
 
 17. [ ] **Naming a collection must not change its cost.** The compiler follows
-    some uses of a `const` that names a collection. In others, such as a sorted
-    window with a `map` after `const open = s.items.filter(...)`, it turns the
-    expression into one function over the whole collection. That reads no index,
-    and it is refused when its result has more than 4,096 rows. A list that
-    reads a value the pattern body computes becomes such a function too.
-    A `const` that the list does not read has no effect on its plan, unless its
-    calculation contains a `throw`.
-    `runtime/core/compiler/tests/lowering/lists.rs` holds the table of forms.
-    _Done when_ each form in the table gives the same plan with and without the
-    name. _Needs_ steps 1 and 7, which change the same files.
+    some uses of a `const` that names a collection. In others, such as a `once`
+    or a sorted window with a `map` after `const open = s.items.filter(...)`, it
+    turns the expression into one function over the whole collection. That reads
+    no index and is refused past 4,096 rows. List the forms that fail, with a
+    test for each.
+    _Done when_ each form gives the same plan with and without the name. _Needs_
+    steps 1 and 7, which change the same files.
 
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. Functions, local records and JSON can
-    hold a `null`. The compiler refuses a nullable field in an event, an output
-    or stored state, and the verifier refuses a stored null. Most JSON from
-    services holds nulls, such as `"closed_at": null`. Accept null in stored
-    fields, with the comparisons of LANG-98 in filters, joins, grouping,
-    distinct keys and indexes.
+    in a function, a record, an event, an output and a stored field. Most JSON
+    from services holds nulls, such as `"closed_at": null`. Filters, joins,
+    grouping and distinct values compare as LANG-98 states, and an index serves
+    a lookup by such a field in a handler (LANG-126). Three parts are left. The
+    keys of the query operators that group rows and remove duplicates do not
+    carry `null` yet (CORE-91), so a pattern does this in a function. The filter
+    of a view does not use an index for a field that can be `null` or absent,
+    which goes with step 17. A text above 512 bytes in a field that can be `null`
+    is also stored in its row and in each index, and not once as STORE-76 says.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
@@ -316,14 +316,30 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
+## Creating an instance with its first rows
+
+24. [x] **First rows of a new instance.** A handler that creates an instance can
+    write out a list for one of its collections, as in `Bakery({ name, reviews:
+    [{ text }] })`. These are the first rows of the new instance, and they belong
+    to it (DATA-32). Passing the handler's own collection by name lets the new
+    instance read it (LANG-59).
+    _Done when_ the rows, the instance and the event are one commit, a refused
+    event leaves none of them behind, the rows have the labels and the owner
+    that a `push` in the same handler gives, a private value refuses the
+    creation, and the server, `cf test` and both executors agree. A list that is
+    not supported gets an error with its line that says what to write instead.
+    An address in a first row does not open as an outside link, which is stricter
+    than `push`.
+
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
-and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
-follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
-the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
-and change the compiler's lowering. Check them before editing the same files.
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
+follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
+and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
+composition](https://github.com/commonfabric/labs/pull/10794) and change the
+compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
@@ -353,6 +369,18 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with

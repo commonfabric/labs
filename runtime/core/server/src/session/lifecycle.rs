@@ -353,7 +353,7 @@ impl Deployment {
             "identity":self.key.did().as_str(),"socket":"/ws",
             "offers":policy.offers,"requires":policy.requires,
             "plans":plans,
-            "compiler":{"version":env!("CARGO_PKG_VERSION"),"languages":[1]},
+            "compiler":{"version":commonfabric_core_compiler::VERSION.to_string(),"languages":[1]},
             "builds":self.config.builds,"serverBuild":self.config.server_build,
             "validFor":self.config.valid_for_ms,
         });
