@@ -18,6 +18,7 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     payload::{Edit, decode_projection},
 };
+use commonfabric_core_store::schema::Value as Stored;
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
