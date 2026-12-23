@@ -69,10 +69,7 @@ fn matches(
         | (TypeDef::Date, Value::Date(_))
         | (TypeDef::UnavailableReason | TypeDef::Available { .. }, Value::Reason(_))
         | (TypeDef::Optional { .. }, Value::Undefined)
-        | (
-            TypeDef::Null,
-            Value::Null,
-        ) => true,
+        | (TypeDef::Null, Value::Null) => true,
         (TypeDef::Optional { value }, Value::Some(payload))
         | (TypeDef::Available { value }, Value::Some(payload)) => child(*value, payload),
         (TypeDef::Decimal { scale: l }, Value::Decimal { scale: r, .. }) => l == r,

@@ -208,13 +208,10 @@ result on every target
 
 ## Null
 
-18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. The compiler refuses a `null` value in
-    a function, and a nullable field in a record, an event or stored state. The
-    verifier refuses a stored null. Most JSON from services holds nulls, such as
-    `"closed_at": null`. Accept null in functions first, then in stored fields,
-    with the comparisons of LANG-98 in filters, joins, grouping, distinct keys
-    and indexes.
+18. [x] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
+    in a function, a record, an event, an output and a stored field. Most JSON
+    from services holds nulls, such as `"closed_at": null`. Filters, joins,
+    grouping, distinct keys and indexes compare as LANG-98 states.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.

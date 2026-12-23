@@ -171,7 +171,10 @@ string.
 `undefined`. If you have to tell a missing row from a missing note, check the
 row first.
 
-A stored field cannot hold `null` yet. Use an optional field instead.
+Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
+`Set` of the values of a field and a `===` on a stored field keep a missing
+value, `null` and a value apart. A view shows nothing for `null` and for a
+missing value. To sort by such a field, choose a value for `null` first.
 
 ## Choose the lifetime and the readers
 

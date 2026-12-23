@@ -44,6 +44,18 @@ export type StructuralType =
   | { readonly kind: "reference"; readonly rowType: number }
   | { readonly kind: "instance"; readonly interfaceId: number };
 
+/** Whether `null` is the only value of the type. */
+export function isNull(type: StructuralType): boolean {
+  return type.kind === "scalar" && type.name === "null";
+}
+
+/** The case `T` of `T | null`, whose values need no case name to identify them. */
+export function besideNull(type: StructuralType): InterfaceField | undefined {
+  if (type.kind !== "union" || type.fields.length !== 2) return;
+  const others = type.fields.filter((f) => !isNull(f.type));
+  if (others.length === 1) return others[0];
+}
+
 const kinds = ["view", "query", "verb", "output", "title"] as const;
 const calls = ["meets", "doesNotMeet", "atCommit"] as const;
 

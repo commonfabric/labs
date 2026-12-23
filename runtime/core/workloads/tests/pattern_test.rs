@@ -499,6 +499,78 @@ export const items = test("items", t => {
 }
 
 #[test]
+fn a_stored_field_keeps_absent_null_and_a_value_apart() {
+    let main = r#"import {handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Issue { title: string; closed_at?: string | null }
+interface Day { name: string; date?: string | null }
+type State = { issues: Issue[]; days: Day[] };
+type Received = { title: string; closed_at?: string | null };
+const receive = handler<{ text: string }, State>(({ text }, s) => {
+    const issues: Received[] = JSON.parse(text);
+    for (const issue of issues) s.issues.push(issue);
+});
+const change = handler<{ title: string; to?: string | null }, State>(({ title, to }, s) => {
+    const issue = s.issues.find((i) => i.title === title);
+    if (issue !== undefined) issue.closed_at = to;
+});
+const byTitle = (a: Issue, b: Issue) => a.title < b.title ? -1 : 1;
+export const App = pattern((s: PatternState<State>) => {
+    const dates = [...new Set(s.issues.map((i) => i.closed_at))];
+    const titles = (rows: readonly Issue[]): string => rows.map((i) => i.title).join(" ");
+    return {
+        receive: receive(s),
+        change: change(s),
+        seen: {
+            absent: titles(s.issues.filter((i) => i.closed_at === undefined)),
+            empty: titles(s.issues.filter((i) => i.closed_at === null)),
+            dated: titles(s.issues.filter((i) => i.closed_at === "2026-01-02")),
+            open: titles(s.issues.filter((i) => i.closed_at !== "2026-01-02")),
+            distinct: dates.length,
+        },
+        issues: s.issues,
+        groups: dates.map((date) => ({
+            date: date === undefined ? "absent" : date === null ? "null" : date,
+            count: s.issues.filter((i) => i.closed_at === date).length,
+        })),
+        joined: s.issues.toSorted(byTitle).map((i) => ({
+            title: i.title,
+            day: s.days.find((d) => d.date === i.closed_at)?.name ?? "none",
+        })),
+        [UI]: <ul>{s.issues.map((i) => <li>{i.title}:{i.closed_at}</li>)}</ul>,
+    };
+});"#;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const stored = test("three values stay apart", (t) => {
+    const ada = t.owner("Ada");
+    const app = App({
+        issues: [],
+        days: [{ name: "never" }, { name: "open", date: null }, { name: "Friday", date: "2026-01-02" }],
+    });
+    const text = '[{"title":"a"},{"title":"b","closed_at":null},{"title":"c","closed_at":"2026-01-02"},{"title":"d","closed_at":null}]';
+    return [
+        ada.sends(app.receive, { text }),
+        ada.sees(app.seen, { absent: "a", empty: "b d", dated: "c", open: "a b d", distinct: 3 }),
+        ada.sees(app.joined, [
+            { title: "a", day: "never" },
+            { title: "b", day: "open" },
+            { title: "c", day: "Friday" },
+            { title: "d", day: "open" },
+        ]),
+        ada.sees(app.groups, [{ date: "absent", count: 1 }, { date: "null", count: 2 }, { date: "2026-01-02", count: 1 }]),
+        ada.sends(app.change, { title: "a", to: null }),
+        ada.sees(app.seen, { absent: "", empty: "a b d", distinct: 2 }),
+        ada.sends(app.change, { title: "c" }),
+        ada.sees(app.seen, { absent: "c", empty: "a b d", dated: "", distinct: 2 }),
+        ada.sends(app.change, { title: "b", to: "2026-01-02" }),
+        ada.sees(app.seen, { absent: "c", empty: "a d", dated: "b", distinct: 3 }),
+    ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn null_decides_outputs_views_filters_and_row_helpers() {
     let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 interface Item { name: string }

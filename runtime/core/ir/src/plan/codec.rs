@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    Constant, DebugInfo, ExecutablePlan, FlowCheck, FlowPair, InputKind, LabelExpr, Operator, Plan,
-    PlanHash, PlanMap, PlanSet, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
+    DebugInfo, ExecutablePlan, FlowCheck, FlowPair, LabelExpr, Plan, PlanHash, PlanMap, PlanSet,
+    PolicyDef, PolicyId, Text,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -1043,7 +1043,7 @@ fn grouped_ids_keep_their_namespaces_and_error_offsets() {
 
 #[test]
 fn grouped_operands_stop_at_the_variant_boundary() {
-    use super::{JoinKind, NodeId, Operation, QueryEdge, SiteId, ValueId};
+    use super::{JoinKind, NodeId, Operation, Operator, QueryEdge, SiteId, TypeId, ValueId};
 
     // Three variable-width IDs precede the count and elements of the insert.
     let bytes = [84, 0, 128, 1, 255, 1, 2, 3, 4];

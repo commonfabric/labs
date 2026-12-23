@@ -16,10 +16,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn is_null(&self, ty: TypeId) -> bool {
-        matches!(
-            self.plan.types[ty.0 as usize],
-            TypeDef::Null
-        )
+        matches!(self.plan.types[ty.0 as usize], TypeDef::Null)
     }
 
     pub(super) fn nullable(&mut self, value: TypeId) -> TypeId {

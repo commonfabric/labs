@@ -724,7 +724,8 @@ ends.
   returned by a helper, chosen by a conditional expression, and placed as
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. No field, input,
+  children and binds no event handlers for that arm. A child whose value is
+  `null` or absent shows no text. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are

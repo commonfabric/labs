@@ -1260,15 +1260,6 @@ impl<'a> Checker<'a, '_> {
     fn stored_at(&mut self, t: &Ty, s: Span, name: &str, input: bool) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Null | T::Nullable(_) => {
-                    return Err(c.error(
-                        s,
-                        &format!(
-                            "`null` in {name} is not supported yet. A stored field, an event \
-                             and an output use `| undefined`"
-                        ),
-                    ));
-                }
                 T::Array(x, _) => {
                     if matches!(&**x, T::Undefined | T::Optional(_)) {
                         return Err(c.error(
@@ -1278,9 +1269,12 @@ impl<'a> Checker<'a, '_> {
                     }
                     c.stored(x, s, name)?
                 }
-                T::Writable(x) | T::Available(x) | T::Optional(x) | T::Instance(x) | T::Verb(x) => {
-                    c.stored(x, s, name)?
-                }
+                T::Writable(x)
+                | T::Available(x)
+                | T::Optional(x)
+                | T::Nullable(x)
+                | T::Instance(x)
+                | T::Verb(x) => c.stored(x, s, name)?,
                 T::Function(ps, ret, _) => {
                     for p in ps.iter() {
                         c.stored(p, s, "query parameter")?

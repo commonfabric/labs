@@ -575,17 +575,11 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
-            (
-                TypeDef::Null,
-                JsonShape::Scalar,
-            ) => Ok(()),
+            (TypeDef::Null, JsonShape::Scalar) => Ok(()),
             (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
                 numbered(types, 2)?;
                 require(
-                    matches!(
-                        self.ty(types[&0])?,
-                        TypeDef::Null
-                    ),
+                    matches!(self.ty(types[&0])?, TypeDef::Null),
                     InvalidConstant,
                 )?;
                 child(*value, types[&1])?;

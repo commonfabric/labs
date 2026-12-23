@@ -1243,7 +1243,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),

@@ -193,6 +193,18 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     })
 }
 
+/// The case of `T | null` that a value written without a case name belongs to.
+/// JSON null needs no name in a longer union either.
+fn unnamed_case<'a>(cases: &'a [Field], v: &Json) -> Option<&'a Field> {
+    let is_null = |f: &Field| matches!(&f.ty, Type::Scalar(name) if name == "null");
+    let null = cases.iter().find(|f| is_null(f))?;
+    match cases {
+        _ if v.is_null() => Some(null),
+        [a, b] => Some(if is_null(a) { b } else { a }),
+        _ => None,
+    }
+}
+
 fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Json)>> {
     let object = args
         .as_object()
@@ -384,6 +396,12 @@ async fn input(
             }
         }
         Type::Union(fs) => {
+            if let Some(f) = unnamed_case(fs, v) {
+                return Ok(Input::Union {
+                    tag: f.id,
+                    payload: Box::new(Box::pin(input(client, instances, &f.ty, v, base)).await?),
+                });
+            }
             if v.as_object().is_some_and(|object| object.len() != 1) {
                 return Err(invalid().into());
             }
@@ -670,6 +688,29 @@ mod tests {
             binding(&json!([{"2":true}])).unwrap(),
             Value::Array(vec![Some(Value::Record([(2, Value::Bool(true))].into()))])
         );
+    }
+
+    #[test]
+    fn a_nullable_argument_needs_no_case_name() {
+        let case = |id, name: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(name.into()),
+        };
+        let [null, text, flag] = [case(0, "null"), case(1, "string"), case(2, "bool")];
+        let found = |cases: &[Field], v: Json| unnamed_case(cases, &v).map(|f| f.id);
+
+        let nullable = [null.clone(), text.clone()];
+        assert_eq!(found(&nullable, Json::Null), Some(0));
+        assert_eq!(found(&nullable, json!("2026-01-02")), Some(1));
+
+        let longer = [null, text.clone(), flag.clone()];
+        assert_eq!(found(&longer, Json::Null), Some(0));
+        assert_eq!(found(&longer, json!({"1": "2026-01-02"})), None);
+
+        assert_eq!(found(&[text, flag], Json::Null), None);
     }
 
     #[test]
