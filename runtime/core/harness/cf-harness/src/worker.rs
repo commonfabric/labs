@@ -401,6 +401,21 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
 // its senders without making any assertion about ownership.
 type Updates = watch::Receiver<Option<Request>>;
 
+/// What a watch for one request that Home lists still has to learn.
+struct Listing {
+    /// Home no longer lists the request.
+    dropped: bool,
+    /// Pages of the queue opened and not yet read. Any can hold the request.
+    unread: usize,
+}
+
+impl Listing {
+    /// Whether no page can still report the end of the dropped request.
+    fn settled(&self) -> bool {
+        self.dropped && self.unread == 0
+    }
+}
+
 #[derive(Default)]
 struct Rows(HashMap<Id, watch::Sender<Option<Request>>>);
 
@@ -1268,9 +1283,10 @@ impl Worker {
     /// its follower has ended.
     async fn watch(&self, only: Option<(Id, watch::Receiver<()>)>) -> Result<()> {
         let (only, mut listed) = only.unzip();
-        let mut dropped = false;
-        // Pages opened and not yet read, one of which can hold `only`.
-        let mut unread = 1;
+        let mut listing = Listing {
+            dropped: false,
+            unread: 1,
+        };
         let address = self.address("requests")?;
         let client = &self.engine.client;
         let count = client.limits.window;
@@ -1299,7 +1315,7 @@ impl Worker {
         let mut rows = Rows::default();
         let mut followers = FuturesUnordered::new();
         loop {
-            if dropped && unread == 0 && followers.is_empty() {
+            if listing.settled() && followers.is_empty() {
                 return Ok(());
             }
             let page = tokio::select! {
@@ -1308,8 +1324,8 @@ impl Worker {
                         Some(listed) => while listed.changed().await.is_ok() {},
                         None => std::future::pending().await,
                     }
-                }, if !dropped => {
-                    dropped = true;
+                }, if !listing.dropped => {
+                    listing.dropped = true;
                     continue;
                 }
                 Some(id) = followers.next(), if !followers.is_empty() => {
@@ -1320,7 +1336,9 @@ impl Worker {
                 else => return Err("Request subscription ended".into()),
             };
             let (stream, delivery, opened) = page?;
-            unread -= usize::from(opened);
+            if opened {
+                listing.unread -= 1;
+            }
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
                 match edit {
@@ -1329,7 +1347,7 @@ impl Worker {
                     TypedEdit::Place { id, at }
                         if at.checked_add(1) == Some(count) && cursors.insert(id) =>
                     {
-                        unread += 1;
+                        listing.unread += 1;
                         pages.push(read(Some(id), None));
                     }
                     TypedEdit::Remove(id) => {
@@ -1627,6 +1645,23 @@ mod tests {
         assert!(!signal.is_canceled());
         assert!(rx.borrow().as_ref().is_some_and(Request::canceled));
         assert!(rows.0.is_empty());
+    }
+
+    #[test]
+    fn run_27_a_dropped_request_is_sought_on_every_page() {
+        let mut listing = Listing {
+            dropped: true,
+            unread: 1,
+        };
+        assert!(!listing.settled());
+        // The first page is full, so its reader opens the next one.
+        listing.unread -= 1;
+        listing.unread += 1;
+        assert!(!listing.settled());
+        listing.unread -= 1;
+        assert!(listing.settled());
+        listing.dropped = false;
+        assert!(!listing.settled());
     }
 
     #[tokio::test]

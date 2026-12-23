@@ -87,6 +87,11 @@ impl Cli {
 }
 
 async fn connect(dir: &Path, server: &str, signer: u8) -> Client {
+    bounded(dir, server, signer, &[]).await
+}
+
+/// Connects an agent whose reads are bounded to the labels of `readers`.
+async fn bounded(dir: &Path, server: &str, signer: u8, readers: &[u8]) -> Client {
     let now = commonfabric_core_client::now();
     let chain = if signer == 1 {
         vec![]
@@ -109,7 +114,7 @@ async fn connect(dir: &Path, server: &str, signer: u8) -> Client {
             signer: key(signer),
             chain,
             scope: (signer != 1).then(|| Scope {
-                reads: Some(vec![]),
+                reads: Some(readers.iter().map(|&n| key(n).did().clone()).collect()),
                 ..Scope::ALL
             }),
             deployment: Some(key(99).did().clone()),
@@ -260,6 +265,27 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     for (n, text) in ["first", "second", "third"].into_iter().enumerate() {
         commits(&mut owner, &root("add"), json!({"text":text})).await;
         listed(&mut runs, &["pending"].repeat(n + 1)).await;
+    }
+
+    // The runs have the owner's private label, as the notices do. An agent
+    // reads them only where its delegation admits that label.
+    for (signer, readers, expected) in [(7, &[1][..], true), (8, &[], false)] {
+        let agent = bounded(dir, &cli.server, signer, readers).await;
+        for name in ["agentNotices", "agentRuns"] {
+            let view = at(&base, Entity::Root, vec![name.into()]).unwrap();
+            let read = agent.read_typed(&view, Read::default()).await;
+            let seen = read.is_ok_and(|delivery| {
+                delivery.changes.into_values().flatten().any(|edit| {
+                    let TypedEdit::Update(row) = edit else {
+                        return false;
+                    };
+                    row.fields.iter().any(|field| {
+                        matches!(&field.value, Some(TypedValue::Array(rows)) if !rows.is_empty())
+                    })
+                })
+            });
+            assert_eq!(seen, expected, "{name} {readers:?}");
+        }
     }
 
     let all = cli.run(1, &["ls"], 0);
