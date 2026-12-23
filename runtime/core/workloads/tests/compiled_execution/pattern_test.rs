@@ -2,8 +2,8 @@
 
 use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 use commonfabric_core_workloads::pattern_test::{Report, ResultKind, run_tests};
-const MAIN: &str = include_str!("../fixtures/pattern-test/main.tsx");
-const TEST: &str = include_str!("../fixtures/pattern-test/main.test.ts");
+const MAIN: &str = include_str!("../../../compiler/tests/fixtures/pattern-test/main.tsx");
+const TEST: &str = include_str!("../../../compiler/tests/fixtures/pattern-test/main.test.ts");
 
 fn run(main: &str, test: &str, seed: u64, dir: Option<&std::path::Path>) -> Report {
     let req = CompileRequest {
@@ -29,7 +29,8 @@ fn counted_once() {
 
 #[test]
 fn deterministic_batches_and_offline_store() {
-    let report = run(MAIN, TEST, 42, Some("target/debug".as_ref()));
+    let dir = tempfile::tempdir().unwrap();
+    let report = run(MAIN, TEST, 42, Some(dir.path()));
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
     let test = &report.tests[0];
     let path = test.store.as_ref().unwrap();
@@ -44,7 +45,6 @@ fn deterministic_batches_and_offline_store() {
     let space = commonfabric_core_exec::space_instance::SpaceInstance::open(store, true).unwrap();
     assert!(!space.deleted());
     drop(space);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     let again = run(MAIN, TEST, 42, None);
     let other = run(MAIN, TEST, 43, None);
     assert_eq!(again.kind, ResultKind::Passed, "{again}");
@@ -355,9 +355,7 @@ fn owner_and_certified_writer_are_independent() {
 fn active_admin_role_certifies_only_the_authorized_assignment() {
     let admin = include_str!("../../../../../patterns/system/cfc/admin/mod.ts");
     let begin = admin.find("export type AdminRoleAssignment").unwrap();
-    let end = admin
-        .find("export type AdminRegistryStoredValue")
-        .unwrap();
+    let end = admin.find("export type AdminRegistryStoredValue").unwrap();
     let main = [
         r#"import {pattern,handler,type Writable,type PatternState,type AddIntegrity,type WriteAuthorizedBy,type RequiresIntegrity} from "@commonfabric/pattern-language";
         type Profile={name:string};

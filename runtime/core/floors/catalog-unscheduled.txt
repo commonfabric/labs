@@ -10,6 +10,10 @@ T-CLIENT-33
 T-CLIENT-34
 T-CLIENT-35
 
+# Client and rendering: a parameter of the URL. Written with CLIENT-132 in
+# runtime/shell/test/row-shell-browser.test.ts, outside any package.
+T-CLIENT-36
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-44
 
