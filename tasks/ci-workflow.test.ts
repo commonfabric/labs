@@ -1858,6 +1858,14 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   }
 });
 
+test("a merge lets the publication in progress finish", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  assertEquals(release.concurrency, {
+    group: "compiled-row-publish-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
+});
+
 test("Watershed receives successful main publications", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const notify = await parsedWorkflow("notify-watershed.yml");
