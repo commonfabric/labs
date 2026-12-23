@@ -1295,6 +1295,12 @@ impl<'a> Checker<'a, '_> {
                 T::Map(..) | T::Set(_) => {
                     return Err(c.error(s, "Map and Set are local to a function"));
                 }
+                T::Headers(_) => {
+                    return Err(c.error(
+                        s,
+                        "response headers are not data to store or pass on. Read each one with `headers.get(name)`",
+                    ));
+                }
                 T::Row(_, fs) | T::Record(fs) => {
                     for (k, f) in fs.iter() {
                         if !input && f.attributes.iter().any(|(n, _)| n == "Wish") {
