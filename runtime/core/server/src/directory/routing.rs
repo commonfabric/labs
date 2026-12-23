@@ -9655,12 +9655,10 @@ export const Work = pattern((s: PatternState<State>) => {
                 owning_row: Some([2; 32]),
             },
             owner: None,
+            user: None,
             rule: 0,
             at,
-            digest: [0; 32],
             class: 0,
-            writer: vec![],
-            armed: true,
         };
         Store::open(data.join("space.sqlite"))?.set_due_events(&[due], &[])?;
 

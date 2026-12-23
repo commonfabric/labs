@@ -138,6 +138,10 @@ impl Live {
         time: i64,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<i64>)> {
+        #[cfg(test)]
+        {
+            self.application.issue_time = Some(time as u64);
+        }
         let mut groups = BTreeMap::<_, Vec<DueEvent>>::new();
         for due in self.core.store().events_due_by(time)? {
             let group = (due.target.instance, due.user);
@@ -160,9 +164,8 @@ impl Live {
             });
             let gone = Vec::from_iter(gone.into_iter().map(|due| due.target));
             if !gone.is_empty() {
-                self = self.record_due_times(settings, |store| {
-                    Ok(store.set_due_events(&[], &gone)?)
-                })?;
+                self =
+                    self.record_due_times(settings, |store| Ok(store.set_due_events(&[], &gone)?))?;
             }
             let Some(installed) = installed.filter(|_| !due.is_empty()) else {
                 continue;

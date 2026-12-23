@@ -31,7 +31,7 @@ fn time(ms: u64) -> SystemTime {
 
 struct Reminders {
     _dir: tempfile::TempDir,
-    _host: Arc<Deployment>,
+    _host: Deployment,
     /// None only while a test starts the server again.
     directory: Option<super::super::super::Directory>,
     space: RuleSpace,
@@ -122,7 +122,7 @@ impl Reminders {
         let mut told: Vec<_> = rows
             .iter()
             .map(|row| match &row.fields[&note] {
-                Value::String(text) => text.to_string(),
+                Value::Text(text) => String::from_utf8(text.clone()).unwrap(),
                 other => panic!("{other:?}"),
             })
             .collect();

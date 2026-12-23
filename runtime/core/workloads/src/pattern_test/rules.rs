@@ -2,7 +2,7 @@
 //! to. The server and this runner share the code that
 //! decides which events a rule sends and what a sent event records.
 use super::{
-    execution::{Cause, Snapshot, owner, partition, refused},
+    execution::{Cause, owner, partition, refused},
     *,
 };
 use commonfabric_core_exec::{
@@ -179,13 +179,6 @@ fn relation(plan: &ExecutablePlan, rule: RuleId) -> RelationKey {
     RelationKey {
         lineage: plan.header.lineage,
         relation: RelationId(rule.0),
-    }
-}
-
-fn scope(plan: &ExecutablePlan, rule: RuleId) -> Option<Scope> {
-    match plan.rules.get(&rule)?.principal {
-        RulePrincipal::Writer { scope, .. } => Some(scope),
-        _ => None,
     }
 }
 
