@@ -670,7 +670,12 @@ impl Again {
 
 /// Installs what a restored backup lacks. False if the gate refused the
 /// space.
-fn restore_follower(dir: &Shared, key: Key, id: SpaceId, again: &mut Again) -> HostResult<bool> {
+fn restore_follower(
+    dir: &Arc<Shared>,
+    key: Key,
+    id: SpaceId,
+    again: &mut Again,
+) -> HostResult<bool> {
     let Some(mut turn) = admitted_turn(dir, id, &mut again.gated)? else {
         return Ok(false);
     };
@@ -686,7 +691,7 @@ fn restore_follower(dir: &Shared, key: Key, id: SpaceId, again: &mut Again) -> H
 
 /// Looks for a release for one space, which `lease` keeps loaded meanwhile.
 fn look(
-    dir: &Shared,
+    dir: &Arc<Shared>,
     mirror: &Mirror,
     id: SpaceId,
     lease: Lease,
