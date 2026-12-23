@@ -1623,6 +1623,11 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.inline_reducer = Some(&a.body);
                         }
+                        if n == "map"
+                            && let Some(first) = self.first_of_each_group(call, x)
+                        {
+                            self.first_rows.insert((self.file.clone(), first));
+                        }
                         let callback = self.callback(x, &ps, target);
                         self.inline_reducer = prior_reducer;
                         self.for_each = prior;

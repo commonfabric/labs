@@ -24,6 +24,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+mod groups;
 pub(crate) mod matches;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
@@ -727,6 +728,8 @@ struct Checker<'a, 'b> {
     session_guard: bool,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
+    /// The reads of the first row of a group that always has one, by position.
+    first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
     for_each: Option<Span>,
@@ -772,6 +775,7 @@ pub(crate) fn check<'a>(
         session_bindings: Set::new(),
         session_guard: false,
         spreads: Set::new(),
+        first_rows: Set::new(),
         depth: 0,
         bodies: vec![],
         for_each: None,

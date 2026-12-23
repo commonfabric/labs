@@ -664,7 +664,10 @@ fn a_value_that_can_be_null_is_narrowed_in_a_loop_and_after_it() {
         };
         let error = &errors[0];
         assert_eq!(error.line, 5, "{body} {error:?}");
-        let messages = ["narrow the receiver", "unsupported member length for Null"];
+        let messages = [
+            "the value can be null here",
+            "unsupported member length for Null",
+        ];
         let known = messages.iter().any(|m| error.message.contains(m));
         assert!(known, "{body} {error:?}");
     }

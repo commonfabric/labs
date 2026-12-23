@@ -593,6 +593,9 @@ impl Frame {
     }
 }
 
+const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
+                               `{ ...record, field: value }`, to a `let`.";
+
 impl<'a> Lower<'a, '_> {
     fn instance_input(&self, slot: &Slot) -> bool {
         self.plan.inputs.get(&slot.input).is_some_and(|input| {
@@ -1721,19 +1724,24 @@ impl<'a> Lower<'a, '_> {
                 let character = TypeDef::Optional { value: string };
                 Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
             }
-            // The first segment of a text is always there.
-            Expression::ComputedMemberExpression(m) if crate::frontend::first_segment(m) => {
-                let segments = self.expr(f, &m.object)?;
-                let TypeDef::Array { element } = self.plan.types[segments.ty.0 as usize] else {
-                    return Err(f.fail("expected the segments of a text"));
+            // The first segment of a text and the first row of a group are
+            // always there.
+            Expression::ComputedMemberExpression(m)
+                if !matches!(self.graph.checked(&f.file, s)?, Ty::Optional(_)) =>
+            {
+                let list = self.read_list(f, &m.object, false, s)?;
+                let TypeDef::Array { element } = self.plan.types[list.ty.0 as usize] else {
+                    return Err(f.fail("expected an indexed array"));
                 };
+                let allocations = f.project(&list.allocations, Projection::Element);
                 let first = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
                 let get = Operation::ArrayGet {
-                    array: segments.id,
+                    array: list.id,
                     index: first.id,
                     out_of_range: OutOfRange::Fault,
                 };
-                Ok(f.push(element, get, segments.trace))
+                Ok(f.push(element, get, list.trace)
+                    .with_allocations(allocations))
             }
             Expression::ComputedMemberExpression(m) => {
                 let mut array = self.read_list(f, &m.object, false, s)?;
@@ -3309,13 +3317,7 @@ impl<'a> Lower<'a, '_> {
                 self.binding(f, owner),
                 Some(Binding::Local(_) | Binding::Mutable(..))
             ) {
-                return Err(self.graph.error(
-                    &f.file,
-                    span,
-                    "PLAN-34",
-                    "A record cannot be changed. Assign a new one, such as \
-                     `{ ...record, field: value }`, to a `let`.",
-                ));
+                return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
             }
             return Err(self
                 .graph
@@ -3324,6 +3326,9 @@ impl<'a> Lower<'a, '_> {
         self.use_row(f, owner, span)?;
         let row = self.expr(f, owner)?;
         let row = self.present(f, row)?;
+        if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Record { .. }) {
+            return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
+        }
         let (relation, row) = self.resolve_row(f, row)?;
         let (field, ty, _) = self.row_field(f, Columns::Stored(relation), name, span)?;
         let value = if operator == "=" {
@@ -3549,6 +3554,15 @@ impl<'a> Lower<'a, '_> {
                 self.intrinsic(f, c)?;
                 Ok(())
             }
+            Expression::CallExpression(c)
+                if matches!(
+                    self.graph.operation(&f.file, c)?,
+                    Ty::Method(of, name)
+                        if name == "assign" && matches!(&**of, Ty::Builtin(owner) if owner == "Object")
+                ) =>
+            {
+                self.assign_fields(f, c)
+            }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
                     return Err(f.fail("use a bound write operation"));
@@ -3694,15 +3708,6 @@ impl<'a> Lower<'a, '_> {
                     Ty::Method(_, method) if method == "push" => self.create(f, &name, c.span, arg),
                     _ => Err(f.fail("unsupported write operation")),
                 }
-            }
-            Expression::CallExpression(c)
-                if matches!(
-                    self.graph.operation(&f.file, c)?,
-                    Ty::Method(of, name)
-                        if name == "assign" && matches!(&**of, Ty::Builtin(owner) if owner == "Object")
-                ) =>
-            {
-                self.assign_fields(f, c)
             }
             Expression::CallExpression(c) => {
                 self.call(f, c)?;

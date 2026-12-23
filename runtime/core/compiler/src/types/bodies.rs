@@ -134,7 +134,9 @@ impl<'a> Checker<'a, '_> {
                         for f in &o.properties {
                             fs.remove(&c.property_key(&f.key)?);
                         }
-                        c.bind(&r.argument, T::Record(fs.into()))?
+                        let others = T::Record(fs.into());
+                        c.record_at(r.argument.span(), &others);
+                        c.bind(&r.argument, others)?
                     }
                 }
                 BindingPattern::ArrayPattern(a) => {
@@ -155,7 +157,7 @@ impl<'a> Checker<'a, '_> {
                     // A default replaces `undefined` and keeps `null`.
                     let base = ty.without_absence();
                     c.checked(&a.right, &base)?;
-                    c.save(a.span, &base)?;
+                    c.record_at(a.span, &base);
                     c.bind(&a.left, base)?
                 }
             }

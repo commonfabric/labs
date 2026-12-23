@@ -1793,7 +1793,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     runs.
   - `const [first, ...others] = list` reads elements in the same way, and
     `const [first = "none"] = list` gives a value for an absent one. The first
-    segment of a text, as in `text.split(",", 1)[0]`, is always there.
+    segment of a text, as in `text.split(",", 1)[0]`, is always there. So is
+    the first row of a group (LANG-128) if the groups are the distinct values
+    of the field in the same rows, and nothing has changed before.
 - **LANG-154.** Code can change an array that it made: with `push`, `pop`,
   `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill` and
   `list[i] = value`. A helper can change the array that its caller made and

@@ -743,7 +743,11 @@ impl<'a> Checker<'a, '_> {
                 }
                 let key = self.expr(&x.expression, None)?;
                 let element = match &obj {
-                    T::Array(item, _) if write || crate::frontend::first_segment(x) => {
+                    T::Array(item, _)
+                        if write
+                            || crate::frontend::first_segment(x)
+                            || self.first_rows.contains(&(self.file.clone(), x.span.start)) =>
+                    {
                         Some((**item).clone())
                     }
                     _ => None,
@@ -1143,14 +1147,15 @@ impl<'a> Checker<'a, '_> {
     /// Records the type of an expression, with and without its parentheses.
     fn record(&mut self, e: &Expression, ty: &Ty) {
         let (outer, inner) = (e.span(), e.get_inner_expression().span());
-        let mut record = |span: Span| {
-            let place = (self.file.clone(), span.start, span.end);
-            self.facts.expressions.insert(place, ty.clone());
-        };
-        record(inner);
+        self.record_at(inner, ty);
         if outer != inner {
-            record(outer);
+            self.record_at(outer, ty);
         }
+    }
+
+    pub(super) fn record_at(&mut self, span: Span, ty: &Ty) {
+        let place = (self.file.clone(), span.start, span.end);
+        self.facts.expressions.insert(place, ty.clone());
     }
 
     /// The type of an expression that was checked before.
@@ -1492,7 +1497,7 @@ impl<'a> Checker<'a, '_> {
                 if matches!(a.expression, CallExpression(_)) {
                     return Err(c.bad(s, "as const requires a literal"));
                 }
-                c.constant(&a.expression)?
+                c.constant(&a.expression, false)?
             }
             TSAsExpression(a) => c.assertion(&a.expression, &a.type_annotation)?,
             TSTypeAssertion(a) => c.assertion(&a.expression, &a.type_annotation)?,
@@ -1521,7 +1526,9 @@ impl<'a> Checker<'a, '_> {
         };
         Ok(t)
     }
-    fn constant(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+    /// The type of `e as const`. A value inside of an array or a record can be
+    /// any expression, as in TypeScript.
+    fn constant(&mut self, e: &'a Expression<'a>, inside: bool) -> Result<Ty> {
         self.step(|c| match e {
             Expression::ArrayExpression(a) => {
                 let mut types = vec![];
@@ -1530,6 +1537,7 @@ impl<'a> Checker<'a, '_> {
                         c.constant(
                             el.as_expression()
                                 .ok_or_else(|| c.bad(el.span(), "expected a literal"))?,
+                            true,
                         )?,
                     );
                 }
@@ -1541,7 +1549,7 @@ impl<'a> Checker<'a, '_> {
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
                         return Err(c.bad(o.span, "write literal fields"));
                     };
-                    let mut f = Field::new(c.constant(&p.value)?);
+                    let mut f = Field::new(c.constant(&p.value, true)?);
                     f.readonly = true;
                     let key = c.property_key(&p.key)?;
                     if fs.insert(key.clone(), f).is_some() {
@@ -1555,7 +1563,7 @@ impl<'a> Checker<'a, '_> {
             | Expression::BooleanLiteral(_)
             | Expression::BigIntLiteral(_) => c.expr(e, None),
             Expression::UnaryExpression(u) if negative_number_literal(u) => c.expr(e, None),
-            Expression::CallExpression(_) => c.expr(e, None),
+            _ if inside || matches!(e, Expression::CallExpression(_)) => c.expr(e, None),
             _ => Err(c.bad(e.span(), "as const requires a literal")),
         })
     }

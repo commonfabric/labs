@@ -17,7 +17,7 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.siz
 fn local_arrays_and_records_compile_as_typescript_writes_them() {
     for body in [
         r#"s.text = xs[0] ?? "";"#,
-        r#"s.text = xs[i]?.trim() ?? xs[i + 1]?.length.toString() ?? "";"#,
+        r#"s.size = xs[i]?.length ?? 0; s.text = xs[i + 1] ?? "";"#,
         r#"s.text = os[i]?.k ?? ls[0]?.[i] ?? "";"#,
         "const x = xs[i]; if (x) s.text = x.trim();",
         "const x = os[i]; if (x !== undefined) s.text = x.k;",
@@ -49,6 +49,52 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
     }
 }
 
+/// A group that is the value of some row has a first row (LANG-128). A group
+/// from elsewhere may have none.
+#[test]
+fn the_first_row_of_a_group_is_there_if_the_rows_name_the_groups() {
+    let compile = |groups: &str, first: &str| {
+        parity(&request(&format!(
+            r#"import {{ pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+interface Row {{ topic: string; at: number }}
+interface State {{ rows: Default<Row[], []>; others: Default<Row[], []> }}
+const newest = (a: Row, b: Row) => b.at - a.at;
+export default pattern(({{ rows, others }}: PatternState<State>) => {{
+  const topics = {groups};
+  return {{ topics, size: others.length, first: topics.map((topic) => {first}) }};
+}});"#
+        )))
+    };
+    let topics = "[...new Set(rows.map((row) => row.topic))]";
+    let first = |test: &str| format!("rows.filter((row) => {test}).toSorted(newest)[0]");
+    for test in ["row.topic === topic", "topic === row.topic"] {
+        let response = compile(topics, &first(test));
+        assert!(
+            matches!(
+                &response,
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+    }
+    for (groups, first) in [
+        (
+            "[...new Set(others.map((row) => row.topic))]",
+            first("row.topic === topic"),
+        ),
+        (topics, first("row.topic !== topic")),
+        (topics, first("row.topic === topic").replace("[0]", "[1]")),
+    ] {
+        let CompileResponse::Rejected(found) = compile(groups, &first) else {
+            panic!("compiled: {groups} {first}");
+        };
+        assert_eq!(found[0].line, 7, "{groups} {first}: {found:?}");
+    }
+}
+
 #[test]
 fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
     const ABSENT: &str = "The value can be undefined here. Put it into a `const` and test that";
@@ -74,6 +120,10 @@ fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
         (
             "const v = { a: 1 }; const w = Object.assign(v, { a: 2 }); s.size = w.a;",
             "as a statement of its own",
+        ),
+        (
+            "const v = { a: 1 }; v.a = 2;",
+            "A record cannot be changed. Assign a new one",
         ),
         ("Object.assign(s, { text: o });", ABSENT),
         (
