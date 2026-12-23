@@ -199,6 +199,7 @@ fn flag(value: &Data) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collections::{self, Family};
     use crate::tests::{cases, text};
     use serde_json::Value;
 
@@ -291,6 +292,22 @@ mod tests {
             let long = run(operation, Data::Bytes(vec![65; most + 1]), options);
             assert!(refused(long).contains("1,048,576 characters"));
         }
+    }
+
+    #[test]
+    fn a_list_or_json_text_never_shows_bytes() {
+        let value = Data::Bytes(vec![0; 8]);
+        let empty = Data::Bytes(vec![]);
+        assert_eq!(value.weight().unwrap() - empty.weight().unwrap(), 8);
+        let fuel = &mut Fuel::new(1_000);
+        let truthy = collections::run(Family::Boolean, "Boolean", vec![empty], fuel);
+        assert_eq!(truthy, Ok(Data::Scalar(ScalarValue::Bool(true))));
+        let list = Data::Array(vec![value]);
+        let join = vec![list.clone(), Data::text(",")];
+        let joined = collections::run(Family::Array, "join", join, fuel);
+        assert_eq!(joined, Err(Error::InvalidOperands));
+        let json = collections::stringify_json(list, fuel);
+        assert_eq!(json, Err(Error::InvalidOperands));
     }
 
     #[test]
