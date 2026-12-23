@@ -14173,8 +14173,9 @@ const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null,ra
 const byNull=handler<void,State>((_,s)=>{s.seen=`null ${s.issues.filter((i)=>i.closed===null).map((i)=>i.title).join(" ")}`;});
 const byRank=handler<void,State>((_,s)=>{s.seen=`rank ${s.issues.filter((i)=>i.rank===0).map((i)=>i.title).join(" ")}`;});
 const byTitle=handler<void,State>((_,s)=>{s.seen=`title ${s.issues.filter((i)=>i.title==="open").map((i)=>i.title).join(" ")}`;});
-export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s)}));"#;
-        let mut loads = vec![];
+const byStart=handler<void,State>((_,s)=>{s.seen=`start ${s.issues.filter((i)=>i.title.startsWith("o")).map((i)=>i.title).join(" ")}`;});
+export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s),byStart:byStart(s)}));"#;
+        let (mut loads, mut scans) = (vec![], vec![]);
         for size in [20, 200] {
             let dir = tempfile::tempdir()?;
             let policy = super::super::CreationPolicy {
@@ -14193,10 +14194,14 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
                 (3, "byNull", "null open"),
                 (4, "byRank", "rank open"),
                 (5, "byTitle", "title open"),
+                (6, "byStart", "start open"),
             ] {
-                loads.push(rows_loaded(|| {
-                    space.submit(shared, &mut turn, n, &first, verb)
-                })?);
+                let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))?;
+                if verb == "byStart" {
+                    scans.push(rows);
+                } else {
+                    loads.push(rows);
+                }
                 let core = &turn.slot.live.as_ref().unwrap().core;
                 let rows = core
                     .store()
@@ -14209,6 +14214,8 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
             assert_eq!(loads[..3], loads[3..]);
             assert!(loads.iter().all(|&rows| rows < 20), "{loads:?}");
         }
+        // No index serves a test of the first letters, so it reads each row.
+        assert!(scans[0] > 20 && scans[1] > 200, "{scans:?}");
         Ok(())
     }
 
