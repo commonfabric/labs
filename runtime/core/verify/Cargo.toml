@@ -15,6 +15,7 @@ commonfabric-core-kernel = { path = "../kernel", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 commonfabric-core-identity = { path = "../identity" }
+serde_json = "1"
 
 # The reference interpreter in this oracle executes local search operations.
 [[test]]

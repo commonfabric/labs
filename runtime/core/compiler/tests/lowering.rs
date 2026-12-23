@@ -2176,7 +2176,7 @@ fn svg_geometry_requires_static_attributes() {
         ),
         (
             "style={{color:\"red\"}}",
-            "`style` on `line` takes only a literal",
+            "A drawing has no attribute `style`",
         ),
         ("fill={6}", "`fill` on `line` does not accept this value"),
         ("cx={1e309}", "`cx` on `line` does not accept this value"),
