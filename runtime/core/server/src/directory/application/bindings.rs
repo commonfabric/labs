@@ -1880,8 +1880,11 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 .into(),
             },
         );
-        for (time, status, end, expected) in [(10, "Budget", Some(10), 0), (11, "pending", None, 1)]
-        {
+        // A request over the rate is kept with the start of the next interval.
+        for (time, status, end, held) in [
+            (10, "Budget", Some(10), Some(11_000)),
+            (11, "pending", None, None),
+        ] {
             policy.time = time;
             let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
             let requests = std::rc::Rc::new(Requests::new(
@@ -1908,8 +1911,8 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             let field = row.rows[0].fields().unwrap().values().next().unwrap();
             assert_eq!(*field.value, Data::Text(status.into()));
             let missing = requests.take_missing();
-            assert_eq!(missing.len(), expected);
-            assert!(missing.iter().all(|asked| asked.rule == rule));
+            let missing: Vec<_> = missing.iter().map(|m| (m.rule, m.held_until)).collect();
+            assert_eq!(missing, [(rule, held)]);
         }
         Ok(())
     }
