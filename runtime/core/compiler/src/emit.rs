@@ -5,7 +5,8 @@ use commonfabric_core_ir::plan::{
     decode_hashed_executable, encode_executable, encode_plan,
 };
 use commonfabric_core_verify::{
-    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, verify_plan_with_imports,
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, VerifiedPlan,
+    verify_plan_with_imports,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,13 +50,15 @@ pub fn new_plan(lineage: LineageId) -> ExecutablePlan {
 
 /// Publishes bytes only after the verifier accepts the complete executable.
 pub fn emit(plan: &ExecutablePlan) -> Result<Artifact, EmitError> {
-    emit_with_imports(plan, &[])
+    emit_with_imports(plan, &[], |_| ()).map(|(artifact, ())| artifact)
 }
 
-fn emit_with_imports(
+/// Also returns what `inspect` finds in the verified plan.
+fn emit_with_imports<T>(
     plan: &ExecutablePlan,
     imports: &[&InstalledPlan],
-) -> Result<Artifact, EmitError> {
+    inspect: impl FnOnce(&VerifiedPlan) -> T,
+) -> Result<(Artifact, T), EmitError> {
     let bytes = encode_executable(plan).map_err(|e| EmitError::Invalid(e.into()))?;
     let (decoded, hash) =
         decode_hashed_executable(&bytes).map_err(|e| EmitError::Invalid(e.rule.into()))?;
@@ -63,17 +66,19 @@ fn emit_with_imports(
     if verified.hash() != hash {
         return Err(EmitError::Invalid(PlanRejection::HashMismatch));
     }
-    Ok(Artifact { bytes, hash })
+    let found = inspect(&verified);
+    Ok((Artifact { bytes, hash }, found))
 }
 
 /// The client loads only the executable prefix. Keep the codec's authenticated
 /// debug frame separate so it can be appended without changing plan identity.
-pub(crate) fn with_debug(
+pub(crate) fn with_debug<T>(
     executable: ExecutablePlan,
     debug: DebugInfo,
     imports: &[&InstalledPlan],
-) -> Result<(Artifact, Vec<u8>), EmitError> {
-    let artifact = emit_with_imports(&executable, imports)?;
+    inspect: impl FnOnce(&VerifiedPlan) -> T,
+) -> Result<(Artifact, Vec<u8>, T), EmitError> {
+    let (artifact, found) = emit_with_imports(&executable, imports, inspect)?;
     let bytes = encode_plan(&Plan {
         executable,
         debug: Some(debug),
@@ -82,5 +87,5 @@ pub(crate) fn with_debug(
     let frame = bytes
         .strip_prefix(artifact.bytes.as_slice())
         .ok_or(EmitError::Encoding(CodecError::InvalidDebugHash))?;
-    Ok((artifact, frame.to_vec()))
+    Ok((artifact, frame.to_vec(), found))
 }
