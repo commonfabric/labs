@@ -232,7 +232,6 @@ fn project_windows(
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
-        || passes_collection(&installed.plan)
         || installed.plan.templates.values().any(|template| {
             template
                 .holes
@@ -245,16 +244,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
-        if hash == installed.hash {
-            continue;
-        }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if crate::exec_core::demand::needs_mounted_window(&child) {
+        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
+        plans.push(child.executable());
     }
-    Some(false)
+    Some(passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
