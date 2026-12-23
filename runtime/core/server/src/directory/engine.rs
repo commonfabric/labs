@@ -2874,6 +2874,7 @@ mod recovery {
     /// waiting event gets the space, until the delivery ends.
     async fn responses_left(count: usize, single_response: bool) -> HostResult<Vec<usize>> {
         use super::super::routing::tests::{connect, create_space};
+        use crate::connectors::OutboxDispatcher;
         use commonfabric_core_store::events::pending_internal;
 
         let host =
@@ -2904,6 +2905,12 @@ mod recovery {
             for _ in 0..count {
                 store = suspend_connector(store, principal, root, None)?.0;
             }
+            // No connector is registered, so this records a response for each.
+            let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+            let long = std::time::Duration::from_secs(60);
+            dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
+            let store = dispatcher.into_store();
+            assert_eq!(store.read(pending_internal)?.len(), count);
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
             shared.policy.configure(&mut live.core);
             live.application.pending = true;
