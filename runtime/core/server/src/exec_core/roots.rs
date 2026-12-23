@@ -688,6 +688,11 @@ impl Snapshot {
             .lineage
     }
 
+    #[cfg(test)]
+    pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
+        &self.assets.entries[&self.hash]
+    }
+
     pub(super) fn matches(&self, root: &Instance) -> bool {
         self.hash == root.plan && self.policy.instance == *root.id.as_bytes()
     }

@@ -5,6 +5,8 @@ use codec::{Reader, Wire, Writer};
 pub use commonfabric_core_oplib::text::Text;
 
 pub use crate::identity::SiteId;
+#[cfg(feature = "measure")]
+pub use codec::DECODES;
 pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,

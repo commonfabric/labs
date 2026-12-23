@@ -1432,7 +1432,8 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert_eq!(destination.retained_plan_bytes()?, [(hash, conflict)]);
+    assert!(destination.retained_lineages().is_err());
+    assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(
         destination

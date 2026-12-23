@@ -196,7 +196,7 @@ impl Live {
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
-            let installed = installation(&mut self.reader.borrow_mut(), key, actor, hash)?;
+            let installed = self.installation(key, actor, hash)?;
             let mut outcome = "refused";
             if let Some(installed) = installed
                 && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
@@ -316,8 +316,7 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let Some(installed) = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
-            else {
+            let Some(installed) = self.installation(id, actor, row.plan)? else {
                 continue;
             };
             if !installed.plan.rules.values().any(|r| {
@@ -522,23 +521,7 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
-        // A plan that links others is checked together with them.
-        let assets;
-        let checked;
-        let verified = if plan.sub_plans.is_empty() {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or("Invalid issue plan")?;
-            checked.verified()
-        } else {
-            assets = self.application.assets(self.core.store(), installed.hash)?;
-            assets
-                .root(installed.hash)
-                .ok_or("Invalid issue plan")?
-                .installed
-                .verified()
-        };
+        let verified = plan.verified();
 
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
@@ -1131,9 +1114,7 @@ impl Live {
         if root.plan != HOME_ROOT.hash() {
             return Ok(self);
         }
-        let Some(installed) =
-            installation(&mut self.reader.borrow_mut(), root.id, actor, root.plan)?
-        else {
+        let Some(installed) = self.installation(root.id, actor, root.plan)? else {
             return Ok(self);
         };
         self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
@@ -1261,13 +1242,7 @@ impl Live {
         let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
             return Ok(None);
         };
-        let Some(installed) = installation(
-            &mut self.reader.borrow_mut(),
-            key,
-            request.principal,
-            source.plan,
-        )?
-        else {
+        let Some(installed) = self.installation(key, request.principal, source.plan)? else {
             return Ok(None);
         };
         let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {

@@ -3,7 +3,7 @@
 mod delivery;
 
 mod space;
-use crate::resolve::SessionIds;
+use crate::{plans::verified::Declared, resolve::SessionIds};
 use commonfabric_core_abi::describe::{
     Callable, Describe, Described, Export, ExportKind, Field, Type,
 };
@@ -315,10 +315,7 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
 pub(crate) fn describe_path<T>(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
-    mut describe: impl FnMut(
-        &Describe,
-        &mut Names,
-    ) -> Option<(std::sync::Arc<ExecutablePlan>, Described)>,
+    mut describe: impl FnMut(&Describe, &mut Names) -> Option<(Declared, Described)>,
     mut finish: impl FnMut(Described) -> Option<T>,
 ) -> Option<T> {
     Names::project(|names| {
@@ -335,7 +332,7 @@ pub(crate) fn describe_path<T>(
 fn assemble(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
-    mut describe: impl FnMut(&Describe) -> Option<(std::sync::Arc<ExecutablePlan>, Described)>,
+    mut describe: impl FnMut(&Describe) -> Option<(Declared, Described)>,
 ) -> Option<Described> {
     use commonfabric_core_abi::describe::ExportOrigin;
     let mut current = request.clone();

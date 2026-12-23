@@ -32,6 +32,7 @@ use crate::{
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
+    plans::verified::{SpacePlans, VerifiedPlans},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
@@ -856,6 +857,7 @@ impl Drop for WriterLock {
 
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
+    pub(super) plans: Arc<VerifiedPlans>,
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     pub(super) gate: Option<Arc<dyn InterconnectGate>>,
@@ -1209,6 +1211,7 @@ impl Directory {
             watchers: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
+            plans: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1989,6 +1992,7 @@ impl Shared {
             })
             .collect();
         self.columns.sweep();
+        self.plans.sweep();
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
@@ -2120,6 +2124,7 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
+        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
