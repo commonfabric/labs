@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::install,
+    exec_core::{demand::passes_collection, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -154,6 +154,7 @@ pub(super) fn integrity(
                     sender: Some(subject),
                     message_id: None,
                 },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
                 _ => return None,
             });
         }
@@ -244,16 +245,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
-        if hash == installed.hash {
-            continue;
-        }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if crate::exec_core::demand::needs_mounted_window(&child) {
+        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
+        plans.push(child.executable());
     }
-    Some(false)
+    Some(passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
@@ -1421,7 +1421,9 @@ impl Subscription {
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(crate::exec_core::window::Rendered {
-            missing_requests: projection.missing_requests,
+            missing_requests: projection
+                .requests
+                .map_or_else(Vec::new, |host| host.take_missing()),
             pins: subscription::visible_pins(projection.pins, &image),
             policy,
             classes,
@@ -1795,6 +1797,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_floor_for_writing_on_a_principals_behalf_names_that_principal() {
+        let floor = |kind| {
+            let atom = PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            };
+            let mut floor = vec![];
+            integrity(&IntegrityExpr::Atom { atom }, "viewer", &mut floor).map(|()| floor)
+        };
+        assert_eq!(
+            floor(atom_kind::AUTHORED_FOR),
+            Some(vec![IntegrityPattern::AuthoredFor {
+                principal: "viewer".into()
+            }])
+        );
+        assert_eq!(floor(atom_kind::HANDLER), None);
+    }
+
     fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
@@ -1833,7 +1858,7 @@ mod tests {
             r#"
 import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
 export const Note=pattern((_s:PatternState<{}>)=>{
-    const reply=generateText({prompt:"Note",maxRequests:1});
+    const reply=generateText({prompt:"Note",maxRequests:2});
     return {status:reply.error??(reply.pending?"pending":"idle")};
 });
 "#,
@@ -1842,11 +1867,6 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let identity = SpaceIdentity::new(&[7; 32]);
         let instance = [1; 32];
         let effects = compose::model_registry(&verified, instance, vec![])?;
-        let responses = Responses {
-            identity: &identity,
-            effects: &effects,
-            can_write: &|_| true,
-        };
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("space"))?;
         let mut classes = LabelStore::open(&store)?;
@@ -1861,46 +1881,49 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         };
         let mut world =
             client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
-        // Another key used the only request in the interval starting at 10 s.
         let public = labels.public();
         let datum = |value| Datum::new(value, public.clone());
-        world.rows.insert(
-            RowKey {
-                relation: site.relation.relation,
-                id: Id::from_bytes([2; 32]),
-            },
-            Row {
-                existence: public.clone(),
-                fields: [
-                    (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
-                    (
-                        FieldId(1),
-                        datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
-                    ),
-                    (FieldId(3), datum(Data::Int(class.into()))),
-                    (FieldId(6), datum(Data::Int(10_000))),
-                ]
-                .into(),
-            },
-        );
-        for (time, status, end, expected) in [
-            (10, "Budget", Some(10), vec![]),
-            (11, "pending", None, vec![rule]),
+        // Two other keys used requests in the interval starting at 10 s. Each
+        // label class has a rate of its own. A request over the rate is kept
+        // with the start of the next interval.
+        for (time, other, status, end, held) in [
+            (10, class, "Budget", Some(10), Some(11_000)),
+            (10, class + 1, "pending", None, None),
+            (11, class, "pending", None, None),
         ] {
+            for (id, class) in [(2, class), (3, other)] {
+                world.rows.insert(
+                    RowKey {
+                        relation: site.relation.relation,
+                        id: Id::from_bytes([id; 32]),
+                    },
+                    Row {
+                        existence: public.clone(),
+                        fields: [
+                            (FieldId(0), datum(Data::Bytes(Bytes(instance.to_vec())))),
+                            (
+                                FieldId(1),
+                                datum(Data::Bytes(Bytes(site.call_site.0.to_vec()))),
+                            ),
+                            (FieldId(3), datum(Data::Int(class.into()))),
+                            (FieldId(6), datum(Data::Int(10_000))),
+                        ]
+                        .into(),
+                    },
+                );
+            }
             policy.time = time;
             let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
-            let (expiry, missing) = responses
-                .join_responses(
-                    &verified,
-                    &policy,
-                    &classes,
-                    &session,
-                    &mut world,
-                    &mut labels,
-                )
-                .unwrap();
-            assert_eq!(expiry.0, end);
-            assert_eq!(missing, expected);
+            let requests = std::rc::Rc::new(Requests::new(
+                &verified,
+                &policy,
+                &classes,
+                &session,
+                &effects,
+                &|_| true,
+            ));
+            assert_eq!(requests.expiry(&world).0, end);
+            world.requests = Some(requests.clone());
             let query = plan.views[&view].query;
             let row = Evaluator::new(
                 &verified,
@@ -1914,13 +1937,42 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             .unwrap();
             let field = row.rows[0].fields().unwrap().values().next().unwrap();
             assert_eq!(*field.value, Data::Text(status.into()));
+            let missing = requests.take_missing();
+            let missing: Vec<_> = missing.iter().map(|m| (m.rule, m.held_until)).collect();
+            assert_eq!(missing, [(rule, held)]);
         }
         Ok(())
     }
 
+    struct FixedKey(commonfabric_core_exec::outbox::DerivedRequestKey);
+
+    impl commonfabric_core_exec::requests::Host for FixedKey {
+        fn key(
+            &self,
+            _: RuleId,
+            _: &commonfabric_core_exec::outbox::native::Request,
+            _: &LabelDictionary,
+        ) -> Result<commonfabric_core_exec::outbox::DerivedRequestKey, &'static str> {
+            Ok(self.0)
+        }
+
+        fn absent(
+            &self,
+            _: commonfabric_core_exec::requests::Asked,
+            _: &World,
+            _: &LabelDictionary,
+        ) -> Result<(), &'static str> {
+            panic!("the response is stored")
+        }
+
+        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked) {}
+    }
+
     #[test]
     fn direct_generation_exports_round_trip_through_the_client_image() {
-        use commonfabric_core_exec::{Value as Data, outbox::native};
+        use commonfabric_core_exec::{
+            Datum, Row, RowKey, Value as Data, outbox::DerivedRequestKey,
+        };
         let (plan, lock) = compile_links(
             r#"
 import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
@@ -1936,20 +1988,39 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let (session, display) = policy.session(&link_member(1), 0, &labels).unwrap();
         let identity = SpaceIdentity::new(&[7; 32]);
         let id = *plan.rules.keys().next().unwrap();
-        let slot = native::Slot {
-            plan: &plan,
+        let key = DerivedRequestKey {
             instance: policy.instance,
-            input: native::input(&plan, id).unwrap(),
-            relation: RelationId(id.0),
+            call_site: SiteId([1; 32]),
+            digest: [2; 32],
+            label_class: 0,
+            freshness_bucket: 0,
         };
-        for (status, name, expected) in [
-            (Ok(Data::Text("yes".into())), "suggestion", "yes"),
-            (Err("Denied".into()), "error", "Denied"),
-            (Ok(Data::Bool(false)), "error", "Decode"),
+        for (state, bytes, name, expected) in [
+            (1, r#"{"text":"yes"}"#, "suggestion", "yes"),
+            (2, "Denied", "error", "Denied"),
+            (1, r#"{"text":false}"#, "error", "Decode"),
         ] {
             let mut world =
                 client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
-            slot.status(&mut world, Some(status), labels.public());
+            let public = labels.public();
+            world.rows.insert(
+                RowKey {
+                    relation: RelationId(id.0),
+                    id: Id::from_bytes(key.row_id(&identity)),
+                },
+                Row {
+                    existence: public.clone(),
+                    fields: [
+                        (FieldId(8), Datum::new(Data::Int(state), public.clone())),
+                        (
+                            FieldId(10),
+                            Datum::new(Data::Bytes(Bytes(bytes.into())), public.clone()),
+                        ),
+                    ]
+                    .into(),
+                },
+            );
+            world.requests = Some(std::rc::Rc::new(FixedKey(key)));
             let bindings = Default::default();
             let authority = Default::default();
             let eval = Evaluator::new(
@@ -1974,7 +2045,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
 
     #[test]
     fn generation_status_round_trips_sparse_members_and_private_labels() {
-        use commonfabric_core_exec::{Value as Data, outbox::native};
+        use commonfabric_core_exec::{Datum, Value as Data, requests::Reply};
         use commonfabric_core_kernel::Atom;
         let (plan, _) = compile_links(
             r#"
@@ -1983,15 +2054,9 @@ export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prom
 "#,
         );
         let id = *plan.rules.keys().next().unwrap();
-        let input = native::input(&plan, id).unwrap();
-        let slot = native::Slot {
-            plan: &plan,
-            instance: [1; 32],
-            input,
-            relation: RelationId(id.0),
-        };
+        let reply = plan.reply(id).unwrap();
         let ty = FieldType {
-            ty: plan.inputs[&input].ty,
+            ty: reply,
             optional: false,
             requires_integrity: None,
         };
@@ -2009,24 +2074,14 @@ export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prom
                 (false, Some((0, "Denied"))),
                 (false, Some((2, "yes"))),
             ] {
-                let mut world = World::default();
-                match member {
-                    None if !pending => slot.idle(&mut world, label.clone()),
-                    _ => slot.status(
-                        &mut world,
-                        member.map(|(id, text)| {
-                            if id == 0 {
-                                Err(text.into())
-                            } else {
-                                Ok(Data::Text(text.into()))
-                            }
-                        }),
-                        label.clone(),
-                    ),
-                }
-                let (key, column) = &world.inputs[&input];
-                let datum = &world.rows[key].fields[column];
-                let packed = views::Field::pack(&plan, &ty, datum, &labels).unwrap();
+                let state = match member {
+                    None if pending => Reply::Pending,
+                    None => Reply::Idle,
+                    Some((0, text)) => Reply::Settled(Err(text.into())),
+                    Some((_, text)) => Reply::Settled(Ok(Data::Text(text.into()))),
+                };
+                let datum = Datum::new(state.record(&plan, reply, &label), label.clone());
+                let packed = views::Field::pack(&plan, &ty, &datum, &labels).unwrap();
                 let restored = packed.restore(&plan, &ty, &mut labels).unwrap();
                 assert_eq!(restored.label, label);
                 let Data::Record(fields) = &*restored.value else {
@@ -2044,7 +2099,7 @@ export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prom
 
     #[test]
     fn generation_status_wraps_explicit_optional_members_once() {
-        use commonfabric_core_exec::{Datum, Value as Data, outbox::native};
+        use commonfabric_core_exec::{Datum, Value as Data, requests::Reply};
         let (mut plan, _) = compile_links(
             r#"
 import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
@@ -2052,8 +2107,7 @@ export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prom
 "#,
         );
         let id = *plan.rules.keys().next().unwrap();
-        let input = native::input(&plan, id).unwrap();
-        let status = plan.inputs[&input].ty;
+        let status = plan.reply(id).unwrap();
         // Exercise the explicit Optional schema as well as the compiler's sparse members.
         let optional = TypeId(plan.types.len() as u32);
         let TypeDef::Record { fields } = &mut plan.types[status.0 as usize] else {
@@ -2064,24 +2118,15 @@ export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prom
             fields.get_mut(&field).unwrap().ty = optional;
         }
         plan.types.push(TypeDef::Optional { value });
-        let slot = native::Slot {
-            plan: &plan,
-            instance: [1; 32],
-            input,
-            relation: RelationId(id.0),
-        };
         let label = LabelDictionary::new().public();
         let text = Data::Text("yes".into());
-        for (status, field, expected) in [
+        for (result, field, expected) in [
             (Ok(text.clone()), 2, "yes"),
             (Ok(Data::Some(Datum::new(text, label.clone()))), 2, "yes"),
             (Err("Denied".into()), 0, "Denied"),
             (Ok(Data::Bool(false)), 0, "Decode"),
         ] {
-            let mut world = commonfabric_core_exec::World::default();
-            slot.status(&mut world, Some(status), label.clone());
-            let (key, column) = &world.inputs[&input];
-            let Data::Record(fields) = &*world.rows[key].fields[column].value else {
+            let Data::Record(fields) = Reply::Settled(result).record(&plan, status, &label) else {
                 panic!()
             };
             let Data::Some(inner) = &*fields[&field].value else {
@@ -2181,6 +2226,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
             };
             let control = views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(Value::number(n as f64)),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -2870,6 +2916,57 @@ export const Links=pattern((s:PatternState<State>)=>({
     }
 
     #[test]
+    fn a_failed_link_keeps_the_reason_it_has_no_address() {
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={pages:Default<{name:string}[],[]>};
+const address=(n:number):string=>{ if(n<0) throw new Error("negative"); return `https://example.org/${n}`; };
+export const Links=pattern((s:PatternState<State>)=>({
+ [UI]:<div><a href={address(s.pages.length-1)}>Last</a><a href={address(s.pages.length)}>Next</a></div>
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let world =
+            client::materialize(&policy, &plan, vec![], &mut labels, &Default::default()).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (viewer, display) = policy.session(&link_member(2), 0, &labels).unwrap();
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let view = ViewId(lock.views.active["entry#Links.[UI]"]);
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: policy.instance.to_vec(),
+            plan: verified.hash(),
+            view,
+            params: vec![],
+            window: Default::default(),
+        };
+        let mut image =
+            view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
+        views::release_links(&plan, Default::default(), &mut image, |_| None, outside_url);
+        let mut links: Vec<_> = plan
+            .templates
+            .values()
+            .filter(|t| t.view == view)
+            .flat_map(|t| t.holes.values())
+            .filter(|h| h.sink == SinkClass::OutsideLink)
+            .map(|h| &image[&(view, 0)].rows[0].fields[&h.field.0])
+            .map(|field| (field.reason, field.value.is_some()))
+            .collect();
+        links.sort_by_key(|(reason, _)| reason.is_none());
+        assert_eq!(
+            links,
+            [(Some(UnavailableReason::Error), false), (None, true)]
+        );
+    }
+
+    #[test]
     fn t_label_42_two_members_receive_only_readable_list_destinations() {
         let (mut plan, lock) = compile_links(&r#"
 import {pattern,UI,type PatternState,type Default,type PerUser,type Confidential} from '@commonfabric/pattern-language';
@@ -3137,6 +3234,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         );
         let packed = views::Field {
             wrapped: false,
+            reason: None,
             value: None,
             labels: vec![],
             references: Default::default(),

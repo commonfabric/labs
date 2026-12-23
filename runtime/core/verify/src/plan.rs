@@ -32,16 +32,12 @@ commonfabric_core_oplib::select_build! {
             };
         }
 
-        fn stored_null(_: std::marker::PhantomData<TypeId>) -> PlanRejection {
-            PlanRejection::StoredNull
-        }
         #[cfg(target_arch = "wasm32")]
         type TypePairs = commonfabric_core_kernel::index::Index<(TypeId, TypeId), bool>;
         #[cfg(not(target_arch = "wasm32"))]
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
     full {
-        use reasons::StoredNull as stored_null;
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
 }
@@ -55,7 +51,7 @@ mod facts;
 mod flows;
 mod imports;
 mod member_query;
-pub use member_query::{MemberQuery, MemberResult, Translation};
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
 mod profile;
 mod query;
@@ -163,7 +159,6 @@ rejections! {
     TypeDepth,
     RecursiveValueType,
     NonCanonicalFloat,
-    StoredNull(TypeId),
     StoredCollection(TypeId),
     UnknownType(TypeId),
     UnknownRelation(RelationId),
@@ -247,7 +242,6 @@ rejections! {
 impl From<CodecError> for PlanRejection {
     fn from(value: CodecError) -> Self {
         match value {
-            CodecError::FunctionLocalType(ty) => stored_null(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
             other => diagnostics::Encoding(other),

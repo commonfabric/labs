@@ -71,6 +71,28 @@ pub struct EvalCounters {
     pub clearance_denied: bool,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
+    /// The query stopped at a bound, whether or not `limit` names it.
+    pub(crate) limited: bool,
+}
+
+impl EvalCounters {
+    /// Takes the failed value that left a view without a result.
+    pub fn take_failure(&mut self) -> Option<Datum> {
+        let outcome = self.unavailable.take()?;
+        matches!(outcome.reason, crate::availability::Reason::Error { .. })
+            .then(|| Datum::new(Value::Reason(UnavailableReason::Error), outcome.label))
+    }
+
+    /// Takes the failed value, or the bound that was reached, that left a view
+    /// without a result, with the label of everything its query observed until
+    /// then. Whatever else ended the query is a refusal, and none of these.
+    pub fn take_failure_or_bound(&mut self) -> Option<Datum> {
+        let label = self.query_fault_label.take();
+        self.take_failure().or_else(|| {
+            let label = label.filter(|_| self.limited)?;
+            Some(Datum::new(Value::Reason(UnavailableReason::Error), label))
+        })
+    }
 }
 
 /// One row's version and the label of the writes that advanced it.
@@ -122,6 +144,9 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
+    /// The principal behind an `EventOrigin::Delegate`
+    /// event, where the deployment records it as an `AuthoredFor` claim.
+    pub delegate: Option<&'a str>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
@@ -158,6 +183,10 @@ pub struct Evaluator<'a> {
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
+    /// Set where a view is read. A failed expression of the view then gives a
+    /// reason in its place (VIEW-79). For a handler, an effect or a rule the
+    /// whole query fails.
+    pub(crate) isolated: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -198,6 +227,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),
+            delegate: None,
             world,
             session,
             identity,
@@ -229,6 +259,7 @@ impl<'a> Evaluator<'a> {
             delivered: None,
             empty_rooms: None,
             depth: 0,
+            isolated: false,
         }
     }
 
@@ -308,6 +339,14 @@ impl<'a> Evaluator<'a> {
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
     }
 
+    /// Reads the query of a view, where each expression fails by itself.
+    pub(crate) fn as_view(&self) -> Self {
+        Self {
+            isolated: true,
+            ..*self
+        }
+    }
+
     /// Evaluates a view with its authorized unavailable outcome.
     pub fn available_query(
         &self,
@@ -318,7 +357,8 @@ impl<'a> Evaluator<'a> {
         counters: &mut EvalCounters,
     ) -> crate::availability::Outcome<QueryOutput> {
         use crate::availability::{Reason, Unavailable};
-        self.query(query, args, labels, budget, counters)
+        self.as_view()
+            .query(query, args, labels, budget, counters)
             .map_err(|error| {
                 counters
                     .unavailable
@@ -654,8 +694,23 @@ impl<'a> Evaluator<'a> {
             .map(|(run, _)| run)
     }
 
+    /// Computes what a mounted row gives to an event or a child. A failed field
+    /// of the row matters only where the function reads it, and then the result
+    /// is unavailable.
+    pub(crate) fn capture_function(
+        &self,
+        function: FunctionId,
+        args: Vec<Datum>,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Run, Refusal> {
+        self.as_view()
+            .function_in(function, args, &[], ExecutionOrigin::Pure, labels, budget)
+            .map(|(run, _)| run)
+    }
+
     /// Accepts path projections from verified guards, including unavailable values.
-    fn function_in(
+    pub(crate) fn function_in(
         &self,
         function: FunctionId,
         args: Vec<Datum>,
@@ -715,7 +770,7 @@ impl<'a> Evaluator<'a> {
             .enumerate()
             .filter_map(|(index, pair)| guarded.binary_search(&index).is_err().then_some(pair))
             .try_for_each(|(ty, value)| {
-                types::check_bound(self.plan(), *ty, value, Some(self.world))
+                types::check_bound(self.plan(), *ty, value, Some(self.world), self.isolated)
             })
     }
 

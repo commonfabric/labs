@@ -4,11 +4,11 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Row {
-    path: String,
-    scope: Scope,
-    fields: Fields,
-    collection: Option<Field>,
-    input: Option<String>,
+    pub(super) path: String,
+    pub(super) scope: Scope,
+    pub(super) fields: Fields,
+    pub(super) collection: Option<Field>,
+    pub(super) input: Option<String>,
     key: Option<Key>,
 }
 
@@ -20,7 +20,7 @@ fn policy_error(message: &str) -> Error {
     Error::error("", "PLAN-50", message)
 }
 
-fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
+pub(super) fn default_literal(ty: &TypeDef, value: &Ty) -> Result<Literal> {
     Ok(match value {
         Ty::Numeric(n) => Literal::Number {
             value: Number::new(
@@ -86,13 +86,21 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
         } else {
             role.as_str()
         };
-        if !seen.insert(n) {
+        // Both wrappers declare the field's one authorship claim.
+        let slot = if n == "AuthoredForCurrentUser" {
+            "AuthoredByCurrentUser"
+        } else {
+            n
+        };
+        if !seen.insert(slot) {
             return Err(policy_error("duplicate field wrapper"));
         }
         match n {
             "Confidential" | "MaxConfidentiality" => d.policies.push(format!("{path}:{n}")),
             "WriteAuthorizedBy" => d.policies.push(format!("{path}:authorizedWriters")),
-            "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
+            "AuthoredByCurrentUser" | "AuthoredForCurrentUser" => {
+                d.policies.push(format!("{path}:authorship"))
+            }
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
@@ -150,9 +158,10 @@ fn row_policy(f: &Field) -> Option<Field> {
 }
 
 /// A child that receives a row must resolve it with the owner's permanent
-/// relation and field IDs. A second owner makes that choice ambiguous.
+/// relation and field IDs. A second owner makes that choice ambiguous, and
+/// its path is kept to name both.
 #[derive(Default)]
-pub(super) struct Owners(Map<Key, Option<Row>>);
+pub(super) struct Owners(Map<Key, (Row, Option<String>)>);
 
 impl Owners {
     /// Propagates the exact storage shape down application edges only.
@@ -161,15 +170,15 @@ impl Owners {
             if let Some(key) = &row.key {
                 self.0
                     .entry(key.clone())
-                    .and_modify(|prior| {
-                        if prior.as_ref().is_some_and(|r| r.path != row.path) {
-                            *prior = None;
+                    .and_modify(|(first, second)| {
+                        if first.path != row.path {
+                            second.get_or_insert_with(|| row.path.clone());
                         }
                     })
                     .or_insert_with(|| {
                         let mut shared = row.clone();
                         shared.input = None;
-                        Some(shared)
+                        (shared, None)
                     });
             }
         }
@@ -178,8 +187,15 @@ impl Owners {
     fn provider(&self, key: &Key) -> std::result::Result<Option<Row>, String> {
         match self.0.get(key) {
             None => Ok(None),
-            Some(Some(row)) => Ok(Some(row.clone())),
-            Some(None) => Err("ambiguous row provider".into()),
+            Some((row, None)) => Ok(Some(row.clone())),
+            Some((first, Some(second))) => {
+                let name = |path: &str| path.rsplit('.').next().unwrap_or(path).to_owned();
+                Err(format!(
+                    "ambiguous row provider: `{}` and `{}` hold rows of the same type, and an instance created here takes rows of that type. Give one of the two lists an `interface` of its own",
+                    name(&first.path),
+                    name(second),
+                ))
+            }
         }
     }
 }
@@ -349,6 +365,7 @@ pub(super) fn inventory(
                 matches!(
                     name.as_str(),
                     "AuthoredByCurrentUser"
+                        | "AuthoredForCurrentUser"
                         | "RepresentsCurrentUser"
                         | "RequiresIntegrity"
                         | "AddIntegrity"
@@ -925,12 +942,14 @@ impl Lower<'_, '_> {
         // Replacing another writer's evidence requires an explicit floor
         // for the acting principal on the new value.
         if alternatives.len() > 1
-            && f.attributes
-                .iter()
-                .any(|(n, _)| n == "AuthoredByCurrentUser")
+            && let Some(kind) = f.attributes.iter().find_map(|(n, _)| match n.as_str() {
+                "AuthoredByCurrentUser" => Some(atom_kind::AUTHORED_BY),
+                "AuthoredForCurrentUser" => Some(atom_kind::AUTHORED_FOR),
+                _ => None,
+            })
         {
             policy.integrity = IntegrityExpr::Atom {
-                atom: current_principal(atom_kind::AUTHORED_BY),
+                atom: current_principal(kind),
             };
         }
         policy.authorized_writers = Some(Confidentiality {
@@ -954,6 +973,11 @@ impl Lower<'_, '_> {
                 atom_kind::AUTHORED_BY,
             ),
             (
+                "AuthoredForCurrentUser",
+                "authorship",
+                atom_kind::AUTHORED_FOR,
+            ),
+            (
                 "RepresentsCurrentUser",
                 "representedPrincipal",
                 atom_kind::REPRESENTS_PRINCIPAL,
@@ -964,10 +988,10 @@ impl Lower<'_, '_> {
             }
             let mut policy = floor.map_or_else(empty_policy, |id| self.plan.policies[&id].clone());
             let atom = current_principal(kind);
-            if kind == atom_kind::AUTHORED_BY {
-                policy.authorship = Some(atom)
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.represented_principal = Some(atom)
+            } else {
+                policy.authorship = Some(atom)
             }
             floor = Some(self.install_policy(path, role, policy));
         }
@@ -1020,6 +1044,7 @@ impl Lower<'_, '_> {
             let kind = match item.principal_claim().ok_or_else(fail)? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
+                "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => return Err(fail()),
             };
             terms.push(IntegrityExpr::Atom {
@@ -1217,7 +1242,7 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
-            Ty::Record(fields) => {
+            Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();
                 for (name, field) in fields.iter() {
@@ -1275,6 +1300,7 @@ impl Lower<'_, '_> {
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
             Ty::Text | Ty::String | Ty::Literal(_) => TypeDef::String,
             Ty::Bytes => TypeDef::Bytes,
+            Ty::Opaque => TypeDef::Opaque,
             Ty::Int | Ty::IntLiteral(_) => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
             Ty::Blob => TypeDef::Blob,
@@ -1312,10 +1338,8 @@ impl Lower<'_, '_> {
         for row in &rows {
             if let Some(key) = &row.key {
                 let id = TypeId(self.plan.types.len() as u32);
-                // Reserve a slot that no stored type can intern before the row is filled.
-                self.plan.types.push(TypeDef::FunctionLocal {
-                    ty: commonfabric_core_ir::plan::FunctionType::Null,
-                });
+                // Reserve a slot that no type can intern before the row is filled.
+                self.plan.types.push(TypeDef::Optional { value: id });
                 reserved.insert(row.path.clone(), id);
                 if self
                     .row_types
@@ -1405,7 +1429,7 @@ impl Lower<'_, '_> {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
                 let default = attribute(f, "Default")
-                    .map(|value| default_literal(&self.plan.types[ty.0 as usize], value))
+                    .map(|value| self.default_value(ty, value))
                     .transpose()?
                     .map(|literal| self.constant(ty, literal));
                 let floor = self.policy(&path, f, "Confidential")?;
@@ -1480,8 +1504,13 @@ impl Lower<'_, '_> {
                     if let Some(Ty::Tuple(items)) = default
                         && !items.is_empty()
                     {
-                        if !self.entry
-                            || row.scope != Scope::PerSpace
+                        if !self.entry {
+                            let pattern = root.rsplit(['#', '/']).next().unwrap_or(root);
+                            return Err(policy_error(&format!(
+                                "`{name}` of `{pattern}` declares starting rows, which only the entry pattern can do. Default it to `[]`, and write the rows where a handler creates the instance, as in `{pattern}({{ {name}: [{{ ... }}] }})`."
+                            )));
+                        }
+                        if row.scope != Scope::PerSpace
                             || f.attributes
                                 .iter()
                                 .any(|(name, _)| !matches!(name.as_str(), "Default" | "PerSpace"))
@@ -1489,18 +1518,12 @@ impl Lower<'_, '_> {
                                 .fields
                                 .values()
                                 .any(|column| !column.attributes.is_empty())
-                            || fields.values().any(|field| {
-                                !matches!(
-                                    self.plan.types[field.ty.ty.0 as usize],
-                                    TypeDef::String
-                                        | TypeDef::Number
-                                        | TypeDef::Bool
-                                        | TypeDef::Enum { .. }
-                                )
-                            })
+                            || !fields
+                                .values()
+                                .all(|field| is_plain_scalar(&self.plan.types, field.ty.ty))
                         {
                             return Err(policy_error(
-                                "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",
+                                "starting rows require a per-space collection of plain scalar fields without policies",
                             ));
                         }
                         let mut rows = Vec::with_capacity(items.len());
@@ -1514,10 +1537,7 @@ impl Lower<'_, '_> {
                                 let ty = fields[&FieldId(field)].ty.ty;
                                 values.push(LiteralField {
                                     field,
-                                    value: default_literal(
-                                        &self.plan.types[ty.0 as usize],
-                                        &value.ty,
-                                    )?,
+                                    value: self.default_value(ty, &value.ty)?,
                                 });
                             }
                             values.sort_by_key(|v| v.field);

@@ -200,7 +200,7 @@ pub(crate) fn collect<'a>(
                     view,
                 } => {
                     let value = row.field(def.holes[member].field).ok()?;
-                    if *value.value == Value::Undefined {
+                    if *value.value == Value::Undefined || value.reason().is_some() {
                         continue;
                     }
                     let id = projected::member(value)?;
@@ -305,9 +305,20 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
-                    let Some(world) =
-                        application(eval, &child, &row, &captures, &configured, labels)
+                    let Some((values, relations)) =
+                        captured(eval, &child, &row, &captures, configured, labels)
                     else {
+                        if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    // A position whose child has a failed input shows nothing (LANG-92).
+                    if values.values().any(|value| value.reason().is_some()) {
+                        continue;
+                    }
+                    let world = application(eval, &child, row.id, (values, relations), labels);
+                    let Some(world) = world else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
                         }
@@ -509,27 +520,22 @@ fn window(
     Ok(image)
 }
 
-fn application(
+type Captured = (
+    BTreeMap<InputId, Datum>,
+    std::collections::BTreeSet<RelationId>,
+);
+
+/// Reads the values and the relations that a row gives to its mounted child.
+fn captured(
     eval: &Evaluator,
     child: &VerifiedPlan,
     row: &OutputRow,
     captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
-    configured: &BTreeMap<InputId, Datum>,
+    mut values: BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
-) -> Option<World> {
-    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
+) -> Option<Captured> {
     use commonfabric_core_ir::plan::Binding as Capture;
-    let array_input = |id| {
-        let ty = child.inputs.get(&id)?.ty;
-        let ty = match child.types[ty.0 as usize] {
-            TypeDef::Optional { value } => value,
-            _ => ty,
-        };
-        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
-    };
     let mut relations = std::collections::BTreeSet::new();
-    let mut values = configured.clone();
-    let mut arrays = BTreeMap::new();
     for (&id, binding) in captures {
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
@@ -573,6 +579,26 @@ fn application(
             return None;
         }
     }
+    Some((values, relations))
+}
+
+fn application(
+    eval: &Evaluator,
+    child: &VerifiedPlan,
+    row: Id,
+    (mut values, mut relations): Captured,
+    labels: &mut LabelDictionary,
+) -> Option<World> {
+    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
+    let array_input = |id| {
+        let ty = child.inputs.get(&id)?.ty;
+        let ty = match child.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        Some(matches!(child.types[ty.0 as usize], TypeDef::Array { .. }))
+    };
+    let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
@@ -606,13 +632,17 @@ fn application(
     }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
-            relations.insert(key.relation);
+        let mut pending = vec![&value];
+        while let Some(value) = pending.pop() {
+            if let Value::Reference(Reference::Row(key)) = &*value.value {
+                relations.insert(key.relation);
+            }
+            pending.extend(value.children());
         }
         if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
             arrays
                 .entry(id)
-                .or_insert_with(|| ArraySource::Capture(row.id, value.clone()));
+                .or_insert_with(|| ArraySource::Capture(row, value.clone()));
         }
         for (&q, query) in &child.queries {
             for param in &query.parameters {
@@ -623,6 +653,7 @@ fn application(
         }
     }
     relations.retain(|id| child.relations.contains_key(id));
+    crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
@@ -649,6 +680,7 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
@@ -886,6 +918,7 @@ mod tests {
         let view = ViewId(3);
         let input = views::Field {
             wrapped: false,
+            reason: None,
             value: Some(Stored::Record([(0, Stored::Bool(true))].into())),
             references: Default::default(),
             labels: vec![
