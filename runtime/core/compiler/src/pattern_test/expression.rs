@@ -252,7 +252,11 @@ impl Context<'_> {
             return self.check(e, t, partial, env);
         }
         let want = self.resolve_row(want, e.span())?;
-        if matches!(want, S::Instance)
+        let instance = match want {
+            S::Union(cases) => cases.contains(&S::Instance),
+            _ => *want == S::Instance,
+        };
+        if instance
             && let Some(name) = id(e)
             && env.read.as_deref() != Some(name)
             && !env.slots.iter().any(|(slot, _)| slot == name)

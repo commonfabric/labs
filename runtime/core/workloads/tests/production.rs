@@ -577,7 +577,11 @@ const count = handler<void, State>((_, s) => {
   const named = [...groups].map(([name, n]) => `${name}=${n}`).toSorted().join(" ");
   s.seen = `${named}; ${dates.length} ${absent} ${empty} ${word}`;
 });
-export default pattern((s: PatternState<State>) => ({ receive: receive(s), count: count(s) }));
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  count: count(s),
+  filedCount: s.issues.length,
+}));
 "#;
     std::fs::write(&path, source).unwrap();
     let module = Module::compile(path.to_str().unwrap());

@@ -985,8 +985,9 @@ fn a_response_can_hold_null() {
 type Issue = { title: string; closed_at?: string | null; owner: { name: string } | null; rank: number | "none" | null };
 export const App = pattern((s: PatternState<{ path: string }>) => {
     const issues = fetchJson<Issue[]>({ url: s.path });
+    const none: Issue[] = [];
     return {
-        seen: (issues.result ?? []).map((i) => ({
+        seen: (issues.result ?? none).map((i) => ({
             closed: i.closed_at === undefined ? "absent" : i.closed_at === null ? "null" : i.closed_at,
             owner: i.owner === null ? "null" : i.owner.name,
             rank: i.rank === null ? "null" : `${i.rank}`,
