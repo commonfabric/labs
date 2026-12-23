@@ -5102,7 +5102,11 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
 
 #[test]
 fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         let mut plan = fixture();
         let claim = PolicyAtom {
             kind,
@@ -5134,10 +5138,10 @@ fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot(
         }
         mutation(&plan, InvalidPolicy, |plan| {
             let policy = plan.policies.get_mut(&POLICY).unwrap();
-            if kind == atom_kind::AUTHORED_BY {
-                policy.represented_principal = Some(claim);
-            } else {
+            if kind == atom_kind::REPRESENTS_PRINCIPAL {
                 policy.authorship = Some(claim);
+            } else {
+                policy.represented_principal = Some(claim);
             }
         });
     }

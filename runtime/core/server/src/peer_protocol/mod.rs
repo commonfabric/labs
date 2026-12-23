@@ -1,5 +1,7 @@
-//! The source side of `cf-peer/1`: lets another server read exports of this
-//! server's spaces on behalf of its viewers (XSPACE-16 to XSPACE-28).
+//! Reads across servers over `cf-peer/1` (XSPACE-16 to XSPACE-28). [`consumer`]
+//! reads other servers' spaces for this server's viewers. The rest of this
+//! module is the source side, which lets another server read exports of this
+//! server's spaces on behalf of its viewers.
 //!
 //! The protocol only reads. A stream serves one viewer in one space, and the
 //! viewer's role is capped at reader whatever it is in the space. The embedding
@@ -18,17 +20,21 @@ mod evidence;
 mod stream;
 
 pub(crate) mod commits;
+pub mod consumer;
 
 use crate::http::HttpState;
 use commonfabric_core_identity::MlDsa65Did;
-use std::{io, sync::Arc};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, SubPlanTarget};
+use std::{collections::BTreeSet, io, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::mpsc,
 };
 
-type Reader = Box<dyn AsyncRead + Send + Unpin>;
-type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+/// The receiving half of a peer stream.
+pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
+/// The sending half of a peer stream. Dropping it ends the stream.
+pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Serves the streams of its [`PeerAcceptor`] once attached with
 /// [`crate::auth::Auth::with_peer_source`].
@@ -80,4 +86,15 @@ pub(crate) async fn serve(state: Arc<HttpState>, mut source: PeerSource) {
             }
         });
     }
+}
+
+/// The plans that `plan` cannot be verified without.
+fn imports(plan: &ExecutablePlan) -> BTreeSet<PlanHash> {
+    let targets = plan.sub_plans.values().map(|sub| &sub.target);
+    targets
+        .filter_map(|target| match target {
+            SubPlanTarget::Plan { hash } => Some(*hash),
+            SubPlanTarget::Reference { .. } => None,
+        })
+        .collect()
 }

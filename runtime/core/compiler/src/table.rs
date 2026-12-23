@@ -85,6 +85,7 @@ pub fn language() -> Table {
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("AuthoredForCurrentUser", "type", &[1][..]),
         ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
