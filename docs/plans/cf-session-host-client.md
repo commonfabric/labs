@@ -39,7 +39,7 @@ private to the client crate.
 
 ## Decisions
 
-Decisions 1 and 2 are approved. The others are proposed.
+Decisions 1, 2 and 8 are approved. The others are proposed.
 
 1. **Follows share the session's one connection**, as they do in `cf session`
    today.
