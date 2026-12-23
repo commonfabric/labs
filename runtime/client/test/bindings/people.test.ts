@@ -5,7 +5,9 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   checkedAnswer,
   checkedResults,
+  distinctPeople,
   face,
+  groupShown,
   People,
   type PeopleProvider,
   type PersonAnswer,
@@ -162,6 +164,61 @@ describe("a host's answer", () => {
       { reference: { principal: did }, adds: "their Fabric profile" },
     ]);
     expect(() => checkedResults({ results: [] })).toThrow();
+  });
+});
+
+describe("a group", () => {
+  const bob: PersonReference = { address: "bob@example.com" };
+  it("counts people, not references: one token is one person", () => {
+    const same: PersonAnswer = { state: "yours", name: "Ada", person: "p1" };
+    expect(
+      distinctPeople([
+        [ada, same],
+        [{ principal: did }, { ...same, state: "proved" }],
+        [bob, { state: "yours", name: "Ada", person: "p2" }],
+        // no token: someone of their own, however alike the answer
+        [{ address: "new@example.com" }, { state: "unknown" }],
+        [{ address: "other@example.com" }, { state: "unknown" }],
+        // not yet answered: a place of its own
+        [{ principal: other }, undefined],
+      ]),
+    ).toEqual([
+      ada,
+      bob,
+      { address: "new@example.com" },
+      { address: "other@example.com" },
+      { principal: other },
+    ]);
+  });
+
+  it("cannot be counted where any answer is unreadable", () => {
+    expect(
+      distinctPeople([[ada, { state: "yours", name: "Ada" }], [bob, {
+        state: "unreadable",
+      }]]),
+    ).toBe(undefined);
+  });
+
+  it("keeps a token only from an answer that names someone", () => {
+    expect(checkedAnswer({ state: "yours", name: "Ada", person: "p1" }).person)
+      .toBe("p1");
+    expect(checkedAnswer({ state: "yours", name: "Ada", person: 7 }).person)
+      .toBe(undefined);
+    expect(
+      checkedAnswer({ state: "yours", name: "A", person: "p".repeat(600) })
+        .person,
+    ).toBe(undefined);
+    expect(checkedAnswer({ state: "unknown", person: "p1" })).toEqual({
+      state: "unknown",
+    });
+  });
+
+  it("shows every face, or one place fewer and how many more", () => {
+    expect(groupShown(0, 5)).toEqual({ faces: 0, more: 0 });
+    expect(groupShown(5, 5)).toEqual({ faces: 5, more: 0 });
+    expect(groupShown(6, 5)).toEqual({ faces: 4, more: 2 });
+    expect(groupShown(40, 5)).toEqual({ faces: 4, more: 36 });
+    expect(groupShown(3, 1)).toEqual({ faces: 0, more: 3 });
   });
 });
 
@@ -363,6 +420,12 @@ describe("the faces of a mount", () => {
     expect(asked).toEqual([["Ada", { exclude: [ada], allowAddress: true }]]);
     const none = new People({ resolve: () => Promise.resolve([]) });
     await expect(none.search("Ada", {})).rejects.toThrow();
+    // Text too short for the host to search is neither no one nor a failure.
+    const short = new People({
+      resolve: () => Promise.resolve([]),
+      search: () => Promise.resolve(null),
+    });
+    expect(await short.search("A", {})).toBe(undefined);
     const broken = new People({
       resolve: () => Promise.resolve([]),
       search: () => Promise.reject(new Error("offline")),

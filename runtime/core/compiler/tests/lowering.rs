@@ -4857,14 +4857,23 @@ export default pattern((s:PatternState<State>)=>({{[UI]:<div>
         ))
     };
     use commonfabric_core_ir::plan::SinkClass;
-    for (finder, property) in [
+    for (finder, properties) in [
         (
-            r#"<cf-person-input placeholder="Add a guest" allowAddress exclude={s.guests.map(g=>({address:g.address}))} oncf-pick-address={address(s)} oncf-pick-principal={principal(s)}/>"#,
-            &b"excludeAddress"[..],
+            r#"<cf-person-input placeholder="Add a guest" allowAddress includeSelf excludeAddresses={s.guests.map(g=>({address:g.address}))} excludePrincipals={s.members.map(m=>({principal:m.principal}))} oncf-pick-address={address(s)} oncf-pick-principal={principal(s)}/>"#,
+            &[&b"excludeAddresses"[..], &b"excludePrincipals"[..]][..],
         ),
         (
-            r#"<cf-person-input exclude={s.members.map(m=>({principal:m.principal}))} oncf-pick-principal={principal(s)}/>"#,
-            &b"excludePrincipal"[..],
+            r#"<cf-person-input excludePrincipals={s.members.map(m=>({principal:m.principal}))} oncf-pick-principal={principal(s)}/>"#,
+            &[&b"excludePrincipals"[..]][..],
+        ),
+        // a group takes the same two lists, and how many places to draw
+        (
+            r#"<cf-people max={4} principals={s.members.map(m=>({principal:m.principal}))} addresses={s.guests.map(g=>({address:g.address}))}/>"#,
+            &[&b"principals"[..], &b"addresses"[..]][..],
+        ),
+        (
+            r#"<cf-people addresses={s.guests.map(g=>({address:g.address}))}/>"#,
+            &[&b"addresses"[..]][..],
         ),
     ] {
         let (_, plan) = accepted(&source(finder, ""));
@@ -4878,8 +4887,9 @@ export default pattern((s:PatternState<State>)=>({{[UI]:<div>
                 })
                 .count()
         };
-        assert_eq!(sent(property), 1);
-        assert_eq!(sent(b"exclude"), 0);
+        for property in properties {
+            assert_eq!(sent(property), 1, "{finder}");
+        }
         verify_plan(&plan).unwrap();
     }
     // The typed text, a value to read, and any other event are not there to bind.
@@ -4893,10 +4903,23 @@ export default pattern((s:PatternState<State>)=>({{[UI]:<div>
         r#"<cf-person-input oncf-pick-principal={address(s)}/>"#,
         r#"<cf-person-input oncf-pick-address={principal(s)}/>"#,
         // the people left out are references, of one kind, and not rows
-        r#"<cf-person-input exclude={s.typed}/>"#,
-        r#"<cf-person-input exclude={s.guests}/>"#,
-        r#"<cf-person-input exclude={[{name:s.typed}]}/>"#,
+        r#"<cf-person-input excludeAddresses={s.typed}/>"#,
+        r#"<cf-person-input excludeAddresses={s.guests}/>"#,
+        r#"<cf-person-input excludeAddresses={[{name:s.typed}]}/>"#,
+        // each list holds its own kind
+        r#"<cf-person-input excludeAddresses={s.members.map(m=>({principal:m.principal}))}/>"#,
+        r#"<cf-person-input excludePrincipals={s.guests.map(g=>({address:g.address}))}/>"#,
+        r#"<cf-person-input exclude={s.guests.map(g=>({address:g.address}))}/>"#,
         r#"<cf-person-input>{s.typed}</cf-person-input>"#,
+        // a group is given references and nothing to draw, and says nothing back
+        r#"<cf-people addresses={s.guests}/>"#,
+        r#"<cf-people principals={s.guests.map(g=>({address:g.address}))}/>"#,
+        r#"<cf-people people={s.guests.map(g=>({address:g.address}))}/>"#,
+        r#"<cf-people addresses={s.guests.map(g=>({address:g.address,name:s.typed}))}/>"#,
+        r#"<cf-people name={s.typed}/>"#,
+        r#"<cf-people onClick={text(s)}/>"#,
+        r#"<cf-people oncf-change={text(s)}/>"#,
+        r#"<cf-people>{s.typed}</cf-people>"#,
     ] {
         assert!(
             matches!(parity(&source(finder, "")), CompileResponse::Rejected(_)),

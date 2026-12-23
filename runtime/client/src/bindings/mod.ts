@@ -243,6 +243,27 @@ export {
 import { sentReference } from "./people.ts";
 
 /**
+ * Binds a list of references of one kind. A compiled template says which
+ * kind by the property it sends the list to; what is no reference is left
+ * out.
+ */
+function references(
+  element: DomElement,
+  property: string,
+  kind: "principal" | "address",
+) {
+  return bindValue<unknown>(element, (value) => {
+    Reflect.set(
+      element,
+      property,
+      Array.isArray(value)
+        ? value.flatMap((one) => sentReference(kind, one) ?? [])
+        : [],
+    );
+  }, () => {});
+}
+
+/**
  * Property and event reads for compiled templates. The renderer owns the
  * template's event listeners and disposes each returned value handle.
  */
@@ -283,19 +304,23 @@ export const componentBindings: ComponentBindingRegistry = {
         if (property === "allowAddress") {
           return control(element, "allowAddress", false);
         }
-        if (property === "excludePrincipal" || property === "excludeAddress") {
-          const kind = property === "excludePrincipal"
-            ? "principal"
-            : "address";
-          return bindValue<unknown>(element, (value) => {
-            Reflect.set(
-              element,
-              "exclude",
-              Array.isArray(value)
-                ? value.flatMap((one) => sentReference(kind, one) ?? [])
-                : [],
-            );
-          }, () => {});
+        if (property === "includeSelf") {
+          return control(element, "includeSelf", false);
+        }
+        if (property === "excludePrincipals") {
+          return references(element, property, "principal");
+        }
+        if (property === "excludeAddresses") {
+          return references(element, property, "address");
+        }
+        break;
+      case "cf-people":
+        if (property === "max") return control(element, "max", 5);
+        if (property === "principals") {
+          return references(element, property, "principal");
+        }
+        if (property === "addresses") {
+          return references(element, property, "address");
         }
         break;
       case "cf-cell-link":

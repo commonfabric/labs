@@ -210,8 +210,10 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   [
     "cf-person-input",
-    "allowAddress excludeAddress excludePrincipal placeholder".split(" "),
+    "allowAddress excludeAddresses excludePrincipals includeSelf placeholder"
+      .split(" "),
   ],
+  ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
   ["cf-resizable-handle", ["withHandle"]],
   [
@@ -478,7 +480,10 @@ function propertyWriter(
           property === "person" || property === "personPrincipal" ||
           property === "personAddress")) ||
       (element.localName === "cf-person-input" &&
-        (property === "excludePrincipal" || property === "excludeAddress"))
+        (property === "excludePrincipals" ||
+          property === "excludeAddresses")) ||
+      (element.localName === "cf-people" &&
+        (property === "principals" || property === "addresses"))
     )
   ) {
     const binding = registry?.bindProperty?.(element, property);

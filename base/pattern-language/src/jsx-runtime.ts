@@ -192,11 +192,18 @@ export declare namespace JSX {
     "cf-person-input": {
       placeholder?: string;
       allowAddress?: boolean;
-      exclude?:
-        | readonly { principal: Principal }[]
-        | readonly { address: string }[];
+      includeSelf?: boolean;
+      excludeAddresses?: readonly { address: string }[];
+      excludePrincipals?: readonly { principal: Principal }[];
       "oncf-pick-address"?: (event: { address: string }) => void;
       "oncf-pick-principal"?: (event: { value: Principal }) => void;
+    };
+    // A group of people, drawn as a row of faces by the viewer's host. Its
+    // people are references, in one list of each kind.
+    "cf-people": {
+      addresses?: readonly { address: string }[];
+      principals?: readonly { principal: Principal }[];
+      max?: number;
     };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.

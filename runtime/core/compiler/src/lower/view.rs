@@ -1731,34 +1731,39 @@ impl<'a> Lower<'a, '_> {
                         }
                         continue;
                     }
-                    if tag == "cf-person-input" && key == "exclude" {
+                    if matches!(
+                        (tag, key),
+                        ("cf-person-input", "excludeAddresses" | "excludePrincipals")
+                            | ("cf-people", "addresses" | "principals")
+                    ) {
                         // As for a face: the kind of the references is in
-                        // the property they are sent to.
+                        // the property they are sent to, which the checked
+                        // type of each property fixes.
                         let value = self.expr(f, e)?;
-                        let element = match self.plan.types[value.ty.0 as usize] {
-                            TypeDef::Array { element } => Some(element),
+                        let named = match self.plan.types[value.ty.0 as usize] {
+                            TypeDef::Array { element } => {
+                                self.names.get(&element).map(Vec::as_slice)
+                            }
                             _ => None,
                         };
-                        let property = match element
-                            .and_then(|element| self.names.get(&element))
-                            .map(Vec::as_slice)
-                        {
-                            Some([name]) if name == "principal" => "excludePrincipal",
-                            Some([name]) if name == "address" => "excludeAddress",
-                            _ => {
-                                return Err(f.fail(
-                                    "exclude a list projected to { principal } or to { address }",
-                                ));
-                            }
+                        let wanted = if key.to_ascii_lowercase().ends_with("principals") {
+                            "principal"
+                        } else {
+                            "address"
                         };
+                        if !matches!(named, Some([name]) if name == wanted) {
+                            return Err(
+                                f.fail("give a list projected to { principal } or to { address }")
+                            );
+                        }
                         let hole = p.hole(
                             value,
                             SinkClass::ComponentProperty {
-                                property: property.into(),
+                                property: key.into(),
                             },
                         );
                         if attributes
-                            .insert(property.into(), Attribute::Hole { hole })
+                            .insert(key.into(), Attribute::Hole { hole })
                             .is_some()
                         {
                             return Err(f.fail("duplicate attribute"));

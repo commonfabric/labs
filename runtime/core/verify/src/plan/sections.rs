@@ -1563,7 +1563,10 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
-                if matches!(tag.index_key(), b"cf-principal-input" | b"cf-person-input") {
+                if matches!(
+                    tag.index_key(),
+                    b"cf-principal-input" | b"cf-person-input" | b"cf-people"
+                ) {
                     require(children.is_empty(), InvalidTemplate)?;
                 }
                 require(
@@ -2793,7 +2796,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
-        cf-map cf-markdown cf-message-input cf-pattern-install cf-person-input cf-principal
+        cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
         cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
         cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param

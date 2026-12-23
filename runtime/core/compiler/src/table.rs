@@ -528,13 +528,28 @@ pub fn language() -> Table {
             element: "CFPersonInput",
             attributes: Names::from([
                 ("allowAddress", "?boolean"),
-                ("exclude", "?PersonReferences"),
+                ("excludeAddresses", "?PersonAddresses"),
+                ("excludePrincipals", "?PersonPrincipals"),
+                ("includeSelf", "?boolean"),
                 ("oncf-pick-address", "?(event: { address: string }) => void"),
                 (
                     "oncf-pick-principal",
                     "?(event: { value: Principal }) => void",
                 ),
                 ("placeholder", "?string"),
+            ]),
+        },
+    );
+    // A group of people, as a row of faces. Its people are references, in
+    // one list of each kind; the viewer's host says who they are.
+    components.insert(
+        "cf-people",
+        Component {
+            element: "CFPeople",
+            attributes: Names::from([
+                ("addresses", "?PersonAddresses"),
+                ("max", "?number"),
+                ("principals", "?PersonPrincipals"),
             ]),
         },
     );

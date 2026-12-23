@@ -120,6 +120,7 @@ function declarations(ts: typeof TS) {
     "cf-profile-badge",
     "cf-submit-input",
     "cf-person-input",
+    "cf-people",
     "cf-copy-button",
     "cf-render",
     "cf-tags",
@@ -199,6 +200,7 @@ function declarations(ts: typeof TS) {
     "cf-principal",
     "cf-principal-input",
     "cf-person-input",
+    "cf-people",
     "cf-space-act",
     "cf-url-param",
     "cf-text",
@@ -431,7 +433,16 @@ describe("T-LANG-20", () => {
         "element": "CFPersonInput",
         "attributes": {
           ...expected.components["cf-person-input"].attributes,
-          "exclude": "?PersonReferences",
+          "excludeAddresses": "?PersonAddresses",
+          "excludePrincipals": "?PersonPrincipals",
+        },
+      },
+      "cf-people": {
+        "element": "CFPeople",
+        "attributes": {
+          ...expected.components["cf-people"].attributes,
+          "addresses": "?PersonAddresses",
+          "principals": "?PersonPrincipals",
         },
       },
       "cf-profile-badge": {
@@ -481,6 +492,7 @@ describe("T-LANG-20", () => {
       "cf-custody-answer": "CFCustodyAnswer",
       "cf-file": "CFFile",
       "cf-image-input": "CFImageInput",
+      "cf-people": "CFPeople",
       "cf-person-input": "CFPersonInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",

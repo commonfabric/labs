@@ -502,13 +502,20 @@ describe("controls", { ignore: unitOnly }, () => {
       ).toEqual([undefined, undefined, undefined]);
 
       await finder.evaluate((node, did) => {
-        Reflect.set(node, "exclude", [{ principal: did }]);
+        Reflect.set(node, "excludePrincipals", [{ principal: did }]);
+        Reflect.set(node, "excludeAddresses", [{
+          address: "held@example.com",
+        }]);
         Reflect.set(node, "allowAddress", true);
       }, did);
       await find([
         { reference: { address: "ada@example.com" }, adds: "ada@example.com" },
         { reference: { principal: did }, adds: "their Fabric profile" },
-        { reference: { address: "new@example.com" }, adds: "new@example.com" },
+        {
+          reference: { address: "new@example.com" },
+          adds:
+            "a-very-long-address-that-would-not-fit-on-one-line@example.com",
+        },
       ]);
       await input.fill("ad");
       await rows.nth(2).waitFor();
@@ -520,13 +527,34 @@ describe("controls", { ignore: unitOnly }, () => {
       expect(await rows.locator(".adds").allTextContents()).toEqual([
         "Adds ada@example.com",
         "Adds their Fabric profile",
-        "Adds new@example.com",
+        "Adds a-very-long-address-that-would-not-fit-on-one-line@example.com",
       ]);
+      // What a pick hands over is read whole: it wraps, and is never cut.
+      expect(
+        await rows.locator(".adds").evaluateAll((all) =>
+          all.map((adds) =>
+            adds.scrollWidth <= adds.clientWidth &&
+            getComputedStyle(adds).textOverflow !== "ellipsis"
+          )
+        ),
+      ).toEqual([true, true, true]);
       await rows.nth(1).locator("cf-profile-badge a[data-face=proved]")
         .waitFor();
       expect(await host("searches")).toEqual([
-        ["ad", { exclude: [{ principal: did }], allowAddress: true }],
+        ["ad", {
+          exclude: [{ principal: did }, { address: "held@example.com" }],
+          allowAddress: true,
+          includeSelf: false,
+        }],
       ]);
+      // The viewer themself is offered only where the page asks.
+      await finder.evaluate((node) => Reflect.set(node, "includeSelf", true));
+      await input.fill("ada");
+      await rows.nth(0).waitFor();
+      expect(
+        (await host<[string, { includeSelf: boolean }][]>("searches")).at(-1)
+          ?.[1].includeSelf,
+      ).toBe(true);
 
       // Typing, moving the highlight and leaving the field tell the page nothing.
       await input.press("ArrowDown");
@@ -579,6 +607,16 @@ describe("controls", { ignore: unitOnly }, () => {
       await input.press("Enter");
       expect((await host<unknown[]>("heard")).length).toBe(2);
 
+      // Text too short for the host to search says nothing at all.
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").found = null;
+        Reflect.get(globalThis, "host").offline = false;
+      });
+      await input.fill("z");
+      await page.evaluate(() => new Promise((done) => setTimeout(done)));
+      expect(await rows.count()).toBe(0);
+      expect(await finder.locator("[role=status]").isHidden()).toBe(true);
+
       // An older search that answers late does not replace the newer one.
       await page.evaluate(() => {
         Reflect.get(globalThis, "host").hold = true;
@@ -607,6 +645,189 @@ describe("controls", { ignore: unitOnly }, () => {
       await bare.locator("[role=status]", {
         hasText: "People are not available here",
       }).waitFor();
+      expect(errors).toEqual([]);
+    });
+  });
+  it("draws a group as the host's people, and tells the page nothing", async () => {
+    const { js } = await buildShell("src/bindings/mod.ts");
+    await chrome(async (page) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === "/controls.js") {
+          return route.fulfill({
+            contentType: "text/javascript",
+            body: new TextDecoder().decode(js),
+          });
+        }
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+            <main><cf-people id="group"></cf-people>
+              <cf-profile-badge id="beside" variant="circle"></cf-profile-badge></main>
+            <cf-people id="bare"></cf-people>
+            <script type="module">
+              import {componentBindings, providePeople} from "/controls.js";
+              globalThis.host = { heard: [], batches: [], opened: [], offline: false };
+              for (const type of ["click", "cf-change", "cf-open"]) {
+                document.querySelector("#group").addEventListener(type, (event) =>
+                  host.heard.push(type));
+              }
+              providePeople(document.querySelector("main"), {
+                resolve(references) {
+                  host.batches.push(references.length);
+                  return Promise.resolve(references.map((reference) =>
+                    host.offline ? { state: "unreadable" }
+                    // two references the host knows as one person
+                    : reference.address === "ada@example.com" || reference.principal
+                    ? { state: "yours", name: "Ada with a very long name indeed", person: "p1" }
+                    : reference.address.startsWith("n")
+                    ? { state: "unknown", address: reference.address }
+                    : { state: "yours", name: reference.address, person: reference.address }));
+                },
+                openList(references) { host.opened.push(references); },
+              });
+              componentBindings.register();
+            </script>`,
+        });
+      });
+      await page.goto(origin);
+      const group = page.locator("#group");
+      const faces = group.locator("cf-profile-badge");
+      const more = group.locator(".more");
+      const host = <T>(read: string) =>
+        page.evaluate(
+          (read) => Reflect.get(Reflect.get(globalThis, "host"), read),
+          read,
+        ) as Promise<T>;
+      const people = (addresses: string[], principals: string[] = []) =>
+        page.evaluate(([addresses, principals]) => {
+          const group = document.querySelector("#group")!;
+          Reflect.set(
+            group,
+            "principals",
+            principals.map((principal) => ({ principal })),
+          );
+          Reflect.set(
+            group,
+            "addresses",
+            addresses.map((address) => ({ address })),
+          );
+          Reflect.set(document.querySelector("#beside")!, "person", {
+            address: "beside@example.com",
+          });
+        }, [addresses, principals] as const);
+      const box = () =>
+        group.evaluate((node) => {
+          const { width, height } = node.getBoundingClientRect();
+          return [Math.round(width), height];
+        });
+
+      // Five people are five faces, each 28px and 8px over the one before,
+      // asked of the host in one batch with the face beside the group.
+      await people([
+        "a@x.example",
+        "b@x.example",
+        "c@x.example",
+        "d@x.example",
+        "e@x.example",
+      ]);
+      await faces.nth(4).locator("a[data-face=yours]").waitFor();
+      expect(await faces.count()).toBe(5);
+      expect(await more.isHidden()).toBe(true);
+      expect(await host("batches")).toEqual([6]);
+      expect(await box()).toEqual([5 * 28 - 4 * 8, 28]);
+      expect(
+        await faces.evaluateAll((all) =>
+          all.map((face) => face.getBoundingClientRect().width)
+        ),
+      ).toEqual([28, 28, 28, 28, 28]);
+      // No name is drawn, so none sets the width.
+      expect(
+        await faces.locator(".name").evaluateAll((all) =>
+          all.every((name) => getComputedStyle(name).display === "none")
+        ),
+      ).toBe(true);
+
+      // Six are four faces and how many more, as bare type.
+      await people([
+        "a@x.example",
+        "b@x.example",
+        "c@x.example",
+        "d@x.example",
+        "e@x.example",
+        "f@x.example",
+      ]);
+      await more.waitFor();
+      expect(await faces.count()).toBe(4);
+      expect(await more.textContent()).toBe("+2");
+      expect(
+        await more.evaluate((node) => getComputedStyle(node).backgroundColor),
+      )
+        .toBe("rgba(0, 0, 0, 0)");
+      expect((await box())[1]).toBe(28);
+
+      // max sets the places.
+      await group.evaluate((node) => Reflect.set(node, "max", 3));
+      expect(await faces.count()).toBe(2);
+      expect(await more.textContent()).toBe("+4");
+      await group.evaluate((node) => Reflect.set(node, "max", 5));
+
+      // Two references the host knows as one person are one face, and the
+      // count is of people. Someone the host does not know is their own.
+      await people([
+        "ada@example.com",
+        "b@x.example",
+        "new@x.example",
+        "nobody@x.example",
+      ], [did]);
+      await faces.nth(3).waitFor();
+      await page.evaluate(() => new Promise((done) => setTimeout(done)));
+      expect(await faces.count()).toBe(4);
+      expect(await more.isHidden()).toBe(true);
+      expect(await faces.nth(2).locator("a").getAttribute("data-face")).toBe(
+        "unknown",
+      );
+      // Nothing the host said is on the element a template holds.
+      expect(
+        await group.evaluate((node) =>
+          node.getAttributeNames().filter((name) =>
+            name !== "id" && name !== "max"
+          )
+        ),
+      ).toEqual([]);
+
+      // A click asks the host to open the list, and the page hears nothing.
+      await group.click();
+      expect((await host<unknown[][]>("opened"))[0].length).toBe(5);
+      expect(await host("heard")).toEqual([]);
+
+      // A list the host cannot read is one quiet line: no face, no count.
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").offline = true;
+      });
+      await people(["z@x.example", "y@x.example"]);
+      await group.locator(".quiet", { hasText: "A group you can't see" })
+        .waitFor();
+      expect(await faces.count()).toBe(0);
+      expect(await more.isHidden()).toBe(true);
+      expect((await box())[1]).toBe(28);
+      await group.click();
+      expect((await host<unknown[]>("opened")).length).toBe(1);
+
+      // With no host, each reference is someone not in the viewer's people.
+      const bare = page.locator("#bare");
+      await bare.evaluate((node) =>
+        Reflect.set(node, "addresses", [{ address: "a@x.example" }, {
+          address: "b@x.example",
+        }])
+      );
+      await bare.locator("cf-profile-badge").nth(1).locator(
+        "a[data-face=unknown]",
+      ).waitFor();
+      expect(await bare.locator("cf-profile-badge").count()).toBe(2);
       expect(errors).toEqual([]);
     });
   });

@@ -58,6 +58,13 @@ export interface PersonAnswer {
   readonly yourName?: string;
 
   /**
+   * The host's own token for the person, where it knows them. Two
+   * references whose answers carry the same token are one person, which a
+   * group draws once. It is opaque here and is never shown.
+   */
+  readonly person?: string;
+
+  /**
    * With `unknown`: the address the reference names, as the host spells it.
    * Absent where the reference is no address the host recognises.
    */
@@ -68,6 +75,13 @@ export interface PersonAnswer {
 export interface PersonResult {
   readonly reference: PersonReference;
   readonly adds: string;
+}
+
+/** What a finder asks of a search beside its text. */
+export interface SearchOptions {
+  readonly exclude?: readonly PersonReference[];
+  readonly allowAddress?: boolean;
+  readonly includeSelf?: boolean;
 }
 
 /** The embedding host's answers. */
@@ -93,18 +107,20 @@ export interface PeopleProvider {
    * people the page already holds: the host leaves them out, since only it
    * knows that an address and an identity are one person. With
    * `allowAddress`, text that is itself an address of no one found is
-   * offered as that address. A failure rejects: it is not "no one".
+   * offered as that address. The viewer themself is left out unless
+   * `includeSelf`. A failure rejects: it is not "no one". Text too short
+   * for the host to search answers null, which is not "no one" either.
    */
   search?(
     text: string,
-    options: {
-      readonly exclude?: readonly PersonReference[];
-      readonly allowAddress?: boolean;
-    },
-  ): Promise<readonly PersonResult[]>;
+    options: SearchOptions,
+  ): Promise<readonly PersonResult[] | null | undefined>;
 
   /** Opens the host's own page for a person, when the viewer clicks a face. */
   open?(reference: PersonReference): void;
+
+  /** Opens the host's own list of a group's people, when the viewer clicks the group. */
+  openList?(references: readonly PersonReference[]): void;
 }
 
 const ADDRESS_LIMIT = 320;
@@ -145,7 +161,8 @@ export function sentReference(
   return sent === undefined ? undefined : personReference({ [kind]: sent });
 }
 
-function referenceKey(reference: PersonReference): string {
+/** One text for a reference, the same for the same reference. */
+export function referenceKey(reference: PersonReference): string {
   return "principal" in reference
     ? "p:" + reference.principal
     : "a:" + reference.address;
@@ -202,7 +219,46 @@ export function checkedAnswer(
     yourName: state === "proved"
       ? ownString(value, "yourName")?.slice(0, NAME_LIMIT)
       : undefined,
+    person: token(ownString(value, "person")),
   };
+}
+
+const TOKEN_LIMIT = 512;
+
+function token(value: string | undefined) {
+  return value && value.length <= TOKEN_LIMIT ? value : undefined;
+}
+
+/**
+ * How many people a group shows, of the references it was given: one for
+ * each person the host tells apart. Two references with one token are one
+ * person; a reference the host has no token for is someone of their own.
+ * Undefined where any answer is unreadable: the list cannot be counted.
+ */
+export function distinctPeople(
+  answered: readonly (readonly [PersonReference, PersonAnswer | undefined])[],
+): PersonReference[] | undefined {
+  const seen = new Set<string>();
+  const people: PersonReference[] = [];
+  for (const [reference, answer] of answered) {
+    if (answer?.state === "unreadable") return;
+    const key = answer?.person ? "t:" + answer.person : referenceKey(reference);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    people.push(reference);
+  }
+  return people;
+}
+
+/**
+ * What a group draws of `count` people where at most `max` places fit:
+ * every face, or one place fewer and how many more there are.
+ */
+export function groupShown(count: number, max: number) {
+  const places = Math.max(1, Math.floor(max) || 1);
+  return count <= places
+    ? { faces: count, more: 0 }
+    : { faces: places - 1, more: count - (places - 1) };
 }
 
 const ADDS_LIMIT = 200;
@@ -390,23 +446,29 @@ export class People {
   }
 
   /**
-   * The viewer's people that `text` names. Rejects where the host has no
-   * search or could not answer.
+   * The viewer's people that `text` names, or undefined where the text is
+   * too short for the host to search. Rejects where the host has no search
+   * or could not answer.
    */
   async search(
     text: string,
-    options: {
-      readonly exclude?: readonly PersonReference[];
-      readonly allowAddress?: boolean;
-    },
-  ): Promise<PersonResult[]> {
+    options: SearchOptions,
+  ): Promise<PersonResult[] | undefined> {
     if (!this.#provider.search) throw new Error("The host has no search");
-    return checkedResults(await this.#provider.search(text, options));
+    const found = await this.#provider.search(text, options);
+    return found === null || found === undefined
+      ? undefined
+      : checkedResults(found);
   }
 
   /** Asks the host to open its own page for a person. */
   open(reference: PersonReference) {
     this.#provider.open?.(reference);
+  }
+
+  /** Asks the host to open its own list of a group's people. */
+  openList(references: readonly PersonReference[]) {
+    this.#provider.openList?.(references);
   }
 
   #flush() {

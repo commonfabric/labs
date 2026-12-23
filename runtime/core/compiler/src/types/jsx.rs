@@ -659,17 +659,22 @@ impl<'a> Checker<'a, '_> {
                                 one => names(&one),
                             }
                         }
-                        // The people a finder leaves out: references of one
-                        // kind, since a face and a list hold one kind each.
-                        Some(&"PersonReferences") => {
+                        // A list of references holds one kind, and the
+                        // property it is given to says which.
+                        Some(&"PersonPrincipals") => {
                             matches!(&actual.present(), T::Array(item, _) if item.fields().is_some_and(|fields| {
                                 fields.len() == 1
-                                    && (fields
+                                    && fields
                                         .get("principal")
                                         .is_some_and(|f| f.ty.present() == T::Principal)
-                                        || fields
-                                            .get("address")
-                                            .is_some_and(|f| f.ty.wide() == T::String))
+                            }))
+                        }
+                        Some(&"PersonAddresses") => {
+                            matches!(&actual.present(), T::Array(item, _) if item.fields().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && fields
+                                        .get("address")
+                                        .is_some_and(|f| f.ty.wide() == T::String)
                             }))
                         }
                         Some(&"CellLike<any>") if tag == "cf-profile-badge" => {
@@ -703,7 +708,7 @@ impl<'a> Checker<'a, '_> {
         }
         if matches!(
             tag,
-            "cf-principal" | "cf-principal-input" | "cf-person-input"
+            "cf-principal" | "cf-principal-input" | "cf-person-input" | "cf-people"
         ) && !x.children.is_empty()
         {
             return Err(c.error(open.span, "principal controls have no children"));

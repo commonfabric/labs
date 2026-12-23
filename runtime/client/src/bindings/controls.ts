@@ -7,8 +7,10 @@ import { parseAddressStrict, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
 import { safeUrl, scalarText } from "../render/sinks.ts";
 import {
+  distinctPeople,
   type Face,
   face,
+  groupShown,
   notInYourPeople,
   type People,
   peopleFor,
@@ -16,7 +18,11 @@ import {
   type PersonReference,
   personReference,
   type PersonResult,
+  referenceKey,
 } from "./people.ts";
+
+/** The most references a group asks its host about. */
+const GROUP_LIMIT = 200;
 
 /** Reads plain field values without invoking an accessor or coercing an object. */
 function field(value: unknown, key: string): string {
@@ -555,10 +561,21 @@ export function registerRowControls() {
    * rows and the viewer's names for people stay in this shadow tree: there
    * is no value to read, and nothing is sent on typing, highlight or blur.
    *
-   * `exclude` names the people the page already holds, which the host
-   * leaves out. With `allowAddress`, the host offers typed text that is an
-   * address of no one found as that address. Each row is a face, drawn by
-   * the same control as any other, and says what picking it adds.
+   * Events, each sent once, on an explicit pick (a click on a row, or
+   * Enter on the highlighted one) and at no other time:
+   * - `cf-pick-address`, `{ address }`: the viewer picked a person by an
+   *   address, or picked the address they typed.
+   * - `cf-pick-principal`, `{ value }`: the viewer picked a person by a
+   *   principal. A handler takes it as a `Principal`.
+   *
+   * `excludeAddresses` and `excludePrincipals` name the people the page
+   * already holds, which the host leaves out by whichever reference it
+   * holds each; they are two lists because a list in a pattern holds one
+   * kind of reference. With `allowAddress`, the host offers typed text
+   * that is an address of no one found as that address. The viewer
+   * themself is offered only with `includeSelf`. Each row is a face, drawn
+   * by the same control as any other, and under it says in full what
+   * picking it adds: that line is what the viewer agrees to hand over.
    */
   class PersonInput extends Control {
     readonly #input = document.createElement("input");
@@ -568,8 +585,11 @@ export function registerRowControls() {
     #highlighted = -1;
     #search = 0;
 
-    /** People the page already holds, for the host to leave out. */
-    exclude: readonly PersonReference[] = [];
+    /** People the page already holds by an address, for the host to leave out. */
+    excludeAddresses: readonly PersonReference[] = [];
+
+    /** People the page already holds by a principal, for the host to leave out. */
+    excludePrincipals: readonly PersonReference[] = [];
 
     /** Constructs the field, its list of rows and its status line. */
     constructor() {
@@ -584,12 +604,14 @@ export function registerRowControls() {
           background:var(--cf-theme-color-surface,#fff);
           box-shadow:0 .3em 1em #0002 }
         ul[hidden], div[hidden] { display:none }
-        li { display:flex; align-items:center; gap:.6em; padding:.3em .4em;
-          border-radius:.4em; cursor:pointer }
+        li { display:block; padding:.3em .4em; border-radius:.4em;
+          cursor:pointer }
         li[aria-selected=true] { background:#8883 }
-        li cf-profile-badge { pointer-events:none }
-        .adds { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis;
-          white-space:nowrap; color:#6b7280; font-size:.85em }
+        li cf-profile-badge { display:flex; pointer-events:none }
+        /* What a pick hands over, whole: it sits under the name and wraps,
+           and is never cut. */
+        .adds { display:block; margin-left:2.5em; color:#6b7280;
+          font-size:.85em; overflow-wrap:anywhere }
         div { position:absolute; left:0; right:0; top:100%; margin:.2em 0 0;
           padding:.4em .7em; color:#6b7280; font-size:.85em }
       `);
@@ -651,6 +673,14 @@ export function registerRowControls() {
       this.toggleAttribute("allow-address", !!value);
     }
 
+    /** Whether the viewer themself is offered. */
+    get includeSelf() {
+      return this.hasAttribute("include-self");
+    }
+    set includeSelf(value: boolean) {
+      this.toggleAttribute("include-self", !!value);
+    }
+
     /** The hint shown in the empty field. */
     get placeholder() {
       return this.getAttribute("placeholder") ?? "";
@@ -676,12 +706,16 @@ export function registerRowControls() {
       const people = peopleFor(this);
       if (!people) return this.#say("People are not available here");
       people.search(text, {
-        exclude: this.exclude,
+        exclude: [...this.excludePrincipals, ...this.excludeAddresses],
         allowAddress: this.allowAddress,
+        includeSelf: this.includeSelf,
       }).then(
         (results) => {
           // An older search that settles late must not replace a newer one.
-          if (search === this.#search) this.#show(results);
+          if (search !== this.#search) return;
+          // Text too short to search says nothing: not "No one found".
+          if (results) this.#show(results);
+          else this.#say("");
         },
         () => {
           if (search === this.#search) {
@@ -777,7 +811,173 @@ export function registerRowControls() {
 
     /** Attributes that change the field's hint or what a search offers. */
     static get observedAttributes() {
-      return ["placeholder", "label", "allow-address"];
+      return ["placeholder", "label", "allow-address", "include-self"];
+    }
+  }
+
+  /**
+   * A group of people, as a row of faces. `principals` and `addresses` are
+   * references to its people (two lists, because a list in a pattern holds
+   * one kind of reference; principals are drawn first). The embedding host
+   * says who each is, in the same batch as every other face, and which
+   * references are one person: such a person is drawn once, so the faces
+   * and the count are of people, and the pattern is not told.
+   *
+   * It draws up to `max` faces (5 unless given), or one fewer and "+N" for
+   * the rest. Each face is 28px and overlaps the one before by 8px. Its
+   * height is fixed, and its width depends only on how many it shows,
+   * never on a name. A list the host cannot read is drawn as one quiet
+   * line, with no face and no count. A click asks the host to open the
+   * list; the pattern hears nothing.
+   */
+  class PeopleGroup extends Control {
+    readonly #faces = document.createElement("span");
+    readonly #more = document.createElement("span");
+    readonly #quiet = document.createElement("span");
+    readonly #watched = new Map<
+      string,
+      { reference: PersonReference; answer?: PersonAnswer; stop: () => void }
+    >();
+    #people: People | undefined;
+    #references: PersonReference[] = [];
+    #drawn = "";
+    #principals: readonly PersonReference[] = [];
+    #addresses: readonly PersonReference[] = [];
+
+    /** Constructs the row of faces, its count and its quiet line. */
+    constructor() {
+      super(`
+        :host { display:inline-flex; align-items:center; height:28px;
+          vertical-align:middle; cursor:pointer; white-space:nowrap }
+        .faces { display:inline-flex; height:28px }
+        .faces cf-profile-badge { font-size:14px; pointer-events:none;
+          flex:none; border-radius:50%;
+          box-shadow:0 0 0 1.5px var(--cf-theme-color-surface,#fff) }
+        .faces cf-profile-badge + cf-profile-badge { margin-left:-8px }
+        .more { margin-left:6px; font-size:12px; font-weight:600;
+          color:#6b7280; font-variant-numeric:tabular-nums }
+        .quiet { font-size:12px; color:#6b7280; cursor:default }
+        [hidden] { display:none }
+      `);
+      this.#faces.className = "faces";
+      this.#faces.setAttribute("role", "group");
+      this.#more.className = "more";
+      this.#quiet.className = "quiet";
+      this.#quiet.textContent = "A group you can't see";
+      this.#more.hidden = this.#quiet.hidden = true;
+      this.shadowRoot!.append(this.#faces, this.#more, this.#quiet);
+      this.shadowRoot!.addEventListener("click", (event) => {
+        // The click is the viewer's, for their host. It stops inside the
+        // shadow tree, before the element a template could listen on.
+        event.preventDefault();
+        event.stopPropagation();
+        if (!this.#quiet.hidden || !this.#references.length) return;
+        this.#people?.openList(this.#references);
+      });
+    }
+
+    /** The people named by a principal. */
+    get principals() {
+      return this.#principals;
+    }
+    set principals(value: readonly PersonReference[]) {
+      this.#principals = Array.isArray(value) ? value : [];
+      if (this.isConnected) this.render();
+    }
+
+    /** The people named by an address. */
+    get addresses() {
+      return this.#addresses;
+    }
+    set addresses(value: readonly PersonReference[]) {
+      this.#addresses = Array.isArray(value) ? value : [];
+      if (this.isConnected) this.render();
+    }
+
+    /** The most places drawn: faces, or faces and the count of the rest. */
+    get max() {
+      const max = Number(this.getAttribute("max") ?? 5);
+      return Number.isInteger(max) && max >= 1 && max <= 12 ? max : 5;
+    }
+    set max(value: number) {
+      this.setAttribute("max", String(value));
+    }
+
+    /** Stops following the host's answers while out of the page. */
+    disconnectedCallback() {
+      for (const watched of this.#watched.values()) watched.stop();
+      this.#watched.clear();
+      this.#drawn = "";
+    }
+
+    /** @inheritDoc */
+    render() {
+      const references = new Map<string, PersonReference>();
+      for (const one of [...this.#principals, ...this.#addresses]) {
+        const reference = personReference(one);
+        if (reference && references.size < GROUP_LIMIT) {
+          references.set(referenceKey(reference), reference);
+        }
+      }
+      this.#references = [...references.values()];
+      this.#people = peopleFor(this);
+      for (const [key, watched] of this.#watched) {
+        if (references.has(key)) continue;
+        watched.stop();
+        this.#watched.delete(key);
+      }
+      for (const [key, reference] of references) {
+        if (this.#watched.has(key)) continue;
+        const watched = {
+          reference,
+          answer: this.#people ? undefined : notInYourPeople,
+          stop: () => {},
+        };
+        this.#watched.set(key, watched);
+        // The same batch as every other face drawn in this task.
+        watched.stop = this.#people?.watch(reference, (answer) => {
+          watched.answer = answer;
+          if (this.isConnected) this.#draw();
+        }) ?? watched.stop;
+      }
+      this.#draw();
+    }
+
+    #draw() {
+      const people = distinctPeople(
+        this.#references.map((reference) =>
+          [
+            reference,
+            this.#watched.get(referenceKey(reference))?.answer,
+          ] as const
+        ),
+      );
+      const shown = groupShown(people?.length ?? 0, this.max);
+      const faces = people?.slice(0, shown.faces) ?? [];
+      const drawn = JSON.stringify([!people, shown.more, faces]);
+      if (drawn === this.#drawn) return;
+      this.#drawn = drawn;
+      this.#quiet.hidden = !!people;
+      this.#more.hidden = !shown.more;
+      this.#more.textContent = shown.more ? "+" + shown.more : "";
+      // Said inside the shadow tree: nothing of the host's answer is put
+      // on the element the pattern's template holds.
+      this.#faces.setAttribute(
+        "aria-label",
+        people ? "A group of " + people.length : "",
+      );
+      this.#faces.replaceChildren(...faces.map((reference) => {
+        // The same face as anywhere else: it asks the host who this is.
+        const one = document.createElement("cf-profile-badge");
+        one.setAttribute("variant", "circle");
+        Reflect.set(one, "person", reference);
+        return one;
+      }));
+    }
+
+    /** Attributes that change how many places are drawn. */
+    static get observedAttributes() {
+      return ["max"];
     }
   }
 
@@ -851,6 +1051,7 @@ export function registerRowControls() {
       "cf-copy-button": CopyButton,
       "cf-profile-badge": ProfileBadge,
       "cf-person-input": PersonInput,
+      "cf-people": PeopleGroup,
       "cf-cell-link": CellLink,
     })
   ) {
