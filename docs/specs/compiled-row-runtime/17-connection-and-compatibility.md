@@ -86,7 +86,8 @@ named features.
   owner, no member, no space, no plan, and no root instance. It may bound
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
-  nothing else about a principal: a principal that authenticates is refused
+  nothing else about a principal, apart from the clients an operator has
+  stopped (CONN-27): a principal that authenticates is refused
   a session for no reason outside CONN-11. A server that lacks what the
   handshake needs, such as the deployment's signing key, does not start. The
   operator's own routes report the state of the process and stop it. None of
@@ -125,7 +126,9 @@ named features.
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
-  client still keeps and catches up what CONN-22 lists.
+  client still keeps and catches up what CONN-22 lists. The optional
+  `stopped` feature covers the reason `stopped` in `refused` and in
+  `closing` (CONN-27).
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -300,6 +303,7 @@ reads them only after it has sent `welcome`.
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
   | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `stopped` | An operator has stopped this client | As CONN-28 states |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -454,6 +458,7 @@ struct Welcome {
   | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
   | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
+  | `stopped` | An operator has stopped this client | As CONN-28 states |
 
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome: on its next
@@ -471,6 +476,46 @@ struct Welcome {
   for resynchronization
   ([SERVER-12](11-server-host.md#transport)), and the next message the
   session reads for each such subscription is a `first`.
+
+### A client that an operator stops
+
+An operator can stop one client that harms the service, such as a program
+that sends requests in a loop. The two rules below say what the client is
+told and what it does. They are not built.
+
+- **CONN-27.** An operator can stop a signing key, or a person with every
+  key that acts for them, until a time that the operator states. The server
+  ends each open session of a stopped client with `closing`, and answers its
+  `open` with `refused`. Both have the reason `stopped`, and neither states
+  a time to wait or names who was stopped. The server sends `stopped` only
+  for a client that proved its key, so nobody learns that another client is
+  stopped. A session that did not list the feature `stopped` in its `open`
+  receives `closing` with `authority`, or `refused` with `authentication`,
+  in its place. Stopping a client changes no member relation, delegation,
+  revocation or row.
+- **CONN-28.** A client that receives `stopped` does not connect again by
+  itself. It connects again only when the person asks it to, and each
+  request makes one attempt. It says that the people who run the service
+  have stopped accepting its requests, and lists the unsettled events in two
+  groups:
+
+  | The event | What the client says |
+  | --- | --- |
+  | Never sent on any session | It was not saved |
+  | Sent on any session with no outcome received, whether sent, waiting or uncertain ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) | It may have been saved |
+
+  A client keeps both groups as it keeps any unsettled event (CONN-22). When
+  a later session opens, it treats them as after any other `closing`
+  (CONN-15, CONN-17). A client with no person present ends its work with an
+  error that names the reason and the two groups. The other sessions of the
+  connection (CONN-24) are not affected.
+
+Two further meanings are reserved. No message carries either, and each needs
+a feature of its own (CONN-5):
+
+- a request by which a client reads its own use of the service;
+- a response that says a person has to decide something before the request
+  can continue, such as who pays for it.
 
 ### A reason the client does not know
 
@@ -555,6 +600,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| A client that an operator stopped connects again in a loop, or its person is not told which changes were not saved | CONN-27, CONN-28 | T-CONN-18 | |
 | A server gives a reason that an older client does not know, and the client connects again for ever | CONN-6, CONN-29 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
@@ -708,6 +754,18 @@ struct Welcome {
   makes one attempt when the person asks, and reports its unsettled events.
   Another session on the same connection continues. The browser shell, an
   embedded shell and the native client each pass.
+- **T-CONN-18. A stopped client.** A client holds one event that it never
+  sent and one that it sent with no outcome received. An operator stops its
+  signing key. Its session receives `closing` with `stopped`, and it makes
+  no new connection, counted at the server over a time longer than its
+  longest wait between attempts. It reports the first event as not saved
+  and the second as possibly saved. When the person asks, it connects once
+  and is refused with `stopped`. A client that did not list the feature
+  receives `authority` and then `authentication`, and also makes no
+  connection by itself. A client with another key for the same person is
+  not affected, until the operator stops the person. After the stated time
+  the client opens a session when the person asks, and each event settles
+  once.
 
 ## Interfaces to other modules
 

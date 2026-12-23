@@ -359,6 +359,13 @@ states what a committed outcome and a refusal carry:
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
   marks the view as loading, and asks again after the stated time.
+
+  Two parts of the behavior after `busy` can change later without a change
+  to the messages above. A client shows no notice for a long wait, and a
+  person who opens a space that is `busy` sees an error and has to open it
+  again. `busy` also gives no cause. An optional field, under a feature of
+  its own (CONN-5), could say whose limit was reached, so that a client can
+  show it.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
