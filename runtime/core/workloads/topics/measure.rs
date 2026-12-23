@@ -56,6 +56,7 @@ impl Series {
         let mut result = label.as_object().unwrap().clone();
         let mut times = self.time.clone();
         times.sort_by(f64::total_cmp);
+        let percentile = |percent: usize| times[(SAMPLES * percent).div_ceil(100) - 1];
         let median = |field: fn(&Work) -> u64| {
             let mut values = self.work.iter().map(field).collect::<Vec<_>>();
             values.sort_unstable();
@@ -65,8 +66,13 @@ impl Series {
             json!({
                 "kind": "figure",
                 "samples": times.len(),
+                "min_ms": times[0],
+                "mean_ms": times.iter().sum::<f64>() / SAMPLES as f64,
                 "median_ms": (times[SAMPLES / 2 - 1] + times[SAMPLES / 2]) / 2.0,
-                "p95_ms": times[(SAMPLES * 95).div_ceil(100)-1],
+                "p75_ms": percentile(75),
+                "p95_ms": percentile(95),
+                "p99_ms": percentile(99),
+                "max_ms": times[SAMPLES - 1],
                 "rows_read": median(|w| w.rows_read),
                 "pages_read": median(|w| w.pages_read),
                 "bytes_read": median(|w| w.bytes_read),
