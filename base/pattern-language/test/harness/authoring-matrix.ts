@@ -235,6 +235,15 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const allAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "htmlToMarkdown",
+    test: typed(`
+      import { htmlToMarkdown } from "@commonfabric/pattern-language";
+      export function probe(page: { html: string }): string {
+        return htmlToMarkdown(page.html);
+      }
+    `),
+  },
+  {
     exports: "embed EmbeddingRequest EmbeddingResult",
     test: typed(`
       import { embed, type EmbeddingRequest, type EmbeddingResult } from "@commonfabric/pattern-language";
