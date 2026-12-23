@@ -62,6 +62,6 @@ T-LABEL-44
 T-CORE-20
 
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
-# LIFE-93), which are proposed and not built.
+# LIFE-93), which are not built.
 T-LIFE-26
 T-LIFE-27

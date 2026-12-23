@@ -6,15 +6,18 @@
  * built beforehand.
  */
 
+import { cargoCrates } from "@commonfabric/ci/cargo";
 import {
   type Check,
   commandSuite,
   type FilePart,
   fileSuite,
+  reachedByChange,
   type Suite,
 } from "@commonfabric/ci/suite";
 import { shuffleSeed } from "@commonfabric/test-support/shuffle";
 import { repositoryFiles } from "../repository-files.ts";
+import { builtFrom, CORE } from "./cargo.ts";
 import { DENO_TEST_FILE } from "./deno-task.ts";
 import { memberScope } from "./unit.ts";
 
@@ -81,6 +84,31 @@ const WEBKIT = [
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-host-browser.test.ts",
 ];
+
+/**
+ * The tests that start the compiler and compare what it says with a record or
+ * with the declarations of the pattern language, and the paths that each reads
+ * besides the sources of the compiler. A change to those sources reaches both.
+ * The first test also runs the compiled programs, but a change to the executor
+ * alone does not reach it.
+ */
+export const COMPILER_TESTS: Readonly<Record<string, readonly string[]>> = {
+  "base/pattern-language/test/harness/compare.test.ts": [
+    "base/pattern-language/deno.jsonc",
+    "base/pattern-language/guest/",
+    "base/pattern-language/src/",
+    "base/pattern-language/test/harness/",
+    "base/static/assets/types/",
+    "patterns/apps/lunch-poll/main.tsx",
+  ],
+  "base/pattern-language/test/table-parity.test.ts": [
+    "base/api/cfc-authoring.ts",
+    "base/api/cfc.ts",
+    "base/pattern-language/src/",
+    "runtime/client/src/render/sinks.ts",
+    "runtime/ui/src/v2/row-components.ts",
+  ],
+};
 
 /** The test of the harness console, which its own task builds for. */
 const HARNESS_CONSOLE = "runtime/harness-console/test/console.browser.test.ts";
@@ -161,12 +189,22 @@ const CHECKS: readonly Check[] = [
 /** Every suite of tests that need the runtime built. */
 export async function loadNativeSuites(root: string): Promise<Suite[]> {
   const files = await repositoryFiles(root);
+  const built = builtFrom(await cargoCrates(root, CORE));
+  const compiler = built("commonfabric-core-compiler");
   return [
-    fileSuite({
-      id: "native",
-      needs: ["deno", "browser", "cargo", "binaryen"],
-      parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
-    }),
+    {
+      ...fileSuite({
+        id: "native",
+        needs: ["deno", "browser", "cargo", "binaryen"],
+        parts: partsOf(files.filter((file) => !WEBKIT.includes(file))),
+      }),
+      unitsForChange: (changed) =>
+        Object.entries(COMPILER_TESTS)
+          .filter(([, paths]) =>
+            reachedByChange([...compiler, ...paths], changed)
+          )
+          .map(([test]) => test),
+    },
     fileSuite({
       id: "native-webkit",
       needs: ["deno", "browser", "cargo", "binaryen", "webkit"],
