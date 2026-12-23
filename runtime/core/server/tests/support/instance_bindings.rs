@@ -652,7 +652,7 @@ export const Page = pattern((s:PatternState<{books:Book[]}>)=>{
         item:{kind:"file",file:cover.picture},
     }));
     return {shown, [UI]: <div>{shown.map(b=><p>{
-        `${b.file ?? "none"}, ${b.inner.file ?? "none"}, ${b.all[0]?.file ?? "none"}, ${b.item.kind==="file" ? b.item.file ?? "none" : ""}`
+        `${b.file ?? "none"}, ${b.inner.file ?? "none"}, ${b.all.at(0)?.file ?? "none"}, ${b.item.kind==="file" ? b.item.file ?? "none" : ""}`
     }</p>)}</div>};
 });
 "#;
@@ -676,6 +676,47 @@ export const Page = pattern((s:PatternState<{books:Book[]}>)=>{
     invoke_unit(&mut owner, source, "clear", 5).await;
     assert_eq!(count(&rows(&mut owner, app, shown, None).await), 0);
     shows(open(&server, 1, app, &page).await, "none, none, none, none");
+    server.stop().await;
+}
+
+// A handler computes each optional argument of a call. The receiver gets it in
+// the form that an event from a page has.
+#[tokio::test]
+async fn a_handler_sends_optional_arguments_to_a_verb_of_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let provider = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Card = {text:string;tag?:string};
+type State = {shown:Default<string,"empty">};
+const set = handler<{id:string;note?:string;card?:Card},State>(({id,note,card},s)=>{
+    s.shown = `${id} ${note ?? "none"} ${card?.text ?? "none"} ${card?.tag ?? "none"}`;
+});
+export const Page = pattern((s:PatternState<State>)=>({set:set(s), shown:s.shown}));
+"#;
+    let sender = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Card = {text:string;tag?:string};
+type Board = {shown:string;set:Verb<{id:string;note?:string;card?:Card}>};
+type State = {board:InstanceRef<Board>;draft?:string};
+const send = handler<void,State>((_,s)=>{
+    s.board.set({id:"a", note:s.draft, card:s.draft===undefined ? undefined : {text:"b",tag:s.draft}});
+});
+const clear = handler<void,State>((_,s)=>{s.draft=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({send:send(s), clear:clear(s), [UI]:<p>{s.board.shown}</p>}));
+"#;
+    let board = pattern(&mut owner, target, provider, 1).await;
+    let page = pattern(&mut owner, target, sender, 2).await;
+    let source = instance(&mut owner, target, &board, 3, &[]).await;
+    let bindings = [("board", Value::Ref(source.1)), ("draft", text("x"))];
+    let app = instance(&mut owner, target, &page, 4, &bindings).await;
+    shows(open(&server, 1, app, &page).await, "empty");
+    invoke_unit(&mut owner, app, "send", 5).await;
+    shows(open(&server, 1, app, &page).await, "a x b x");
+    invoke_unit(&mut owner, app, "clear", 6).await;
+    invoke_unit(&mut owner, app, "send", 7).await;
+    shows(open(&server, 1, app, &page).await, "a none none none");
     server.stop().await;
 }
 

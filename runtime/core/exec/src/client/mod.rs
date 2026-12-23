@@ -214,9 +214,7 @@ fn field_payload(
     value: &mut Datum,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    if let Some(content) = crate::eval::types::content(plan, ty, value) {
-        let mut payload = content.clone();
-        payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
+    if let Some(payload) = crate::eval::types::present(plan, ty, value, labels)? {
         *value = payload;
     }
     Ok(())

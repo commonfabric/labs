@@ -625,7 +625,7 @@ impl Frame {
             return Err("Plan changed".into());
         }
         counters.take_failure_or_bound();
-        let mut output = match Evaluator::new(
+        let output = match Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -666,20 +666,6 @@ impl Frame {
             ),
             _ => None,
         };
-        match commonfabric_core_exec::eval::member::bare_fields(
-            decl.plan.executable(),
-            decl.plan.views[&view].query,
-            &mut output,
-            labels,
-            &mut 16_777_216,
-        ) {
-            Err(commonfabric_core_exec::Refusal::Limit) => {
-                report_export(decl, view, true);
-                let datum = self.over_limit(&output, floor, true, labels)?;
-                return self.projection(view, datum, labels);
-            }
-            value => checked(value)?,
-        }
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {

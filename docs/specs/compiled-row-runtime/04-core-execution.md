@@ -392,7 +392,8 @@ place where its shape can vary: the presence of an optional, the tag of a
 union, and the length and order of an array. A record's fields carry their
 own labels. An optional field of a record holds the value itself, or no
 value, however the record was made. Its one label covers both the presence
-and the value.
+and the value. A row that a query or an event builds can hold the presence
+of an optional field with a label of its own.
 
 **The branch label.** A run has one branch label (D12). It starts empty. It
 is joined with the label of a value whenever what the run does next depends

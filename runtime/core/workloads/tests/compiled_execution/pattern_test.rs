@@ -933,7 +933,7 @@ fn a_record_keeps_the_optional_fields_that_a_pattern_computes() {
     let report = run(
         r#"import {pattern,handler,type PatternState,type Default,type PerSession,type Verb} from "@commonfabric/pattern-language";
 type Room={name:string;size?:number;door?:{width?:number};tags:{mark?:string}[]};
-type State={room:Room;draft:PerSession<Default<Room,{name:"empty";tags:[]}>>;rooms:Default<{room:Room}[],[]>};
+type State={room:Room;draft?:PerSession<Room>;rooms:Default<{room:Room}[],[]>};
 const set=handler<{size?:number},State>(({size},s)=>{
  s.room={name:"set",size:size===undefined?undefined:size+1,tags:[]};
 });
@@ -943,10 +943,10 @@ const nested=handler<void,State>((_,s)=>{
 });
 const push=handler<void,State>((_,s)=>{s.rooms.push({room:{name:"pushed",size:4,tags:[]}});});
 const sketch=handler<void,State>((_,s)=>{s.draft={name:"draft",size:(s.room.size??0)+5,tags:[]};});
-const keep=handler<void,State>((_,s)=>{s.room=s.draft;});
+const keep=handler<void,State>((_,s)=>{if (s.draft!==undefined) s.room=s.draft;});
 export default pattern((s:PatternState<State>):{
     set:Verb<{size?:number}>;nested:Verb<void>;push:Verb<void>;sketch:Verb<void>;keep:Verb<void>;
-    room:Room;sizes:number[];marks:string;grown:Room;draft:Room;
+    room:Room;sizes:number[];marks:string;grown:Room;draft?:Room;
 }=>({
     set:set(s),nested:nested(s),push:push(s),sketch:sketch(s),keep:keep(s),
     room:s.room,

@@ -268,19 +268,6 @@ impl Datum {
         }
     }
 
-    /// The same occurrence, with the same label and selection, sharing the
-    /// data of another value.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_data(&self, other: Self) -> Self {
-        Self {
-            query_cursor: self.query_cursor.clone(),
-            label: self.label.clone(),
-            selected: self.selected || other.selected,
-            pending_selection: other.pending_selection || (self.selected && other.height != 0),
-            ..other
-        }
-    }
-
     /// Record a projected occurrence without retaining provider sort fields.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {
@@ -917,23 +904,4 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         media_type: "text/html".into(),
         ..file
     })));
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_selected_place_stays_selected_when_its_data_changes() {
-        let mut labels = LabelDictionary::new();
-        let public = labels.public();
-        let new = |value| Datum::new(value, public.clone());
-        let mut place = new(Value::Int(1));
-        place.strip_authorship(&mut labels).unwrap();
-        assert!(place.selected && !place.pending_selection);
-
-        let nested = new(Value::Record([(0, new(Value::Int(2)))].into()));
-        let changed = place.with_data(nested);
-        assert!(changed.selected && changed.pending_selection);
-    }
 }

@@ -1,6 +1,7 @@
 //! Checks runtime values against verified input types at execution boundaries.
 
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::LabelDictionary;
 
 use crate::{Datum, Reference, Refusal, Value};
 
@@ -26,6 +27,22 @@ pub(crate) fn content<'a>(
         TypeDef::Optional { .. } | TypeDef::Available { .. }
     );
     (field.optional && !tagged).then_some(content)
+}
+
+/// As `content`. The label of the field's presence moves to the value.
+pub(crate) fn present(
+    plan: &ExecutablePlan,
+    field: &FieldType,
+    value: &Datum,
+    labels: &mut LabelDictionary,
+) -> Result<Option<Datum>, Refusal> {
+    content(plan, field, value)
+        .map(|content| {
+            let mut content = content.clone();
+            content.label = crate::cfc::observe(labels, &content.label, &value.label)?;
+            Ok(content)
+        })
+        .transpose()
 }
 
 /// With `isolated`, a failure passes in place of a value of any type. Only the
