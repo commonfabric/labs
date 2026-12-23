@@ -890,7 +890,12 @@ export const Work=pattern((s:PatternState<State>)=>{
         let public = !per_user;
         assert_eq!(other.to_string().contains("done"), public, "{other}");
         assert_eq!(other.to_string().contains("working"), public, "{other}");
-        if !public {
+        if matches!(scenario, Scenario::OtherAuthor | Scenario::Fired) {
+            // The outsider wrote to the space, so the rule ran for it, but it
+            // holds no grant to send to the harness.
+            assert_eq!(fields(&other)["0"], "policy", "{other}");
+            assert_eq!(fields(&other)["1"], false, "{other}");
+        } else if !public {
             assert_eq!(fields(&other)["1"], true, "{other}");
         }
     }
