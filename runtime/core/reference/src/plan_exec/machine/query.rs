@@ -461,10 +461,7 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Operator::Input { input, arguments } if arguments.is_empty() => {
                 let binding = self.plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
-                if !matches!(
-                    self.plan.types.get(binding.ty.0 as usize),
-                    Some(TypeDef::Array { .. })
-                ) {
+                if !self.plan.is_list(binding.ty) {
                     return Err(RunFault::PolicyUnavailable.into());
                 }
                 let value = self
@@ -475,6 +472,11 @@ impl<'p> Machine<'p, '_, '_> {
                     .ok_or(RunFault::PolicyUnavailable)?;
                 self.use_read_label(&value.label)?;
                 self.check_integrity(binding.requires_integrity, &value.label)?;
+                let value = match &*value.value {
+                    Value::Undefined => return Ok(vec![]),
+                    Value::Some(value) => value,
+                    _ => value,
+                };
                 let mut site = [0; 32];
                 site[..4].copy_from_slice(&input.0.to_le_bytes());
                 self.array_query_rows(value, SiteId(site))
