@@ -758,6 +758,35 @@ export const Page = pattern((s: PatternState<State>) => {
     }
 }
 
+/// The default of such a selection carries evidence that names its reader. A
+/// person who is let in later needs that label too.
+#[tokio::test]
+async fn everyone_sees_that_they_have_selected_nothing_of_their_own() {
+    let plan = compile(
+        r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSpace, type PerUser, type Principal, type RepresentsCurrentUser } from "@commonfabric/pattern-language";
+interface Person { principal: Principal; name: string }
+interface State { people: PerSpace<Default<Person[], []>>; me?: PerUser<RepresentsCurrentUser<Person>>; }
+const join = handler<void, Pick<State, "people">>((_, s, { issuer }) => { s.people.push({ principal: issuer, name: "Ada" }); });
+export const Page = pattern((s: PatternState<State>) => ({ [UI]: <div>
+  <p>{s.me === undefined ? "nobody" : s.me.name}</p>
+  <button type="button" onClick={join(s)}>Join</button>
+</div> }));
+"#,
+    );
+    for role in [Role::Reader, Role::Writer] {
+        let app = Harness::everyone(role, plan.clone(), &[1, 2, 3]).await;
+        for i in 0..3 {
+            assert_eq!(app.view(i).one("p").text, "nobody");
+        }
+        let app = app.restart(plan.clone(), &[4, 3, 2, 1]).await;
+        for i in 0..4 {
+            assert_eq!(app.view(i).one("p").text, "nobody");
+        }
+        app.shutdown().await;
+    }
+}
+
 /// The columns beside a wish can be written while there is nothing to read
 /// through it.
 #[tokio::test]
