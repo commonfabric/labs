@@ -191,6 +191,9 @@ function browser(
   };
 }
 
+/** The deployment that `linked` links a device to. */
+const deployment = new SigningKey();
+
 /** Links the shell and exposes only the authenticator prompt count and public records. */
 async function linked(now = () => BigInt(Date.now())) {
   const root = new SigningKey(new Uint8Array(32).fill(67));
@@ -209,6 +212,7 @@ async function linked(now = () => BigInt(Date.now())) {
   const device = await DeviceIdentity.link(
     storage,
     prompt,
+    deployment.did,
     expires,
     record,
     now,
@@ -1739,16 +1743,18 @@ describe("Row shell browser", () => {
       expect([...entropy]).toEqual([0, 0, 0, 0]);
 
       const root = new SigningKey();
+      const identity = new SigningKey().did;
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        identity,
         { lifetimeMs: 7n * 24n * 60n * 60n * 1000n },
         () => Promise.resolve(),
       );
       const server = {
         authority: "server.invalid",
         endpoint: "wss://server.invalid/api/storage/memory",
-        identity: { did: "did:key:zServer" },
+        identity,
         now: () => BigInt(Date.now()),
       } as unknown as Deployment;
 
