@@ -2190,6 +2190,16 @@ impl<'a> Lower<'a, '_> {
         self.library_regex(f, op, ty, values, None)
     }
 
+    /// Marks an array that an operation of the library returned. Nothing else
+    /// refers to it, so the function can change it.
+    pub(super) fn fresh_array(&self, f: &Frame, value: Value) -> Value {
+        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Array { .. }) {
+            value.with_allocations(f.fresh_allocation())
+        } else {
+            value
+        }
+    }
+
     fn library_regex(
         &mut self,
         f: &mut Frame,
@@ -2200,15 +2210,17 @@ impl<'a> Lower<'a, '_> {
     ) -> Value {
         let arguments = values.iter().map(|v| v.id).collect();
         let trace = values.into_iter().flat_map(|v| v.trace).collect();
-        f.push(
-            self.ty(ty),
+        let ty = self.ty(ty);
+        let result = f.push(
+            ty,
             Operation::Library {
                 op: LibraryOpId(op as u32),
                 arguments,
                 regex,
             },
             trace,
-        )
+        );
+        self.fresh_array(f, result)
     }
 
     pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
@@ -2836,7 +2848,25 @@ impl<'a> Lower<'a, '_> {
                         let ty = self.scalar(&Ty::Record(fields.clone()))?;
                         Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
-                        Binding::Local(self.expr(f, e)?.into())
+                        let mut value = self.expr(f, e)?;
+                        if decl.type_annotation.is_some()
+                            && self.variants.contains_key(&value.ty)
+                            && let Some(id) = decl.id.get_binding_identifier()
+                            && let Some(id) = id.symbol_id.get()
+                            && let Some(declared) = self
+                                .graph
+                                .facts
+                                .bindings
+                                .get(&(f.file.clone(), id))
+                                .cloned()
+                        {
+                            let ty = self.scalar(&declared)?;
+                            let checked = self.graph.checked(&f.file, e.span())?.clone();
+                            if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
+                                value = narrowed;
+                            }
+                        }
+                        Binding::Local(value.into())
                     };
                     if let Binding::Local(value) = binding {
                         if matches!(decl.id, BindingPattern::ObjectPattern(_))
