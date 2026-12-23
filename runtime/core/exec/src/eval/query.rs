@@ -3043,7 +3043,6 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     edges
 }
 
-/// Visits dependencies in declaration order without a per-node allocation.
 /// How the nodes up to the output use each other. The output counts as one use.
 fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
     let end = query.output.node.0 as usize;
@@ -3074,6 +3073,7 @@ fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
     demand
 }
 
+/// Visits dependencies in declaration order without a per-node allocation.
 fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
     match operator {
         Operator::Project { from, sources, .. } => {
