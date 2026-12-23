@@ -5890,6 +5890,7 @@ fn install_pre_select_refused_hook(
 #[cfg(test)]
 pub(super) mod tests {
     mod creator;
+    mod stack;
 
     use super::*;
     use crate::{
@@ -14975,8 +14976,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// write starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = 8 * 1024 * 1024;
+        const STACK: usize = crate::launch::STACK_BYTES;
         let test = async {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));

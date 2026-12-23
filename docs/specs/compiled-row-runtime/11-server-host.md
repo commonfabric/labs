@@ -37,6 +37,9 @@ One process serves many spaces. Its threads are of five kinds:
 | Timer | Fire the frame tick, due rules, lease renewals, and idle parking | Run pattern code |
 | Compile workers | Compile a bundle a session sent, or start and watch the child process that compiles it | Enter the core, or run inside a space's turn |
 
+Each thread that may run pattern code has a stack of the same stated size, so
+a run that fits on one of them fits on all.
+
 - **SERVER-1.** A space with queued work is one entry on a shared run queue.
   Any space worker may take it. A flag on the space keeps two workers from
   running it together, so a space's sequencer is one logical thread although
