@@ -321,17 +321,22 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
 }
 
 #[test]
-fn a_handler_stores_html_as_markdown_and_a_view_converts_it() {
+fn a_handler_stores_html_as_markdown_and_a_view_shows_it() {
     let main = r##"import {type Default, handler, htmlToMarkdown, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
-type State = { text: Default<string, "">; html: Default<string, ""> };
+type State = { text: Default<string, "">; all: Default<string, ""> };
 const save = handler<{ html: string }, State>(({ html }, s) => {
-  s.html = html;
   s.text = htmlToMarkdown(html);
+});
+const join = (pages: string[]): string => pages.map((html) => htmlToMarkdown(html)).join("|");
+const saveAll = handler<{ pages: string[] }, State>(({ pages }, s) => {
+  s.all = join(pages);
 });
 export const App = pattern((s: PatternState<State>) => ({
   text: s.text,
+  all: s.all,
   save: save(s),
-  [UI]: <div role="group" aria-label="Text">{htmlToMarkdown(s.html)}</div>,
+  saveAll: saveAll(s),
+  [UI]: <div role="group" aria-label="Text">{s.text}</div>,
 }));"##;
     let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
 import {App} from "./main.tsx";
@@ -343,6 +348,54 @@ export const converts = test("converts", t => {
     ada.sends(app.save, { html: "<script>x()</script><h1>Plan</h1><p>See <a href='/a'>this</a>." }),
     ada.sees(app.text, "# Plan\n\nSee [this](/a)."),
     ada.sees(control("group", "Text").textContent, "# Plan\n\nSee [this](/a)."),
+    ada.sends(app.saveAll, { pages: ["<b>a</b>", "<i>b</i>"] }),
+    ada.sees(app.all, "**a**|*b*"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_loop_reads_what_its_last_round_assigned() {
+    let main = r##"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = { out: Default<string, ""> };
+const next = (text: string): string | undefined => text === "" ? undefined : text.slice(1);
+const run = (text: string): string => {
+  let rest = next(text);
+  if (rest === undefined) return "nothing";
+  let longest = rest;
+  let out = "";
+  for (const word of ["x", "yyy", "zz"]) {
+    out += rest === undefined ? "-" : rest + ".";
+    rest = rest === undefined ? rest : next(rest);
+    if (word.length > longest.length) longest = word;
+  }
+  let last = next(text);
+  if (last === undefined) return "nothing";
+  for (const letter of ["v", "w"]) {
+    out += last + ",";
+    last = letter;
+  }
+  let mode: "first" | "rest" = "first";
+  for (const letter of ["x", "y", "z"]) {
+    out += mode === "first" ? letter : "," + letter;
+    mode = "rest";
+  }
+  return out + longest;
+};
+const go = handler<{ text: string }, State>(({ text }, s) => { s.out = run(text); });
+export const App = pattern((s: PatternState<State>) => ({ out: s.out, go: go(s) }));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const loops = test("loops", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.go, { text: "" }),
+    ada.sees(app.out, "nothing"),
+    ada.sends(app.go, { text: "ab" }),
+    ada.sees(app.out, "b..-b,v,x,y,zyyy"),
   ];
 });"##;
     let report = list_test(main, tests);

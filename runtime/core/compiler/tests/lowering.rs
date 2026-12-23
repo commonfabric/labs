@@ -252,6 +252,60 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
+fn refused_with(request: &CompileRequest, message: &str, case: &str) {
+    let CompileResponse::Rejected(errors) = parity(request) else {
+        panic!("accepted {case}")
+    };
+    assert!(errors[0].message.contains(message), "{case}: {errors:?}");
+}
+
+#[test]
+fn only_the_server_runs_a_handler_that_converts_html() {
+    use commonfabric_core_ir::plan::Prediction;
+    let source = r#"
+import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { html: Default<string, "">; text: Default<string, ""> };
+const short = (html: string): string => { let out = ""; out += htmlToMarkdown(html); return out; };
+const add = handler<void, State>((_, s) => { s.html = s.html + "a"; });
+const load = handler<void, State>((_, s) => { s.text = LOADED; });
+export default pattern((s: PatternState<State>) => ({
+    text: SHOWN,
+    load: load(s),
+    [UI]: <div><button onClick={add(s)}>Add</button><button onClick={load(s)}>Load</button></div>,
+}));"#;
+    let filled = |loaded: &str, shown: &str| {
+        request(&source.replace("LOADED", loaded).replace("SHOWN", shown))
+    };
+    let confirmed = |loaded: &str| {
+        let (_, plan) = accepted(&filled(loaded, "s.text"));
+        let events = plan.event_bindings.values();
+        events
+            .filter(|event| event.prediction == Prediction::ConfirmedOnly)
+            .count()
+    };
+    for (loaded, count) in [
+        ("s.html", 0),
+        ("htmlToMarkdown(s.html)", 1),
+        ("short(s.html)", 1),
+        ("[s.html].map((html) => short(html)).join('')", 1),
+        ("[s.html].map(short).join('')", 1),
+    ] {
+        assert_eq!(confirmed(loaded), count, "{loaded}");
+    }
+    let helper = "cannot call a function that uses htmlToMarkdown";
+    for (shown, message) in [
+        (
+            "htmlToMarkdown(s.html)",
+            "htmlToMarkdown runs only on the server. Call it in a handler, and store what the \
+             view shows.",
+        ),
+        ("short(s.html)", helper),
+        ("[s.html].map(short).join('')", helper),
+    ] {
+        refused_with(&filled("s.html", shown), message, shown);
+    }
+}
+
 #[test]
 fn json_names_the_way_to_declare_a_union_of_records() {
     for ty in ["Round | Named", "Round | { kind: 'other' }"] {

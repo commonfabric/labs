@@ -5,10 +5,12 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["text", "search", "unicode-normalization"]
+default = ["text", "search", "unicode-normalization", "html"]
 # Shared tooling builds select the full operation surface through server.
 browser = []
-server = ["search", "dep:serde_json", "unicode-normalization"]
+server = ["search", "dep:serde_json", "unicode-normalization", "html"]
+# The converter from HTML. The browser build leaves it out.
+html = []
 search = []
 text = []
 

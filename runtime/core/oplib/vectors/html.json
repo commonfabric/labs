@@ -453,6 +453,13 @@
     {
       "operation": "htmlToMarkdown",
       "inputs": [
+        "<p>a<hr hidden>b<br style='display:none'>c<img src=/i hidden></p>"
+      ],
+      "output": "a\n\nbc"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
         "a<span hidden><div>x</span>y</div>z"
       ],
       "output": "a"

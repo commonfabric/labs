@@ -168,6 +168,14 @@ macro_rules! profile {
     };
 }
 
+impl BootstrapLibraryOp {
+    /// Reports whether the browser build leaves the operation out. Then only a
+    /// handler can use it, and the browser does not predict that handler.
+    pub fn server_only(id: u32) -> bool {
+        id == Self::HtmlToMarkdown as u32
+    }
+}
+
 profile! {
     0 => StringLength [String] [] None, Number, None,
         Execute::Direct(|args, fuel| Ok(Data::number(text(&args, 0)?.length(fuel)? as f64)));

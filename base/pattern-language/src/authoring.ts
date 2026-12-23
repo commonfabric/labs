@@ -325,7 +325,8 @@ export declare function principalOf(
 
 /**
  * Converts the visible content of an HTML document or fragment to Markdown.
- * Scripts, styles, comments and hidden elements are left out.
+ * Scripts, styles, comments and hidden elements are left out. Only a handler
+ * can call it.
  */
 export declare function htmlToMarkdown(html: string): string;
 

@@ -403,17 +403,20 @@ impl<'a> Writer<'a> {
         if tag.closed && (foreign || matches!(name, b"svg" | b"math")) {
             return foreign;
         }
+        let concealed = attribute("hidden").is_some()
+            || attribute("style").is_some_and(|style| concealed(&style))
+            || (name == b"dialog" && attribute("open").is_none());
         if void(name) {
-            if !self.hidden() {
+            if name == b"hr" && !self.hidden() {
+                self.end_paragraph();
+            }
+            if !concealed && !self.hidden() {
                 self.void(name, attribute);
             }
             return foreign;
         }
         let mut kind = kind(name);
-        if attribute("hidden").is_some()
-            || attribute("style").is_some_and(|s| concealed(&s))
-            || (name == b"dialog" && attribute("open").is_none())
-        {
+        if concealed {
             kind = Kind::Hidden;
         }
         self.implied_ends(name);
@@ -697,15 +700,21 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// A rule ends an open paragraph, also when it is hidden.
+    fn end_paragraph(&mut self) {
+        if self.marks.pre == 0
+            && let Some(at) = self.find(&[b"p"], &[b"button"])
+        {
+            self.close(at);
+        }
+    }
+
     fn void(&mut self, name: &[u8], attribute: impl Fn(&str) -> Option<String>) {
         match name {
             b"br" if self.marks.pre > 0 => self.pre.push('\n'),
             b"br" => self.breaks += 1,
             b"hr" if self.marks.pre > 0 => self.pre_line(),
             b"hr" => {
-                if let Some(at) = self.find(&[b"p"], &[b"button"]) {
-                    self.close(at);
-                }
                 self.boundary();
                 if !self.grid() {
                     // `* ***` is one rule, not a rule in an item.
@@ -720,11 +729,7 @@ impl<'a> Writer<'a> {
                     attribute(name)
                         .is_some_and(|s| matches!(s.trim().trim_end_matches("px"), "0" | "1"))
                 };
-                if attribute("hidden").is_some()
-                    || attribute("style").is_some_and(|s| concealed(&s))
-                    || size("width")
-                    || size("height")
-                {
+                if size("width") || size("height") {
                     return;
                 }
                 let alt = attribute("alt").unwrap_or_default();

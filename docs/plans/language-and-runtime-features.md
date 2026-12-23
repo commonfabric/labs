@@ -185,7 +185,8 @@ bytes from outside keep the label they arrived with.
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
     scripts, styles and comments. It does not guess which part of a page is the
-    main content. Tools differ in that, so it stays a choice of the author.
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts

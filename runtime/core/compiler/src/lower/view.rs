@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 mod application;
 mod guest;
 mod list;
@@ -229,8 +230,29 @@ impl<'a> Lower<'a, '_> {
             || self.plan.field_actions(id).next().is_some()
     }
 
+    /// Reports whether a function, or one that it calls, uses an operation
+    /// that the browser build leaves out.
+    fn server_only(&self, function: FunctionId) -> bool {
+        let mut pending = vec![function];
+        let mut seen = Set::new();
+        let mut found = false;
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                self.plan.functions[id.0 as usize]
+                    .body
+                    .operations(&mut |op| match op {
+                        Operation::Call { function, .. } => pending.push(*function),
+                        Operation::Library { op, .. } => found |= Op::server_only(op.0),
+                        _ => {}
+                    });
+            }
+        }
+        found
+    }
+
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
         if self.reviewable(id)
+            || self.server_only(h.function)
             || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
@@ -2023,7 +2045,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.tool_views
                 .insert(name.clone(), (ViewId(number), ty.clone(), symbol.clone()));
-            if let Ty::Function(args, _, crate::types::Effect::Pure) = ty {
+            if let Ty::Function(args, _, crate::types::Effect::PURE) = ty {
                 let Expression::ArrowFunctionExpression(arrow) = symbol
                     .as_ref()
                     .and_then(|key| self.graph.initializer(key))
