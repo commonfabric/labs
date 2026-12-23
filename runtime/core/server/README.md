@@ -90,9 +90,9 @@ with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value. If the file belongs to another
 space, the session also needs a role that reads there. The server cannot yet
-fetch a file whose space another server holds. If the value cannot be evaluated
-because a space that it reads is unavailable, the answer is 503 with
-`Retry-After`.
+fetch a file whose space another server holds, or a file that only another
+server's answer refers to. If the value cannot be evaluated because a space that
+it reads is unavailable, the answer is 503 with `Retry-After`.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve

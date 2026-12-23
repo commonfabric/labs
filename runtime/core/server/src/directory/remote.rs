@@ -411,6 +411,8 @@ pub(super) struct Pass {
     pub touched: BTreeSet<SpaceId>,
     /// The spaces that could not be read now, but might be read later.
     pub lacking: BTreeSet<SpaceId>,
+    /// A file whose images this evaluation reads as refused.
+    withheld: Option<BlobRef>,
 }
 
 /// The principal and authority of an [`ImageKey`].
@@ -435,6 +437,11 @@ impl Pass {
             .entry(key.clone())
             .or_insert_with(|| view.get(key))
             .clone();
+        if let (Some(file), RemoteLookup::Ready(image)) = (&self.withheld, &found)
+            && image.names(file)
+        {
+            return RemoteLookup::Refused;
+        }
         match &found {
             RemoteLookup::Pending => self.lack(view, key.clone(), None),
             RemoteLookup::Ready(image) => match self.cuts.entry((key.read_by(), key.space)) {
@@ -472,9 +479,10 @@ impl Pass {
         }
     }
 
-    /// Whether an image that was read refers to `file`. Another server can
-    /// name any file, so such a reference gives no right to its bytes.
-    pub fn names(&self, file: &BlobRef) -> bool {
+    /// Refuses the images that name `file` from now on. Returns whether one of
+    /// them was read before.
+    pub fn withhold(&mut self, file: &BlobRef) -> bool {
+        self.withheld = Some(file.clone());
         self.reads
             .values()
             .any(|found| matches!(found, RemoteLookup::Ready(image) if image.names(file)))

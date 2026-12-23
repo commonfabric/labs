@@ -1212,7 +1212,7 @@ fn a_peer_request_inside_a_turn_panics() {
 }
 
 #[test]
-fn a_pass_knows_the_files_that_its_images_name() {
+fn a_pass_withholds_the_images_that_name_a_file() {
     let file = BlobRef {
         space: [3; 32],
         hash: [4; 32],
@@ -1239,15 +1239,23 @@ fn a_pass_knows_the_files_that_its_images_name() {
         exports: Arc::new(["name".to_owned()].into()),
         path: [[1; 32]].into(),
     };
-    let mut pass = Pass::default();
-    assert!(!pass.names(&file));
-    pass.reads.insert(key, ready(image));
-    assert!(pass.names(&file));
     let other = BlobRef {
         hash: [5; 32],
-        ..file
+        ..file.clone()
     };
-    assert!(!pass.names(&other));
+    let mut pass = Pass::default();
+    assert!(!pass.withhold(&file));
+    pass.reads.insert(key.clone(), ready(image));
+    assert!(!pass.withhold(&other));
+    assert!(matches!(
+        pass.read(&NoRemoteView, &key),
+        RemoteLookup::Ready(_)
+    ));
+    assert!(pass.withhold(&file));
+    assert!(matches!(
+        pass.read(&NoRemoteView, &key),
+        RemoteLookup::Refused
+    ));
 }
 
 #[tokio::test]
@@ -1419,7 +1427,30 @@ async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> Ho
 }
 
 #[tokio::test]
-async fn a_file_that_another_server_names_is_not_fetched() -> HostResult<()> {
+async fn a_picture_of_a_space_here_is_fetched_although_another_server_names_it() -> HostResult<()> {
+    let (mut host, mut client, cover) = Host::with_cover().await?;
+    let picture = Value::Blob(Box::new(BlobRef {
+        space: cover.home,
+        ..host.file(b"picture")
+    }));
+    let named = |label| Value::Some(Datum::new(picture, label));
+    host.peers.answer(ready(image(COVER, "picture", named, 1)));
+    committed(host.settle(&mut client, host.remote("add", 3)).await?);
+    let at = host.locate(&mut client, "picture").await?;
+    let fetched = host.fetch(&client, &at).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    // The fetch evaluates the other server's cover as well. Setting the answer
+    // without an arrival leaves no other read that could request it.
+    while host.requests.try_recv().is_ok() {}
+    *host.peers.answer.lock().unwrap() = RemoteLookup::Pending;
+    host.fetch(&client, &at).await?;
+    assert_eq!(host.requests.try_recv()?.space, ELSEWHERE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_only_another_server_names_is_not_fetched() -> HostResult<()> {
     let host = Host::with(ALBUM, RemoteLookup::Pending).await?;
     let mut client = host.connect();
     host.upload(&client, b"picture").await?;
