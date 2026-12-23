@@ -473,6 +473,13 @@ pub struct World {
     pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
     /// Labeled absence or refusal decisions, independent of the withheld payload.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
+    /// Reader-scoped targets for parameterized queries. The client receives
+    /// the projected result, never a provider's private execution frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub member_queries: PlanTable<
+        (Id, InterfaceId),
+        PlanTable<ExportQueryId, Rc<crate::eval::member::QuerySource>>,
+    >,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.

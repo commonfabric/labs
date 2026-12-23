@@ -970,6 +970,7 @@ impl BrowserBindings {
                 );
             };
             if delegated {
+                parent.world.member_queries.remove(&(id, interface));
                 let view = self
                     .field_provider(edge, "[UI]", visible)?
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
@@ -982,15 +983,34 @@ impl BrowserBindings {
                         continue;
                     };
                     let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
-                    fields.get_or_insert_with(BTreeSet::new).insert(field);
+                    fields
+                        .get_or_insert_with(composition::MemberSelection::default)
+                        .fields
+                        .insert(field);
+                }
+                for (&query, required) in &contract.queries {
+                    if matches!(
+                        consumer.types[required.row_type.0 as usize],
+                        TypeDef::Row { .. }
+                    ) {
+                        continue;
+                    }
+                    let name = String::from_utf16(&required.name.current.to_utf16())?;
+                    if let Some(owner) = self.field_provider(edge, &name, visible)? {
+                        let (_, members) = sources.entry(owner.instance).or_insert((owner, None));
+                        members
+                            .get_or_insert_with(composition::MemberSelection::default)
+                            .queries
+                            .insert(query);
+                    }
                 }
             } else {
                 sources.insert(edge.instance, (edge, None));
             }
             for (edge, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
-                    if let Some(fields) = &selected {
-                        for &field in fields {
+                    if let Some(members) = &selected {
+                        for &field in &members.fields {
                             unavailable_field(parent, field);
                         }
                     } else {
@@ -1085,6 +1105,15 @@ impl BrowserBindings {
                     audience: parent.dictionary.public(),
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
+                // A query may run after this projection returns. Its dictionary
+                // must stay paired with the owned world until the final call.
+                let mut owned;
+                let dictionary = if site.methods(&consumer).next().is_some() {
+                    owned = guard.into_parts().1;
+                    &mut owned
+                } else {
+                    &mut guard.dictionary
+                };
                 arguments.extend(reader.project_input(
                     name,
                     site,
@@ -1092,7 +1121,7 @@ impl BrowserBindings {
                     &frame,
                     identity,
                     &mut parent.dictionary,
-                    Some(&mut source.dictionary),
+                    Some(dictionary),
                     &mut parent.world,
                     &caller,
                 )?);

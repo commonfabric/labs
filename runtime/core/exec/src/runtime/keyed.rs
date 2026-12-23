@@ -76,7 +76,7 @@ fn row_key(fields: &[FieldId], row: &Row) -> Option<Key> {
 }
 
 #[derive(Default)]
-pub(super) struct Updates(BTreeMap<(RelationId, SearchIndexId), Delta>);
+pub(super) struct Updates(PlanTable<(RelationId, SearchIndexId), Delta>);
 
 #[derive(Default)]
 struct Delta {
@@ -249,13 +249,17 @@ impl LabelCounts {
 }
 
 #[derive(Default)]
-pub(crate) struct Indexes(BTreeMap<(RelationId, Vec<FieldId>), Index>);
+pub(crate) struct Indexes(PlanTable<(RelationId, Vec<FieldId>), Index>);
 
 #[derive(Default)]
 struct Index {
     entries: BTreeMap<Key, BTreeSet<Position>>,
+    // Only the server patches a retained index. A browser snapshot has no
+    // dirty rows and never needs the inverse mapping used to remove them.
+    #[cfg(not(target_arch = "wasm32"))]
     previous: BTreeMap<RowKey, (Key, Position, Vec<TimedLabel>)>,
     labels: LabelCounts,
+    #[cfg(not(target_arch = "wasm32"))]
     dirty: BTreeSet<RowKey>,
     ready: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -329,6 +333,7 @@ impl Indexes {
             }
             index.ready = true;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         for key in std::mem::take(&mut index.dirty) {
             if let Some((old, position, labels)) = index.previous.remove(&key) {
                 let entries = index.entries.get_mut(&old).unwrap();
@@ -401,16 +406,133 @@ impl Index {
             occurrence.map_or(0, |v| v.0),
             key.clone(),
         );
-        let labels = self
-            .labels
-            .insert(contributors(row, fields).chain(occurrence.map(|v| &v.1)));
-        let entries = self.entries.entry(value.clone()).or_default();
+        let contributors = contributors(row, fields).chain(occurrence.map(|v| &v.1));
+        #[cfg(target_arch = "wasm32")]
+        {
+            for label in contributors {
+                self.labels.add(label);
+            }
+            self.entries.entry(value).or_default().insert(position);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let labels = self.labels.insert(contributors);
+            let entries = self.entries.entry(value.clone()).or_default();
             self.key_bytes += key_bytes(&value, entries.is_empty());
+            entries.insert(position.clone());
+            self.previous.insert(key.clone(), (value, position, labels));
         }
-        entries.insert(position.clone());
-        self.previous.insert(key.clone(), (value, position, labels));
+    }
+}
+
+/// Each set of postings belongs to one immutable provider snapshot and
+/// partition. In particular, an empty result cannot cross readers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct ProviderIndexes(BTreeMap<(RelationId, FieldId), Option<ProviderRange>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ProviderRange {
+    index: Index,
+    width: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProviderIndexes {
+    pub(crate) fn candidates(
+        &mut self,
+        source: &crate::eval::Evaluator<'_>,
+        site: (RelationId, FieldId),
+        value: &Datum,
+        counts: &mut crate::eval::EvalCounters,
+        fuel: u64,
+        dictionary: &mut LabelDictionary,
+    ) -> Option<(Vec<crate::RowKey>, u64)> {
+        use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
+        const MAX_SITES: usize = 8;
+        const MAX_BYTES: usize = MAX_VALUE_BYTES / MAX_SITES;
+        let width = |v: &Value| match v {
+            Value::Text(s) => Some(s.index_key().len()),
+            Value::Number(_) | Value::Int(_) | Value::Enum(_) | Value::Bool(_) => Some(0),
+            _ => None,
+        };
+        let argument = width(&value.value)?;
+        if argument > MAX_BYTES {
+            return None;
+        }
+        let world = source.world;
+        let (relation, field) = site;
+        if self.0.len() >= MAX_SITES && !self.0.contains_key(&site) {
+            self.0.pop_first();
+        }
+        let mut retry = false;
+        let range = self.0.entry(site).or_insert_with(|| {
+            let mut index = Index::default();
+            let mut max = 0;
+            let mut labels = None;
+            for (k, row) in world
+                .rows
+                .range(RowKey::start(relation)..)
+                .take_while(|(k, _)| k.relation == relation)
+            {
+                if !source.in_scope(k) {
+                    continue;
+                }
+                counts.index_rows += 1;
+                let operand = row.fields.get(&field)?;
+                if !dictionary
+                    .can_access_id(source.session.clearance(), &operand.label)
+                    .ok()?
+                {
+                    return None;
+                }
+                let current = (
+                    &row.existence,
+                    world.row_order.get(k).map(|p| &p.1),
+                    &operand.label,
+                );
+                // A retained row must make every observation of an omitted
+                // miss. Mixed label classes require the ordinary scan.
+                if *labels.get_or_insert(current) != current {
+                    return None;
+                }
+                let size = width(&operand.value)?;
+                max = max.max(size);
+                // Charge space for both copies of a new key before
+                // creating either. Reserve the scan even on a cold miss.
+                if index.key_bytes + 2 * size + (index.previous.len() + 1) * 384 > MAX_BYTES {
+                    return None;
+                }
+                if (64 + 4 * (max + argument) as u64) * world.rows.len() as u64 > fuel {
+                    retry = true;
+                    return None;
+                }
+                index.insert(world, &[field], k, row);
+            }
+            Some(ProviderRange { index, width: max })
+        });
+        if retry {
+            self.0.remove(&site);
+            return None;
+        }
+        let range = range.as_ref()?;
+        let key = vec![ScalarKey::new(&value.value)?];
+        counts.lookups += 1;
+        let mut rows = range
+            .index
+            .entries
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|(_, _, k)| k.clone())
+            .collect::<Vec<_>>();
+        if rows.is_empty()
+            && let Some(first) = range.index.previous.keys().next()
+        {
+            // Even a miss observes the predicate and argument on a nonempty source.
+            rows.push(first.clone());
+        }
+        Some((rows, (argument + range.width) as u64))
     }
 }
 

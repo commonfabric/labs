@@ -113,7 +113,15 @@ pub(crate) async fn delegate(
             if expires.is_some_and(|end| end <= issued) {
                 return Err(usage("Expected a future expiry").into());
             }
-            let link = Link::issue(&root, delegate, kind, scope, valid_from(issued), *expires)?;
+            let link = Link::issue(
+                &root,
+                delegate,
+                (!no_expiry).then(|| client.deployment().clone()),
+                kind,
+                scope,
+                valid_from(issued),
+                *expires,
+            )?;
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
