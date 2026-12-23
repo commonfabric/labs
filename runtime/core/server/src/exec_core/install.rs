@@ -243,7 +243,7 @@ pub(super) struct State {
     pub descriptor: Vec<u8>,
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
-    bound: Vec<ConfirmedRow>,
+    pub bound: seed::Bound,
 }
 
 impl State {
@@ -322,11 +322,6 @@ fn installation(
         return Ok((state, vec![]));
     };
     state.relations = shape(plan);
-    // The columns of a root made with explicit bindings are in its lock, and
-    // its descriptor has none. `preflight` resolves them with their values.
-    if !bindings.is_empty() && state.bindings.is_empty() {
-        return Ok((state, lock.relations.retired));
-    }
     let inputs = crate::directory::application::input_columns(plan, &lock, &bindings)
         .ok_or("Invalid installed root columns")?;
     let identity = store.space_identity()?;
@@ -604,7 +599,7 @@ impl BrowserBindings {
                     members: Default::default(),
                     descriptor: vec![],
                     rows: vec![],
-                    bound: vec![],
+                    bound: Default::default(),
                 },
             );
         }
@@ -908,27 +903,24 @@ impl BrowserBindings {
             if previous.as_ref().is_some_and(|old| old != &current) {
                 return Err("Incompatible installed state bindings".into());
             }
-            // A directory root with explicit bindings stores the values on
-            // the instance. Its descriptor has no installer-supplied columns.
-            // Resolve both halves of each writable slot from this plan's lock.
-            let mut bound = Vec::new();
+            // The instance holds the values bound to its inputs. The first
+            // descriptor of a root made with explicit bindings has no
+            // columns, so this plan's lock names them.
+            let mut bound = seed::Bound::new();
             if root
-                && inputs.is_empty()
                 && let Some(instance) = store.read(|s| s.instance(Id::from_bytes(owner)))?
                 && instance.plan == *hash
                 && let bindings = store.read(|s| s.bindings(instance.id))?
                 && !bindings.is_empty()
             {
-                let lock = installed_lock(store, instance.plan)?.ok_or("Missing root source")?;
-                let policy = resolve_inputs(&lock, plan, instance, &bindings, &mut bound)?;
-                bound.retain(|row| !row.row.field_labels.is_empty());
-                if bound
-                    .iter()
-                    .any(|row| plan.relations[&row.relation].scope != Scope::PerSpace)
-                {
-                    return Err("Expected space-scoped root bindings".into());
+                if inputs.is_empty() {
+                    let lock = installed_lock(store, *hash)?.ok_or("Missing root source")?;
+                    inputs = resolve_inputs(&lock, plan, instance, &bindings)?.inputs;
                 }
-                inputs = policy.inputs;
+                if bindings.values().any(|b| seed::bound_value(b).is_none()) {
+                    return Err("Invalid root bindings".into());
+                }
+                bound = seed::bound_columns(&inputs, &bindings);
             }
             if pending
                 .insert(
@@ -1102,7 +1094,6 @@ fn resolve_inputs(
     plan: &ExecutablePlan,
     instance: Instance,
     bindings: &BTreeMap<InputId, Binding>,
-    rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<BrowserPolicy> {
     let mut policy = BrowserPolicy {
         instance: *instance.id.as_bytes(),
@@ -1116,7 +1107,7 @@ fn resolve_inputs(
         lock,
         &mut policy,
         bindings,
-        rows,
+        &mut Vec::new(),
         &commonfabric_core_kernel::LabelDictionary::new().public(),
     )
     .ok_or("Invalid root bindings")?;
@@ -1142,62 +1133,6 @@ pub(crate) fn space_state(
     )
 }
 
-impl State {
-    /// Populate missing singleton columns. Explicit rebinds update the
-    /// existing row atomically in the directory writer.
-    pub(super) fn apply_bindings(
-        &self,
-        store: &mut Store,
-        lineage: LineageId,
-        identity: &SpaceIdentity,
-    ) -> HostResult<()> {
-        if self.bound.is_empty() {
-            return Ok(());
-        }
-        let mut updates = Vec::new();
-        let mut reader = store.reader()?;
-        for bound in &self.bound {
-            let relation = bound.relation;
-            let key = RelationKey { lineage, relation };
-            let id = space_state(identity, Id::from_bytes(self.owner), lineage, relation);
-            let prior = reader.read(|s| s.get(key, id.as_bytes()))?;
-            let mut row = if let Some(row) = prior.as_ref() {
-                if row.owner != self.owner || row.partition != 0 {
-                    return Err("Invalid root state owner".into());
-                }
-                row.clone()
-            } else {
-                let mut row = empty(*id.as_bytes(), self.owner, 0, &store.indexes(key)?);
-                row.fields.extend(bound.row.fields.clone());
-                row
-            };
-            // Only explicitly supplied fields have a binding label, including
-            // public values. Defaults must not reset neighboring fields.
-            for (&field, &label) in &bound.row.field_labels {
-                if prior.as_ref().is_some_and(|r| {
-                    r.fields.contains_key(&field) || r.field_labels.contains_key(&field)
-                }) {
-                    continue;
-                }
-                row.fields.insert(field, bound.row.fields[&field].clone());
-                row.field_labels.insert(field, label);
-            }
-            if prior.as_ref() != Some(&row) {
-                updates.push((key, row));
-            }
-        }
-        if !updates.is_empty() {
-            LabelStore::open(store)?.write(store, |tx| {
-                for (key, row) in updates {
-                    tx.upsert_row(key, &row)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-}
-
 /// Prepares a root from its saved lock and any authorized initial text rows.
 /// The writer derives the principal, column map, IDs and labels.
 pub(crate) fn initial_state(
@@ -1218,7 +1153,7 @@ pub(crate) fn initial_state(
         .verified()
         .executable();
     let lock = PlanLock::parse(std::str::from_utf8(lock)?).map_err(|_| "Invalid installed lock")?;
-    let policy = resolve_inputs(&lock, plan, instance, bindings, &mut Vec::new())?;
+    let policy = resolve_inputs(&lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
     seed.members = member_collections(

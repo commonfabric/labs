@@ -1030,11 +1030,6 @@ impl BrowserBindings {
             let Some(state) = self.configured_state(lineage) else {
                 continue;
             };
-            state.apply_bindings(
-                store,
-                lineage,
-                self.identity.as_ref().ok_or("Missing mint")?,
-            )?;
             let instance = Instance {
                 id: Id::from_bytes(state.owner),
                 plan: hash,
@@ -1252,6 +1247,7 @@ impl BrowserBindings {
         let root = Arc::new(image.clone());
         let externals = snapshot_externals_from_image(store, plan, image)?;
         let identity = store.space_identity()?;
+        let bindings = store.read(|s| s.bindings(instance.id))?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1285,11 +1281,13 @@ impl BrowserBindings {
             if let Some(directory) = &self.installations[&policy.instance].selection.directory {
                 directory.bind(plan, &policy, &mut seeds)?;
             } else {
-                defaults =
-                    missing_singletons(&identity, plan, &policy, principal, labels, |key, id| {
-                        let source = image.relation(key).ok_or("Unloaded relation")?;
-                        Ok(source.slot(id).is_some())
-                    })?;
+                let held = |key, id: &[u8; 32]| {
+                    let source = image.relation(key).ok_or("Unloaded relation")?;
+                    Ok(source.slot(id).is_some())
+                };
+                defaults = missing_singletons(
+                    &identity, plan, &policy, &bindings, principal, labels, held,
+                )?;
                 seeds.clone_from(&defaults);
             }
             let mut classes = table(labels, &policy, &seeds)?;

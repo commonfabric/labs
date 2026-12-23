@@ -1334,6 +1334,7 @@ impl Execution<'_> {
                 &self.application.identity,
                 plan,
                 &policy,
+                &bindings,
                 actor,
                 &store,
                 held,
@@ -2110,22 +2111,12 @@ fn bind_columns(
             let column = def.fields.get(&field)?;
             let input = input_slot(lock, "input", root, name)?;
             if let Some(binding) = bindings.get(&input) {
-                let (value, label) = match &binding.source {
-                    Source::Reference(_) if references.contains_key(&input) => {
-                        resolved += 1;
-                        continue;
-                    }
-                    Source::Value(value) => (value.value.clone(), value.label),
-                    Source::Instance(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.instance),
-                        edge.label,
-                    ),
-                    Source::Verb(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.handle),
-                        edge.target.label,
-                    ),
-                    _ => return None,
-                };
+                if matches!(binding.source, Source::Reference(_)) && references.contains_key(&input)
+                {
+                    resolved += 1;
+                    continue;
+                }
+                let (value, label) = crate::exec_core::bound_value(binding)?;
                 seed.fields.insert(field.0, value);
                 seed.field_labels.insert(field.0, label);
                 resolved += 1;

@@ -194,7 +194,9 @@ that space's queue.
   report, and is read by nothing.
   The space's root follows the same rule: the values it was made with stay
   in its rows, and its relations and columns are those of the installed
-  plan and its lock, whether a save or a release installed them.
+  plan and its lock, whether a save or a release installed them. A value
+  bound to an input before a row holds the input's field is in that row
+  when it is first stored, and every read before that answers with it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
@@ -739,7 +741,9 @@ an outcome, a retry key, and a place in the batch log
   between the save's commit and its first read (LIFE-11). Another space's
   wish for a value of the root is answered before anything writes the new
   field. A branch made before that write shows the field's default
-  (LIFE-21).
+  (LIFE-21). A save adds an optional input for an instance to a root, and
+  an owner binds an instance to it before the root's page opens. Reads, the
+  page, and the next revision's page all have that instance.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
