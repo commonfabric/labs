@@ -49,7 +49,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
     let child = |ty, value| stored(plan, ty, value);
     let ty = &plan.types[ty.0 as usize];
     Ok(Some(match (ty, &*datum.value) {
-        (TypeDef::Unit, Value::Undefined) => Stored::Unit,
+        (TypeDef::Unit, Value::Undefined) | (TypeDef::Null, Value::Null) => Stored::Unit,
         (TypeDef::Optional { .. }, Value::Undefined) => return Ok(None),
         (TypeDef::Optional { value }, Value::Some(inner)) => return child(*value, inner),
         (TypeDef::Bool, Value::Bool(v)) => Stored::Bool(*v),
@@ -918,6 +918,7 @@ pub(super) fn decode(
     let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
     let value = match (ty, value) {
         (TypeDef::Unit, S::Unit) => Value::Undefined,
+        (TypeDef::Null, S::Unit) => Value::Null,
         (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
         (TypeDef::Int, S::Int(value)) => Value::Int(value),
         (TypeDef::Number, S::Number(value)) => Value::Number(Number::new(f64::from_bits(value))),

@@ -868,35 +868,6 @@ fn writing_undefined_clears_an_optional_stored_field() {
 }
 
 #[test]
-fn null_cannot_enter_a_stored_field_even_if_verification_is_bypassed() {
-    let mut fixture = Fixture::new();
-    let mut plan = plan();
-    let null_type = add_type(
-        &mut plan,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        },
-    );
-    let mut body = Body::new(&[OTHER]);
-    let null = body.add(Operation::Null, Some(null_type));
-    body.add(
-        Operation::RowSet {
-            row: v(0),
-            field: FIELD,
-            value: null,
-        },
-        None,
-    );
-    let invalid = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
-    let result = fixture.run(&plan, invalid, vec![fixture.link()], 128);
-    assert_eq!(
-        result.result.unwrap_err().fault,
-        RunFault::NullInStoredValue
-    );
-    assert!(result.changes.is_empty());
-}
-
-#[test]
 fn a_callee_keeps_its_branch_label_after_returning_to_the_handler() {
     let mut fixture = Fixture::new();
     let (plan, main, _) = generated(Scenario::Call, 17);
@@ -2031,7 +2002,7 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
 }
 
 #[test]
-fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
+fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {
         let mut fixture = Fixture::new();
         let mut plan = plan();
@@ -2059,7 +2030,7 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
             },
         );
         let collection = fixture.public(Value::Reference(Reference::Handle(handle)));
-        for (leaf, valid) in [(Value::Int(9), true), (Value::Null, false)] {
+        for leaf in [Value::Int(9), Value::Null] {
             let value = fixture.public(Value::Record(BTreeMap::from([(
                 0,
                 fixture.public(Value::Array(vec![fixture.public(leaf)])),
@@ -2070,13 +2041,8 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
                 vec![collection.clone(), value, collection.clone()],
                 256,
             );
-            if valid {
-                assert!(run.result.is_ok());
-                assert_eq!(run.changes.len(), 1);
-            } else {
-                assert_eq!(run.result.unwrap_err().fault, RunFault::NullInStoredValue);
-                assert!(run.changes.is_empty());
-            }
+            assert!(run.result.is_ok());
+            assert_eq!(run.changes.len(), 1);
         }
     }
 }

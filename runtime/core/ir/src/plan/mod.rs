@@ -256,7 +256,7 @@ tagged! {
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
-        25 => FunctionLocal { ty: FunctionType },
+        25 => Null,
         26 => Blob,
     }
 }

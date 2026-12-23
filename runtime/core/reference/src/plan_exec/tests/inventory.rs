@@ -744,9 +744,7 @@ fn inventory_types(plan: &mut ExecutablePlan) {
         (TIME, TypeDef::Time),
         (
             NULL,
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null,
-            },
+            TypeDef::Null,
         ),
         (pair_id, pair),
         (

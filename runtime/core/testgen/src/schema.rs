@@ -205,9 +205,7 @@ fn types(table: &mut Vec<TypeDef>) -> Types {
     let choice = add(TypeDef::Enum {
         cases: [(0, "left".into()), (1, "right".into())].into(),
     });
-    let null = add(TypeDef::FunctionLocal {
-        ty: FunctionType::Null,
-    });
+    let null = add(TypeDef::Null);
     let reason = add(TypeDef::UnavailableReason);
     let blob = add(TypeDef::Blob);
     let vector = add(TypeDef::Vector {

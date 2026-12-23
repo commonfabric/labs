@@ -69,7 +69,6 @@ impl Refusal {
 
     pub(super) fn decode(error: ir::DecodeError) -> Self {
         let location = match error.rule {
-            ir::CodecError::FunctionLocalType(id) => Location::entry("types", id.0 as usize),
             _ => Location::Byte {
                 section: "executable",
                 offset: error.offset,

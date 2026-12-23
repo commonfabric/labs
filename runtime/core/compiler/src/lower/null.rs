@@ -3,7 +3,6 @@
 //! around it, so the two empty values stay apart.
 
 use super::*;
-use commonfabric_core_ir::plan::FunctionType;
 use function::Projection;
 
 /// The union case that holds `null`.
@@ -13,17 +12,13 @@ const VALUE: u32 = 1;
 
 impl<'a> Lower<'a, '_> {
     pub(super) fn null_type(&mut self) -> TypeId {
-        self.ty(TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        })
+        self.ty(TypeDef::Null)
     }
 
     pub(super) fn is_null(&self, ty: TypeId) -> bool {
         matches!(
             self.plan.types[ty.0 as usize],
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null
-            }
+            TypeDef::Null
         )
     }
 

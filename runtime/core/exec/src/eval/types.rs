@@ -70,9 +70,7 @@ fn matches(
         | (TypeDef::UnavailableReason | TypeDef::Available { .. }, Value::Reason(_))
         | (TypeDef::Optional { .. }, Value::Undefined)
         | (
-            TypeDef::FunctionLocal {
-                ty: FunctionType::Null,
-            },
+            TypeDef::Null,
             Value::Null,
         ) => true,
         (TypeDef::Optional { value }, Value::Some(payload))

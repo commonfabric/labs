@@ -640,9 +640,7 @@ impl Message {
 fn is_null(ty: &TypeDef) -> bool {
     matches!(
         ty,
-        TypeDef::FunctionLocal {
-            ty: FunctionType::Null
-        }
+        TypeDef::Null
     )
 }
 

@@ -1301,10 +1301,8 @@ impl Lower<'_, '_> {
         for row in &rows {
             if let Some(key) = &row.key {
                 let id = TypeId(self.plan.types.len() as u32);
-                // Reserve a slot that no stored type can intern before the row is filled.
-                self.plan.types.push(TypeDef::FunctionLocal {
-                    ty: commonfabric_core_ir::plan::FunctionType::Null,
-                });
+                // Reserve a slot that no type can intern before the row is filled.
+                self.plan.types.push(TypeDef::Optional { value: id });
                 reserved.insert(row.path.clone(), id);
                 if self
                     .row_types
