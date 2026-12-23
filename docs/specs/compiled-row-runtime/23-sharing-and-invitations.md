@@ -208,10 +208,17 @@ once, and every page that reads it reads it the same way.
   grants nothing ([ADDR-18](18-addresses.md)). Its path is `/` followed by
   the canonical address as one percent-encoded component
   ([ADDR-21](18-addresses.md)), and its query holds at most `panel`, one
-  of `members`, `history`, and `inspector`. It has no fragment. A page
-  that reads it accepts only a URL that writing the same address and panel
-  produces again, compared after percent-decoding, so `~` and `%7E` are
-  the same, and a carrier writes it again the same way. It opens the space
+  of `members`, `history`, and `inspector`. Its fragment holds at most the
+  parameters that the pattern at the address shares with the URL
+  ([CLIENT-132](09-client-and-rendering.md#what-a-client-is-sent)), which
+  no browser sends to a server. A page that reads it accepts only a path
+  and a query that writing the same address and panel produces again,
+  compared after percent-decoding, so `~` and `%7E` are the same, and a
+  carrier writes it again the same way. It refuses a repeated parameter, a
+  name CLIENT-132 does not allow, and a fragment over 2,048 characters. The
+  shell cannot tell which parameters the pattern reads until it has drawn
+  it. It ignores the others and drops them the next time it changes the
+  URL. It opens the space
   only for a principal that has a role there. A web client's counterpart
   is `/space?address=<address>`, whose one parameter is the canonical
   address, and which it reads by the same rule.

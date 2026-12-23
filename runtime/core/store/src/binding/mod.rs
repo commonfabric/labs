@@ -2511,6 +2511,38 @@ impl Writer<'_> {
         })
     }
 
+    /// Unpublishes the projections of a lineage's other executables. Writes
+    /// under the running one can skip their postings, so an executable that
+    /// returns has to build them again. A definition starts with the lineage
+    /// and the executable.
+    pub(crate) fn reset_superseded_text(&self, lineage: LineageId, plan: PlanHash) -> Result<()> {
+        let stale: Vec<u32> = self.write_op(|db| {
+            if db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                return Ok(vec![]);
+            }
+            db.query(
+                "SELECT idx FROM text_sites
+                 WHERE substr(definition,1,32)=? AND substr(definition,33,32)<>?",
+                params![lineage.0, plan.0],
+                |r| r.get(0),
+            )
+        })?;
+        for id in stale {
+            if id < 1 << 31 {
+                self.write_op(|db| register_root_text_site(db, id))?;
+            }
+            self.start_text_reset(crate::search::Index { id, fields: 1 })?;
+        }
+        Ok(())
+    }
+
     /// Retires a site to scan-only service until an explicit reset.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
         self.unpublish(index, Unpublish::Retire)

@@ -4,7 +4,8 @@ This plan finishes parts of the compiled row runtime that are specified and not
 built, and adds a few small features. Importers, pipelines that react to stored
 rows, and agents that use patterns all need them, and so do ordinary patterns.
 Larger systems, such as a host for connectors or a queue for model work, are
-planned separately once these exist.
+planned separately once these exist. The research behind this plan is in the
+[historical record](../history/plans/runtime-extensions/README.md).
 
 Each step is one pull request or a few. A step that changes the language or a
 contract changes its document under

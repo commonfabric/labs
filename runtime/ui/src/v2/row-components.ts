@@ -31,6 +31,7 @@ import { RowCFSelect as CFSelect } from "./components/cf-select/row.ts";
 import { CFSeparator } from "./components/cf-separator/cf-separator.ts";
 import { CFText } from "./components/cf-text/cf-text.ts";
 import { RowCFTextarea as CFTextarea } from "./components/cf-textarea/row.ts";
+import { CFUrlParam } from "./components/url-param.ts";
 import { CFVScroll } from "./components/cf-vscroll/cf-vscroll.ts";
 import { CFVStack } from "./components/cf-vstack/cf-vstack.ts";
 
@@ -73,6 +74,7 @@ export function registerRowComponents() {
     "cf-separator": CFSeparator,
     "cf-text": CFText,
     "cf-textarea": CFTextarea,
+    "cf-url-param": CFUrlParam,
     "cf-vscroll": CFVScroll,
     "cf-vstack": CFVStack,
   });
