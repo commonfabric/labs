@@ -183,7 +183,8 @@ pub(super) fn restore(
 /// A newer observation or a busy source requires a fresh occasion.
 #[derive(Debug)]
 pub(super) struct Restage {
-    /// The source showed other statements, so a new attempt has other work.
+    /// The source shows other statements or the space runs another plan, so
+    /// a new attempt has other work.
     pub(super) newer: bool,
 }
 impl std::fmt::Display for Restage {

@@ -238,11 +238,12 @@ following space has none in the publisher's.
   issuer, shared by its following spaces. A parked space holds none, and
   no release by itself wakes a space. The operator's command of FOLLOW-54
   does. A space does not park between an occasion and the end of the look
-  that it asks for, nor while a migration of FOLLOW-23 runs or another
-  release is left to install. A source that cannot be read leaves nothing
-  to do, so it does not keep a space loaded. A migration that a crash ends
-  starts again at the next occasion, and until its event commits every
-  instance runs the plan it ran.
+  that it asks for, nor while a migration of FOLLOW-23 runs or a further
+  release can be installed at once. A release that waits for its hold or
+  for an owner does not keep a space loaded, and neither does a source
+  that cannot be read. A migration that a crash ends starts again at the
+  next occasion, and until its event commits every instance runs the plan
+  it ran.
 - **FOLLOW-54.** Parking writes to the directory, beside the space's
   `next_due` ([SERVER-31](11-server-host.md#the-directory)), the source
   and the lineage of each follow of the space that holds. An operator's
@@ -256,9 +257,10 @@ following space has none in the publisher's.
   The command reaches the spaces of one server. The operator of a
   source's server learns no follower on another server (FOLLOW-43), so
   each server's operator runs it for its own spaces. The reply counts the
-  followers in each state of FOLLOW-51 and names no space. It reports
-  success only if every one of them is `current`, and it counts apart those
-  whose upgrades had not ended and those the server could not open.
+  followers on this server in each state of FOLLOW-51 and names no space.
+  It reports success only if every one of them is `current`, and it counts
+  apart those whose upgrades had not ended and those the server could not
+  open. A space that moved to another host is not counted.
 - **FOLLOW-18.** When a space wakes, the reads for all its follows are
   issued together
   ([XSPACE-8](12-across-spaces-and-servers.md#reads-across-spaces)), one

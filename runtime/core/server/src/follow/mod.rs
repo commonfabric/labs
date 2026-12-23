@@ -11,7 +11,7 @@ use super::{
     SpaceId,
     create::{Lease, Live, Shared, checkpoint},
 };
-use crate::{HostResult, lifecycle::now};
+use crate::{HostResult, interconnect::GateRefusal, lifecycle::now};
 use commonfabric_core_exec::space_instance::{
     PrincipalId,
     following::{self as api, Follow, Status},
@@ -442,6 +442,10 @@ impl Shared {
         let deadline = tokio::time::Instant::now() + WAKE_LIMIT;
         let mut woken = Woken::default();
         for id in ids {
+            if tokio::time::Instant::now() >= deadline {
+                *woken.states.entry(UNFINISHED.into()).or_default() += 1;
+                continue;
+            }
             let follower = self.wake_follower(id, source, lineage, &mut woken.spaces);
             let state = tokio::select! {
                 _ = self.stop.cancelled() => return Err("Directory stopped".into()),
@@ -473,8 +477,9 @@ impl Shared {
         // The space stays loaded until its state is read.
         let _lease = self.lease(id);
         let directory = self.clone();
-        let Some(mut turn) = self.follower_turn(id).await else {
-            return Ok(self.closed(id));
+        let mut turn = match self.follower_turn(id).await {
+            Ok(turn) => turn,
+            Err(state) => return Ok(state),
         };
         let turn = self
             .tasks
@@ -498,38 +503,41 @@ impl Shared {
         mirror.changed.notify_one();
         drop(turn);
         refreshed.wait_for(|r| r.ticket >= ticket).await?;
-        loop {
+        let left = loop {
             let left = refreshed.borrow_and_update().unfinished.get(&id).copied();
-            match left {
-                Some(Unfinished::Continues) => refreshed.changed().await?,
-                Some(Unfinished::Stopped) if self.follower_turn(id).await.is_some() => {
-                    return Ok(Some(UNFINISHED.into()));
-                }
-                _ => break,
+            if left != Some(Unfinished::Continues) {
+                break left;
             }
-        }
-        let Some(turn) = self.follower_turn(id).await else {
-            return Ok(self.closed(id));
+            refreshed.changed().await?;
         };
+        let turn = match self.follower_turn(id).await {
+            Ok(turn) => turn,
+            Err(state) => return Ok(state),
+        };
+        // An error can fence the space after its refresh.
         let Some(live) = turn.slot.live.as_ref() else {
-            return Ok(None);
+            return Ok(Some(CLOSED.into()));
         };
         let follow = live.core.store().list_follows()?.into_iter().find(|f| {
             f.status == Status::Active
                 && f.target.source_space == source
                 && f.target.lineage == lineage
         });
-        Ok(follow.map(|f| api::State::of(&f, live.stages.get(&f.follow_id)).name()))
+        Ok(follow.map(|f| match left {
+            Some(_) => UNFINISHED.into(),
+            None => api::State::of(&f, live.stages.get(&f.follow_id)).name(),
+        }))
     }
 
-    async fn follower_turn(&self, id: SpaceId) -> Option<super::create::Turn> {
-        self.turn(id).await.ok()
-    }
-
-    /// The state of a follower that the gate refuses. It looks for releases
-    /// when it reopens, here or on the host it moved to.
-    fn closed(&self, id: SpaceId) -> Option<String> {
-        (!self.has_departed(id)).then(|| CLOSED.into())
+    /// The turn of a follower, or its state if the gate refuses it. A closed
+    /// follower looks for releases when it reopens. One that moved has no
+    /// state here, because the host it moved to wakes it.
+    async fn follower_turn(&self, id: SpaceId) -> Result<super::create::Turn, Option<String>> {
+        self.turn(id).await.map_err(|refusal| {
+            let moved = matches!(refusal, GateRefusal::GateClosed { current: None })
+                && self.has_departed(id);
+            (!moved).then(|| CLOSED.into())
+        })
     }
 }
 

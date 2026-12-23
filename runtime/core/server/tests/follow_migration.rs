@@ -69,6 +69,15 @@ fn copying(db: &Connection, table: &str, old: Option<&str>) -> String {
     }
 }
 
+/// Waits until the server closes a space, whose lock it holds until then.
+fn parks(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = Store::open(path) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 const CODE: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = {items:Default<{title:string}[],[]>};
 const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
@@ -192,6 +201,8 @@ fn t_follow_5_idle_limit_does_not_interrupt_upgrades() {
         s.call(1, &["describe", &app])["plan_hash"],
         last["plan_hash"]
     );
+    drop(db);
+    parks(&path);
 }
 
 /// A source that cannot be read leaves nothing to continue, so the space
@@ -207,8 +218,8 @@ fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
     let (source, space, first) = follower(&s, root);
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
-    // The follow of an owner who is no member of the source loses it when
-    // only members may read the publication.
+    // An owner who is no member of the source cannot read a publication for
+    // its members alone.
     s.call(1, &["grant", &space, &did(2), "owner", "--confirm-stdin"]);
     follow(&s, 2, &source, &space, lineage);
     s.wake(&source, lineage, &json!({"current":1}));
@@ -223,13 +234,7 @@ fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
     ];
     s.call(1, &members);
     s.wake(&source, lineage, &json!({"unavailable":1}));
-    let path = database(root, &space);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    // The server holds the lock of a loaded space.
-    while let Err(error) = Store::open(&path) {
-        assert!(Instant::now() < deadline, "{error}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    parks(&database(root, &space));
 }
 
 #[test]

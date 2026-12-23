@@ -494,10 +494,10 @@ which principal reads it.
   POST to `/operator/wake-followers` without opening a space session.
   The command waits up to four minutes for the destinations to finish,
   including any migrations. `woken` counts the spaces that looked for a
-  release, and `states` counts the followers in each state. The status is
-  `committed`, with exit status 0, only if every follower is `current`.
-  Otherwise it is `incomplete`, with exit status 15. Beside the states
-  that `follows` shows, a follower can be `unfinished`, because its
+  release, and `states` counts the followers on this server in each state.
+  The status is `committed`, with exit status 0, only if every follower is
+  `current`. Otherwise it is `incomplete`, with exit status 15. Beside the
+  states that `follows` shows, a follower can be `unfinished`, because its
   refresh failed or the wait ended first, or `closed`, because the server
   could not open the space. A migration that has started continues after
   the command returns. Run the command again to wake the followers that it

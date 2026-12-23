@@ -417,7 +417,8 @@ impl Prepared<'_> {
             now_ms: now(),
         };
         if at.now_ms >= self.source.expires || current != self.revision {
-            return Err(migration::Restage { newer: false }.into());
+            let newer = current != self.revision;
+            return Err(migration::Restage { newer }.into());
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
@@ -578,8 +579,8 @@ pub(super) struct Again {
     /// The gate's next change for each space it refused.
     pub(super) gated: Vec<BoxFuture<'static, ()>>,
     /// Keeps each space loaded whose upgrades the next refresh continues.
-    /// Only an installed release or a newer statement adds a space, so a
-    /// source that cannot be read does not keep one loaded.
+    /// Only an installed release, or a change to the source or the space,
+    /// adds one, so a source that cannot be read does not keep one loaded.
     pub(super) open: Leases,
     /// The spaces whose follow this refresh brought to no state of
     /// FOLLOW-51.
@@ -609,205 +610,264 @@ fn admitted_turn(
 pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror, mut opened: Leases) -> HostResult<Again> {
     let key = mirror.key;
     let mut ids = mirror.spaces.lock().unwrap().clone();
-    let mut gated = vec![];
-    let mut open = Leases::new();
-    let mut unfinished: BTreeMap<_, _> = ids.iter().map(|&id| (id, Unfinished::Stopped)).collect();
+    let mut again = Again {
+        delay: Duration::MAX,
+        gated: vec![],
+        open: Leases::new(),
+        unfinished: ids.iter().map(|&id| (id, Unfinished::Stopped)).collect(),
+    };
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
     for id in ids.clone() {
-        let Some(mut turn) = admitted_turn(dir, id, &mut gated)? else {
+        let restored = restore_follower(dir, key, id, &mut again);
+        if !again.settle(dir, restored)?.unwrap_or(false) {
             ids.remove(&id);
-            continue;
-        };
-        if let Some(live) = turn.slot.live.as_mut() {
-            let position = live.position;
-            replay::restore(dir, live, key)?;
-            if live.position != position {
-                dir.invalidate_home(id);
+        }
+    }
+    let read = || {
+        let source = Source::open(dir, key);
+        let history = source.as_ref().and_then(|s| History::read(&s.records, key));
+        (source, history)
+    };
+    let (mut source, mut history) = read();
+    if source.as_ref().is_none_or(|s| s.expires != u64::MAX) {
+        again.delay = Duration::from_secs(2);
+    }
+    for id in ids {
+        // The migration of another space can outlast what a peer sent.
+        if source.as_ref().is_some_and(|s| s.expires <= now()) {
+            (source, history) = read();
+        }
+        let lease = opened.remove(&id).unwrap_or_else(|| dir.lease(id));
+        let source = source.as_ref();
+        let looked = look(dir, mirror, id, lease, source, history.as_ref(), &mut again);
+        again.settle(dir, looked)?;
+    }
+    Ok(again)
+}
+
+impl Again {
+    /// Has the next refresh look again, for which the space stays loaded.
+    fn go_on(&mut self, mirror: &Mirror, id: SpaceId, dest: Destination<'_>) {
+        self.unfinished.insert(id, Unfinished::Continues);
+        self.open.extend(dest.into_lease().map(|lease| (id, lease)));
+        mirror.changed.notify_one();
+    }
+
+    /// Logs the error of one space, so that the others go on without it.
+    fn settle<T>(&mut self, dir: &Shared, result: HostResult<T>) -> HostResult<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if dir.stop.is_cancelled() => Err(error),
+            Err(error) => {
+                crate::auth::log_error("Release refresh failed", error);
+                self.delay = self.delay.min(Duration::from_secs(2));
+                Ok(None)
             }
         }
     }
-    let source = Source::open(dir, key);
-    let history = source.as_ref().and_then(|s| History::read(&s.records, key));
-    let mut delay = if source.as_ref().is_none_or(|s| s.expires != u64::MAX) {
-        Duration::from_secs(2)
-    } else {
-        Duration::MAX
+}
+
+/// Installs what a restored backup lacks. False if the gate refused the
+/// space.
+fn restore_follower(dir: &Shared, key: Key, id: SpaceId, again: &mut Again) -> HostResult<bool> {
+    let Some(mut turn) = admitted_turn(dir, id, &mut again.gated)? else {
+        return Ok(false);
     };
-    for id in ids {
-        let lease = opened.remove(&id).unwrap_or_else(|| dir.lease(id));
-        let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
-            continue;
-        };
-        let Some(live) = turn.slot.live.as_ref() else {
-            continue;
-        };
-        let Some(f) = live
-            .core
-            .store()
-            .list_follows()?
-            .into_iter()
-            .find(|f| f.status == Status::Active && Key::from(f) == key)
-        else {
-            continue;
-        };
-        let revision = live
-            .core
-            .running(LineageId(key.lineage))
-            .map_or(0, |v| v.revision);
-        let target = history.as_ref().and_then(|h| h.target(f, None));
-        let previous = target
-            .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
-            .transpose()?
-            .flatten();
-        drop(turn);
-        let mut view = history.as_ref().map(|h| h.observation(f));
-        let prepared = if let (Some(h), Some(s), Some(v)) = (&history, &source, &mut view)
-            && let Some(r) = target
-        {
-            v.number = Some(r.number);
-            // Recheck a cached predecessor rejection against the stored schema.
-            // Other refusals still bind this release to the same decision.
-            if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
-                v.changes = refusal.changes;
-                v.difference = refusal.difference;
-                refused(v, refusal.reason);
-                None
-            } else {
-                let due = r.time.saturating_add(f.settings.hold_ms);
-                if due > now() && f.settings.mode == api::Mode::Auto {
-                    delay = delay.min(Duration::from_millis(due.saturating_sub(now())))
-                }
-                match Material::fetch(&dir.following, s, r, f.settings.keeps_source) {
-                    Some(material) => Some(Prepared {
-                        history: h,
-                        source: s,
-                        release: r,
-                        material,
-                        follow: f,
-                        revision,
-                    }),
-                    None => {
-                        v.state = State::Unavailable;
-                        delay = delay.min(Duration::from_secs(2));
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let Some(turn) = admitted_turn(dir, id, &mut gated)? else {
-            continue;
-        };
-        let mut dest = Destination::Automatic {
-            turn: Some(turn),
-            lease,
-        };
-        let Ok(live) = dest.live() else {
-            continue;
-        };
-        if !live.core.store().list_follows()?.contains(&f) {
-            continue;
-        }
-        let mut installed = false;
-        if let (Some(p), Some(v)) = (prepared, &mut view) {
-            let result = p.install(dir, &mut dest, v, None, None);
-            if result.as_ref().is_err_and(|e| e.is::<GateRefusal>()) {
-                // The gate closed between migration pages. The next refresh
-                // finds it refused and waits for it.
-                delay = delay.min(Duration::from_secs(2));
-                continue;
-            }
-            let Ok(live) = dest.live() else { continue };
-            if result.is_err() && !live.core.store().list_follows()?.contains(&f) {
-                continue;
-            }
-            match result {
-                Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
-                    installed = true;
-                    checkpoint(&dir.space_root(id), id, live.core.store())?;
-                    live.position = live
-                        .core
-                        .store()
-                        .reader()?
-                        .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-                    v.observed_digest = Some(p.release.digest);
-                    v.number = None;
-                }
-                Ok(Some(_)) => refused(v, "guard".into()),
-                Err(err) if err.is::<migration::Restage>() => {
-                    let newer = err
-                        .downcast_ref::<migration::Restage>()
-                        .is_some_and(|restage| restage.newer);
-                    delay = delay.min(Duration::from_millis(25));
-                    dest.reclaim(dir, LineageId(key.lineage))?;
-                    unfinished.insert(id, Unfinished::Continues);
-                    if newer {
-                        open.extend(dest.into_lease().map(|lease| (id, lease)));
-                    }
-                    continue;
-                }
-                Err(err) => refused(v, err.to_string()),
-                Ok(None) => {}
-            }
-            if v.state == State::Refused {
-                dest.live()?
-                    .core
-                    .refuse_release(f.follow_id, p.release.digest, v)?;
-            }
-        }
-        let Ok(live) = dest.live() else { continue };
-        if !installed
-            && !f.replacement_applied
-            && let (Some(s), Some(h)) = (&source, &history)
-            && h.deprecation.is_some()
-        {
-            match replacement::install(dir, live, f, s, h, None) {
-                Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
-                    installed = true;
-                    dir.refresh_following(live)?;
-                    live.position = live
-                        .core
-                        .store()
-                        .reader()?
-                        .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-                }
-                Err(e) => {
-                    if let Some(v) = &mut view {
-                        refused(v, e.to_string())
-                    }
-                }
-                _ => {}
-            }
-        }
-        let prior = live.stages.remove(&f.follow_id);
-        let changed = prior != view;
-        if let Some(v) = view {
-            live.stages.insert(f.follow_id, v);
-        }
-        if changed || installed {
-            live.publication_changed(installed)?;
-        }
-        if installed {
+    if let Some(live) = turn.slot.live.as_mut() {
+        let position = live.position;
+        replay::restore(dir, live, key)?;
+        if live.position != position {
             dir.invalidate_home(id);
         }
-        dest.reclaim(dir, LineageId(key.lineage))?;
-        // The next refresh looks for a release that follows this one.
-        if installed {
-            unfinished.insert(id, Unfinished::Continues);
-            open.extend(dest.into_lease().map(|lease| (id, lease)));
-            mirror.changed.notify_one();
+    }
+    Ok(true)
+}
+
+/// Looks for a release for one space, which `lease` keeps loaded meanwhile.
+fn look(
+    dir: &Shared,
+    mirror: &Mirror,
+    id: SpaceId,
+    lease: Lease,
+    source: Option<&Source<'_>>,
+    history: Option<&History>,
+    again: &mut Again,
+) -> HostResult<()> {
+    let key = mirror.key;
+    let Some(turn) = admitted_turn(dir, id, &mut again.gated)? else {
+        return Ok(());
+    };
+    let Some(live) = turn.slot.live.as_ref() else {
+        return Ok(());
+    };
+    let Some(f) = live
+        .core
+        .store()
+        .list_follows()?
+        .into_iter()
+        .find(|f| f.status == Status::Active && Key::from(f) == key)
+    else {
+        return Ok(());
+    };
+    let revision = live
+        .core
+        .running(LineageId(key.lineage))
+        .map_or(0, |v| v.revision);
+    let target = history.and_then(|h| h.target(f, None));
+    let previous = target
+        .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
+        .transpose()?
+        .flatten();
+    drop(turn);
+    let mut view = history.map(|h| h.observation(f));
+    let prepared = if let (Some(h), Some(s), Some(v)) = (history, source, &mut view)
+        && let Some(r) = target
+    {
+        v.number = Some(r.number);
+        // Recheck a cached predecessor rejection against the stored schema.
+        // Other refusals still bind this release to the same decision.
+        if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
+            v.changes = refusal.changes;
+            v.difference = refusal.difference;
+            refused(v, refusal.reason);
+            None
         } else {
-            unfinished.remove(&id);
+            let due = r.time.saturating_add(f.settings.hold_ms);
+            if due > now() && f.settings.mode == api::Mode::Auto {
+                again.delay = again
+                    .delay
+                    .min(Duration::from_millis(due.saturating_sub(now())))
+            }
+            match Material::fetch(&dir.following, s, r, f.settings.keeps_source) {
+                Some(material) => Some(Prepared {
+                    history: h,
+                    source: s,
+                    release: r,
+                    material,
+                    follow: f,
+                    revision,
+                }),
+                None => {
+                    v.state = State::Unavailable;
+                    again.delay = again.delay.min(Duration::from_secs(2));
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let Some(turn) = admitted_turn(dir, id, &mut again.gated)? else {
+        return Ok(());
+    };
+    let mut dest = Destination::Automatic {
+        turn: Some(turn),
+        lease,
+    };
+    let Ok(live) = dest.live() else {
+        return Ok(());
+    };
+    if !live.core.store().list_follows()?.contains(&f) {
+        again.go_on(mirror, id, dest);
+        return Ok(());
+    }
+    let mut installed = false;
+    if let (Some(p), Some(v)) = (prepared, &mut view) {
+        let result = p.install(dir, &mut dest, v, None, None);
+        if result.as_ref().is_err_and(|e| e.is::<GateRefusal>()) {
+            // The gate closed between migration pages. The next refresh
+            // finds it refused and waits for it.
+            again.delay = again.delay.min(Duration::from_secs(2));
+            return Ok(());
+        }
+        let Ok(live) = dest.live() else { return Ok(()) };
+        if result.is_err() && !live.core.store().list_follows()?.contains(&f) {
+            again.go_on(mirror, id, dest);
+            return Ok(());
+        }
+        match result {
+            Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
+                installed = true;
+                checkpoint(&dir.space_root(id), id, live.core.store())?;
+                live.position = live
+                    .core
+                    .store()
+                    .reader()?
+                    .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+                v.observed_digest = Some(p.release.digest);
+                v.number = None;
+            }
+            Ok(Some(_)) => refused(v, "guard".into()),
+            Err(err) if err.is::<migration::Restage>() => {
+                let newer = err
+                    .downcast_ref::<migration::Restage>()
+                    .is_some_and(|restage| restage.newer);
+                again.delay = again.delay.min(Duration::from_millis(25));
+                again.unfinished.insert(id, Unfinished::Continues);
+                dest.reclaim(dir, LineageId(key.lineage))?;
+                if newer {
+                    again.go_on(mirror, id, dest);
+                }
+                return Ok(());
+            }
+            Err(err) => refused(v, err.to_string()),
+            Ok(None) => {}
+        }
+        if v.state == State::Refused {
+            dest.live()?
+                .core
+                .refuse_release(f.follow_id, p.release.digest, v)?;
         }
     }
-    Ok(Again {
-        delay,
-        gated,
-        open,
-        unfinished,
-    })
+    let Ok(live) = dest.live() else { return Ok(()) };
+    if !installed
+        && !f.replacement_applied
+        && let (Some(s), Some(h)) = (source, history)
+        && h.deprecation.is_some()
+    {
+        match replacement::install(dir, live, f, s, h, None) {
+            Ok(Some(out)) if matches!(out.disposition, Disposition::Committed { .. }) => {
+                installed = true;
+                dir.refresh_following(live)?;
+                live.position = live
+                    .core
+                    .store()
+                    .reader()?
+                    .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+            }
+            Err(e) => {
+                if let Some(v) = &mut view {
+                    refused(v, e.to_string())
+                }
+            }
+            _ => {}
+        }
+    }
+    let prior = live.stages.remove(&f.follow_id);
+    let changed = prior != view;
+    if let Some(v) = view {
+        live.stages.insert(f.follow_id, v);
+    }
+    if changed || installed {
+        live.publication_changed(installed)?;
+    }
+    if installed {
+        dir.invalidate_home(id);
+    }
+    if installed {
+        // The next refresh looks for a release that follows this one, also
+        // if the copy that this one replaced cannot be deleted now.
+        again.unfinished.insert(id, Unfinished::Continues);
+        mirror.changed.notify_one();
+    }
+    dest.reclaim(dir, LineageId(key.lineage))?;
+    if installed {
+        again.go_on(mirror, id, dest);
+    } else {
+        again.unfinished.remove(&id);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
