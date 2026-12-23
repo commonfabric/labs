@@ -230,15 +230,18 @@ of a session of its own (AGENT-39).
   harness can renew is sent the request once more after the renewal, as one of
   the attempts, and a second refusal fails the run. Any other refusal fails the
   run at once. A response that holds no text and no tool call is a step of a run
-  that is offered `submit_result` or `finish`. The loop tells the model so once
-  in a run and names the tool to call, which is `submit_result` where both are
-  offered. This notice is not one of the reminders of AGENT-15. A second such
-  response fails the run with a class of its own, and so does one after which
-  the run may send no request. In a run that is offered neither tool, such a
-  response is a failed attempt and the request is sent again under the same
-  bound, and a run whose last attempt is such a response fails with that class.
-  A tool call is sent a second time only under its own identifier and only when
-  its descriptor says it is repeatable (TOOL-2).
+  that owes a result and is offered `submit_result`, and of a run that is
+  offered `finish`. The loop tells the model so once in a run and names the tool
+  to call, which is `submit_result` where both apply. This notice is not one of
+  the reminders of AGENT-15. A second such response fails the run with a class
+  of its own, and so does one that used the last of the run's model requests.
+  Once a result was accepted, such a response is a step like any other that
+  holds no tool call: it completes the run or is followed by a reminder of what
+  the run still owes (AGENT-15). In any other run, such a response is a failed
+  attempt and the request is sent again under the same bound, and a run whose
+  last attempt is such a response fails with that class. A tool call is sent a
+  second time only under its own identifier and only when its descriptor says it
+  is repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool
   providers' calls and its children, and waits until every process the run
   started has ended. The terminal state is reported after that (AH-LIFE-3). A

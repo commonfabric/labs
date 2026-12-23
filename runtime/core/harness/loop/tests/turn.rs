@@ -13,9 +13,9 @@ use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
     Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, HeldValue, IngestSource,
-    Label, LimitName, LoopClass, LoopTool, NoticeBody, Owed, PartContent, Profile, ProfileChoice,
-    ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus, SessionId,
-    ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
+    Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed, PartContent, Profile,
+    ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus,
+    SessionId, ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -1026,6 +1026,98 @@ async fn agent_17_the_notice_after_a_blank_response_names_the_tool_that_ends_the
         prompts(&seen[1].context).last(),
         Some(&blank_notice("finish"))
     );
+    // A service may refuse a message that holds only whitespace, so the
+    // next request does not send it back.
+    assert!(
+        seen[1].context.iter().any(
+            |item| matches!(item, ContextItem::Model { text: None, calls, .. } if calls.is_empty())
+        ),
+        "{:?}",
+        seen[1].context
+    );
+}
+
+/// A profile that owes `owes` and is offered both tools that end a run.
+fn submitting_or_finishing(owes: Vec<ProfileOwed>) -> Profile {
+    Profile {
+        loop_tools: vec![LoopTool::Finish, LoopTool::SubmitResult],
+        owes,
+        ..profile()
+    }
+}
+
+#[tokio::test]
+async fn agent_17_the_notice_names_submit_result_only_while_a_result_is_owed() {
+    let result = ProfileOwed::Result {
+        schema: json!({ "type": "integer" }),
+    };
+    for (owes, tool) in [(vec![result], "submit_result"), (vec![], "finish")] {
+        let world = World::new(submitting_or_finishing(owes), vec![]);
+        world.script.push([
+            blank(),
+            calls(&[("finish", json!({ "message": "", "how": "gave-up" }))]),
+        ]);
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let seen = world.script.seen();
+        assert_eq!(prompts(&seen[1].context).last(), Some(&blank_notice(tool)));
+    }
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_after_an_accepted_result_completes_the_run() {
+    let profile = submitting_or_finishing(vec![ProfileOwed::Result {
+        schema: json!({ "type": "integer" }),
+    }]);
+    let world = World::new(profile, vec![]);
+    world.script.push([
+        calls(&[("submit_result", json!({ "result": 7 }))]),
+        blank(),
+        says("never sent"),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: None,
+            ending: Ending::Completed,
+        }
+    );
+    assert_eq!(blank_notices(&world), [0, 0]);
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_after_an_accepted_result_is_told_what_is_still_owed() {
+    let mut profile = submitting();
+    profile.owes.push(ProfileOwed::Receipt {
+        name: "saved".into(),
+    });
+    let world = World::new(profile, vec![]);
+    world
+        .script
+        .push([calls(&[("submit_result", json!({ "result": 7 }))]), blank()]);
+    world.script.push([says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let seen = world.script.seen();
+    assert!(blank_notices(&world).iter().all(|told| *told == 0));
+    let (_, last) = prompts(&seen[2].context).pop().unwrap();
+    assert!(last.contains("the receipt `saved`"), "{last}");
+    assert!(!last.contains("a result"), "{last}");
 }
 
 #[tokio::test]
@@ -1365,8 +1457,8 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
     );
 }
 
-async fn cancel_during_gateway_poll(reply: Reply) -> Vec<EventBody> {
-    let world = World::new(without_an_ending_tool(), vec![]);
+async fn cancel_during_gateway_poll(profile: Profile, reply: Reply) -> Vec<EventBody> {
+    let world = World::new(profile, vec![]);
     world.script.push([reply]);
     let session = world.open("one").await;
     let accepted = Messages::default();
@@ -1398,7 +1490,7 @@ async fn cancel_during_gateway_poll(reply: Reply) -> Vec<EventBody> {
 
 #[tokio::test]
 async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
-    let events = cancel_during_gateway_poll(Reply::Hang).await;
+    let events = cancel_during_gateway_poll(without_an_ending_tool(), Reply::Hang).await;
     let kinds: Vec<_> = events.iter().map(EventBody::kind).collect();
     assert_eq!(
         kinds,
@@ -1408,6 +1500,18 @@ async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
             EventKind::CancelRequested,
             EventKind::RunCancelled
         ]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_the_gateway_poll_is_followed_by_no_notice_of_a_blank_response() {
+    let events = cancel_during_gateway_poll(submitting(), blank()).await;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            EventBody::TurnMessage(message) if message.source == MessageSource::Loop
+        )),
+        "{events:?}"
     );
 }
 
@@ -1433,7 +1537,7 @@ async fn cancellation_during_the_gateway_poll_keeps_completed_failures_without_r
         (broken, None, Class::gateway()),
         (blank(), None, LoopClass::EmptyResponse.into()),
     ] {
-        let events = cancel_during_gateway_poll(reply).await;
+        let events = cancel_during_gateway_poll(without_an_ending_tool(), reply).await;
         let [
             EventBody::SessionOpened(_),
             EventBody::TurnStarted(_),

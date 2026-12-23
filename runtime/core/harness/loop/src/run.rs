@@ -1010,7 +1010,8 @@ impl Run {
             return Ok(None);
         };
         let stopped = response.calls.is_empty();
-        if stopped && blank(response.text.as_deref()) {
+        // A model whose result was accepted may have nothing left to say.
+        if stopped && self.state.result.is_none() && blank(response.text.as_deref()) {
             return self.after_blank();
         }
         if !stopped
@@ -1044,17 +1045,27 @@ impl Run {
         Ok(None)
     }
 
-    /// The tool with which the model ends the run, where it is offered one.
+    /// The tool a model that said nothing is to call: `submit_result` where
+    /// the run owes a result, and `finish` otherwise. None where that tool is
+    /// not offered.
     fn ending_tool(&self) -> Option<LoopTool> {
         let offered = &self.live.profile().loop_tools;
-        [LoopTool::SubmitResult, LoopTool::Finish]
-            .into_iter()
-            .find(|tool| offered.contains(tool))
+        let owes_result = self
+            .owed()
+            .iter()
+            .any(|owed| matches!(owed, Owed::Result { .. }));
+        if owes_result && offered.contains(&LoopTool::SubmitResult) {
+            return Some(LoopTool::SubmitResult);
+        }
+        offered
+            .contains(&LoopTool::Finish)
+            .then_some(LoopTool::Finish)
     }
 
     /// Goes on after a step whose response held no text and no tool call.
     /// The model is told so once in a run, and a second such response fails
-    /// the run, as one does that no request may follow (AGENT-17).
+    /// the run, as one does that used the last of its model requests
+    /// (AGENT-17).
     fn after_blank(&mut self) -> Step<Option<RunOutcome>> {
         // A run that is resumed here told the model before its process ended.
         if self.state.blank_noticed_at == Some(self.state.step) {
@@ -1497,14 +1508,17 @@ impl Run {
             self.model_destination(&attempt)?;
             let started = self.now();
             let failed = match self.send(&attempt, number, Purpose::Step).await? {
-                Ok(response)
-                    if response.calls.is_empty()
-                        && blank(response.text.as_deref())
-                        && self.ending_tool().is_none() =>
+                Ok(mut response)
+                    if response.calls.is_empty() && blank(response.text.as_deref()) =>
                 {
-                    // Where no tool ends the run, there is none to ask the
-                    // model for. A response with no text and no tool call is
-                    // then a failed attempt, and the request is sent again
+                    if self.state.result.is_some() || self.ending_tool().is_some() {
+                        // A service may refuse a message that holds only
+                        // whitespace, so the context does not keep one.
+                        response.text = None;
+                        return Ok((attempt, number, started, response));
+                    }
+                    // There is no tool to ask the model for, so the response
+                    // is a failed attempt, and the request is sent again
                     // under the same bound (AGENT-17).
                     let retried = number < allowed && !self.flight.canceled.is_canceled();
                     let result = AttemptResult::Failed {
