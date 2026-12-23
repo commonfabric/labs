@@ -42,7 +42,11 @@ The default feature set replays these suites directly in the Rust library tests.
 | Record, Map, Set, JSON     | Own-field order, typed patches, insertion order, SameValueZero for scalar keys, parsing into a declared boundary type and serialization  |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
 | Time zone                  | Names in any case and links, offsets around changes of the clocks, local times that occur twice or not at all                            |
+| HTML                       | Conversion to Markdown: inline marks, blocks, lists, tables, preformatted text, links, hidden content and escaped text                   |
 | Search                     | Shared tokenizer and UTF-16 offsets, text scores and spans, vector conversion, cosine and Euclidean distance                             |
+
+JavaScript has no function that converts HTML, so `html.json` is written by hand
+and `generate-vectors.ts` leaves it alone.
 
 String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also

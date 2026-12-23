@@ -3,6 +3,7 @@
 use crate::{
     Fuel,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
+    markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     time_zone,
@@ -166,6 +167,14 @@ macro_rules! profile {
             )*
         ];
     };
+}
+
+impl BootstrapLibraryOp {
+    /// Reports whether the browser build leaves the operation out. Then only a
+    /// handler can use it, and the browser does not predict that handler.
+    pub fn server_only(id: u32) -> bool {
+        id == Self::HtmlToMarkdown as u32
+    }
 }
 
 profile! {
@@ -367,6 +376,8 @@ profile! {
             Ok(time_zone::instant(&text(&args, 0)?, number(&args, 1)?, start, fuel)?
                 .map_or(collections::UNDEFINED, Data::number))
         });
+    114 => HtmlToMarkdown [String] [] None, String, None,
+        Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
 }
 
 /// Looks up an operation by its portable profile ID.

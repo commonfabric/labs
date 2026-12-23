@@ -185,10 +185,12 @@ bytes from outside keep the label they arrived with.
     _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
     parameter of a query, but nothing supplies its value. It is a fact about the
     reader, so it needs the reader's label.
-15. [ ] **HTML to Markdown.** One built-in function converts the visible content
-    of an HTML document or fragment. It drops scripts, styles and comments. It
-    does not guess which part of a page is the main content. Tools differ in
-    that, so it stays a choice of the author.
+15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
+    an HTML document or fragment
+    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    scripts, styles and comments. It does not guess which part of a page is the
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts

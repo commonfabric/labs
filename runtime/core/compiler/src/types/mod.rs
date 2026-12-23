@@ -138,7 +138,7 @@ pub(crate) enum Ty {
     Temporal(Temporal),
     Constructor(Temporal),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -146,6 +146,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {

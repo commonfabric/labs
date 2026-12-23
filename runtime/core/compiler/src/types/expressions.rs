@@ -31,10 +31,10 @@ impl<'a> Checker<'a, '_> {
     /// the call can change every field. A function that changes a variable of
     /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::PURE {
+        self.change(effect, span);
+        if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
-        self.change(effect, span);
         self.forget_fields(span);
         if effect.has(Effect::LOCAL) {
             self.changes.insert((self.file.clone(), span.start), true);

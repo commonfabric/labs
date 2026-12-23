@@ -625,11 +625,28 @@ impl<'a> Checker<'a, '_> {
                  assignment to a function at module scope that returns the result.",
             )
         };
-        let Some((call, target, _)) =
-            self.facts
-                .calls
-                .get(&(self.file.clone(), site.start, site.end))
-        else {
+        let call = self
+            .facts
+            .calls
+            .get(&(self.file.clone(), site.start, site.end));
+        if effect.has(Effect::SERVER) && !effect.has(Effect::STATE) {
+            return match call {
+                Some((_, T::Author(name), _)) => self.error(
+                    site,
+                    &format!(
+                        "{name} runs only on the server. Call it in a handler, and store what \
+                         the view shows."
+                    ),
+                ),
+                _ => self.error(
+                    site,
+                    "A view or derived value cannot call a function that uses htmlToMarkdown, \
+                     which runs only on the server. Move the call to a handler, and store the \
+                     result.",
+                ),
+            };
+        }
+        let Some((call, target, _)) = call else {
             if !effect.has(Effect::STATE) {
                 return local();
             }
@@ -869,6 +886,11 @@ impl<'a> Checker<'a, '_> {
             ("anchorsOf", [], [x]) => {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
+            }
+            ("htmlToMarkdown", [], [x]) => {
+                self.checked(x, &T::String)?;
+                self.change(Effect::SERVER, s);
+                T::String
             }
             ("toVector", [], [x]) => {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
