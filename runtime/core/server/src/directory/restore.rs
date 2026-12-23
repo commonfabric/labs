@@ -1326,6 +1326,35 @@ pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResu
     Ok(())
 }
 
+/// Records that a chain that `person` began waits for the answers to `requests`.
+/// `Store::request_causes` names their identifiers. The record is written before
+/// the commit that makes a request. If that fails, `person` waits for no answer.
+pub(super) fn record_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    person: PrincipalId,
+) -> HostResult<()> {
+    let mut new = Vec::new();
+    for request in requests {
+        if !store.request_causes(request)?.contains(&person) {
+            new.push(request);
+        }
+    }
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut connection = space_writer(store.path())?;
+    let tx = connection.transaction()?;
+    for request in new {
+        tx.execute(
+            "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
+            params![request, person.0],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // A refused commit has no materialized marker. Keep the writer pin so
 // another scan cannot retry the same key under a different principal.
 pub(super) fn materialized_issue(database: &Path, target: EventTarget) -> HostResult<()> {

@@ -28,7 +28,7 @@ use commonfabric_core_store::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
 };
 
@@ -50,8 +50,6 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
-    /// The person whose event led a rule to read them.
-    pub cause: Option<PrincipalId>,
 }
 
 impl<'a> Reader<'a> {
@@ -63,7 +61,6 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
-            cause: None,
         })
     }
 
@@ -693,11 +690,6 @@ impl Live {
                     subject: did,
                 };
                 if reader.reads() {
-                    if let Some(person) = reader.cause {
-                        outbox
-                            .store_mut()
-                            .record_cause(&queued.random_seed, person)?;
-                    }
                     let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
@@ -761,6 +753,8 @@ pub(crate) struct Requests {
     classes: Classes,
     sent: RefCell<BTreeMap<RuleId, BTreeMap<u32, usize>>>,
     missing: RefCell<BTreeMap<Id, Missing>>,
+    /// The responses that the projection waits for, whoever asked first.
+    waiting: RefCell<BTreeSet<[u8; 32]>>,
     /// Whether a request over the rate reads as pending and not as an error.
     waits: Cell<bool>,
 }
@@ -808,6 +802,7 @@ impl Requests {
             classes: Classes::new(classes),
             sent: Default::default(),
             missing: Default::default(),
+            waiting: Default::default(),
             waits: Cell::new(false),
         }
     }
@@ -838,6 +833,10 @@ impl Requests {
             }
         }
         expiry
+    }
+
+    pub(super) fn take_waiting(&self) -> BTreeSet<[u8; 32]> {
+        self.waiting.take()
     }
 
     pub(crate) fn take_missing(&self) -> Vec<Missing> {
@@ -912,6 +911,7 @@ impl Host for Requests {
         if budget.effects == 0 {
             return admitted;
         }
+        self.waiting.borrow_mut().insert(*asked.response.as_bytes());
         self.missing.borrow_mut().insert(
             asked.response,
             Missing {
@@ -927,7 +927,11 @@ impl Host for Requests {
     }
 
     // The connector publishes a response, and a view reads a failure as is.
-    fn unsettled(&self, _asked: Asked) {}
+    fn unsettled(&self, asked: Asked, pending: bool) {
+        if pending {
+            self.waiting.borrow_mut().insert(*asked.response.as_bytes());
+        }
+    }
 }
 
 #[test]

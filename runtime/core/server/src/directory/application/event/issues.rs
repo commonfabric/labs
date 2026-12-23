@@ -899,14 +899,19 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
-                let missing = requests.map_or_else(Vec::new, |requests| requests.take_missing());
+                let missing = requests
+                    .as_ref()
+                    .map_or_else(Vec::new, |r| r.take_missing());
+                if let Some(requests) = &requests {
+                    let waiting = requests.take_waiting();
+                    restore::record_causes(self.core.store(), &waiting, began)?;
+                }
                 // Nothing is asked for a creator who has lost access.
                 if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {
                         actor,
                         peer,
                         consumer: Consumer::Rule(id.0.into()),
-                        cause: Some(began),
                     };
                     let (sent, held);
                     (self, sent, held) =
@@ -1227,7 +1232,8 @@ impl Live {
                             prepared.2.refused_writer = peer.and_then(Peer::provenance);
                         }
                         if !prepared.1.is_empty() {
-                            store.record_cause(&queued.random_seed, began)?;
+                            let event = BTreeSet::from([queued.random_seed]);
+                            restore::record_causes(&store, &event, began)?;
                         }
                         let report = commit(
                             &mut store,
