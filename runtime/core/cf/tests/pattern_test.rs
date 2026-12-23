@@ -592,6 +592,50 @@ export const setup = test("ledger", (t) => {
 }
 
 #[test]
+fn parses_json_rows_in_a_handler_and_a_derived_value() {
+    let dir = scenario(
+        r#"import { handler, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { id: string; total: number; note?: string }
+type State = { orders: Default<Order[], []>; raw: Default<string, "[]"> };
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  const orders: Order[] = JSON.parse(text);
+  for (const order of orders) s.orders.push(order);
+  s.raw = JSON.stringify(orders.map((order) => ({ id: order.id, note: order.note, total: order.total })));
+});
+const total = (raw: string): number => {
+  const orders: { total: number }[] = JSON.parse(raw);
+  return orders.reduce((sum: number, order) => sum + order.total, 0);
+};
+export default pattern((s: PatternState<State>) => ({
+  notes: s.orders.map((order) => order.note ?? order.id),
+  raw: s.raw,
+  total: total(s.raw),
+  load: load(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Orders from "./main.tsx";
+export const orders = test("orders", (t) => {
+  const ada = t.owner("Ada");
+  const app = Orders({});
+  return [
+    ada.sees(app.total, 0),
+    ada.sends(app.load, { text: '[{"total":1,"id":"a","extra":null},{"id":"b","total":2,"note":"x"}]' }),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.raw, '[{"id":"a","total":1},{"id":"b","note":"x","total":2}]'),
+    ada.sees(app.total, 3),
+    ada.sends(app.load, { text: '[{"id":"c","total":4},{"id":"d"}]' }).refused("handler"),
+    ada.sees(app.notes, ["a", "x"]),
+    ada.sees(app.total, 3),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS orders\n"
+    );
+}
+
+#[test]
 fn decodes_enum_cases_in_inputs_and_events() {
     let dir = scenario(
         r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";

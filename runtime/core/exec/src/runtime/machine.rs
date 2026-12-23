@@ -213,8 +213,8 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Only the first storage walk of an admitted leaf can spend its byte
-/// allowance. Keeping the Rc alive prevents reuse of its address during a run.
+/// Only the first use that stores or parses an admitted leaf can spend its
+/// byte allowance. Keeping the Rc alive prevents reuse of its address during a run.
 #[derive(Default)]
 struct InputFuel {
     leaves: Vec<(Rc<Value>, u64)>,
@@ -472,7 +472,7 @@ pub(crate) fn execute(
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
-        fuel_used: (budget - vm.fuel.remaining()).saturating_add(vm.input.used),
+        fuel_used: budget.saturating_add(vm.input.used) - vm.fuel.remaining(),
         fuel_label,
         bound: reached,
     };
@@ -643,6 +643,17 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Lets an event pay for reading the text that it carries: the walk before
+    /// the operation, and one unit for each UTF-16 code unit.
+    fn parses(&mut self, text: &Datum) {
+        if let Value::Text(units) = &*text.value {
+            let bytes = units.index_key().len() as u64;
+            let units = units.length(&mut Fuel::new(u64::MAX)).unwrap_or_default();
+            let paid = self.input.spend(text, bytes + units as u64);
+            self.fuel = Fuel::new(self.fuel.remaining().saturating_add(paid));
+        }
+    }
+
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
         let mut stack = vec![(value, 0, false)];
@@ -704,6 +715,13 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn immutable_result(&mut self, value: Value) -> Step<Option<Slot>> {
         self.result(value, false).map(Some)
+    }
+
+    /// Publishes the result of a library operation. An array is new, so the
+    /// function can change it.
+    fn library_result(&mut self, value: Value) -> Step<Option<Slot>> {
+        let mutable = matches!(value, Value::Array(_));
+        self.result(value, mutable).map(Some)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]

@@ -43,7 +43,9 @@ one of the four rules below requires it.
   language differs from JavaScript as follows. A strict row-set read
   (LANG-29) from which a contributor is withheld is a refusal, and not the
   value over the rows that remain. A comparison of two strings with `<`
-  follows LANG-75 and not the order of UTF-16 code units.
+  follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
+  only the fields its declared type names, and `JSON.stringify` writes
+  fields in the order of their names (LANG-141).
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -1642,6 +1644,39 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of any other type is a compile error, because the test would have one
   result for every value. None of them narrows its argument's type
   (LANG-106).
+- **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
+  receives the result, as in `const page: Page = JSON.parse(text)`, or from
+  `as`. The type is built from booleans, numbers, strings, literals of these,
+  arrays, tuples, records, unions of scalars, and unions of records that a
+  field with a string literal type tells apart. A `bigint` is refused at
+  compilation, as is an `interface` in a union, which declares a row.
+  - A value that does not match ends the event as `throw` does. In a derived
+    value it is a fault, so the view that reads the value is unavailable. The
+    message gives the place in the value, the declared kind and the kind
+    found, for example `JSON.parse at items[3].count: expected a number,
+    found a string`. It lists at most 8 declared values and has at most 500
+    characters. A text that is not JSON gives the UTF-16 code unit at which
+    reading stopped, counted from 1. The message repeats none of the text, and
+    it carries the label of the text.
+  - An object may hold fields that the type does not declare. They are not
+    kept, so a pattern declares the fields it uses.
+  - `JSON.stringify(value)` writes the fields of a record in ascending order
+    of their names, because a record has no order of its own. Names that are
+    array indexes come first, as in JavaScript. Absent fields are left out,
+    and an absent element of an array or tuple is written as `null`.
+    A value of a row type is refused, because it can be a reference to a
+    stored row. The author copies the fields into a record. A value that can
+    be absent as a whole is refused, because the result would not be a string.
+  - A type that contains `null` is refused at compilation, for reading and for
+    writing.
+  - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
+    array or object, 32 levels of nesting, and 32 MiB of values. The message
+    for a larger one names these limits. The work follows the length of the
+    text, the number of its values and the number of its field names, declared
+    or not. A text that an event carries pays for its own length (CORE-111).
+    One event can read 4,096 records with three short fields each with less
+    than a third of its work, and 1,000 records with twenty fields each with
+    about two thirds.
 
 ### The standard library
 
@@ -1661,7 +1696,7 @@ not in this table is a compile error that names the method.
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
-| `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 

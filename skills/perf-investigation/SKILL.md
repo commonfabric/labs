@@ -49,10 +49,11 @@ caller, and asking the runtime for less.
 ## A rise the dashboard reports
 
 For Deno `deno bench` suites (`base/collections`, `base/js-values`,
-`dashboard`), the team dashboard ingests the `bench-results` artifact and
-exposes `/bench/tiles.json` and `/bench/steps.json` (`dashboard/README.md`,
-"Benchmark data as JSON"). Read those before downloading GitHub artifacts.
-Compiled-row CI benchmark runs upload a separate `compiled-row-bench-results`
+`dashboard`), the Topics page and the Topics engine, the team dashboard ingests
+the `bench-results` artifact and exposes `/bench/tiles.json` and
+`/bench/steps.json` (`dashboard/README.md`, "Benchmark data as JSON"). Read
+those before downloading GitHub artifacts. The same runs upload every Topics
+engine timing, with its rows, pages and syncs, in a `compiled-row-bench-results`
 (`topics-figures.jsonl`) artifact that the dashboard does not ingest
 (`docs/development/BENCHMARKS.md`). Once the regression window is narrowed to a
 few commits, use the instruments below.
@@ -125,9 +126,10 @@ server, store, search, and executor scaling without browser variance
 - **Topics scale & server figures**: `runtime/core/workloads/topics/README.md`
   (`cargo test --release --locked -p commonfabric-core-workloads --test
   topics-figures -- --measure`).
-  Reports `median_ms` and `p95_ms` beside exact binding `rows_read`,
-  `rows_decoded`, `pages_read`, `bytes_read`, `syncs`, `full_syncs`, and
-  `sqlite_read_steps` across 100 / 1,000 / 10,000 topics and unrelated history.
+  Reports `median_ms`, `p95_ms` and other timing statistics beside exact binding
+  `rows_read`, `rows_decoded`, `pages_read`, `bytes_read`, `syncs`,
+  `full_syncs`, and `sqlite_read_steps` across 100 / 1,000 / 10,000 topics and
+  unrelated history.
 - **Large mirrored store (1k–1M rows)**: `runtime/core/workloads/mail/README.md`
   (`target/release/examples/mail-store
   --work DIR --sizes ... --floor`, plus
