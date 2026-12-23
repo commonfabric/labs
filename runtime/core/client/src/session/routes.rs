@@ -78,6 +78,7 @@ impl Routes {
                 json!({"status":"busy","retry_after_ms":retry_after_ms})
             }
             Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
+            Refusal::Unavailable => json!({"status":"refused","class":"unavailable"}),
             Refusal::Limit { limit, value } => json!({
                 "status":"refused", "class":"budget",
                 "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },

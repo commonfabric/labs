@@ -82,7 +82,12 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 };
 
 /** A directory lookup or view unavailable to this session. */
-export class RowUnavailable extends Error {}
+export class RowUnavailable extends Error {
+  /** `code` is set for an instance whose plan the server cannot run. */
+  constructor(message: string, readonly code?: "unavailable") {
+    super(message);
+  }
+}
 
 /** One retained main batch. */
 export type HistoryTick = { position: bigint; timeMs: bigint };
@@ -1123,7 +1128,10 @@ export class RowDriver {
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
         if (message.reason === "busy") throw new Error("Directory busy");
-        throw new RowUnavailable("Request refused");
+        throw new RowUnavailable(
+          "Request refused",
+          message.code === "unavailable" ? message.code : undefined,
+        );
       }
       if (
         message.kind === "interaction-failure" &&

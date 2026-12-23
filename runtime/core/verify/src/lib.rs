@@ -16,8 +16,6 @@ pub mod upgrade;
 #[cfg(not(target_arch = "wasm32"))]
 pub use plan::with_plan_imports;
 
-#[cfg(feature = "measure")]
-pub use plan::CHECKS;
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup, MemberQuery,
     MemberResult, PlanRejection, PlanSchema, ReferenceLookup, TextEditor, Translation,
@@ -25,6 +23,8 @@ pub use plan::{
     row_field_sort, row_lookup, safe_preview_url, safe_property, safe_url, sorted_window_key,
     url_parameter, verify_plan, verify_plan_with_imports,
 };
+#[cfg(feature = "measure")]
+pub use plan::{CHECKS, REFUSED};
 
 use commonfabric_core_ir::function::{
     Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,

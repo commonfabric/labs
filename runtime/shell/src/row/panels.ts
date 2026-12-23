@@ -7,6 +7,7 @@ import {
   newSpace,
   type RowDriver,
   type RowSession,
+  RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import type { ViewSubscription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -306,6 +307,21 @@ export async function registrationStatus(recording: Promise<boolean>) {
   }
 }
 
+/** Describes an instance, or returns nothing if the server cannot run its plan. */
+export async function describeRunnable(
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+) {
+  try {
+    return await driver.describe(instance);
+  } catch (error) {
+    if (error instanceof RowUnavailable && error.code === "unavailable") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -595,7 +611,14 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    const description = await driver.describe(instance);
+    const description = await describeRunnable(driver, instance);
+    if (!description) {
+      app.append(
+        element("h2", "This page is not available right now"),
+        element("p", "The server cannot run it. Its data has not changed."),
+      );
+      return;
+    }
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;

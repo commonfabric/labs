@@ -5910,6 +5910,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 mod instance_bindings;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/refused_plans.rs"]
+mod refused_plans;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {

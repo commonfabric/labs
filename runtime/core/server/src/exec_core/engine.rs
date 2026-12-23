@@ -588,30 +588,20 @@ impl ExecSpaceCore {
         {
             return Ok(());
         }
-        let assets = if descriptor.is_some() {
-            PlanAssets::directory(core, Some(root), plans)
+        let assets = if plans.refusal(root.plan).is_some() {
+            Default::default()
+        } else if descriptor.is_some() {
+            PlanAssets::directory(core, Some(root), plans)?
         } else {
-            plans.imports(store, root.plan)
-        };
-        let assets = match assets {
-            Ok(assets) => assets,
-            Err(error) => {
-                use commonfabric_core_verify::PlanRejection;
-                match error.downcast_ref::<PlanRejection>() {
-                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
-                        return Err(error);
-                    }
-                    Some(reason) => {
-                        crate::auth::log_error(
-                            &format!("Home plan {} unavailable", crate::auth::hex(&root.plan.0)),
-                            reason,
-                        );
-                        self.bindings.roots.local = Default::default();
-                        return Ok(());
-                    }
-                }
+            match plans.imports(store, root.plan) {
+                Err(_) if plans.refusal(root.plan).is_some() => Default::default(),
+                assets => assets?,
             }
         };
+        if !assets.entries.contains_key(&root.plan) {
+            self.bindings.roots.local = Default::default();
+            return Ok(());
+        }
         if descriptor.is_some() {
             let seed = install::bindings(
                 store,

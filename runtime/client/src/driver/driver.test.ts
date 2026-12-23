@@ -28,7 +28,7 @@ import {
   FrameWriter,
 } from "../protocol/mod.ts";
 import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
-import { RowDriver } from "./mod.ts";
+import { RowDriver, RowUnavailable } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
 function argumentsForAdd() {
@@ -353,6 +353,25 @@ describe("EngineSession", () => {
     expect(sent).toHaveLength(0);
     expect(engine!.nextRequest()).toBe(4);
     await home.close();
+  });
+
+  it("tells an instance that cannot run from one that does not exist", async () => {
+    for (const code of ["not-found", "unavailable"] as const) {
+      const { home, sent, deliver } = directoryPair();
+      const read = home.describe("22".repeat(32));
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 1n,
+        subId: 0,
+        requestId: decodeDescription(sent[0]).requestId,
+        reason: "refused",
+        code,
+      }));
+      const error = await read.catch((error) => error);
+      expect(error).toBeInstanceOf(RowUnavailable);
+      expect(error.code).toBe(code === "unavailable" ? code : undefined);
+      await home.close();
+    }
   });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {

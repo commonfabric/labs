@@ -55,7 +55,7 @@ import {
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
-import { registrationStatus } from "../src/row/panels.ts";
+import { describeRunnable, registrationStatus } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
@@ -571,6 +571,19 @@ describe("previewExport()", () => {
     const exports = [...api.exports, data];
     expect(previewExport({ ...api, exports })).toBe(data);
     expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
+  });
+});
+
+describe("describeRunnable()", () => {
+  it("returns nothing only for an instance that the server cannot run", async () => {
+    const refused = (error: Error) => ({
+      describe: () => Promise.reject(error),
+    });
+    const stopped = new RowUnavailable("Request refused", "unavailable");
+    expect(await describeRunnable(refused(stopped), "page")).toBeUndefined();
+    await expect(
+      describeRunnable(refused(new RowUnavailable("Request refused")), "page"),
+    ).rejects.toThrow("Request refused");
   });
 });
 

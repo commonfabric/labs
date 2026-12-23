@@ -11,7 +11,7 @@ use crate::{
     directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
-    plans::verified::{SpacePlans, declared},
+    plans::verified::SpacePlans,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
 };
@@ -705,6 +705,10 @@ impl Live {
         branch: Option<u64>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let Some(target) = self.authorize(peer, message, branch) else {
+            let withheld = message.instance.as_slice().try_into().ok();
+            if withheld.is_some_and(|id| self.withheld(peer, id).is_some()) {
+                return self.settled(peer, message, rejected(ReasonClass::Unavailable));
+            }
             return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
         };
         self.invoke_application(peer, message, settings, registry, branch, target, false)
@@ -2033,7 +2037,10 @@ impl ExecSpaceCore {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
         let Some(installed) = live.instance_plan(peer, instance, None) else {
-            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            if live.withheld(peer, instance).is_none() {
+                return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            }
+            return live.settled(peer, message, rejected(ReasonClass::Unavailable));
         };
         let mut refusal = rejected(ReasonClass::NotFound);
         let target = match invocation {
@@ -2055,21 +2062,31 @@ impl ExecSpaceCore {
             }
         };
         let Some(target) = target else {
-            // STORE-15. An event that settled under an earlier plan or mount
-            // keeps its outcome, although neither would admit it again.
-            let key = Retry::from_message(peer.session.principal, message);
-            let mut live = live;
-            if let Some(key) = key
-                && let SettledState::Found(receipt) =
-                    live.application
-                        .receipts
-                        .query_in(live.core.store(), key, &peer.verified)?
-            {
-                refusal = Outcome::Receipt(Box::new(receipt));
-            }
-            return Ok((live, Some(refusal), None));
+            return live.settled(peer, message, refusal);
         };
         live.invoke_application(peer, message, policy, registry, None, target, true)
+    }
+}
+
+impl Live {
+    /// STORE-15. An event that settled under an earlier plan or mount keeps
+    /// its outcome, although neither would admit it again.
+    fn settled(
+        mut self,
+        peer: &Peer,
+        message: &EventMessage,
+        mut outcome: Outcome,
+    ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
+        let key = Retry::from_message(peer.session.principal, message);
+        if let Some(key) = key
+            && let SettledState::Found(receipt) =
+                self.application
+                    .receipts
+                    .query_in(self.core.store(), key, &peer.verified)?
+        {
+            outcome = Outcome::Receipt(Box::new(receipt));
+        }
+        Ok((self, Some(outcome), None))
     }
 }
 
@@ -3845,15 +3862,16 @@ impl Response {
         Ok(replies)
     }
 
-    fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+    fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Delayed> {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let actor = self.request.principal;
         if !live.core.live_instance(id) || !live.core.role(actor).is_some_and(Role::can_write) {
-            return Ok(None);
+            return Ok(Delayed::Gone);
         }
         let hash = PlanHash(self.queued.plan_hash);
-        let Some(installed) = live.installation(id, actor, hash)? else {
-            return Ok(None);
+        let installed = match live.delayed(id, actor, hash)? {
+            Delayed::Ready(installed) => installed,
+            other => return Ok(other),
         };
         if !installed.plan.effects.iter().any(|(&id, effect)| {
             effect.receiver.0 == self.target.handler
@@ -3864,9 +3882,28 @@ impl Response {
                             && binding.grant == self.request.binding.grant
                     })
         }) {
-            return Ok(None);
+            return Ok(Delayed::Gone);
         }
-        Ok(Some(installed))
+        Ok(Delayed::Ready(installed))
+    }
+}
+
+/// What work that was admitted earlier finds on its instance.
+enum Delayed {
+    Ready(InstancePlan),
+    /// This build refuses the plan. The work waits, because a later build can
+    /// accept it.
+    Refused,
+    /// The instance runs another plan, or the actor has lost access to it.
+    Gone,
+}
+
+impl Delayed {
+    fn ready(self) -> Option<InstancePlan> {
+        match self {
+            Self::Ready(installed) => Some(installed),
+            Self::Refused | Self::Gone => None,
+        }
     }
 }
 
@@ -3877,7 +3914,16 @@ impl Live {
         actor: PrincipalId,
         hash: PlanHash,
     ) -> HostResult<Option<InstancePlan>> {
-        installation(
+        Ok(self.delayed(id, actor, hash)?.ready())
+    }
+
+    fn delayed(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        actor: PrincipalId,
+        hash: PlanHash,
+    ) -> HostResult<Delayed> {
+        delayed(
             &mut self.reader.borrow_mut(),
             self.core.store(),
             &self.application.plans,
@@ -3889,16 +3935,16 @@ impl Live {
 }
 
 /// Resolves delayed inputs against the current instance, plan and clearance.
-fn installation(
+fn delayed(
     reader: &mut binding::Reader,
     store: &Store,
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
-) -> HostResult<Option<InstancePlan>> {
+) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
-        return Ok(None);
+        return Ok(Delayed::Gone);
     };
     if let Some(class) = reader.read(|s| s.instance_label(id))? {
         let classes =
@@ -3907,16 +3953,15 @@ fn installation(
         if !shape.exchange_units().is_empty()
             || !crate::describe::clearance(actor, &classes).allows(shape)
         {
-            return Ok(None);
+            return Ok(Delayed::Gone);
         }
     }
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
     let Some(plan) = plans.plan(store, hash, &bytes)? else {
-        // Nothing can run from an intact plan that does not pass the checks.
-        declared(hash, &bytes).ok_or("Invalid application plan")?;
-        return Ok(None);
+        plans.refusal(hash).ok_or("Invalid application plan")?;
+        return Ok(Delayed::Refused);
     };
     if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
@@ -3925,7 +3970,7 @@ fn installation(
         .read(|s| s.source_bundle(hash))?
         .and_then(|b| b.files)
         .map(|f| f.lock);
-    Ok(Some(InstancePlan {
+    Ok(Delayed::Ready(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
@@ -4066,24 +4111,10 @@ impl Live {
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher)?;
-        // Publish one response at a time when a downstream writer rule
-        // depends on this space. Pending responses remain in ingress order.
-        let more = replies.len() > 1
-            && self
-                .application
-                .directory
-                .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
-                .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
-        if more {
-            replies.truncate(1);
-        }
+        let replies = Response::pending(&dispatcher)?;
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
         self.application.pending = !self.application.refresh_demand.is_empty()
-            || more
             || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay
@@ -4102,7 +4133,28 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
-        self.apply_responses(settings, &registry, publications, replies)
+        // A response to a plan that this build refuses stays pending.
+        let mut ready = Vec::with_capacity(replies.len());
+        for reply in replies {
+            if !matches!(reply.installation(&self, &registry)?, Delayed::Refused) {
+                ready.push(reply);
+            }
+        }
+        // Publish one response at a time when a downstream writer rule
+        // depends on this space. Pending responses remain in ingress order.
+        if ready.len() > 1
+            && self
+                .application
+                .directory
+                .upgrade()
+                .map(|d| d.catalog.rule_wakes(space, true))
+                .transpose()?
+                .is_some_and(|ids| !ids.is_empty())
+        {
+            ready.truncate(1);
+            self.application.pending = true;
+        }
+        self.apply_responses(settings, &registry, publications, ready)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.
@@ -4154,7 +4206,7 @@ impl Live {
         self.application.response_writer = None;
         for reply in replies {
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
-            let installed = reply.installation(&self, registry)?;
+            let installed = reply.installation(&self, registry)?.ready();
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
@@ -4745,7 +4797,7 @@ impl super::Worker {
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
         let reader = std::cell::RefCell::new(store.reader()?);
-        let mut installed = installation(
+        let mut installed = match delayed(
             &mut reader.borrow_mut(),
             store,
             &self.plans,
@@ -4754,7 +4806,11 @@ impl super::Worker {
             hash,
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
-        .ok_or(ReasonClass::NotFound)?;
+        {
+            Delayed::Ready(installed) => installed,
+            Delayed::Refused => return Err(ReasonClass::Unavailable.into()),
+            Delayed::Gone => return Err(ReasonClass::NotFound.into()),
+        };
         let (&number, owner) = verb.split_first_chunk::<4>().ok_or(ReasonClass::Invalid)?;
         let verb = u32::from_le_bytes(number);
         let owning_row = match owner {

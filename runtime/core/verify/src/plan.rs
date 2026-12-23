@@ -567,7 +567,7 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        let checks = Checks::Owned(check_plan(&plan, imports)?);
+        let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
     }
 
@@ -672,14 +672,28 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    let checks = Checks::Owned(check_plan(plan, imports)?);
+    let checks = Checks::Owned(check_plan(plan, hash, imports)?);
     Ok(VerifiedPlan {
         schema: PlanSchema { plan, hash },
         checks,
     })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
+/// Plans that a test has this build refuse, as a build with a stricter rule
+/// would. A stored plan still supplies its declarations to an upgrade.
+#[cfg(feature = "measure")]
+pub static REFUSED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn check_plan(
+    plan: &ExecutablePlan,
+    _hash: PlanHash,
+    imports: &[&InstalledPlan],
+) -> Admission<Artifacts> {
+    #[cfg(feature = "measure")]
+    if REFUSED.lock().expect("refused plans").contains(&_hash) {
+        return Err(PlanRejection::SizeLimit);
+    }
     let budget = schema::Budget::default();
     check_sections(plan, installed_schemas(imports), &budget, false)
         .map_err(|failure| budget.rejection(failure))

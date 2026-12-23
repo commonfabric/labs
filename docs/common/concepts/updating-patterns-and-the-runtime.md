@@ -188,6 +188,7 @@ a browser gets the new build when it reloads.
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to later code is not settled |
+| Keeping a space open when the core cannot run one of its plans | Works. Only the instances of that plan, and of plans that link it, are unavailable. Their data stays, and the server's log names the plan |
 | Recompiling an installed pattern on the server's own decision | Not built. An operation exists, and no command or message calls it |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
 | Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
@@ -198,7 +199,8 @@ they exist:
 - Prefer a change that leaves installed plans running. If the core can cheaply
   run both the old and the new form, let it.
 - If installed patterns have to be saved again, say so in the pull request, and
-  say which ones and who will do it.
+  say which ones and who will do it. Their instances are unavailable until
+  then.
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. No automatic check does this yet.
 - Do not build a stricter rule as a stand-in for the missing parts.

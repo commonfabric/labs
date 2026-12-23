@@ -56,6 +56,10 @@ T-LABEL-44
 # Core execution: a core with later data versions (CORE-113).
 T-CORE-20
 
+# Lifecycle and migration: a plan that the core cannot run (LIFE-98). Run by
+# server/tests/support/refused_plans.rs.
+T-LIFE-28
+
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
 # LIFE-93), which are proposed and not built.
 T-LIFE-26

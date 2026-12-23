@@ -1160,6 +1160,15 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
+    /// Reads a stored plan for a request that needs its declarations. A plan
+    /// whose form this build no longer decodes is unavailable.
+    fn known_plan(&self, hash: PlanHash) -> Result<ExecutablePlan> {
+        self.plan(hash).map_err(|error| match error {
+            Error::Plan(_) => ReasonClass::Unavailable.into(),
+            error => AdminError::Store(error),
+        })
+    }
+
     pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
@@ -1391,7 +1400,7 @@ impl SpaceInstance {
         }
         let current = match (private, previous) {
             (Some(plan), _) => Some(plan),
-            (_, Some(saved)) => Some(self.plan(saved.plan_hash)?),
+            (_, Some(saved)) => Some(self.known_plan(saved.plan_hash)?),
             _ => None,
         };
         let prior = current
@@ -2060,7 +2069,7 @@ impl SpaceInstance {
             .current(lineage)
             .ok_or(ReasonClass::NotFound)?
             .plan_hash;
-        Ok((hash, self.plan(hash)?))
+        Ok((hash, self.known_plan(hash)?))
     }
 
     /// Validates authority and inputs before preparing state for the minted ID.

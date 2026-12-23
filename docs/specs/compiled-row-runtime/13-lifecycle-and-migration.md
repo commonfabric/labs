@@ -208,6 +208,21 @@ source with the plan.
   states. What LIFE-90 may do about labels, protected fields, and
   endorsements is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LIFE-98.** A space opens when it holds a plan that the core cannot run,
+  because the plan verifier refuses it or its bytes no longer decode. Such a
+  plan never runs. The instances of its lineage are unavailable, and so are
+  those of every plan that links it, directly or through another import. All
+  other instances, saves and administration work as before. Rows,
+  installations and waiting work of an unavailable instance stay as they
+  are: a rule's event and an effect's reply wait until a plan of the lineage
+  runs. An owner can save a new version meanwhile, unless the bytes of the
+  plan no longer decode, because then nothing shows what the new version
+  changes (LIFE-10). The server's log names
+  the plan by its hash and gives the refusal, once for each time the space is
+  opened. A session that may see an unavailable instance gets the reason
+  `unavailable` (CALL-14) for it. A session that may not gets `not-found`,
+  as for an instance that does not exist. Bytes that do not match the hash of
+  their plan are damage to the store, and the space does not open.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -886,6 +901,14 @@ an outcome, a retry key, and a place in the batch log
   states LIFE-91. A plan that breaks a bound consumer is not installed, and
   the space keeps serving the old one while the core runs it. A save of
   new source that loosens a label is refused under that same compiler.
+- **T-LIFE-28. A plan the core cannot run.** A server whose verifier
+  refuses one plan of a space opens the space. An instance of another lineage
+  answers reads and events, and one of the refused plan, or of a plan that
+  links it, answers `unavailable` to a session that may see it and
+  `not-found` to one that may not. The same holds where the refused plan is
+  the root's. The owner saves a new version of the refused lineage, and its
+  instances run with the rows they had. After a restart with a verifier that
+  accepts the plan, every instance runs with the rows it had.
 - **T-LIFE-27. A blind run.** A run over bundles whose names, literals, and
   identifiers are marked installs nothing, and no mark and no hash of a
   bundle or a plan is in its report. Two bundles that differ only in names

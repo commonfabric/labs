@@ -540,6 +540,9 @@ pub enum Refusal {
         limit: call::Limit,
         value: u64,
     },
+    /// The instance exists, and the server cannot run its plan.
+    #[cfg(not(target_arch = "wasm32"))]
+    Unavailable,
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -923,6 +926,8 @@ impl ServerMessage {
                         w.u8(limit as u8)?;
                         w.u64(value)?;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Refusal::Unavailable => w.u8(5)?,
                 }
             }
             Self::Stream(m) => {
@@ -1148,6 +1153,10 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                     };
                     reason
                 }
+                #[cfg(target_arch = "wasm32")]
+                5 => Refusal::Refused,
+                #[cfg(not(target_arch = "wasm32"))]
+                5 => Refusal::Unavailable,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
@@ -1391,6 +1400,26 @@ fn event_time(ms: f64) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_keeps_its_reason() {
+        for (sub_id, reason) in [
+            (0, Refusal::Refused),
+            (0, Refusal::NotFound),
+            (7, Refusal::NotFound),
+            (0, Refusal::Unavailable),
+            (7, Refusal::Unavailable),
+        ] {
+            let sent = ServerMessage::Refusal(RefusalMessage {
+                seq: 1,
+                sub_id,
+                request_id: 3,
+                reason,
+            });
+            let bytes = sent.encode().unwrap();
+            assert_eq!(ServerMessage::decode(&bytes).unwrap(), sent);
+        }
+    }
 
     #[test]
     fn frame_rejects_a_summary_that_disagrees_with_its_reply() {

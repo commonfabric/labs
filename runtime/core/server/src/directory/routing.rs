@@ -595,6 +595,26 @@ impl Peer {
         self.refuse_with(request, Refusal::Busy { retry_after_ms });
     }
 
+    /// Answers a request to an instance whose plan the server cannot run.
+    pub(super) fn refuse_unavailable(&self, request: &Request) {
+        let Request::View(ClientMessage::Event(m), _) = request else {
+            return self.refuse_with(request, Refusal::Unavailable);
+        };
+        let mut f = frame();
+        f.outcomes.push(EventOutcome {
+            client_event_id: m.client_event_id.clone(),
+            kind: crate::queue::rejected(crate::protocol::ReasonClass::Unavailable),
+        });
+        if let Ok(space) = m.space.as_slice().try_into() {
+            self.log_refusals(&space, &f);
+        }
+        self.send(
+            ServerMessage::Frame(f)
+                .encode()
+                .expect("bounded unavailable outcome"),
+        );
+    }
+
     /// Refuses a read, naming the bound it reached where one is given.
     pub(super) fn refuse_bound(
         &self,
@@ -614,6 +634,7 @@ impl Peer {
         let denial = match request {
             Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, m.request_id)),
             Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, m.request_id)),
+            Request::Describe(m) if reason == Refusal::Unavailable => Some((0, m.request_id)),
             _ => None,
         };
         if let Some((sub_id, request_id)) = denial {
@@ -4852,7 +4873,7 @@ impl Shared {
                             .ok()
                             .is_none_or(|id| live.instance_plan(peer, id, None).is_none()))
                 {
-                    peer.refuse(&request);
+                    live.refuse(peer, &request);
                     return Ok(());
                 }
                 if m.instance.len() != 32 {
@@ -4995,7 +5016,7 @@ impl Shared {
             }
             peer.send(bytes);
         } else {
-            peer.refuse(&request);
+            live.refuse(peer, &request);
         }
         Ok(())
     }
@@ -14083,7 +14104,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[tokio::test]
-    async fn a_scan_waits_while_an_import_of_its_plan_cannot_be_read() -> HostResult<()> {
+    async fn a_scan_waits_while_its_plan_cannot_run() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -14138,6 +14159,14 @@ export const Marks=pattern((s:PatternState<State>)=>{
         let commonfabric_core_ir::plan::SubPlanTarget::Plan { hash } = sub.target else {
             panic!("{sub:?}")
         };
+        // This build refuses an import.
+        let refused = &commonfabric_core_verify::REFUSED;
+        refused.lock().unwrap().insert(hash);
+        retry(&mut turn)?;
+        assert!(super::super::restore::deferred_scan(&path, ingress)?.is_some());
+        refused.lock().unwrap().remove(&hash);
+
+        // An import is missing.
         assert_eq!(rename(hash.0, [0; 32])?, 1);
         assert!(retry(&mut turn).is_err());
         assert!(super::super::restore::deferred_scan(&path, ingress)?.is_some());

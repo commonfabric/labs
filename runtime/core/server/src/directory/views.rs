@@ -567,6 +567,34 @@ impl Live {
         self.instance_with_asset(peer, id, branch, |_| None)
     }
 
+    /// Finds an instance that `peer` may see and whose plan this build has
+    /// refused to run.
+    pub(super) fn withheld(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+    ) -> Option<commonfabric_core_store::instances::Instance> {
+        let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
+        self.application.plans.refusal(row.plan).map(|_| row)
+    }
+
+    /// Refuses a request that found nothing to run. Someone who may see the
+    /// instance learns that it is unavailable. For anyone else it does not
+    /// exist.
+    pub(super) fn refuse(&self, peer: &super::Peer, request: &crate::http::socket::Request) {
+        use crate::{http::socket::Request, protocol::ClientMessage};
+        let instance = match request {
+            Request::View(ClientMessage::Subscribe(m), _) => m.instance.as_slice().try_into().ok(),
+            Request::View(ClientMessage::Event(m), _) => m.instance.as_slice().try_into().ok(),
+            Request::Describe(m) => Some(m.instance),
+            _ => None,
+        };
+        match instance.and_then(|id| self.withheld(peer, id)) {
+            Some(_) => peer.refuse_unavailable(request),
+            None => peer.refuse(request),
+        }
+    }
+
     /// A member reuses the consumer's verified imports after the same visibility,
     /// version and lineage checks as a direct request.
     pub(super) fn instance_with_asset<'a>(
@@ -676,7 +704,10 @@ impl Live {
                     ..
                 } if !peer.verified.bounded() => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
-                    let p = self.instance_plan(peer, *entity, None)?;
+                    let Some(p) = self.instance_plan(peer, *entity, None) else {
+                        let row = self.withheld(peer, *entity)?;
+                        return self.found(address, *entity, unavailable(&row));
+                    };
                     if let Kind::Export { export, what } = kind {
                         let m = crate::protocol::Describe {
                             request_id: 1,
@@ -720,7 +751,10 @@ impl Live {
                     Entity::Row(id) => *id,
                     _ => return None,
                 };
-                let mut p = self.instance_plan(peer, entity, branch)?;
+                let Some(mut p) = self.instance_plan(peer, entity, branch) else {
+                    let row = self.withheld(peer, entity)?;
+                    return self.found(address, entity, unavailable(&row));
+                };
                 let kind = if let [name] = address.tokens() {
                     let mut path = crate::resolve::ExportPath::default();
                     loop {
@@ -792,6 +826,10 @@ impl Live {
             }
             _ => return None,
         };
+        self.found(address, entity, kind)
+    }
+
+    fn found(&self, address: &Address, entity: [u8; 32], kind: Kind) -> Option<Resolved> {
         let canonical = if address.entity().is_none() {
             address.to_string()
         } else {
@@ -817,6 +855,15 @@ impl Live {
             space: self.position,
             user: None,
         }
+    }
+}
+
+/// An address of an instance whose plan does not run here names the instance,
+/// so that the reader can ask why it is unavailable.
+fn unavailable(row: &commonfabric_core_store::instances::Instance) -> Kind {
+    Kind::Instance {
+        lineage: row.lineage,
+        plan: row.plan,
     }
 }
 

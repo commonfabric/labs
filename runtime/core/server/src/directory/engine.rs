@@ -1255,10 +1255,8 @@ impl Live {
                 .ok()
                 .is_none_or(|id| self.inspect_plan(peer, id, |_, _| ()).is_none())
         {
-            peer.refuse(&crate::http::socket::Request::View(
-                message,
-                Default::default(),
-            ));
+            let request = crate::http::socket::Request::View(message, Default::default());
+            self.refuse(peer, &request);
             return Ok(self);
         }
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
@@ -2871,6 +2869,11 @@ mod recovery {
         exercise(Case::Connector)
     }
 
+    #[tokio::test]
+    async fn a_reply_waits_while_the_plan_of_its_instance_is_refused() -> HostResult<()> {
+        exercise(Case::RefusedReply)
+    }
+
     #[test]
     fn automatic_installation_rebuilds_before_the_next_projection_and_write() -> HostResult<()> {
         exercise(Case::Automatic)
@@ -3065,6 +3068,7 @@ mod recovery {
         Harness,
         Automatic,
         Connector,
+        RefusedReply,
         Batch,
         Edits,
         Publication,
@@ -4037,6 +4041,41 @@ mod recovery {
             assert!(
                 matches!(ServerMessage::decode(&second.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
             );
+            return Ok(());
+        }
+        if matches!(case, Case::RefusedReply) {
+            let mut turn = shared.available(id).unwrap();
+            let batch = |live: &Live| {
+                let positions = live.core.store().read(|s| s.image_positions())?;
+                HostResult::Ok(positions.batch)
+            };
+            let mut suspended = None;
+            let mut sent = 0;
+            for refused in [true, false] {
+                turn.slot.update(|mut live| {
+                    live.application.plans = Default::default();
+                    if refused {
+                        let store = live.core.into_store()?;
+                        let (store, dispatcher, previous) =
+                            suspend_connector(store, principal, root, None)?;
+                        suspended = Some((dispatcher, previous));
+                        live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                        shared.policy.configure(&mut live.core);
+                        sent = batch(&live)?;
+                        let reason = commonfabric_core_verify::PlanRejection::SizeLimit;
+                        live.application.plans.refuse(hash, reason);
+                    }
+                    live.drive_connectors(
+                        &shared.policy,
+                        &mut suspended,
+                        std::task::Waker::noop(),
+                        &mut None,
+                        &mut None,
+                    )
+                })?;
+                let live = turn.slot.live.as_ref().unwrap();
+                assert_eq!(batch(live)?, sent + u64::from(!refused));
+            }
             return Ok(());
         }
         if matches!(case, Case::Automatic) {

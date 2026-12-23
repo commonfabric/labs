@@ -289,6 +289,18 @@ impl Live {
                 }
                 let lineage = LineageId(fixed(first)?);
                 let (hash, plan) = self.core.creation_plan(actor, lineage)?;
+                let executable = self.core.executable_bytes(hash)?;
+                let executable = executable.ok_or(ReasonClass::NotFound)?;
+                let store = self.core.store();
+                let runnable = self.application.plans.plan(store, hash, &executable);
+                if !matches!(runnable, Ok(Some(_)))
+                    && self
+                        .core
+                        .creation_receipt(actor, &m.client_event_id)
+                        .is_none()
+                {
+                    return Err(ReasonClass::Unavailable.into());
+                }
                 let lock = self.core.lineage_lock(lineage)?;
                 let mut resolved = arguments::Inputs::new(&plan, lock.as_deref())?;
                 for (&id, value) in inputs {

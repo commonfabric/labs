@@ -19,7 +19,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 }));
 "#;
 
-fn text(s: &str) -> Value {
+pub(super) fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 

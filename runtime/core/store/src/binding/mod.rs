@@ -1087,7 +1087,9 @@ impl Store {
     }
 
     /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it.
+    /// hash checked, only the first time that this store names it. An intact
+    /// plan that this build cannot decode has the lineage that runs it, and is
+    /// left out if none does.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
         let hashes = self
             .db
@@ -1104,14 +1106,36 @@ impl Store {
                         |row| Ok(retained_plan_row(row)),
                     )?;
                     let plan = plans.into_iter().next();
-                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
-                    lineages.insert(hash, plan.header.lineage);
-                    plan.header.lineage
+                    let lineage = match plan.ok_or(Error::Format("Missing retained plan"))? {
+                        Ok((_, plan)) => plan.header.lineage,
+                        Err(Error::Plan(_)) if self.intact(hash)? => match self.running(hash)? {
+                            Some(lineage) => lineage,
+                            None => continue,
+                        },
+                        Err(error) => return Err(error),
+                    };
+                    lineages.insert(hash, lineage);
+                    lineage
                 }
             };
             retained.push((hash, lineage));
         }
         Ok(retained)
+    }
+
+    fn intact(&self, hash: PlanHash) -> Result<bool> {
+        let bytes = self.read(|snapshot| snapshot.plan_bytes(hash))?;
+        Ok(bytes.is_some_and(|bytes| commonfabric_core_ir::bundle::content_hash(&bytes) == hash.0))
+    }
+
+    /// Finds the installed lineage whose current plan is `hash`.
+    fn running(&self, hash: PlanHash) -> Result<Option<LineageId>> {
+        for lineage in self.installed_lineages()? {
+            if self.active_plan(lineage)? == Some(hash) {
+                return Ok(Some(lineage));
+            }
+        }
+        Ok(None)
     }
 
     /// Names the lineages that have an installation descriptor.

@@ -1373,6 +1373,42 @@ fn position_reads_reject_a_stale_generation_after_restore() {
 }
 
 #[test]
+fn an_intact_plan_that_no_longer_decodes_has_the_lineage_that_runs_it() -> Result<()> {
+    use commonfabric_core_ir::{bundle::content_hash, plan::encode_executable};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("space");
+    let original = plan();
+    let hash = executable_hash(&original)?;
+    let lineage = original.header.lineage;
+    let mut store = Store::open(&path)?;
+    store.install_plan(&original)?;
+    store.record_installation(lineage, b"root")?;
+    drop(store);
+
+    // The bytes match their hash, and this build does not know their form.
+    let mut bytes = encode_executable(&original)?;
+    bytes[0] ^= 1;
+    let old = PlanHash(content_hash(&bytes));
+    let change = |sql, values: [&[u8]; 2]| Connection::open(&path)?.execute(sql, values);
+    let retained = || -> Result<_> {
+        let mut plans = Store::open(&path)?.retained_lineages()?;
+        plans.sort();
+        Ok(plans)
+    };
+    let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+    assert_eq!(change(insert, [&old.0, &bytes])?, 1);
+    assert_eq!(retained()?, [(hash, lineage)]);
+
+    let run = "UPDATE meta SET v=? WHERE v=? AND k GLOB 'active/*'";
+    assert_eq!(change(run, [&old.0, &hash.0])?, 1);
+    let mut both = [(hash, lineage), (old, lineage)];
+    both.sort();
+    assert_eq!(retained()?, both);
+    Ok(())
+}
+
+#[test]
 fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     use commonfabric_core_ir::{bundle::content_hash, plan::encode_executable};
     use commonfabric_core_store::binding::SourceBundleRecord;

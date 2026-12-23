@@ -196,7 +196,11 @@ impl Live {
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
-            let installed = self.installation(key, actor, hash)?;
+            let installed = match self.delayed(key, actor, hash)? {
+                Delayed::Ready(installed) => Some(installed),
+                Delayed::Refused => continue,
+                Delayed::Gone => None,
+            };
             let mut outcome = "refused";
             if let Some(installed) = installed
                 && scan.retained.as_ref().is_none_or(|s| s.writer == writer)

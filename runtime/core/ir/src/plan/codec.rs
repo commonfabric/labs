@@ -146,6 +146,12 @@ pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
 #[cfg(feature = "measure")]
 pub static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Plans that a test has this build fail to decode, as a build without their
+/// form would.
+#[cfg(feature = "measure")]
+pub static UNREADABLE: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Reads a canonical executable and retains the decoder cursor on failure.
 pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
     #[cfg(feature = "measure")]
@@ -250,6 +256,16 @@ fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeErro
             rule: CodecError::InvalidMagic,
             offset: bytes.iter().zip(MAGIC).take_while(|(a, b)| a == b).count(),
         });
+    }
+    #[cfg(feature = "measure")]
+    {
+        let unreadable = UNREADABLE.lock().expect("unreadable plans");
+        if !unreadable.is_empty() && unreadable.contains(&digest(bytes)) {
+            return Err(DecodeError {
+                rule: CodecError::UnsupportedFormat,
+                offset: MAGIC.len(),
+            });
+        }
     }
     let mut reader = Reader {
         offset: MAGIC.len(),
