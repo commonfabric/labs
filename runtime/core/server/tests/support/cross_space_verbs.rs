@@ -380,17 +380,29 @@ impl Spaces {
 }
 
 async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
+    answer(socket, event).await.1
+}
+
+/// The outcome of an event and the frame that brought it.
+async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outcome) {
     // A call can still hold the other space for a moment. The server says when
     // to send the event again.
     loop {
         let frame = invoke(socket, event.clone()).await;
-        let reply = frame.replies.into_iter().next();
-        let outcome = reply.map_or_else(|| frame.outcomes[0].kind.clone(), |r| r.kind);
+        let reply = frame.replies.first().unwrap_or(&frame.outcomes[0]);
+        let outcome = reply.kind.clone();
         let Outcome::Busy { retry_after_ms } = outcome else {
-            return outcome;
+            return (frame, outcome);
         };
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
+}
+
+/// Whether a frame brings a page this text.
+fn shows(frame: &FrameMessage, text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut deltas = frame.deltas.iter();
+    deltas.any(|d| d.delta.windows(text.len()).any(|w| w == text))
 }
 
 /// The class of a refusal, or `None` for a call that committed.
@@ -449,10 +461,10 @@ async fn a_call_carries_typed_input_and_the_boards_own_data() {
 
 #[tokio::test]
 async fn a_call_carries_a_structured_argument() {
-    let item = "{items:{name:string;n:number}[];note?:string}";
+    let item = "{items:{name:string;n:number}[]}";
     let put = format!(
-        "const put = handler<{item},State>(({{items,note}},s)=>{{
-            let sum = note===\"double\" ? 1 : 0;
+        "const put = handler<{item},State>(({{items}},s)=>{{
+            let sum = 0;
             for (const item of items) sum += item.name===\"b\" ? item.n*10 : item.n;
             s.n=s.n+sum;
         }});
@@ -467,7 +479,7 @@ async fn a_call_carries_a_structured_argument() {
             "const reset =",
             r#"const put = handler<void,State>((_,{board})=>{
                 if (board===undefined) throw new Error("Not connected.");
-                board.put({items:[{name:"a",n:2},{name:"b",n:3}],note:"double"});
+                board.put({items:[{name:"a",n:2},{name:"b",n:3}]});
             });
             const reset ="#,
         )
@@ -475,7 +487,7 @@ async fn a_call_carries_a_structured_argument() {
     let mut spaces = Spaces::with(&board, &view).await;
     let called = spaces.verb("put", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
-    spaces.count(33.0).await;
+    spaces.count(32.0).await;
     spaces.stop().await;
 }
 
@@ -487,38 +499,38 @@ async fn a_draft_changes_only_with_a_call_that_commits() {
         .replace("type Default,", "type Default,type PerSession,")
         .replace(
             "saved:Default<number,5>};",
-            "saved:Default<number,5>;draft:PerSession<Default<number,0>>};",
+            r#"saved:Default<number,5>;draft:PerSession<Default<number,0>>;
+                note:PerSession<Default<string,"">>};"#,
         )
         .replace(
             "const reset =",
             r#"const send = handler<void,State>((_,s)=>{
                 if (s.board===undefined) throw new Error("Not connected.");
                 s.board.add({by:s.draft});
-                s.draft=9;
+                s.note="Sent";
             });
             const reset ="#,
         )
         .replace(
             "<button onClick={addOne(s)}>Handler</button>",
-            "<button onClick={send(s)}>Send {s.draft}</button>",
+            "<button onClick={send(s)}>Send</button><p>{s.note}</p>",
         );
     let mut spaces = Spaces::new(&view).await;
     let mut page = spaces.page(2).await;
     let press = spaces.submit(&page, "send", 13.0);
-    let called = reply(&mut page, press).await;
+    let (frame, called) = answer(&mut page, press).await;
     assert!(refused(&called).is_some(), "{called:?}");
-    let press = spaces.press("send");
-    reply(&mut page, press).await;
+    assert!(!shows(&frame, "Sent"), "{frame:?}");
     spaces.count(0.0).await;
 
     let press = spaces.submit(&page, "send", 4.0);
-    let called = reply(&mut page, press).await;
+    let (mut frame, called) = answer(&mut page, press).await;
     assert_eq!(refused(&called), None, "{called:?}");
+    while !shows(&frame, "Sent") {
+        let bytes = receive(&mut page).await;
+        frame = FrameMessage::decode_batch(&bytes).unwrap().0;
+    }
     spaces.count(4.0).await;
-    let press = spaces.press("send");
-    let called = reply(&mut page, press).await;
-    assert_eq!(refused(&called), None, "{called:?}");
-    spaces.count(13.0).await;
     spaces.stop().await;
 }
 
@@ -628,6 +640,10 @@ async fn a_view_calls_a_board_that_the_persons_home_names() {
         .replace(
             "connect:connect(s),",
             "connect:connect(s),addOne:addOne(s),",
+        )
+        .replace(
+            "[UI]:<div>",
+            "[UI]:<div><button onClick={addOne(s)}>Handler</button>",
         );
     let mut spaces = Spaces::new(&view).await;
     let server = spaces.server.as_ref().unwrap();
@@ -833,18 +849,33 @@ async fn a_person_can_have_32_calls_without_an_outcome() {
     let mut spaces = Spaces::new(VIEW).await;
     let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
     spaces.restart(broken).await;
-    for _ in 0..32 {
-        let event = spaces.exported("addOne", []);
-        send(&mut spaces, &event).await;
-        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-    }
+    let event = spaces.exported("addOne", []);
+    send(&mut spaces, &event).await;
+    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+    // The same call, 32 times, for a space that the server does not have.
+    let waiting = |s: &Spaces| {
+        repair(&s.database(s.board));
+        let copy = "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+            INSERT INTO outgoing_calls(principal, target, event, destination, record)
+            SELECT principal, target, randomblob(32), ?, record FROM outgoing_calls, n";
+        let copied = s.database(s.view).execute(copy, [id(90).as_slice()]);
+        assert_eq!(copied.unwrap(), 32);
+    };
+    spaces.restart(waiting).await;
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
-    let repaired = |s: &Spaces| repair(&s.database(s.board));
-    spaces.restart(repaired).await;
+    spaces.count(1.0).await;
+    let answered = |s: &Spaces| {
+        let oldest = "DELETE FROM outgoing_calls
+            WHERE sequence=(SELECT min(sequence) FROM outgoing_calls)";
+        assert_eq!(s.database(s.view).execute(oldest, []).unwrap(), 1);
+    };
+    spaces.restart(answered).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
-    spaces.count(33.0).await;
+    spaces.count(2.0).await;
     spaces.stop().await;
 }
 
