@@ -2293,7 +2293,8 @@ export const rules = test("rules", t => {
 }
 
 /// The answer that the event of the instance waits for makes the agent's run due.
-/// The run works for the person who added the row, and a sender starts none.
+/// The run works for the person who added the row. A sender's change does not
+/// ask for the answer, and the next change of a member starts both rows.
 #[test]
 fn an_answer_starts_an_agent_only_for_the_person_who_began() {
     let source = r#"import {agent, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -2314,83 +2315,31 @@ export default pattern((s: PatternState<State>) => {
 import Rules from "./main.tsx";
 export const rules = test("rules", t => {
   const ada = t.owner("Ada");
-  const ben = t.ROLE("Ben");
-  const app = Rules({});
-  return [
-    mock("model", { ok: "fruit" }), mock("harness", { ok: '"sorted"' }),
-    ben.sends(app.add, { text: "fig" }),
-    wait(1),
-    ada.sees(app.topics, ["fruit"]),
-    ada.sees(app.runs, ["RUN"]),
-  ];
-});"#;
-    for (role, run) in [("writer", "sorted"), ("sender", "none")] {
-        let tests = tests.replace("ROLE", role).replace("RUN", run);
-        let report = list_test(source, &tests);
-        assert_eq!(report.kind, ResultKind::Passed, "{role}: {report}");
-    }
-}
-
-/// Two people add the same text, so they wait for one answer. The runs work for
-/// the one who may write.
-#[test]
-fn an_answer_starts_an_agent_for_a_writer_who_waits_after_a_sender() {
-    let steps = r#"mock("model", { ok: "fruit" }),
-    eve.sends(app.add, { text: "fig" }),
-    ben.sends(app.add, { text: "fig" }),
-    wait(1),
-    ben.sees(app.runs, ["sorted", "sorted"])"#;
-    answer_test("", steps);
-}
-
-/// Ben's request for the plum is never sent, so the answer to Eve's is only hers.
-#[test]
-fn a_request_that_was_not_sent_starts_no_agent_later() {
-    let steps = r#"mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
-    ben.sends(app.add, { text: "fig" }),
-    ben.sends(app.add, { text: "plum" }),
-    ben.sends(app.remove, { text: "plum" }),
-    // The limit counts the call's events as well as its requests.
-    wait(1000), wait(1000),
-    eve.sends(app.add, { text: "plum" }),
-    wait(1000), wait(1000), wait(1000),
-    ben.sees(app.topics, ["fruit", "fruit"]),
-    ben.sees(app.runs, ["sorted", "none"])"#;
-    answer_test(", maxRequests: 1", steps);
-}
-
-/// Runs `steps` where each added row asks a model, and its answer an agent.
-fn answer_test(options: &str, steps: &str) {
-    let source = r#"import {agent, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
-interface Task { text: string; topic?: string }
-type State = { tasks: Default<Task[], []> };
-const add = handler<AdmitsSender<{ text: string }>, State>(({ text }, s) => { s.tasks.push({ text }); });
-const remove = handler<{ text: string }, State>(({ text }, s) => { for (const task of s.tasks.filter(task => task.text === text)) s.tasks.remove(task); });
-const save = handler<{ task: Task; topic: string }, State>(({ task, topic }) => { task.topic = topic; });
-export default pattern((s: PatternState<State>) => {
-  const setTopic = save(s);
-  return { add: add(s), remove: remove(s), setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
-    asked: s.tasks.map(task => {
-      const topic = generateText({ prompt: task.text OPTIONS }).result;
-      return once(setTopic, topic ? { task, topic } : undefined, task.text).pending;
-    }),
-    runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
-});"#;
-    let source = source.replace(" OPTIONS", options);
-    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
-import Rules from "./main.tsx";
-export const rules = test("rules", t => {
-  const ada = t.owner("Ada");
   const ben = t.writer("Ben");
   const eve = t.sender("Eve");
   const app = Rules({});
   return [
+    mock("model", { ok: "fruit" }),
     mock("harness", { ok: '"sorted"' }), mock("harness", { ok: '"sorted"' }),
-    STEPS,
+    ADDS
+    wait(1),
+    ada.sees(app.topics, [TOPICS]),
+    ada.sees(app.runs, [RUNS]),
   ];
 });"#;
-    let report = list_test(&source, &tests.replace("STEPS", steps));
-    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    for (people, topic, run) in [
+        (&["ben"][..], "fruit", "sorted"),
+        (&["eve"], "none", "none"),
+        (&["eve", "ben"], "fruit", "sorted"),
+    ] {
+        let add = |name: &&str| format!(r#"{name}.sends(app.add, {{ text: "fig" }}),"#);
+        let adds: String = people.iter().map(add).collect();
+        let rows = |value: &str| vec![format!("{value:?}"); people.len()].join(", ");
+        let tests = tests.replace("ADDS", &adds).replace("TOPICS", &rows(topic));
+        let tests = tests.replace("RUNS", &rows(run));
+        let report = list_test(source, &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{people:?}: {report}");
+    }
 }
 
 /// The pattern may do as its creator what the member who caused it could not.
@@ -2968,10 +2917,10 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// The event of a sender's change waits for its allowance. What it causes later
-/// starts no agent for the sender. The next change of a member does.
+/// A sender's change starts nothing, also not once an allowance renews. The next
+/// change of a member does.
 #[test]
-fn a_held_event_of_a_senders_change_starts_no_agent() {
+fn a_senders_change_waits_for_the_next_change_of_a_member() {
     let source = r#"import {agent, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
 type State = { items: Default<{ name: string }[], []>; copies: Default<{ name: string }[], []> };
 const add = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.items.push({ name }); });
@@ -3001,10 +2950,11 @@ export const rules = test("rules", t => {{
     eve.sends(app.offer, {{ name: "plum" }}),
     ada.sees(app.copies, rows => rows.length === 64),
     wait(1000),
-    ada.sees(app.copies, rows => rows.length === 65),
+    ada.sees(app.copies, rows => rows.length === 64),
     ada.sees(app.runs, rows => rows.every(row => row.result === undefined && row.error === undefined)),
     ada.sends(app.add, {{ names: ["fig"] }}),
     wait(1000),
+    ada.sees(app.copies, rows => rows.length === 66),
     ada.sees(app.runs, rows => rows.some(row => row.result === "done")),
   ];
 }});"#
