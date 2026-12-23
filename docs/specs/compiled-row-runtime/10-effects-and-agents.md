@@ -137,6 +137,19 @@ firings with no session-event ancestor).
   | An attempt reserved, no egress record, the sink does not | Fence the request. It is not sent again. It is shown to the space's owner for reconciliation, and its response is of kind `unknown`. |
   | An egress record, the outbox row not cleared | Clear and deliver |
 
+  The journal gives up the attempts of a request some time after the request
+  has expired (SERVER-48). A restore from a backup that is older than this time
+  can show such a request as one that was not sent. Its time is over, so step 2
+  of EFFECT-11 ends it with a response of kind `error`. It is not sent again. Its
+  answer is lost, and the pattern can make a new request. The deployment's clock
+  decides whether the time is over, in a sweep and after a restore.
+
+  Such a backup can also hold a response whose handler had not run yet. The
+  handler runs after the restore, and a request that it makes is a new one with
+  a new deadline. It is sent, also if the handler had made the same request
+  before the loss. A deployment avoids this by restoring no backup that is older
+  than the time it sets.
+
 - **EFFECT-13.** A connector that fails or throws is an outcome. It is
   recorded for the attempt, and the sink's retry policy decides whether a new
   attempt is reserved.
