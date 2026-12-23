@@ -13350,7 +13350,7 @@ export const Notes=pattern((s:PatternState<State>)=>{
         let kept = names.active["kept"];
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let rows = store.read(|s| s.scan_relation(space.key(relation)))?;
-        let stored = |row: &&commonfabric_core_store::schema::Row| {
+        let stored = |row: &&commonfabric_core_store::binding::Row| {
             row.fields.get(&kept) == Some(&Value::text(&"note".into()))
         };
         let [row] = rows.iter().filter(stored).collect::<Vec<_>>()[..] else {
