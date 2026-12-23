@@ -125,7 +125,16 @@ each version twice. It compares each version's lowest time and lowest byte count
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. The workflow only reports. Without
-`--report-only`, the task fails when an action exceeds either limit.
+`--report-only`, the task repeats a comparison in which an action exceeds either
+limit, and fails when the same action exceeds the same limit again. A run that
+is cut off before the repeat ends does not succeed, but it leaves no finding, even
+when the first comparison exceeded a limit.
+
+It then searches for the cause. It builds and times versions between the baseline
+and `main`, starting at the last version that passed, and halves the range each
+time. The search ends at one commit, or when a version cannot be timed, or when
+no time is left for another version, which takes about 25 minutes on the CI
+machine. `--finding FILE` receives the slow actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
