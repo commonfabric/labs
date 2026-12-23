@@ -1,0 +1,314 @@
+//! The items of an exported list, in either form in which a pattern delivers it.
+//!
+//! The form depends on the pattern's plan. The list can be one row whose only
+//! column holds an array, or a row per item. A row then holds the item in its
+//! only column, or each field of the item in a column of its own.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_protocol::describe::{Field, Type};
+
+use crate::{
+    Address, Client, ClientError, ClientResult, FollowHandle, Id, Read, TypedDelivery, TypedEdit,
+    TypedValue,
+};
+
+/// The items of a list. An entry is `None` where the value is absent.
+pub type Items = Vec<Option<TypedValue>>;
+
+/// The rows of one list, kept from its deliveries.
+#[derive(Default)]
+struct Rows {
+    order: Vec<Id>,
+    columns: BTreeMap<Id, BTreeMap<u32, Option<TypedValue>>>,
+}
+
+impl Rows {
+    fn apply(&mut self, delivery: TypedDelivery) -> ClientResult<()> {
+        if !delivery.delta {
+            *self = Self::default();
+        }
+        // Slot 0 has the rows of the export. Other rows only support them.
+        let edits = delivery.changes.into_iter();
+        for edit in edits
+            .filter(|((_, slot), _)| *slot == 0)
+            .flat_map(|(_, edits)| edits)
+        {
+            match edit {
+                TypedEdit::Remove(id) => {
+                    self.order.retain(|row| *row != id);
+                    self.columns.remove(&id);
+                }
+                TypedEdit::Place { id, at } => {
+                    self.order.retain(|row| *row != id);
+                    let at = at as usize;
+                    if at > self.order.len() {
+                        return Err(malformed("Row placed past the end of its list"));
+                    }
+                    self.order.insert(at, id);
+                }
+                TypedEdit::Update(row) if row.support.is_none() => {
+                    let columns = self.columns.entry(row.id).or_default();
+                    for id in row.removed {
+                        columns.remove(&id);
+                    }
+                    columns.extend(row.fields.into_iter().map(|f| (f.field_id, f.value)));
+                }
+                TypedEdit::Update(_) | TypedEdit::Existence(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the items in order. `schema` describes the columns of a row.
+    fn items(&self, schema: &[Field]) -> ClientResult<Items> {
+        let mut rows = self.order.iter().map(|id| {
+            self.columns
+                .get(id)
+                .ok_or_else(|| malformed("Row without columns"))
+        });
+        if let [column] = schema {
+            let mut values = rows.map(|row| Ok(row?.get(&column.id).cloned().flatten()));
+            let ty = match &column.ty {
+                Type::Optional(ty) => ty,
+                ty => ty,
+            };
+            if !matches!(ty, Type::Array(_)) {
+                return values.collect();
+            }
+            return match (values.next().transpose()?, values.next()) {
+                (Some(Some(TypedValue::Array(items))), None) => Ok(items),
+                _ => Err(malformed("Expected one row with an array")),
+            };
+        }
+        // An array numbers the fields of its records in the order of their names.
+        let mut names: Vec<_> = schema.iter().map(|f| (f.name.as_str(), f.id)).collect();
+        names.sort_unstable();
+        rows.by_ref()
+            .map(|row| {
+                let row = row?;
+                let field =
+                    |(n, (_, id)): (usize, &(&str, u32))| Some((n as u32, row.get(id)?.clone()?));
+                let fields = names.iter().enumerate().filter_map(field);
+                Ok(Some(TypedValue::Record(fields.collect())))
+            })
+            .collect()
+    }
+}
+
+fn malformed(message: &str) -> ClientError {
+    ClientError::Protocol(message.into())
+}
+
+/// A subscription to an exported list. Dropping it ends the subscription.
+pub struct ListHandle {
+    stream: FollowHandle,
+    rows: Rows,
+    window: usize,
+}
+
+impl ListHandle {
+    /// Waits for the list or for its next change, and returns every item.
+    pub async fn next(&mut self) -> ClientResult<Items> {
+        self.rows.apply(self.stream.next().await?)?;
+        if self.rows.order.len() >= self.window {
+            return Err(ClientError::Usage(
+                "The list is longer than one window. Read it in parts.".into(),
+            ));
+        }
+        let Some(Type::Record(schema)) = self.stream.schema() else {
+            return Err(malformed("Expected an exported list"));
+        };
+        self.rows.items(schema)
+    }
+}
+
+impl Client {
+    /// Reads every item of an exported list in its order. A record has its
+    /// fields numbered in the order of their names, whichever form the list
+    /// has. A list whose items are arrays is not supported, since its rows
+    /// cannot be told from one array.
+    pub async fn read_list(&self, address: &Address) -> ClientResult<Items> {
+        self.open_list(address, true).await?.next().await
+    }
+
+    /// Follows an exported list. Each `next` returns all its items.
+    pub async fn follow_list(&self, address: &Address) -> ClientResult<ListHandle> {
+        self.open_list(address, false).await
+    }
+
+    async fn open_list(&self, address: &Address, once: bool) -> ClientResult<ListHandle> {
+        let window = self.limits.window;
+        let options = Read {
+            count: Some(window),
+            ..Read::default()
+        };
+        Ok(ListHandle {
+            stream: (self.open_view(address, options, once).await)
+                .map_err(ClientError::classify)?,
+            rows: Rows::default(),
+            window: window as usize,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TypedField, TypedRow};
+
+    fn field(id: u32, name: &str, ty: Type) -> Field {
+        Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        }
+    }
+
+    fn scalar(name: &str) -> Type {
+        Type::Scalar(name.into())
+    }
+
+    fn text(value: &str) -> TypedValue {
+        TypedValue::Text(value.into())
+    }
+
+    fn update(id: u8, fields: &[(u32, TypedValue)]) -> TypedEdit {
+        let field = |(field_id, value): &(u32, TypedValue)| TypedField {
+            field_id: *field_id,
+            field_name: None,
+            value: Some(value.clone()),
+            labels: vec![],
+            wrapped: false,
+            reason: None,
+            references: BTreeMap::new(),
+        };
+        TypedEdit::Update(TypedRow {
+            id: [id; 32],
+            row_label: None,
+            support: None,
+            fields: fields.iter().map(field).collect(),
+            removed: vec![],
+        })
+    }
+
+    fn place(id: u8, at: u32) -> TypedEdit {
+        TypedEdit::Place { id: [id; 32], at }
+    }
+
+    fn delivery(delta: bool, edits: Vec<TypedEdit>) -> TypedDelivery {
+        TypedDelivery {
+            delta,
+            position: 1,
+            user_position: None,
+            generation: None,
+            changes: [((7, 0), edits)].into(),
+        }
+    }
+
+    fn record(at: f64, title: &str) -> TypedValue {
+        TypedValue::Record([(0, TypedValue::Number(at)), (1, text(title))].into())
+    }
+
+    #[test]
+    fn a_list_has_the_same_items_in_each_form() {
+        let expected = vec![Some(record(1., "one")), Some(record(2., "two"))];
+        let element = Type::Record(vec![
+            field(0, "at", scalar("number")),
+            field(1, "title", scalar("string")),
+        ]);
+        let one_array = [field(9, "list", Type::Array(Box::new(element.clone())))];
+        let array = TypedValue::Array(expected.clone());
+        let row_with_item = [field(9, "list", element)];
+        // A stored field has an ID that does not follow the order of the names.
+        let row_with_columns = [
+            field(40, "title", scalar("string")),
+            field(50, "at", scalar("number")),
+        ];
+        let columns = |at, title| [(40, text(title)), (50, TypedValue::Number(at))];
+        for (schema, edits) in [
+            (&one_array[..], vec![place(1, 0), update(1, &[(9, array)])]),
+            (
+                &row_with_item[..],
+                vec![
+                    update(2, &[(9, record(2., "two"))]),
+                    place(1, 0),
+                    place(2, 1),
+                    update(1, &[(9, record(1., "one"))]),
+                ],
+            ),
+            (
+                &row_with_columns[..],
+                vec![
+                    place(1, 0),
+                    update(1, &columns(1., "one")),
+                    place(2, 1),
+                    update(2, &columns(2., "two")),
+                ],
+            ),
+        ] {
+            let mut rows = Rows::default();
+            rows.apply(delivery(false, edits)).unwrap();
+            assert_eq!(rows.items(schema).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_change_moves_updates_and_removes_items() {
+        let schema = [
+            field(1, "at", scalar("number")),
+            field(2, "title", scalar("string")),
+        ];
+        let columns = |at, title| [(1, TypedValue::Number(at)), (2, text(title))];
+        let mut rows = Rows::default();
+        let mut next = |delta, edits| {
+            rows.apply(delivery(delta, edits)).unwrap();
+            rows.items(&schema).unwrap()
+        };
+        let one = |title| Some(record(1., title));
+        let (two, three) = (Some(record(2., "two")), Some(record(3., "three")));
+        let first = vec![
+            place(1, 0),
+            update(1, &columns(1., "one")),
+            place(2, 1),
+            update(2, &columns(2., "two")),
+        ];
+        assert_eq!(next(false, first), [one("one"), two.clone()]);
+        // A delta carries only the changed column.
+        let change = vec![place(2, 0), update(1, &[(2, text("uno"))])];
+        assert_eq!(next(true, change), [two.clone(), one("uno")]);
+        let insert = vec![place(3, 1), update(3, &columns(3., "three"))];
+        assert_eq!(next(true, insert), [two, three.clone(), one("uno")]);
+        let remove = vec![TypedEdit::Remove([2; 32]), TypedEdit::Remove([1; 32])];
+        assert_eq!(next(true, remove), [three.clone()]);
+        // A fresh baseline replaces what came before it.
+        let fresh = vec![place(3, 0), update(3, &columns(3., "three"))];
+        assert_eq!(next(false, fresh), [three]);
+        assert_eq!(next(false, vec![]), []);
+    }
+
+    #[test]
+    fn a_list_of_arrays_or_an_incomplete_row_is_an_error() {
+        let schema = [field(9, "list", Type::Array(Box::new(scalar("number"))))];
+        let array = || TypedValue::Array(vec![]);
+        for edits in [
+            vec![],
+            vec![
+                place(1, 0),
+                update(1, &[(9, array())]),
+                place(2, 1),
+                update(2, &[(9, array())]),
+            ],
+            vec![place(1, 0), update(1, &[(9, text("one"))])],
+            vec![place(1, 0)],
+        ] {
+            let mut rows = Rows::default();
+            rows.apply(delivery(false, edits)).unwrap();
+            assert!(matches!(rows.items(&schema), Err(ClientError::Protocol(_))));
+        }
+        let mut rows = Rows::default();
+        assert!(rows.apply(delivery(false, vec![place(1, 1)])).is_err());
+    }
+}

@@ -360,10 +360,7 @@ impl Client {
 
     /// Reads a window using declared field names and literal union values.
     pub async fn read_named(&self, address: &Address, options: Read) -> Result<Json> {
-        let mut handle = self
-            .outage(BusyKind::Read)
-            .retrying(|| self.read_handle(address, options.clone(), true))
-            .await?;
+        let mut handle = self.open_view(address, options, true).await?;
         handle.next_named().await
     }
 
@@ -565,8 +562,7 @@ impl Client {
         address: &Address,
         options: Read,
     ) -> ClientResult<TypedDelivery> {
-        self.outage(BusyKind::Read)
-            .retrying(|| self.read_handle(address, options.clone(), true))
+        self.open_view(address, options, true)
             .await
             .map_err(ClientError::classify)?
             .next()
@@ -587,8 +583,23 @@ impl Client {
     }
 
     async fn open_follow(&self, address: &Address, options: Read) -> Result<FollowHandle> {
-        self.outage(BusyKind::Follow)
-            .retrying(|| self.read_handle(address, options.clone(), false))
+        self.open_view(address, options, false).await
+    }
+
+    /// Opens a view for one baseline or for all its changes.
+    pub(crate) async fn open_view(
+        &self,
+        address: &Address,
+        options: Read,
+        once: bool,
+    ) -> Result<FollowHandle> {
+        let kind = if once {
+            BusyKind::Read
+        } else {
+            BusyKind::Follow
+        };
+        self.outage(kind)
+            .retrying(|| self.read_handle(address, options.clone(), once))
             .await
     }
 
@@ -650,6 +661,11 @@ pub struct FollowHandle {
 }
 
 impl FollowHandle {
+    /// The columns of a row, as the interface describes them.
+    pub(crate) fn schema(&self) -> Option<&Type> {
+        self.export.as_ref()?.rows.as_ref()
+    }
+
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
         let packet = self.packet().await.map_err(ClientError::classify)?;

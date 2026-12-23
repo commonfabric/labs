@@ -19,7 +19,6 @@ import {
 import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
-  type Column,
   decodeRows,
   type Describe,
   type Described,
@@ -34,12 +33,15 @@ import {
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
+  listItems,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
+  type ReadableExport,
   type Resolve,
   type ResultValue,
+  type RowColumns,
   type SavePattern,
   type SourceBundle,
   spacePosition,
@@ -895,14 +897,36 @@ export class RowDriver {
     return this.#connection.close();
   }
 
-  /** Reads complete windows in server order, advancing by the last row ID. */
-  async #listing<T>(
-    view: number,
-    project: (fields: ReadonlyMap<number, Column | undefined>) => T,
-  ) {
+  async #listing<T>(view: number, project: (row: RowColumns) => T) {
     const instance = await this.spaceInstance();
-    const description = await this.describe(instance);
-    const result: T[] = [];
+    const rows = await this.#all(
+      view,
+      instance,
+      await this.describe(instance),
+    );
+    return rows.map(project);
+  }
+
+  /**
+   * Reads every item of an exported list in its order. The result is the same
+   * whether the pattern delivers the list as one array or as a row per item.
+   */
+  async list(
+    view: ReadableExport,
+    { instance = this.#rootFor().instanceId }: { instance?: string } = {},
+    description?: Described,
+  ) {
+    const rows = await this.#all(
+      view.id,
+      instance,
+      description ?? await this.describe(instance),
+    );
+    return listItems(view.rows, rows);
+  }
+
+  /** Reads complete windows in server order, advancing by the last row ID. */
+  async #all(view: number, instance: string, description: Described) {
+    const result: RowColumns[] = [];
     let cursor = new Uint8Array();
     while (true) {
       const rows = await this.read(view, {
@@ -920,12 +944,12 @@ export class RowDriver {
       for (const { id } of placed) {
         const fields = updates.get(id);
         if (!fields) throw new TypeError("Missing row fields");
-        result.push(project(fields));
+        result.push(fields);
       }
       if (!rows.hasMore) return result;
       const last = placed.at(-1);
       if (!last || cursor.toHex() === last.id) {
-        throw new Error("Incomplete space listing");
+        throw new Error("Incomplete listing");
       }
       cursor = Uint8Array.fromHex(last.id);
     }

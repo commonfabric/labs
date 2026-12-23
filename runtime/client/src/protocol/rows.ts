@@ -32,8 +32,11 @@ export type RowEdit =
     readonly kind: "update";
     readonly id: string;
     readonly label?: Bytes;
-    readonly fields: ReadonlyMap<number, Column | undefined>;
+    readonly fields: RowColumns;
   };
+
+/** The columns of one row by field identifier. */
+export type RowColumns = ReadonlyMap<number, Column | undefined>;
 
 /** One row delivery bound to the interface that supplies its field types. */
 export interface RowDelivery {
@@ -312,4 +315,44 @@ export function decodeRows(
     ...selected,
     edits: readEdits(bytes, declaration.rows.fields, message.kind === "frame"),
   };
+}
+
+/**
+ * Returns the items of an exported list from all its rows in order. A pattern
+ * delivers a list as one row whose only column holds an array, or as a row per
+ * item. Such a row holds the item in its only column, or each field of the item
+ * in a column of its own. An array numbers the fields of a record in the order
+ * of their names, so an item assembled from columns has them numbered that way.
+ * An item that is itself an array is not supported, since its rows cannot be
+ * told from one array.
+ */
+export function listItems(
+  type: StructuralType,
+  rows: readonly RowColumns[],
+): readonly (ResultValue | undefined)[] {
+  if (type.kind !== "record") throw new TypeError("Expected an exported list");
+  if (type.fields.length === 1) {
+    const [column] = type.fields;
+    const values = rows.map((row) => row.get(column.id)?.value);
+    const { kind } = column.type.kind === "optional"
+      ? column.type.element
+      : column.type;
+    if (kind !== "array") return values;
+    if (values.length !== 1 || values[0]?.kind !== "array") {
+      throw new TypeError("Expected one row with an array");
+    }
+    return values[0].items;
+  }
+  const columns = type.fields.toSorted((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  );
+  return rows.map((row) => ({
+    kind: "record",
+    fields: new Map(
+      columns.flatMap(({ id }, index) => {
+        const value = row.get(id)?.value;
+        return value ? [[index, value] as const] : [];
+      }),
+    ),
+  }));
 }
