@@ -2095,6 +2095,71 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
 }
 
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    use commonfabric_core_store::{
+        log::EventOutcome,
+        sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ahead = now as i64 + 3600;
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let event = QueuedEvent {
+        ingress: 1 << 40,
+        principal: [1; 32],
+        target: vec![],
+        retry_key: None,
+        plan_hash: hash.0,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: ahead * 1000,
+        random_seed: [0; 32],
+    };
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions {
+                coarse_time_ms: ahead * 1000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    for id in 2..4 {
+        let event = click(&page, hash, &lock, "make", id);
+        let outcome = settle(&mut page, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let time = commonfabric_core_store::schema::Value::Number((ahead as f64).to_bits());
+    assert_eq!(stored(dir.path(), &lock, "count"), [time]);
+}
+
 #[tokio::test]
 async fn a_button_whose_request_has_no_destination_is_refused_alone() {
     let source = NOTES
