@@ -1028,6 +1028,11 @@ fn a_projection_names_the_function_whose_results_its_rows_share() {
     });
     let bytes = encode_executable(&plan).unwrap();
     assert_eq!(decode_executable(&bytes).unwrap(), plan);
+
+    // What the shared function reads is a dependency of the query.
+    let functions = plan.queries[&QUERY].dependencies(&plan).functions;
+    assert!(functions.contains(&FunctionId(0)));
+    assert!(functions.contains(&FunctionId(1)));
 }
 
 #[test]
