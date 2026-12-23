@@ -489,8 +489,10 @@ no open view reads its space and no turn has read it for 10 seconds. `Limits`
 bounds the images and bytes held in total, and the images held for one viewer.
 
 The consumer forwards evidence only while the session that brought it is open.
-Only a session that a router opened over the interconnect brings evidence, so a
-viewer on a direct WebSocket finds remote exports unavailable. `Route::Unknown`
+Only a session that a router opened over the interconnect brings evidence. An
+image belongs to a viewer and an authority, not to a session. A direct WebSocket
+session can therefore show the images of a routed session with the same viewer
+and authority, and finds other remote exports unavailable. `Route::Unknown`
 refuses the viewer at once, as a server that has the space does. A connector
 whose routes can trail the deployment must therefore yield no route until they
 have caught up.

@@ -26,7 +26,7 @@ use commonfabric_core_store::log::RemoteBasisEntry;
 use commonfabric_core_verify::InstalledPlan;
 use futures_util::{StreamExt, stream::BoxStream};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     convert::Infallible,
     sync::Arc,
     time::Duration,
@@ -233,18 +233,10 @@ impl Link {
 
     /// Watches the space on `server` until the stream ends.
     async fn serve(&mut self, server: String, epoch: u64) -> End {
-        let Some(evidence) = self.shared.cache().evidence(&self.name.viewer) else {
-            // The viewer's last session closed. This removes the stream.
-            return self.wanted().map_or(End::Unused, |_| End::Failed);
-        };
-        let open = Request::Open(Open {
-            space: self.name.space,
-            expected_epoch: epoch,
-            viewer_evidence: ViewerEvidence::ForwardedSession(Box::new((*evidence).clone())),
-            visited_path: self.name.path.to_vec(),
-        });
-        // Only an open session's evidence may be used, so keep none of it.
-        drop(evidence);
+        // This removes the stream if the viewer's last session has closed.
+        if self.wanted().is_none() {
+            return End::Unused;
+        }
         let connecting = self.shared.connector.connect(server);
         let (reader, writer) = match self.during(connecting).await {
             Ok(Ok(streams)) => streams,
@@ -254,6 +246,17 @@ impl Link {
             }
             Err(end) => return end,
         };
+        // Only an open session's evidence may be used, and connecting took time.
+        let Some(evidence) = self.shared.cache().evidence(&self.name.viewer) else {
+            return self.wanted().map_or(End::Unused, |_| End::Failed);
+        };
+        let open = Request::Open(Open {
+            space: self.name.space,
+            expected_epoch: epoch,
+            viewer_evidence: ViewerEvidence::ForwardedSession(Box::new((*evidence).clone())),
+            visited_path: self.name.path.to_vec(),
+        });
+        drop(evidence);
         let (requests, outgoing) = mpsc::unbounded_channel();
         let (incoming, replies) = mpsc::channel(8);
         let mut session = Session {
@@ -288,13 +291,10 @@ async fn write(mut writer: Writer, mut requests: mpsc::UnboundedReceiver<Request
         let Ok(frame) = Framed::from(request).encode() else {
             return End::Failed;
         };
-        let sent = async {
-            write_frame(&mut writer, &frame).await?;
-            writer.flush().await
-        };
-        // The source may have said why before it stopped reading.
-        if sent.await.is_err() {
-            break;
+        // If this fails, the source may have said why before it stopped
+        // reading. Otherwise its silence ends the session.
+        if write_frame(&mut writer, &frame).await.is_ok() {
+            let _ = writer.flush().await;
         }
     }
     std::future::pending().await
@@ -306,9 +306,8 @@ async fn read(mut reader: Reader, replies: mpsc::Sender<(Reply, usize)>) -> End 
         let Ok(framed) = Framed::decode(&frame) else {
             break;
         };
-        if replies.send((framed.message, frame.len())).await.is_err() {
-            break;
-        }
+        // The session outlives this.
+        let _ = replies.send((framed.message, frame.len())).await;
     }
     drop(replies);
     std::future::pending().await
@@ -369,15 +368,16 @@ impl Session<'_> {
                         self.sync()?;
                         self.renew();
                     }
-                    // The source ends the stream itself, unless a newer server
-                    // has the space and this one does not know.
-                    Event::Rerouted => {
-                        if let Some(Route::Serving { epoch, .. }) = &self.link.route
-                            && *epoch > self.epoch
-                        {
+                    Event::Rerouted => match &self.link.route {
+                        Some(Route::Unknown) => return Err(End::Refused),
+                        // A newer server has the space, and this one may not
+                        // know.
+                        Some(Route::Serving { epoch, .. }) if *epoch > self.epoch => {
                             return Err(End::Again);
                         }
-                    }
+                        // The source ends the stream itself.
+                        _ => (),
+                    },
                 },
                 reply = self.replies.recv() => {
                     let (reply, bytes) = reply.ok_or(End::Failed)?;
@@ -498,7 +498,11 @@ impl Session<'_> {
             }
             Reply::PlanData { plan_hash, bytes } => {
                 let shared = self.link.shared.clone();
-                for hash in self.plans.receive(&shared, plan_hash, bytes).await? {
+                for hash in self
+                    .plans
+                    .receive(&shared, plan_hash, bytes, self.next_watch)
+                    .await?
+                {
                     self.send(Request::Plan { plan_hash: hash });
                 }
                 self.show()
@@ -547,19 +551,46 @@ impl Session<'_> {
                 End::Failed
             }
             EndReason::OverBudget => {
-                // The source answers watches in order, so it stopped at the
-                // first without an answer. If each has one, an image grew, and
-                // the next stream stops at it.
-                let mut watches = self.watches.values();
-                let Some(watching) = watches.find(|watching| !watching.answered) else {
+                let oversized = self.oversized();
+                if oversized.is_empty() {
                     return End::Failed;
-                };
+                }
                 let now = Instant::now();
-                self.link.shared.cache().fail(&watching.key, now);
+                let mut cache = self.link.shared.cache();
+                for key in &oversized {
+                    cache.fail(key, now);
+                }
+                drop(cache);
                 self.link.shared.changed(self.link.name.space);
                 End::Again
             }
             EndReason::Moving | EndReason::Closing => End::Failed,
+        }
+    }
+
+    /// The images that the source could not send, or whose plans it could not.
+    /// It answers requests in order, so it stopped at the first without an
+    /// answer. If each has one, an image grew, and the next stream stops at it.
+    fn oversized(&self) -> Vec<ImageKey> {
+        let watch = self.watches.iter().find(|(_, watch)| !watch.answered);
+        let plan = self.plans.asked.values().min();
+        match (watch, plan) {
+            (Some((id, watch)), plan) if plan.is_none_or(|next_watch| id < next_watch) => {
+                vec![watch.key.clone()]
+            }
+            // An import does not say which image needs it.
+            (_, Some(_)) => {
+                let lacks = |watch: &&Watching| {
+                    let image = watch.ready.as_ref().map(|(image, _)| image);
+                    image.is_some_and(|image| {
+                        let plan = image.provider_plan_hash;
+                        !self.plans.installed.contains_key(&plan)
+                    })
+                };
+                let waiting = self.watches.values().filter(lacks);
+                waiting.map(|watch| watch.key.clone()).collect()
+            }
+            _ => vec![],
         }
     }
 
@@ -574,11 +605,14 @@ impl Session<'_> {
     /// Shows every image that the last renewal confirmed, once their plans are
     /// here.
     fn show(&mut self) -> Result<(), End> {
-        let Some((cut, sent)) = self.confirmed else {
-            return Ok(());
-        };
+        // A plan is asked for only here, and until the last one has come the
+        // confirmation stays.
+        let (cut, sent) = self.confirmed.expect("A confirmation");
         let shared = self.link.shared.clone();
-        for hash in self.plans.request(&shared, self.missing())? {
+        for hash in self
+            .plans
+            .request(&shared, self.missing(), self.next_watch)?
+        {
             self.send(Request::Plan { plan_hash: hash });
         }
         if !self.plans.asked.is_empty() {
@@ -676,8 +710,8 @@ fn received(image: Image, plan: Arc<InstalledPlan>, wanted: &BTreeSet<String>) -
 struct Plans {
     /// Each plan the source sent, or `None` for one that does not verify.
     installed: BTreeMap<PlanHash, Option<Arc<InstalledPlan>>>,
-    /// Requested and not yet here.
-    asked: BTreeSet<PlanHash>,
+    /// Requested and not yet here, with the ID of the next watch at the time.
+    asked: BTreeMap<PlanHash, u64>,
     /// Here, but with imports that are not.
     held: BTreeMap<PlanHash, (Vec<u8>, BTreeSet<PlanHash>)>,
 }
@@ -692,6 +726,7 @@ impl Plans {
         &mut self,
         shared: &Shared,
         wanted: BTreeSet<PlanHash>,
+        next_watch: u64,
     ) -> Result<Vec<PlanHash>, End> {
         let mut request = Vec::new();
         for hash in wanted {
@@ -700,7 +735,8 @@ impl Plans {
             }
             if let Some(plan) = shared.cache().plan(hash) {
                 self.installed.insert(hash, Some(plan));
-            } else if self.asked.insert(hash) {
+            } else if let Entry::Vacant(slot) = self.asked.entry(hash) {
+                slot.insert(next_watch);
                 request.push(hash);
             }
         }
@@ -717,9 +753,10 @@ impl Plans {
         shared: &Shared,
         hash: PlanHash,
         bytes: Vec<u8>,
+        next_watch: u64,
     ) -> Result<Vec<PlanHash>, End> {
         // Decoding the message has checked that the bytes have this hash.
-        if !self.asked.remove(&hash) {
+        if self.asked.remove(&hash).is_none() {
             return Err(End::Failed);
         }
         let imports = match decode_executable(&bytes) {
@@ -729,7 +766,7 @@ impl Plans {
                 BTreeSet::new()
             }
         };
-        let request = self.request(shared, imports.clone())?;
+        let request = self.request(shared, imports.clone(), next_watch)?;
         if !self.installed.contains_key(&hash) {
             self.held.insert(hash, (bytes, imports));
         }
@@ -767,16 +804,12 @@ async fn install(
         let imports: Vec<_> = imports.iter().map(Arc::as_ref).collect();
         InstalledPlan::install_with_imports(&bytes, hash, &imports)
     });
-    match installed.await {
-        Ok(Ok(plan)) => Some(Arc::new(plan)),
-        Ok(Err(error)) => {
-            crate::auth::log_error("Refused a plan from another server", format!("{error:?}"));
-            None
-        }
+    let error = match installed.await {
+        Ok(Ok(plan)) => return Some(Arc::new(plan)),
+        Ok(Err(error)) => format!("{error:?}"),
         // The runtime is stopping, or the verifier panicked.
-        Err(error) => {
-            crate::auth::log_error("Cannot verify a plan from another server", error);
-            None
-        }
-    }
+        Err(error) => error.to_string(),
+    };
+    crate::auth::log_error("Refused a plan from another server", error);
+    None
 }

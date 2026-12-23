@@ -976,6 +976,12 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
 }
 
 #[test]
+fn a_directory_that_has_closed_watches_nothing() {
+    let arrivals = Arrivals(Weak::new());
+    assert!(!arrivals.watched(ELSEWHERE, PrincipalId([1; 32]), [2; 32]));
+}
+
+#[test]
 fn a_peer_request_inside_a_turn_panics() {
     assert_not_in_turn();
     let turn = Active::enter();

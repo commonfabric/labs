@@ -662,3 +662,28 @@ async fn a_cycle_across_servers_is_refused_without_asking() {
     assert_eq!(pair.cluster.opened().len(), 1);
     pair.stop().await;
 }
+
+/// Without a gate every space is this server's own, so no read would ever
+/// leave it.
+#[tokio::test]
+async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("public")).unwrap();
+    let peers = Arc::new(Peers(Arc::default()));
+    let remote = RemoteExports::new(peers, Limits::default());
+    let auth = Auth::new(key(DEPLOYMENT), SessionConfig::default()).unwrap();
+    let served = serve_directory(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        dir.path().join("public"),
+        auth.with_remote_view(Arc::new(remote)),
+        dir.path().join("directory"),
+        CreationPolicy::default(),
+        Default::default(),
+        std::future::pending(),
+    );
+    let refused = served.await.unwrap_err().to_string();
+    assert!(
+        refused.contains("needs a directory with a gate"),
+        "{refused}"
+    );
+}

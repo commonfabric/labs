@@ -41,6 +41,8 @@ struct Cluster {
     wakes: mpsc::UnboundedSender<SpaceId>,
     /// Whether to fail requests to wake a space.
     asleep: watch::Receiver<bool>,
+    /// Whether connections and wakes take until this changes.
+    slow: watch::Receiver<bool>,
 }
 
 impl PeerConnector for Cluster {
@@ -68,13 +70,20 @@ impl PeerConnector for Cluster {
         let (near, far) = duplex(1 << 20);
         self.streams.send((server, far)).unwrap();
         let (reader, writer) = split(near);
-        async { Ok((Box::new(reader) as Reader, Box::new(writer) as Writer)) }.boxed()
+        let mut slow = self.slow.clone();
+        async move {
+            let _ = slow.wait_for(|slow| !slow).await;
+            Ok((Box::new(reader) as Reader, Box::new(writer) as Writer))
+        }
+        .boxed()
     }
 
     fn wake(&self, space: SpaceId) -> BoxFuture<'static, io::Result<()>> {
         self.wakes.send(space).unwrap();
         let asleep = *self.asleep.borrow();
+        let mut slow = self.slow.clone();
         async move {
+            let _ = slow.wait_for(|slow| !slow).await;
             if asleep {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -89,6 +98,7 @@ struct Consumer {
     route: watch::Sender<Option<Route>>,
     down: watch::Sender<bool>,
     asleep: watch::Sender<bool>,
+    slow: watch::Sender<bool>,
     streams: mpsc::UnboundedReceiver<(String, DuplexStream)>,
     wakes: mpsc::UnboundedReceiver<SpaceId>,
     session: Arc<ForwardedSession>,
@@ -117,6 +127,7 @@ impl Consumer {
         let (route, routes) = watch::channel(route);
         let (down, refusing) = watch::channel(false);
         let (asleep, sleeping) = watch::channel(false);
+        let (slow, slowed) = watch::channel(false);
         let (streams, opened) = mpsc::unbounded_channel();
         let (wakes, woken) = mpsc::unbounded_channel();
         let connector = Arc::new(Cluster {
@@ -125,6 +136,7 @@ impl Consumer {
             streams,
             wakes,
             asleep: sleeping,
+            slow: slowed,
         });
         let view = RemoteExports::new(connector, Limits::default());
         let session = Arc::new(ForwardedSession {
@@ -145,6 +157,7 @@ impl Consumer {
             route,
             down,
             asleep,
+            slow,
             streams: opened,
             wakes: woken,
             session,
@@ -538,6 +551,55 @@ async fn a_moved_space_is_followed_to_its_new_server() {
     drop(source);
 }
 
+/// XSPACE-25. A server that neither accepts nor refuses holds nothing up for
+/// longer than a lease.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_never_opens_is_given_up() {
+    let mut consumer = Consumer::serving();
+    consumer.slow.send_replace(true);
+    consumer.view.need(key(1));
+    let start = Instant::now();
+    assert_eq!(consumer.streams.recv().await.unwrap().0, "one");
+    consumer.read_for(10).await;
+    // A route that says the same again changes nothing.
+    consumer.route.send_replace(Some(serving("one", 1)));
+    consumer.read_for(4).await;
+    assert!(consumer.streams.is_empty());
+    assert_eq!(consumer.streams.recv().await.unwrap().0, "one");
+    assert!(start.elapsed() >= LEASE);
+
+    // Another route does not wait for it, and neither does one from a wake.
+    consumer.route.send_replace(Some(serving("two", 2)));
+    assert_eq!(consumer.streams.recv().await.unwrap().0, "two");
+    consumer.route.send_replace(Some(Route::Parked));
+    consumer.wakes.recv().await;
+    let start = Instant::now();
+    consumer.view.need(key(1));
+    consumer.read_for(14).await;
+    assert!(consumer.wakes.is_empty());
+    consumer.wakes.recv().await;
+    assert!(start.elapsed() >= LEASE);
+    consumer.route.send_replace(Some(serving("three", 3)));
+    assert_eq!(consumer.streams.recv().await.unwrap().0, "three");
+}
+
+/// XSPACE-24. A plan that comes after the lease cannot bring its image back.
+#[tokio::test(start_paused = true)]
+async fn a_plan_later_than_its_images_lease_shows_nothing() {
+    let mut consumer = Consumer::serving();
+    consumer.view.need(key(1));
+    let mut source = consumer.accept().await;
+    source.watched(1).await;
+    source.image(1, "Ada", 5).await;
+    source.renewed(5).await;
+    source.asked().await;
+    consumer.read_for(16).await;
+    let (bytes, plan_hash) = PLAN.clone();
+    source.send(Reply::PlanData { plan_hash, bytes }).await;
+    assert!(consumer.pending(1).await);
+    consumer.accept().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_newer_epoch_is_tried_at_once_and_an_older_one_after_a_delay() {
     let mut consumer = Consumer::serving();
@@ -591,12 +653,19 @@ async fn a_parked_space_is_woken_until_its_route_arrives() {
 
 #[tokio::test(start_paused = true)]
 async fn a_space_without_a_server_answers_by_its_route() {
-    let mut consumer = Consumer::new(None);
+    let consumer = Consumer::new(None);
     consumer.view.need(key(1));
     assert!(consumer.pending(1).await);
     // ADDR-15. An absent space looks like a forbidden one.
     consumer.route.send_replace(Some(Route::Unknown));
     assert!(consumer.refused(1).await);
+
+    // So does one that is deleted while its server still answers.
+    let mut consumer = Consumer::serving();
+    let mut source = consumer.shown("Ada").await;
+    consumer.route.send_replace(Some(Route::Unknown));
+    assert!(consumer.refused(1).await);
+    assert!(source.closed().await);
 
     consumer.route.send_replace(Some(Route::Down));
     consumer.view.need(key(2));
@@ -668,6 +737,29 @@ async fn an_image_over_budget_is_left_out_of_the_next_stream() {
     source.end(EndReason::OverBudget).await;
     let mut source = consumer.accept().await;
     source.watched(1).await;
+}
+
+/// A plan too large to send costs the images that need it and no other.
+#[tokio::test(start_paused = true)]
+async fn an_image_whose_plan_is_over_budget_is_left_out_of_the_next_stream() {
+    let mut consumer = Consumer::serving();
+    let mut source = consumer.shown("Ada").await;
+    consumer.view.need(key(2));
+    source.watched(2).await;
+    let mut other = image(2, 1, 6, &[("name", "Bob")]);
+    other.provider_plan_hash = PlanHash([8; 32]);
+    source.send(Reply::Image(Box::new(other))).await;
+    source.renewed(6).await;
+    assert_eq!(source.asked().await, PlanHash([8; 32]));
+    // The source had not come to this watch when it met the plan.
+    consumer.view.need(key(3));
+    source.watched(3).await;
+    source.end(EndReason::OverBudget).await;
+    assert!(consumer.unavailable(2).await);
+    assert_eq!(consumer.name(1).await.as_deref(), Some("Ada"));
+    let mut source = consumer.accept().await;
+    source.watched(1).await;
+    source.watched(3).await;
 }
 
 /// The plan of a pattern that uses another, and the plan it imports.
@@ -860,7 +952,11 @@ async fn a_stream_that_nobody_reads_is_closed() {
         }
         break;
     }
+    // The source sent this before it learned that the watch had ended.
+    source.image(2, "Cleo", 9).await;
     source.renewed(9).await;
+    assert!(!matches!(consumer.get(2).await, RemoteLookup::Ready(image)
+        if image.cut.position == 9));
     drop(consumer.session);
     assert!(source.closed().await);
     assert!(consumer.streams.is_empty());
@@ -879,6 +975,18 @@ async fn a_viewer_whose_session_ends_before_a_stream_opens_opens_none() {
         consumer.view.get(&key(1)),
         RemoteLookup::Unavailable
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_viewer_whose_session_ends_while_a_stream_opens_sends_no_evidence() {
+    let mut consumer = Consumer::serving();
+    consumer.slow.send_replace(true);
+    consumer.view.need(key(1));
+    let (_, mut stream) = consumer.streams.recv().await.unwrap();
+    drop(consumer.session);
+    consumer.slow.send_replace(false);
+    let sent = read_frame(&mut stream, MAX_FRAME_BYTES).await.unwrap();
+    assert!(sent.is_none());
 }
 
 #[tokio::test(start_paused = true)]

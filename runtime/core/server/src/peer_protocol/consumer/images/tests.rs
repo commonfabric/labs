@@ -198,9 +198,10 @@ fn a_refused_image_is_gone_at_once_and_asked_for_again_a_lease_later() {
     assert!(held.cache.entries.is_empty() && held.cache.counts.is_empty());
 }
 
-/// XSPACE-19. The images of a space never mix two epochs or generations.
+/// XSPACE-19. A viewer's images of a space never mix two epochs or
+/// generations.
 #[test]
-fn a_newer_epoch_or_generation_replaces_every_older_image() {
+fn a_newer_epoch_or_generation_replaces_every_older_image_of_its_viewer() {
     let (mut held, one) = (Held::new(), key(1));
     // Another path leads to a stream of its own.
     let two = ImageKey {
@@ -211,11 +212,21 @@ fn a_newer_epoch_or_generation_replaces_every_older_image() {
     assert_ne!(first, second);
     held.show(&first, &[&one], at(1, 0, 9));
     held.show(&second, &[&two], at(1, 0, 9));
+    // Someone else's stream has not met the new server yet.
+    let bob = session();
+    let theirs = ImageKey {
+        viewer: PrincipalId([3; 32]),
+        ..key(1)
+    };
+    held.cache.admit(viewer(&theirs), &bob);
+    let third = held.need(&theirs);
+    held.show(&third, &[&theirs], at(1, 0, 9));
 
     // The position may go back, because a restore loses commits.
     assert!(held.show(&first, &[&one], at(2, 1, 3)));
     assert_eq!(held.cut(&one), Some(at(2, 1, 3)));
     assert!(held.pending(&two));
+    assert_eq!(held.cut(&theirs), Some(at(1, 0, 9)));
 
     // The server that had the space before still answers.
     let old = [(two.clone(), (image(), 100))].into();
@@ -235,6 +246,30 @@ fn a_newer_epoch_or_generation_replaces_every_older_image() {
 }
 
 #[test]
+fn an_answer_that_shows_nothing_rules_out_no_other() {
+    let (mut held, one) = (Held::new(), key(1));
+    let stream = held.need(&one);
+    let answer = |held: &mut Held, until| {
+        let newer = at(2, 0, 1);
+        held.cache
+            .publish(&stream, newer, until, BTreeMap::new(), [], held.now)
+    };
+    // One that came too late, and one for an image that is not wanted now.
+    let now = held.now;
+    assert_eq!(answer(&mut held, now), Err(Outdated));
+    held.cache.refuse(&one, now);
+    // An image given up while its refusal was on the way stays away.
+    held.cache.refuse(&key(2), now);
+    assert!(held.pending(&key(2)));
+    assert_eq!(answer(&mut held, now + LEASE), Ok(false));
+
+    held.now += LEASE;
+    held.cache.wanted(&stream, false, held.now);
+    let stream = held.need(&one);
+    assert!(held.show(&stream, &[&one], at(1, 0, 5)));
+}
+
+#[test]
 fn a_renewal_moves_unchanged_images_to_its_cut_without_waking_their_readers() {
     let (mut held, one, two) = (Held::new(), key(1), key(2));
     let stream = held.need(&one);
@@ -251,6 +286,8 @@ fn a_renewal_moves_unchanged_images_to_its_cut_without_waking_their_readers() {
     assert!(held.renew(&stream, &[&one, &two], at(1, 0, 7)));
     held.cache.need(&one, held.now);
     assert!(!held.renew(&stream, &[&one], at(1, 0, 7)));
+    assert!(held.renew(&stream, &[&one], at(1, 0, 8)));
+    assert!(!held.renew(&stream, &[&one], at(1, 0, 9)));
 }
 
 /// XSPACE-26. An image that nobody reads stops being renewed.

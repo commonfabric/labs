@@ -7,7 +7,8 @@
 //!   renewal that confirmed it. A late answer shortens that time.
 //! - A refusal removes an image at once, and only a later answer to a new
 //!   request brings one back.
-//! - The images of one space all come from its newest epoch and generation.
+//! - The images one viewer has of a space all come from the newest epoch and
+//!   generation that viewer was shown.
 
 use super::super::stream::MAX_WATCHES;
 use crate::directory::remote::{Cut, ExportImage, ImageKey, RemoteLookup};
@@ -160,8 +161,9 @@ pub(super) struct Cache {
     /// How many `entries` each viewer has.
     counts: BTreeMap<Viewer, usize>,
     bytes: usize,
-    /// The newest epoch and generation confirmed of each space held.
-    newest: BTreeMap<SpaceId, (u64, u64)>,
+    /// The newest epoch and generation confirmed of each space, for each
+    /// viewer who has an image of it.
+    newest: BTreeMap<(SpaceId, Viewer), (u64, u64)>,
     /// Spaces whose images found no room.
     starved: BTreeSet<SpaceId>,
     plans: BTreeMap<PlanHash, Weak<InstalledPlan>>,
@@ -364,9 +366,7 @@ impl Cache {
 
     fn remove(&mut self, key: &ImageKey) {
         self.leave(key);
-        let Some(entry) = self.entries.remove(key) else {
-            return;
-        };
+        let entry = self.entries.remove(key).expect("An entry");
         self.bytes -= entry.answer.bytes();
         let count = self.counts.get_mut(&viewer(key)).expect("A count");
         *count -= 1;
@@ -438,15 +438,19 @@ impl Cache {
         now: Instant,
     ) -> Result<bool, Outdated> {
         let tenure = (cut.epoch, cut.generation);
-        let newest = self.newest.entry(name.space).or_insert(tenure);
-        if tenure < *newest || until <= now {
+        let of = (name.space, name.viewer);
+        let newest = self.newest.get(&of).copied();
+        if newest > Some(tenure) || until <= now {
             return Err(Outdated);
         }
-        let replaced = std::mem::replace(newest, tenure) < tenure;
-        let mut changed = replaced && self.forget_older(name.space, tenure);
-        if let Some(stream) = self.streams.get_mut(name) {
-            stream.unreachable = false;
-        }
+        let stream = self.streams.get_mut(name);
+        let Some(stream) = stream.filter(|stream| !stream.keys.is_empty()) else {
+            return Ok(false);
+        };
+        stream.unreachable = false;
+        self.newest.insert(of, tenure);
+        let mut changed =
+            newest.is_some_and(|newest| newest < tenure) && self.forget_older(name, tenure);
         let on_stream = |cache: &Self, key: &ImageKey| {
             let entry = cache.entries.get(key);
             entry.is_some_and(|entry| entry.stream.as_ref() == Some(name))
@@ -481,6 +485,8 @@ impl Cache {
             };
             let moved = image.cut != cut;
             changed |= moved && entry.awaited;
+            // The same cut is not the newer one that a turn asked for.
+            let awaited = !moved && entry.awaited;
             let image = if moved {
                 Arc::new(ExportImage {
                     cut,
@@ -498,17 +504,19 @@ impl Cache {
                     until,
                 },
             );
+            self.entries.get_mut(&key).expect("An entry").awaited = awaited;
         }
         Ok(changed)
     }
 
-    /// Drops the images of `space` from before `tenure`.
-    fn forget_older(&mut self, space: SpaceId, tenure: (u64, u64)) -> bool {
+    /// Drops the images that `name`'s viewer has of its space from before
+    /// `tenure`.
+    fn forget_older(&mut self, name: &StreamKey, tenure: (u64, u64)) -> bool {
         let older: Vec<_> = self
             .entries
             .iter()
             .filter(|(key, entry)| {
-                key.space == space
+                (key.space, viewer(key)) == (name.space, name.viewer)
                     && matches!(&entry.answer, Answer::Ready { image, .. }
                         if (image.cut.epoch, image.cut.generation) < tenure)
             })
@@ -583,8 +591,9 @@ impl Cache {
         if self.entries.len() < self.limits.images {
             changed.append(&mut self.starved);
         }
-        let spaces: BTreeSet<_> = self.entries.keys().map(|key| key.space).collect();
-        self.newest.retain(|space, _| spaces.contains(space));
+        let held = self.entries.keys().map(|key| (key.space, viewer(key)));
+        let held: BTreeSet<_> = held.collect();
+        self.newest.retain(|of, _| held.contains(of));
         self.plans.retain(|_, plan| plan.strong_count() > 0);
         self.lapse = self
             .entries
