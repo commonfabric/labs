@@ -8,7 +8,7 @@ use commonfabric_core_store::log::{PlaneRecord, read_batch};
 const LIMIT: u64 = 64;
 
 /// The rules that one space remembers. Forgetting them costs an evaluation.
-const ENTRIES: usize = 4096;
+pub(super) const ENTRIES: usize = 4096;
 
 /// How far the store had changed when an evaluation began.
 #[derive(Clone, Copy)]

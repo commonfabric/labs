@@ -2609,13 +2609,14 @@ impl Shared {
                     instance,
                 }
                 .handle();
+                let mut creators = live.application.creators.values();
                 let retained = live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
-                });
+                }) || creators.any(|creator| creator.reads(peer, handle.as_bytes()));
                 retained && entry.current(self.heads.get(source).as_ref())
             });
         let mut watchers = self.watchers.lock().unwrap();
@@ -5881,6 +5882,8 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod creator;
+
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},
@@ -13761,11 +13764,29 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
+            Self::install_bound(directory, peer, code, None, edit).await
+        }
+
+        /// Binds the only instance input of the pattern to the instance of
+        /// `provider`, which is in another space.
+        async fn install_bound(
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            code: &str,
+            provider: Option<&RuleSpace>,
+            edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
+        ) -> HostResult<Self> {
             use commonfabric_core_compiler::{
                 CompileRequest, CompileResponse, LockMode, compile_in_process,
             };
+            use commonfabric_core_exec::space_instance::admin::{
+                Creation, InitialState, instance_interface,
+            };
             use commonfabric_core_ir::plan;
-            let (id, _) = create_space(directory, peer)?;
+            use commonfabric_core_store::instances::{
+                Binding, ExternalInstance, InstanceSource, Source,
+            };
+            let (id, _) = create_seeded(directory, peer, 3 + u8::from(provider.is_some()))?;
             let request = CompileRequest {
                 entry: "main.tsx".into(),
                 modules: [("main.tsx".into(), code.into())].into(),
@@ -13796,16 +13817,50 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(peer.session, lineage, request, compiled)?;
             let created = crate::lifecycle::now();
+            let mut bindings = BTreeMap::new();
+            let mut external = vec![];
+            if let Some(provider) = provider {
+                let address = ExternalInstance {
+                    space: provider.id,
+                    instance: commonfabric_core_ir::identity::Id::from_bytes(provider.instance),
+                };
+                let mut inputs = plan.inputs.iter();
+                let (&input, interface) = inputs
+                    .find_map(|(id, slot)| Some((id, instance_interface(&plan, slot)?)))
+                    .unwrap();
+                let source = Source::Instance(InstanceSource {
+                    instance: *address.handle().as_bytes(),
+                    provider: provider.hash,
+                    consumer: hash,
+                    input: input.0,
+                    interface: interface.0,
+                    label: 0,
+                });
+                let binding = Binding {
+                    source,
+                    fields: Default::default(),
+                    allow_skip: false,
+                };
+                bindings.insert(input, binding);
+                external.push(address);
+            }
+            let creation = Creation {
+                session: peer.session,
+                lineage,
+                bindings: &bindings,
+                is_root: false,
+                now_ms: created as i64,
+                operation: Some((&[33; 32], live.position + 1)),
+            };
+            let state = InitialState {
+                external,
+                descriptor: None,
+                members: vec![],
+                rows: vec![],
+            };
             let instance = *live
                 .core
-                .instantiate_event(
-                    peer.session,
-                    lineage,
-                    &Default::default(),
-                    false,
-                    created as i64,
-                    Some((&[33; 32], live.position + 1)),
-                )
+                .instantiate_with(creation, |_, _| Ok(Some(state)))
                 .unwrap()
                 .instance_id
                 .as_bytes();

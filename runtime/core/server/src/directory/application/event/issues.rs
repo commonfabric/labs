@@ -605,18 +605,48 @@ impl Live {
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
         let id = Id::from_bytes(instance);
-        let writes = |&creator: &PrincipalId| self.core.role(creator).is_some_and(Role::can_write);
-        let Some(creator) = self.core.instance_creator(id).filter(writes) else {
+        let Some(creator) = self.core.instance_creator(id) else {
             return Ok(None);
         };
-        if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
+        if !self.core.role(creator).is_some_and(Role::can_write)
+            || !reads_instance(&mut self.reader.borrow_mut(), id, creator)?
+        {
+            if let Some(creator) = self.application.creators.get_mut(&creator) {
+                creator.reads.retain(|(reader, _), _| *reader != instance);
+            }
             return Ok(None);
         }
-        let peer = match self.application.creators.entry(creator) {
-            Entry::Occupied(peer) => peer.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Peer::detached(creator)?),
+        let entry = match self.application.creators.entry(creator) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Creator {
+                peer: Peer::detached(creator)?,
+                reads: Default::default(),
+            }),
         };
-        Ok(Some((creator, peer.clone())))
+        Ok(Some((creator, entry.peer.clone())))
+    }
+
+    /// Records which instances of other spaces a rule read in the server's own
+    /// session, so that their rows are kept until they change.
+    fn record_reads(
+        &mut self,
+        peer: Option<&Peer>,
+        rule: ([u8; 32], RuleId),
+        projected: &Projection,
+    ) {
+        let Some(peer) = peer else { return };
+        let creator = self.application.creators.get_mut(&peer.session.principal);
+        let Some(creator) = creator.filter(|creator| creator.peer.id == peer.id) else {
+            return;
+        };
+        creator.reads.remove(&rule);
+        let remote = self.application.remote_dependencies.get_mut();
+        if !remote.is_disjoint(&projected.dependencies) {
+            if creator.reads.len() >= settled::ENTRIES {
+                creator.reads.clear();
+            }
+            creator.reads.insert(rule, projected.dependencies.clone());
+        }
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
@@ -745,6 +775,7 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
+                self.record_reads(peer, (instance, id), &projected);
                 let Sent {
                     events,
                     failed: rows,

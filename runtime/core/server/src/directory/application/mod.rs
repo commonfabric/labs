@@ -71,6 +71,21 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// The server's own session for the creator of instances, and what their rules
+/// read. It has no subscription that says so.
+pub(super) struct Creator {
+    peer: Arc<Peer>,
+    /// The instances of other spaces that each rule last read.
+    reads: BTreeMap<([u8; 32], RuleId), std::collections::BTreeSet<[u8; 32]>>,
+}
+
+impl Creator {
+    /// Whether a rule that runs in the session `peer` last read `instance`.
+    pub(super) fn reads(&self, peer: [u8; 32], instance: &[u8; 32]) -> bool {
+        self.peer.id == peer && self.reads.values().any(|read| read.contains(instance))
+    }
+}
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -81,8 +96,8 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
-    /// The server's own session for each creator whose rules have run.
-    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
+    /// Each creator whose rules have run.
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Creator>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
