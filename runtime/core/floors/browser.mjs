@@ -404,7 +404,7 @@ function readCheckout() {
   const head = git(["rev-parse", "HEAD"]);
   const status = git(["--no-optional-locks", "status", "--porcelain"]);
   return {
-    revision: head.stdout.trim(),
+    revision: (head.stdout ?? "").trim(),
     dirty: head.status !== 0 || status.status !== 0 ||
       status.stdout.length > 0,
   };
