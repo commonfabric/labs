@@ -6,7 +6,7 @@ use commonfabric_core_ir::identity::Id;
 
 const SOURCE: &str = r#"
 import { handler, pattern, type PatternState, type Principal } from "@commonfabric/pattern-language";
-interface Person { name: string }
+interface Person { name: string; status: "open" }
 interface Task {
   name: string; number: number; status: "open" | "done";
   owner: Person; by: Principal; parent?: Task; due?: number;
@@ -60,7 +60,11 @@ impl Lookup {
             labels,
         };
         for id in 0..tasks {
-            lookup.insert("people", id, [("name", text("p", id))]);
+            let fields = [
+                ("name", text("p", id)),
+                ("status", Value::Text("open".into())),
+            ];
+            lookup.insert("people", id, fields);
         }
         for id in 0..tasks {
             let number = Value::Number(Number::new(id.into()));
@@ -362,6 +366,11 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "(_, s) => s.tasks.filter((t) => t.status === (OPEN)).length",
             "name",
         ),
+        (
+            "Person",
+            "({ key }, s) => s.tasks.filter((t) => t.status === key.status).length",
+            "person",
+        ),
         (name, "({ key }, s) => named(s.tasks, key) === undefined ? 0 : 1", "name"),
         (
             "Task",
@@ -482,14 +491,53 @@ fn a_lookup_has_the_labels_of_every_row_it_compares() {
     }
 }
 
+/// Lookups by a field of a person. The type of a person's status has one
+/// value, which is a case of a task's status.
+const BY_FIELD: [&str; 2] = ["t.name === key.name", "t.status === key.status"];
+
+#[test]
+fn a_lookup_has_the_label_of_the_value_it_looks_up() {
+    for test in BY_FIELD {
+        let handler = format!("({{ key }}, s) => s.tasks.filter((t) => {test}).length");
+        let mut lookup = Lookup::new("Person", &handler, 8);
+        let key = key(&lookup, "person");
+        let public = lookup.labels.public();
+        assert_eq!(lookup.run(key.clone()).result.unwrap().label, public);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        let Value::Reference(Reference::Row(person)) = &key else {
+            panic!("{key:?}");
+        };
+        for field in lookup
+            .world
+            .rows
+            .get_mut(person)
+            .unwrap()
+            .fields
+            .values_mut()
+        {
+            field.label = secret.clone();
+        }
+        assert_eq!(lookup.run(key).result.unwrap().label, secret, "{test}");
+    }
+}
+
 #[test]
 fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
-    let handler = "({ key }, s) => {
-        for (const t of s.tasks) s.tasks.remove(t);
-        return s.tasks.filter((t) => t.name === key.name).length;
-    }";
-    let mut lookup = Lookup::new("Task", handler, 8);
-    let key = key(&lookup, "task");
-    assert!(lookup.run(key.clone()).result.is_err());
-    assert!(lookup.expected(key).result.is_err());
+    for test in BY_FIELD {
+        let handler = format!(
+            "({{ key }}, s) => {{
+                for (const t of s.tasks) s.tasks.remove(t);
+                for (const p of s.people) s.people.remove(p);
+                return s.tasks.filter((t) => {test}).length;
+            }}"
+        );
+        let mut lookup = Lookup::new("Person", &handler, 8);
+        let key = key(&lookup, "person");
+        assert!(lookup.run(key.clone()).result.is_err(), "{test}");
+        assert!(lookup.expected(key).result.is_err(), "{test}");
+    }
 }

@@ -8238,8 +8238,9 @@ fn a_lookup_that_reads_every_row_gets_a_notice() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface Item { name:string; count:number; done:boolean; kind:"a"|"b"; next?:Item }
+interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
-interface Event { name:string; maybe?:string; row:Item; other?:Item }
+interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
@@ -8273,6 +8274,8 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.count===(1))", None),
         ("s.items.find((r)=>r.name===WANTED)", None),
         ("s.items.find((r)=>r.kind===FIRST)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.first)", None),
+        ("s.items.find((r)=>r.kind===e.kinds.same)", None),
         ("byName(s.items,e.name)", None),
         ("byName(s.items,'x')", None),
         ("s.items.filter((r)=>r.done)", Some(tests)),

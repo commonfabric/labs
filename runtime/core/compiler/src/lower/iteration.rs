@@ -870,28 +870,24 @@ impl<'a> Lower<'a, '_> {
         let mut candidate = f.clone_with_budget(self.graph.budget)?;
         for (field, value, ty) in pairs {
             let start = candidate.block.instructions.len();
-            let bound = match self.graph.checked(&f.file, value.span())? {
+            let checked = self.graph.checked(&f.file, value.span())?.clone();
+            match checked {
                 Ty::Undefined => return Ok(Lookup::Scan(SCAN_ABSENT)),
                 Ty::Optional(_) => return Ok(Lookup::Scan(SCAN_OPTIONAL)),
-                // One case of the field's own union.
-                Ty::Literal(name)
-                    if matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. }) =>
-                {
-                    let tag = self.enum_tag(f, ty, name)?;
-                    let constant = self.constant(ty, Literal::Enum { tag });
-                    candidate.push(ty, Operation::Constant { constant }, Trace::new())
-                }
-                // The checker can know that a value is present although its
-                // declaration allows `undefined`.
-                _ => {
-                    let read = self.expr(&mut candidate, value)?;
-                    self.present(&mut candidate, read)?
-                }
-            };
+                _ => {}
+            }
+            // The checker can know that a value is present although its
+            // declaration allows `undefined`.
+            let read = self.expr(&mut candidate, value)?;
+            let mut bound = self.present(&mut candidate, read)?;
+            let held = reads_held_values(&candidate.block.instructions[start..]);
+            if bound.ty != ty && self.names_cases(ty, &checked) {
+                bound = self.convert_checked_value(&mut candidate, bound, ty, Some(&checked))?;
+            }
             if bound.ty != ty {
                 return Ok(Lookup::Scan(SCAN_TYPES));
             }
-            if !reads_held_values(&candidate.block.instructions[start..]) {
+            if !held {
                 return Ok(Lookup::Scan(SCAN_KEY));
             }
             values.push(bound.id);
@@ -920,6 +916,19 @@ impl<'a> Lower<'a, '_> {
             },
             trace,
         )))
+    }
+
+    /// Whether every value of `checked` is the name of a case of the enum `ty`.
+    fn names_cases(&self, ty: TypeId, checked: &Ty) -> bool {
+        let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
+            return false;
+        };
+        let values = match checked {
+            Ty::Union(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        let case = |value: &Ty| matches!(value, Ty::Literal(name) if cases.values().any(|case| case == name));
+        values.iter().all(case)
     }
 
     /// Shares identical physical keys across handlers and views.
