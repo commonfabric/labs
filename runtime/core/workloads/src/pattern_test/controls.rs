@@ -442,8 +442,9 @@ impl<'a> Tree<'a> {
             }
             .into()
         });
+        // A blank `aria-label` leaves the name to the content.
+        let label = attr("aria-label")?.filter(|l| !l.trim().is_empty());
         // The component shows its label where no child text overrides it.
-        let label = attr("aria-label")?;
         let shown = match tag_name.as_str() {
             "cf-chip" | "cf-list-item" => attr("label")?.filter(|l| !l.is_empty()),
             _ => None,

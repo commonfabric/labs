@@ -393,11 +393,11 @@ export default pattern((s: PatternState<State>) => {
   const pick = choose(s);
   return { chosen: s.chosen, [UI]: <main>
     <p role="note"><span aria-hidden="true">*</span>3 loads</p>
-    <button onClick={() => pick({ name: "add" })}><b aria-hidden>+</b>Add</button>
+    <button aria-label="" onClick={() => pick({ name: "add" })}><b aria-hidden>+</b>Add</button>
     <button onClick={() => pick({ name: "delete" })}>
       <svg role="img" aria-label="Delete"><circle r="4"/></svg>
     </button>
-    <div aria-hidden={s.shut}><button onClick={() => pick({ name: "in" })}>Inside</button></div>
+    <div aria-hidden={s.shut}><button onClick={() => pick({ name: "in" })}><i aria-label=" ">In</i>side</button></div>
   </main> };
 });"#;
     let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
