@@ -95,7 +95,11 @@ impl<'a> Tree<'a> {
             .attributes
             .get(&Text::from(name))
             .ok_or_else(|| format!("missing rendered property `{name}`"))?;
-        let (ty, datum) = match attr {
+        self.value(node.row, node.template, attr)
+    }
+
+    fn value(&self, row: &OutputRow, t: TemplateId, attr: &Attribute) -> Result<(TypeId, Datum)> {
+        Ok(match attr {
             Attribute::Constant { value } => {
                 let Constant::Value { ty, .. } = self.plan.constants[value.0 as usize] else {
                     return Err("expected a value".into());
@@ -103,11 +107,17 @@ impl<'a> Tree<'a> {
                 (ty, self.constant(*value)?)
             }
             Attribute::Hole { hole } | Attribute::Named { hole, .. } => {
-                let slot = &self.plan.templates[&node.template].holes[hole];
-                (slot.ty, node.row.field(slot.field).map_err(debug)?.clone())
+                let slot = &self.plan.templates[&t].holes[hole];
+                (slot.ty, row.field(slot.field).map_err(debug)?.clone())
             }
-        };
-        Ok((ty, datum))
+        })
+    }
+
+    /// Returns the characters the page shows for a scalar and nothing for an
+    /// absent value.
+    fn display(&self, row: &OutputRow, t: TemplateId, attr: &Attribute) -> Result<String> {
+        let (ty, datum) = self.value(row, t, attr)?;
+        Ok(commonfabric_core_exec::cfc::disclosure_text(self.plan, ty, &datum).unwrap_or_default())
     }
 
     // Only observations of the delivered, labeled projection can establish
@@ -253,7 +263,9 @@ impl<'a> Tree<'a> {
         };
         let (tag, attributes, events, children) = match node {
             TemplateNode::Text { value } => return default_text(text(value)),
-            TemplateNode::Hole { hole } => return default_text(display(self.hole(row, t, *hole)?)),
+            TemplateNode::Hole { hole } => {
+                return default_text(self.display(row, t, &Attribute::Hole { hole: *hole })?);
+            }
             TemplateNode::Region {
                 selector,
                 arms,
@@ -313,13 +325,10 @@ impl<'a> Tree<'a> {
             }
         };
         let attr = |name: &str| -> Result<Option<String>> {
-            Ok(match attributes.get(&Text::from(name)) {
-                Some(Attribute::Constant { value }) => Some(display(&self.constant(*value)?)),
-                Some(Attribute::Hole { hole } | Attribute::Named { hole, .. }) => {
-                    Some(display(self.hole(row, t, *hole)?))
-                }
-                None => None,
-            })
+            attributes
+                .get(&Text::from(name))
+                .map(|attr| self.display(row, t, attr))
+                .transpose()
         };
         if attr("hidden")?.is_some_and(|s| s != "false")
             || attr("aria-hidden")?.as_deref() == Some("true")
@@ -519,10 +528,6 @@ impl<'a> Tree<'a> {
         }
         Ok(result)
     }
-}
-
-fn display(value: &Datum) -> String {
-    commonfabric_core_exec::cfc::disclosure_text(value).unwrap_or_default()
 }
 
 /// Reads author-supplied declarations. No stylesheet or layout participates.
@@ -799,7 +804,10 @@ impl Runner<'_> {
                 let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
                 for hole in discloses {
                     let value = tree.hole(row, *template, *hole)?;
-                    let Some(shown) = commonfabric_core_exec::cfc::disclosure_text(value) else {
+                    let ty = definition.holes[hole].ty;
+                    let Some(shown) =
+                        commonfabric_core_exec::cfc::disclosure_text(&plan, ty, value)
+                    else {
                         return Ok(Some(execution::refused(ReasonClass::Evidence)));
                     };
                     disclosed.insert(hole.0.to_string(), shown);

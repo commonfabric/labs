@@ -52,9 +52,10 @@ So a pull request is judged by work and not by time:
    reviewer sees it. A change that needs less work lowers it.
 
 Rows, steps, syncs and messages have exact limits. Bytes have a margin of 2%,
-because identifiers and compression change them slightly. The size limit of the
-browser's WebAssembly module (`runtime/core/wasm-size-ceiling.txt`) already
-works this way.
+because identifiers and compression change them slightly. The browser's
+WebAssembly module also has its limit in a file
+(`runtime/core/wasm-size-ceiling.txt`), but a change does not raise that one to
+make itself pass. The owner sets it for planned work together (CORE-17).
 
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.

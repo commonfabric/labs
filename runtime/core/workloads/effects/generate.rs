@@ -90,7 +90,7 @@ impl Title {
                 out,
                 reader(session),
                 class,
-                &make_principal(now, &[team(), private()]),
+                &make_principal(now / 1000, &[team(), private()]),
                 now,
             )
             .unwrap()
@@ -206,7 +206,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         assert_eq!(response_label.integrity, model().integrity);
         assert_eq!(response_label, stored.binding.response_label);
         assert!(title.read(&out, 1, PRIVATE, now).is_none());
-        let public = make_principal(now, &[]);
+        let public = make_principal(now / 1000, &[]);
         let visible = title
             .rule
             .read(&out, reader(2), class, &public, now)

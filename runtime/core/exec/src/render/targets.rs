@@ -59,7 +59,7 @@ pub(crate) fn bound_text(
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {
-    native: bool,
+    pub native: bool,
     pub local: bool,
     pub style: bool,
 }
