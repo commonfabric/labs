@@ -956,7 +956,7 @@ pub(super) fn storage(
     patterns: &mut Map<String, Pattern>,
     sequence: &[String],
     decl: &mut Declarations,
-    facts: &crate::types::Facts,
+    graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
     for root in sequence.iter().rev() {
@@ -965,9 +965,12 @@ pub(super) fn storage(
         let needs_owner = pattern
             .applications
             .keys()
-            .any(|key| facts.instance_args.contains_key(key));
+            .any(|key| graph.facts.instance_args.contains_key(key));
         pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| Error::error(&pattern.body_file, "PLAN-50", message))?;
+            .map_err(|message| {
+                let (file, start) = &pattern.origin;
+                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+            })?;
         for app in pattern.applications.values() {
             owners
                 .entry(app.target.clone())
@@ -1299,6 +1302,9 @@ impl<'a> Lower<'a, '_> {
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;
+        if let Ty::Pattern(inputs, _) = &contract {
+            self.portable_inputs(f, &app.target, inputs, c.span)?;
+        }
         let ty = self.scalar(&contract)?;
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
         let site = self
@@ -1338,10 +1344,9 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                f.slots
-                    .get(&source)
-                    .ok_or_else(|| f.fail("pass a collection reference"))?
-                    .clone()
+                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+            } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
+                value
             } else {
                 let want = self.scalar(&field.ty)?;
                 self.expected(f, &p.value, want)?
