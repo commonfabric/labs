@@ -7123,7 +7123,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
         },
     });
     // The caller decides by a private value whether the operation runs.
-    let boolean = plan_type(&mut plan, TypeDef::Scalar(Scalar::Bool));
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
     let mut body = PureBody::new(vec![boolean, INT]);
     let arm = |instructions, value| {
         Box::new(Arm {
