@@ -1366,7 +1366,7 @@ fn number(text: String) -> Option<u32> {
 /// Whether an element's own style hides it. The last rule for a property
 /// counts, and one with `!important` before any other.
 fn concealed(style: &str) -> bool {
-    let style = style.to_ascii_lowercase();
+    let style = without_comments(&style.to_ascii_lowercase());
     // For `display` and `visibility`, whether the element is hidden and
     // whether the rule is important.
     let mut rules = [(false, false); 2];
@@ -1388,6 +1388,17 @@ fn concealed(style: &str) -> bool {
         }
     }
     rules.iter().any(|(hidden, _)| *hidden)
+}
+
+/// A style with a space for each comment. One that has no end takes the rest.
+fn without_comments(mut style: &str) -> String {
+    let mut out = String::new();
+    while let Some((before, comment)) = style.split_once("/*") {
+        out.push_str(before);
+        out.push(' ');
+        style = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    out + style
 }
 
 /// Drops the control characters that are not white space.

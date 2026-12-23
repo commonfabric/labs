@@ -1751,9 +1751,10 @@ declarations. Compiling a pattern requires no TypeScript type check.
     kept. A relative address stays relative. An image at most one pixel wide
     or high is left out.
   - The work and the memory follow the length of the text. Elements nested
-    deeper than 256 levels keep their text and lose their formatting, and a
-    line is indented by at most 16 quotes and list items. A result longer than
-    1,048,576 UTF-16 code units is a fault.
+    deeper than 256 levels keep their text and lose their formatting. An end
+    tag there can end an outer element of the same name. A line is indented by
+    at most 16 quotes and list items. A result longer than 1,048,576 UTF-16
+    code units is a fault.
   - An event pays for reading the text that it carries (CORE-111). The fuel of
     the handler's base pays for the result, once to write it and once to store
     it, which is enough for about 450,000 bytes of Markdown.

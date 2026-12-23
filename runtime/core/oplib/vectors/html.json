@@ -474,6 +474,20 @@
     {
       "operation": "htmlToMarkdown",
       "inputs": [
+        "<p style='/* display:none */color:red'>a<p style='display:/*x*/none/*'>b<p style='dis/**/play:none/*;*/;/*'>c<p style='display:none;/*'>d"
+      ],
+      "output": "a\n\nc"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
+        "<math><![CDATA[<x> ]]>y</math><![CDATA[z]]>"
+      ],
+      "output": "\\<x> y"
+    },
+    {
+      "operation": "htmlToMarkdown",
+      "inputs": [
         "<dialog>a</dialog><dialog open>b</dialog>"
       ],
       "output": "b"
