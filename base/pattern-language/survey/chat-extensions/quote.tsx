@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- This survey exercises the public authoring entry point.
 import {
+  type Default,
   handler,
   isUnavailable,
   pattern,
@@ -19,7 +20,7 @@ import type { ReactionInput } from "./interfaces.ts";
 /** State of one quotation. */
 interface Input extends ReactionInput {
   /** Words to locate in the opening session. */
-  words?: PerSession<string>;
+  words: PerSession<Default<string, "">>;
 
   /** Persistent range in the referenced body. */
   range?: TextRange;
@@ -34,13 +35,13 @@ const edit = handler<{ detail: { value: string } }, Input>(
 
 const quote = handler<void, Input>((_, state) => {
   const { message, range } = state;
-  const words = (state.words ?? "").trim();
+  const words = state.words.trim();
   const text = message.text;
   if (
     text === undefined || isUnavailable(text) ||
     words === "" ||
     range !== undefined
-  ) return;
+  ) throw new Error("Enter words from a message with text.");
   const from = text.indexOf(words);
   if (from < 0) throw new Error("Words not found in the message.");
   // RULING-PENDING(LABEL-95) The range keeps the label of its source.
@@ -59,7 +60,7 @@ export const Quote = pattern((state: PatternState<Input>) => {
         <section>
           <cf-input
             aria-label="Words"
-            value={state.words ?? ""}
+            value={state.words}
             oncf-input={edit(state)}
           />
           <button type="button" onClick={quote(state)}>Quote</button>
