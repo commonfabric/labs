@@ -787,7 +787,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   can load every input is reported on its own. Where a commit of the same space
   asked for the evaluation, the record of that request says that it failed.
   An input that is pending or syncing (VIEW-80), or a wish without a match, is
-  not a failure: the rule waits for it.
+  not a failure: the rule waits for it. Where a change of another space asked
+  for the evaluation, a space that the rule reads and that is occupied with
+  other work is not a failure either. The rule is evaluated again once that
+  space is free, for the same writer. If the changed space has by then a later
+  change for which the rule has to run, only the evaluation for the later one
+  takes place.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
@@ -897,6 +902,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A rule fires on a change a caller pushes in, without comparing the change's relation with the rule's trigger | VIEW-63 | T-VIEW-15 | C-139 |
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
+| A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -996,7 +1002,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   delay a public one. A scheduled rule fires in a space parked on disk. A
   trigger query past its fuel fires nothing, and the record of the
   evaluation says that it failed. Two such commits give one report, which
-  names the bound, and another rule of the same plan still fires.
+  names the bound, and another rule of the same plan still fires. A rule
+  whose source is occupied when the source changes fires once the source is
+  free. Where a second person has changed the source by then, the rule fires
+  as that person alone.
 - **T-VIEW-16. Counts are real.** The counts a read reports equal those of
   instrumentation at the store's binding. A read after a wake counts every
   row it decoded.

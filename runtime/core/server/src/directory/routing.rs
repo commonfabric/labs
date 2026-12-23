@@ -3259,143 +3259,189 @@ impl Shared {
         ))
     }
 
-    fn fire_queued(&self, live: Live, turn: RuleTurn) -> HostResult<Live> {
+    /// Runs the rules that wait for this cause, with the turns of `held`. The
+    /// result names the other spaces whose turns the rules need to run.
+    fn fire_queued(
+        &self,
+        live: Live,
+        turn: RuleTurn,
+        held: &BTreeSet<SpaceId>,
+    ) -> HostResult<(Live, BTreeSet<SpaceId>)> {
         let writer = &turn.cause.writer;
         let peer = turn
             .peer
             .as_deref()
             .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
         let _use = self.authority.read().expect("authority turn");
-        let (live, retry) =
-            live.fire_space_issues(&turn.cause, peer, turn.current, &self.policy)?;
-        if let Some(at) = retry {
+        // The source can change while the rules wait for a turn. The later
+        // change has a writer of its own.
+        let current = turn.current && !self.catalog.superseded(&turn.cause)?;
+        let (live, retry, busy) =
+            live.fire_space_issues(&turn.cause, peer, current, held, &self.policy)?;
+        if let Some(at) = retry
+            && busy.is_empty()
+        {
             turn.deferred.lock().unwrap().insert(turn.cause.id, at);
         }
-        Ok(live)
+        Ok((live, busy))
     }
 
-    // Home projections pin the published cut. Only a deferred instance
-    // projection supplies additional source reservations for a retry.
+    // Home projections pin the published cut. A deferred instance projection
+    // supplies additional source reservations for a retry, and a rule adds
+    // those of the spaces that it has to wait for (VIEW-95).
     fn refresh_sources(
         self: &Arc<Self>,
         id: SpaceId,
-        homes: BTreeSet<SpaceId>,
+        mut homes: BTreeSet<SpaceId>,
         ancestors: Option<Arc<BTreeSet<SpaceId>>>,
         mut spaces: BTreeSet<SpaceId>,
         wake: bool,
         cause: Option<RuleTurn>,
     ) -> tokio::task::JoinHandle<Refreshed> {
-        use Refreshed::{Departed, Done, Failed, Refused};
         let directory = self.clone();
         spaces.retain(|&space| space == id || !self.elsewhere(space));
         self.tasks.spawn(async move {
-            let upstream = ancestors.as_deref().unwrap_or(&homes);
-            let acquire = async {
-                spaces.insert(id);
-                let mut turns = BTreeMap::new();
-                for space in spaces {
-                    let mut turn = directory.projection_turn(space).await;
-                    // Waiting here for a space the gate refuses could hold up a
-                    // mover draining it, behind a wave that holds its writers,
-                    // so the refresh gives its turns up and says when to retry.
-                    let changed = directory.gate_changed(space);
-                    match directory.admit_local(space) {
-                        Ok(permit) => turn.permit = permit,
-                        Err(refusal) => {
-                            let closed_unknown = matches!(
-                                refusal,
-                                crate::interconnect::GateRefusal::GateClosed { current: None }
-                            );
-                            if closed_unknown && directory.has_departed(space) {
-                                return Err(Departed);
-                            }
-                            let was_known = !closed_unknown;
-                            return Err(Refused {
-                                space,
-                                was_known,
-                                changed,
-                            });
-                        }
-                    }
-                    turns.insert(space, turn);
-                }
-                let permit = directory
-                    .deliveries
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("delivery pool");
-                Ok((turns, permit))
-            };
-            let (mut turns, permit) = match directory
-                .wait_projection(id, wake.then_some(&homes), upstream, acquire)
-                .await
-            {
-                Ok(Some(Ok(ready))) => ready,
-                Ok(Some(Err(outcome))) => return outcome,
-                Ok(None) => return Failed,
-                Err(error) => {
-                    crate::auth::log_error("Cannot recover projection", error);
-                    return Failed;
-                }
-            };
-            let mut turn = turns.remove(&id).expect("target turn");
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                #[cfg(any(test, debug_assertions))]
-                let _turn = super::remote::Active::enter();
-                if turn.slot.fenced()
-                    || directory.projection_fenced(id, ancestors.as_deref().unwrap_or(&homes))
-                {
-                    return Failed;
-                }
-                if wake
-                    && let Err(e) = if turn.slot.live.is_some() {
-                        directory.refresh_open(id, &mut turn.slot, Some(&homes))
-                    } else {
-                        turn.slot.wake_for(&directory, id, Some(&homes))
-                    }
-                {
-                    crate::auth::log_error("Cannot wake dependent space", e);
-                    return Failed;
-                }
-                if cause.is_some() && turn.slot.live.is_none() {
-                    return Failed;
+            loop {
+                let inputs = std::mem::take(&mut homes);
+                let ancestors = ancestors.clone();
+                let turn =
+                    directory.refresh_once(id, inputs, ancestors, &spaces, wake, cause.clone());
+                match turn.await {
+                    Ok(refreshed) => return refreshed,
+                    // The space has its inputs now. Its rules run again with
+                    // these turns too, so each attempt has more of them.
+                    Err(busy) => spaces.extend(busy),
                 }
                 #[cfg(test)]
-                let executed_rule = cause.as_ref().map(|c| (c.executed.clone(), c.cause.id));
-                if turn.slot.live.is_some()
-                    && let Err(e) = turn.slot.update(|mut live| {
-                        *live.application.sources.get_mut() = turns;
-                        let mut live = live.refresh_home(homes, &directory.policy)?;
-                        if let Some(cause) = cause {
-                            live = directory.fire_queued(live, cause)?;
-                        }
-                        directory.finish_sources(&mut live)?;
-                        Ok(live)
-                    })
-                {
-                    crate::auth::log_error("Home refresh failed", e);
-                    return Failed;
-                }
-                #[cfg(test)]
-                if let Some((executed, cause_id)) = executed_rule {
-                    executed.lock().unwrap().insert(cause_id);
-                }
-                if !wake
-                    && turn
-                        .slot
-                        .live
-                        .as_ref()
-                        .is_some_and(|l| l.application.pending)
-                {
-                    directory.deliver(turn);
-                }
-                Done
-            })
-            .await
-            .unwrap_or(Failed)
+                directory.awaiting_source.notify_one();
+            }
         })
+    }
+
+    /// Refreshes a space once, with the turns of `spaces`. The error names other
+    /// spaces that a rule has to read and that had no turn to give.
+    async fn refresh_once(
+        self: &Arc<Self>,
+        id: SpaceId,
+        homes: BTreeSet<SpaceId>,
+        ancestors: Option<Arc<BTreeSet<SpaceId>>>,
+        spaces: &BTreeSet<SpaceId>,
+        wake: bool,
+        cause: Option<RuleTurn>,
+    ) -> Result<Refreshed, BTreeSet<SpaceId>> {
+        use Refreshed::{Departed, Done, Failed, Refused};
+        let directory = self.clone();
+        let mut held = spaces.clone();
+        held.insert(id);
+        let upstream = ancestors.as_deref().unwrap_or(&homes);
+        let acquire = async {
+            let mut turns = BTreeMap::new();
+            for &space in &held {
+                let mut turn = directory.projection_turn(space).await;
+                // Waiting here for a space the gate refuses could hold up a
+                // mover draining it, behind a wave that holds its writers,
+                // so the refresh gives its turns up and says when to retry.
+                let changed = directory.gate_changed(space);
+                match directory.admit_local(space) {
+                    Ok(permit) => turn.permit = permit,
+                    Err(refusal) => {
+                        let closed_unknown = matches!(
+                            refusal,
+                            crate::interconnect::GateRefusal::GateClosed { current: None }
+                        );
+                        if closed_unknown && directory.has_departed(space) {
+                            return Err(Departed);
+                        }
+                        let was_known = !closed_unknown;
+                        return Err(Refused {
+                            space,
+                            was_known,
+                            changed,
+                        });
+                    }
+                }
+                turns.insert(space, turn);
+            }
+            let permit = directory
+                .deliveries
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("delivery pool");
+            Ok((turns, permit))
+        };
+        let (mut turns, permit) = match directory
+            .wait_projection(id, wake.then_some(&homes), upstream, acquire)
+            .await
+        {
+            Ok(Some(Ok(ready))) => ready,
+            Ok(Some(Err(outcome))) => return Ok(outcome),
+            Ok(None) => return Ok(Failed),
+            Err(error) => {
+                crate::auth::log_error("Cannot recover projection", error);
+                return Ok(Failed);
+            }
+        };
+        let mut turn = turns.remove(&id).expect("target turn");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            #[cfg(any(test, debug_assertions))]
+            let _turn = super::remote::Active::enter();
+            if turn.slot.fenced()
+                || directory.projection_fenced(id, ancestors.as_deref().unwrap_or(&homes))
+            {
+                return Ok(Failed);
+            }
+            if wake
+                && let Err(e) = if turn.slot.live.is_some() {
+                    directory.refresh_open(id, &mut turn.slot, Some(&homes))
+                } else {
+                    turn.slot.wake_for(&directory, id, Some(&homes))
+                }
+            {
+                crate::auth::log_error("Cannot wake dependent space", e);
+                return Ok(Failed);
+            }
+            if cause.is_some() && turn.slot.live.is_none() {
+                return Ok(Failed);
+            }
+            #[cfg(test)]
+            let executed_rule = cause.as_ref().map(|c| (c.executed.clone(), c.cause.id));
+            let mut busy = BTreeSet::new();
+            if turn.slot.live.is_some()
+                && let Err(e) = turn.slot.update(|mut live| {
+                    *live.application.sources.get_mut() = turns;
+                    let mut live = live.refresh_home(homes, &directory.policy)?;
+                    if let Some(cause) = cause {
+                        (live, busy) = directory.fire_queued(live, cause, &held)?;
+                    }
+                    directory.finish_sources(&mut live)?;
+                    Ok(live)
+                })
+            {
+                crate::auth::log_error("Home refresh failed", e);
+                return Ok(Failed);
+            }
+            if !busy.is_empty() {
+                return Err(busy);
+            }
+            #[cfg(test)]
+            if let Some((executed, cause_id)) = executed_rule {
+                executed.lock().unwrap().insert(cause_id);
+            }
+            if !wake
+                && turn
+                    .slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.application.pending)
+            {
+                directory.deliver(turn);
+            }
+            Ok(Done)
+        })
+        .await
+        .unwrap_or(Ok(Failed))
     }
 
     /// Delivers a space's pending effects once the gate admits the space.
@@ -13894,6 +13940,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             peer: &Arc<Peer>,
             name: &str,
         ) -> HostResult<()> {
+            self.submit_with(shared, turn, (n, peer), name, None)
+        }
+
+        /// Calls the verb `name` as event `n`, with a value for its first field.
+        fn submit_with(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> HostResult<()> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -13906,7 +13964,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 plan: Some(self.hash),
                 created_at_ms: self.created as f64,
                 arguments: commonfabric_core_protocol::argument::encode_arguments(
-                    &Default::default(),
+                    &argument.map(|value| (0, value)).into_iter().collect(),
                 )
                 .unwrap(),
                 evidence: None,
@@ -14615,6 +14673,108 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let rows = core.store().read(|s| s.scan_relation(marker))?;
             assert_eq!(rows.len(), sent, "{n}: {name}");
         }
+        Ok(())
+    }
+
+    /// Changes a board while other work has its turn, so that the rule of a
+    /// space that watches the board cannot read it. With `later`, a second
+    /// person changes the board too before that work ends. Returns for whom the
+    /// rule ran while the board had no turn to give, and after that.
+    async fn rule_over_busy_board(later: bool) -> HostResult<[Vec<&'static str>; 2]> {
+        use super::super::catalog::EdgeKind;
+        use commonfabric_core_protocol::argument::Argument;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let board = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+        let watcher = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; ran:Default<boolean,false>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const note=handler<{n:number},State>((_,s)=>{s.ran=true;});
+export const Watcher=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=note(s);
+ const event=board!==undefined&&board.n>0?{n:board.n}:undefined;
+ return {connect:connect(s),send,pending:once(send,event,board!==undefined?board.n:0).pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let board = RuleSpace::install(&directory, &first, board, |_| {}).await?;
+        let watcher = RuleSpace::install(&directory, &first, watcher, |_| {}).await?;
+        for space in [&board, &watcher] {
+            let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+            let mut store = Store::open(path.join("space.sqlite"))?;
+            let member = Subject::Principal(second.session.principal);
+            store.set_member(member, Some(Role::Writer))?;
+            store.park()?;
+        }
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        turn.slot.wake(shared, watcher.id)?;
+        let reference = Argument::ExternalInstance {
+            space: board.id,
+            instance: board.instance,
+        };
+        watcher.submit_with(shared, &mut turn, (1, &first), "connect", Some(reference))?;
+        drop(turn);
+        let watches = BTreeMap::from([(board.id, EdgeKind::RuleTrigger)]);
+        shared.catalog.replace_views(watcher.id, &watches)?;
+        let marker = watcher.key(watcher.plan.rules.keys().next().unwrap().0);
+        let people = [(&first, "first"), (&second, "second")]
+            .map(|(peer, name)| (Value::Bytes(peer.session.principal.0.to_vec()), name));
+        // The rule's own turn can be taken while it waits for the board.
+        let path = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+        let writers = || -> HostResult<Vec<&'static str>> {
+            let read = binding::ParkedRead::open(path.join("space.sqlite"))?;
+            let rows = read.snapshot().scan_relation(marker)?;
+            let writer = |id: &Value| people.iter().find(|(person, _)| person == id).unwrap().1;
+            Ok(rows.iter().map(|row| writer(&row.fields[&7])).collect())
+        };
+
+        let mut turn = shared.turn(board.id).await.unwrap();
+        turn.slot.wake(shared, board.id)?;
+        let mut change = |n, peer: &Arc<Peer>| -> HostResult<Arc<CancellationToken>> {
+            board.submit(shared, &mut turn, n, peer, "add")?;
+            shared.invalidate_from(board.id, Some(RuleCause::session(peer)))?;
+            Ok(shared.waves.lock().unwrap().reserved[&watcher.id].clone())
+        };
+        let mut wave = change(2, &first)?;
+        tokio::select! {
+            _ = shared.awaiting_source.notified() => (),
+            _ = wave.cancelled() => panic!("The rule did not wait for the board"),
+        }
+        let before = writers()?;
+        if later {
+            wave = change(3, &second)?;
+        }
+        drop(turn);
+        wave.cancelled().await;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        let after = writers()?;
+        directory.shutdown().await;
+        Ok([before, after])
+    }
+
+    #[tokio::test]
+    async fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() -> HostResult<()> {
+        assert_eq!(rule_over_busy_board(false).await?, [vec![], vec!["first"]]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_waited_runs_for_the_person_who_made_the_last_change() -> HostResult<()> {
+        assert_eq!(rule_over_busy_board(true).await?, [vec![], vec!["second"]]);
         Ok(())
     }
 
