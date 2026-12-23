@@ -526,3 +526,26 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
     }
     assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
 }
+
+#[test]
+fn a_value_that_can_be_null_says_how_to_check_it() {
+    let read = |body| format!("function read(x: string | null): string {{ return {body} }}");
+    for body in ["x", "x ?? 'none'", "null"] {
+        let CompileResponse::Rejected(ds) = check(&read(body)) else {
+            panic!("accepted {body}")
+        };
+        assert_eq!(
+            ds[0].message,
+            "The value can be null, which String does not allow. Check it with `=== null` first. \
+             `??` replaces an absent value and keeps a null.",
+            "{body}"
+        );
+    }
+    for body in ["x === null ? 'none' : x", "x || 'none'"] {
+        let response = check(&read(body));
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{body}: {response:?}"
+        );
+    }
+}

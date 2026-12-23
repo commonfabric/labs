@@ -853,6 +853,12 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.admits_null() && !b.admits_null() {
+                message = format!(
+                    "The value can be null, which {} does not allow. Check it with `=== null` \
+                     first. `??` replaces an absent value and keeps a null.",
+                    b.plan()
+                );
             }
             Err(self.error(s, &message))
         }
