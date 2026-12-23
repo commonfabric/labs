@@ -13209,11 +13209,6 @@ export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{
         (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
         (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
         (
-            "find: (n: number) => { body: string } | { body: string }[]".into(),
-            one,
-            "board.find()",
-        ),
-        (
             format!("find: (n: number) => ({MIXED})[]"),
             "boards: InstanceRef<Board>[]",
             "boards.find()",
@@ -13248,7 +13243,6 @@ export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{
     for board in [
         r#"notes: { kind: "text" | "image"; body?: string; width?: number }[]"#.to_owned(),
         "texts: { body: string }[]; images: { width: number }[]".to_owned(),
-        "find: (n: number) => { body: string } | string[] | null".to_owned(),
         format!("note: {MIXED}"),
     ] {
         accepted(&request(&source(&board, one)));

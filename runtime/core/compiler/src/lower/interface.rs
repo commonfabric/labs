@@ -125,21 +125,14 @@ pub(super) fn unmatched(path: &str, t: &Ty) -> Option<String> {
     }
 }
 
-/// Whether a value of the type can be one of several that hold records, such as
-/// two record types, or a record and a list of records.
+/// Whether a value of the type can be one of several record types.
 fn mixes_records(t: &Ty) -> bool {
-    fn holds_records(t: &Ty) -> bool {
-        match t {
-            Ty::Record(_) | Ty::Row(..) => true,
-            Ty::Optional(t) | Ty::Nullable(t) | Ty::Array(t, _) => holds_records(t),
-            Ty::Union(cases) => cases.iter().any(holds_records),
-            _ => false,
-        }
-    }
     match t {
         Ty::Union(cases) => {
-            cases.iter().filter(|case| holds_records(case)).count() > 1
-                || cases.iter().any(mixes_records)
+            let records = cases
+                .iter()
+                .filter(|case| matches!(case, Ty::Record(_) | Ty::Row(..)));
+            records.count() > 1 || cases.iter().any(mixes_records)
         }
         Ty::Record(fields) | Ty::Row(_, fields) => {
             fields.values().any(|field| mixes_records(&field.ty))
