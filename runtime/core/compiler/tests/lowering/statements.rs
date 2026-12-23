@@ -17,6 +17,28 @@ fn switches(one: &str, rest: &str) -> [String; 2] {
 
 const STEP: &str = "type Step = { kind: 'go' } | { kind: 'stop' }; function stepOf(gate: boolean): Step { if (gate) return { kind: 'go' }; return { kind: 'stop' }; }";
 
+/// Checks that a write depends on the secret on some of its paths only. Then
+/// the author gets a notice, and the run decides.
+#[track_caller]
+fn undecided(request: &CompileRequest) {
+    let (compiled, _) = accepted(request);
+    let [write] = compiled.flows.as_slice() else {
+        panic!("{:?}", compiled.flows)
+    };
+    assert_eq!(
+        write.decision,
+        flow::Decision::DecidedAtRunTime,
+        "{write:?}"
+    );
+    let mut reads = write.value.iter().chain(&write.branch);
+    assert!(reads.any(|read| read.read == "secret"), "{write:?}");
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.severity, Severity::Notice);
+    assert!(notice.message.contains("reads secret"), "{notice:?}");
+}
+
 #[test]
 fn a_public_write_in_a_case_depends_on_the_value_of_the_switch() {
     for body in [
@@ -26,11 +48,18 @@ fn a_public_write_in_a_case_depends_on_the_value_of_the_switch() {
         // A case is reached only where the tests before it failed.
         "switch (s.visible) { case s.secret: break; case 3:\ns.visible = 1; }",
         "switch (s.visible) { case s.secret: break; default:\ns.visible = 1; }",
-        "switch (s.visible) { default: case 2:\ns.visible = 1; break; case s.secret: break; }",
+        "switch (s.visible) { default:\ns.visible = 1; break; case s.secret: break; }",
     ] {
         let d = refused(&handler(body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
+    }
+    // The first test can match, and then the second one does not run.
+    for body in [
+        "switch (s.visible) { default: case 2: s.visible = 1; break; case s.secret: break; }",
+        "switch (s.visible) { case 2: case s.secret: s.visible = 1; }",
+    ] {
+        undecided(&handler(body));
     }
 }
 
@@ -41,7 +70,12 @@ fn a_public_write_after_a_switch_depends_on_what_its_cases_read() {
         "if (s.secret > 0) throw new Error('no'); break;",
         "if (s.secret > 0) { return; } else { break; }",
     ] {
-        for body in switches(one, "break;") {
+        for (one, rest) in [(one, "break;"), ("break;", one)] {
+            for body in switches(one, rest) {
+                undecided(&handler_with(STEP, &format!("{body} s.visible = 1;")));
+            }
+        }
+        for body in switches(one, one) {
             let d = refused(
                 &handler_with(STEP, &format!("{body}\ns.visible = 1;")),
                 "D18",
@@ -51,7 +85,14 @@ fn a_public_write_after_a_switch_depends_on_what_its_cases_read() {
         }
     }
     // The jump leaves the loop around the `switch`.
-    for body in switches("if (s.secret > 0) continue; break;", "break;") {
+    let skip = "if (s.secret > 0) continue; break;";
+    for body in switches(skip, "break;") {
+        undecided(&handler_with(
+            STEP,
+            &format!("for (const x of [1]) {{ {body} s.visible = x; }}"),
+        ));
+    }
+    for body in switches(skip, skip) {
         let body = format!("for (const x of [1, 2]) {{ {body}\ns.visible = x; }}");
         let d = refused(&handler_with(STEP, &body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
@@ -64,18 +105,60 @@ fn a_public_write_after_a_switch_depends_on_what_its_cases_read() {
 }
 
 #[test]
+fn a_switch_does_not_change_what_is_known_about_another_write() {
+    // Only one of the two paths reads the secret.
+    let early = "if (s.gate) { if (s.secret > 0) return; } s.visible = 1;";
+    for body in switches("break;", "break;") {
+        undecided(&handler_with(STEP, &format!("{early} {body}")));
+        undecided(&handler_with(STEP, &format!("{body} {early}")));
+    }
+}
+
+#[test]
 fn a_value_that_a_case_returns_carries_what_decided_it() {
-    for cases in switches("if (s.secret > 0) return 1; break;", "break;") {
-        let helpers = format!(
+    let helpers = |cases: &str| {
+        format!(
             "{STEP} function pick(s: PatternState<Pick<State, 'secret' | 'out' | 'gate'>>): number {{ {cases} return 1; }}"
+        )
+    };
+    let read = "if (s.secret > 0) return 1; break;";
+    for cases in switches(read, "break;") {
+        undecided(&handler_with(&helpers(&cases), "s.visible = pick(s);"));
+    }
+    for cases in switches(read, read) {
+        let d = refused(
+            &handler_with(&helpers(&cases), "s.visible = pick(s);"),
+            "D18",
         );
-        let d = refused(&handler_with(&helpers, "s.visible = pick(s);"), "D18");
         assert!(d.message.contains("reads secret"), "{cases} {d:?}");
     }
     // The end that `undefined` stands for depends on the earlier `return` too.
     let helpers = "function pick(s: PatternState<Pick<State, 'secret'>>): number | undefined { switch (s.secret) { case 1: return 1; } }";
     let d = refused(&handler_with(helpers, "s.visible = pick(s) ?? 1;"), "D18");
     assert!(d.message.contains("reads secret"), "{d:?}");
+}
+
+/// The caller changes the array that the function returned, and reads it by
+/// its other name.
+#[test]
+fn a_function_that_returns_an_argument_shares_it_whatever_its_last_statement_is() {
+    for body in [
+        "if (n !== 1) return a; throw new Error('no');",
+        "if (n !== 1) { return a; } else { throw new Error('no'); }",
+        "switch (n) { case 1: return [3]; default: return a; }",
+        "switch (n) { case 1: return a; default: throw new Error('no'); }",
+        "if (n !== 1) { return a; } else { return [3]; }",
+        "{ if (n !== 1) return a; return [3]; }",
+        "while (true) { if (n !== 1) return a; }",
+    ] {
+        let helpers = format!(
+            "function f(a: number[], n: number): number[] {{ {body} }}
+function pick(n: number): number {{ const a = [1]; const b = f(a, 2); b.push(n); return a.length === 1 ? 1 : a.at(1) ?? 0; }}"
+        );
+        accepted(&outputs(&helpers, "pick(s.visible)"));
+        let d = refused(&outputs(&helpers, "pick(s.secret)"), "D18");
+        assert!(d.message.contains("secret"), "{body}: {d:?}");
+    }
 }
 
 #[test]
@@ -94,10 +177,29 @@ fn a_case_does_not_depend_on_what_another_one_reads() {
     }
     // After the `switch`, `n` can have either value.
     for body in switches("n = s.secret; break;", "break;") {
+        let body = format!("let n = 0; {body} s.visible = n;");
+        undecided(&handler_with(STEP, &body));
+    }
+    for body in switches("n = s.secret; break;", "n = s.secret; break;") {
         let body = format!("let n = 0; {body}\ns.visible = n;");
         let d = refused(&handler_with(STEP, &body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
         assert!(d.message.contains("value reads secret"), "{body} {d:?}");
+    }
+}
+
+#[test]
+fn code_after_a_block_that_ends_the_function_is_refused() {
+    for body in [
+        "{ return 1; }\nreturn 2;",
+        "{ { return 1; } }\nreturn 2;",
+        "{ return 1;\nreturn 2; }",
+        "throw new Error('no');\nreturn 2;",
+    ] {
+        let helpers = format!("function f(): number {{ {body} }}");
+        let d = refused(&handler_with(&helpers, "s.visible = f();"), "PLAN-61");
+        assert_eq!((d.line, d.column), (4, 1), "{body} {d:?}");
+        assert!(d.message.contains("unreachable statement"), "{d:?}");
     }
 }
 
@@ -191,8 +293,19 @@ fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {
     for body in [
         "switch (name) { case 'a': s.items.remove(it); break; default: }\ns.log.push({ text: it.name });",
         "switch (name) { case 'a': s.items.remove(it);\ns.log.push({ text: it.name }); }",
+        "switch (name) { default: case 'a': break; case 'b': s.items.remove(it); break; case 'c': }\ns.log.push({ text: it.name });",
+        "switch (name) { case 'b': break; default: s.items.remove(it); }\ns.log.push({ text: it.name });",
     ] {
         let d = refused(&removal("", body), "LANG-44");
+        assert_eq!(d.line, 9, "{body} {d:?}");
+    }
+    // The test of a case removes the row.
+    let drop = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): string { s.items.remove(item); return 'q'; }";
+    for body in [
+        "switch (name) { case drop(s, it): break; default: }\ns.log.push({ text: it.name });",
+        "switch (name) { case 'b': case drop(s, it): break; default: }\ns.log.push({ text: it.name });",
+    ] {
+        let d = refused(&removal(drop, body), "LANG-44");
         assert_eq!(d.line, 9, "{body} {d:?}");
     }
 }

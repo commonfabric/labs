@@ -1430,6 +1430,55 @@ fn a_case_narrows_the_value_and_the_record_that_holds_it() {
 }
 
 #[test]
+fn a_switch_over_every_case_keeps_what_is_known_around_its_value() {
+    for (body, accepted) in [
+        (
+            "if (o.tag === 'x') { switch (o.step.kind) { case 'add': return o.step.by; case 'take': return 2; case 'stop': return 3; } } return o.n;",
+            true,
+        ),
+        (
+            "switch (o.tag) { case 'x': switch (o.step.kind) { case 'stop': return 1; case 'add': case 'take': return o.step.by; } case 'y': return o.n; }",
+            true,
+        ),
+        (
+            "if (s === undefined) { return 0; } else { switch (s.kind) { case 'add': case 'take': return s.by; case 'stop': return 1; } }",
+            true,
+        ),
+        // After the `switch`, what its cases exclude is excluded.
+        (
+            "if (o.tag === 'y') return o.n; switch (o.step.kind) { case 'stop': return 1; case 'add': case 'take': break; } return o.step.by;",
+            true,
+        ),
+        (
+            "if (o.tag === 'y') return o.n; switch (o.step.kind) { case 'stop': break; case 'add': case 'take': return 1; } return o.step.by;",
+            false,
+        ),
+        // A test that changes the state ends what the tests show about a field.
+        (
+            "switch (p.at) { case undefined: return 1; default: return p.at; }",
+            true,
+        ),
+        (
+            "switch (p.at) { case clear(p): return 1; case undefined: return 2; default: return p.at; }",
+            false,
+        ),
+    ] {
+        let result = check(&format!(
+            "import type {{ PatternState }} from '@commonfabric/pattern-language';
+            {STEP}
+            type Outer = {{ tag: 'x'; step: Step }} | {{ tag: 'y'; n: number }};
+            function clear(p: PatternState<{{ at?: number }}>): number {{ p.at = undefined; return 1; }}
+            export function f(o: Outer, s: Step | undefined, p: PatternState<{{ at?: number }}>): number {{ {body} }}"
+        ));
+        assert_eq!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            accepted,
+            "{body}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn a_switch_names_a_case_that_is_missing_repeated_or_impossible() {
     for (parameter, cases, message) in [
         (
@@ -1522,7 +1571,19 @@ fn a_function_needs_a_return_where_its_end_can_be_reached() {
             accepted,
             "{body}: {result:?}"
         );
+        if let CompileResponse::Rejected(errors) = result {
+            assert!(
+                errors[0].message.contains("can end without a `return`"),
+                "{body}: {errors:?}"
+            );
+        }
     }
+    let generic = "export function f<T extends 'a' | 'b'>(x: T): number { switch (x) { case 'a': return 1; case 'b': return 2; } }";
+    let result = check(generic);
+    assert!(
+        matches!(result, CompileResponse::Analyzed { .. }),
+        "{result:?}"
+    );
 }
 
 #[test]
