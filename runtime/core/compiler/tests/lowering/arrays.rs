@@ -41,6 +41,8 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const v = Object.assign({ a: 1, b: o }, { a: i }); s.size = v.a;",
         "Object.assign(s, { text: t, size: s.size + 1 });",
         "Object.assign(s, { size: i, ...{ text: o } });",
+        "while (o && xs.length && s.size < 3) s.size += o.length;",
+        "const queue = ls.slice(); while (queue.length && s.size < i) s.size += queue.shift()?.length ?? 0;",
         "let x = o; x ??= t; s.text = x; let y = i; y ||= 2; y &&= 3; s.size = y;",
     ] {
         accepted(&source(body));

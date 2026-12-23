@@ -41,7 +41,7 @@ impl<'a> Lower<'a, '_> {
                 ),
             ));
         };
-        let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+        let TypeDef::Array { .. } = self.plan.types[ty.0 as usize] else {
             return Err(f.fail("expected a list of fields"));
         };
         self.graph.budget.charge(&f.file, 64 * fields.len())?;

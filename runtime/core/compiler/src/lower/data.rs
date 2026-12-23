@@ -791,7 +791,7 @@ impl<'a> Lower<'a, '_> {
                     && matches!(lower.plan.types[row.ty.0 as usize], TypeDef::Array { .. })
                 {
                     let index = lower.method_operand(frame, index)?;
-                    return lower.element(frame, row, index);
+                    return lower.element_at(frame, row, index);
                 }
                 let name =
                     name.ok_or_else(|| frame.fail("use a named property in an optional chain"))?;
