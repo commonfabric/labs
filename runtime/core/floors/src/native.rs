@@ -641,7 +641,17 @@ fn run_selected(run: &Run) -> Result<()> {
 }
 
 pub(super) fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let (samples, selectors) = parse_args(std::env::args().skip(1))?;
+    run_selected(&Run {
+        samples,
+        selectors,
+        emit: &|record| println!("{record}"),
+        checkout: Checkout::read(),
+    })
+}
+
+/// Read the sample count and the floor selectors from the command line.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(usize, Vec<String>)> {
     let mut samples = 300;
     let mut selectors = Vec::new();
     let mut pending = args.next();
@@ -669,12 +679,7 @@ pub(super) fn run() -> Result<()> {
     if samples < 300 {
         return Err("at least 300 samples are required".into());
     }
-    run_selected(&Run {
-        samples,
-        selectors,
-        emit: &|record| println!("{record}"),
-        checkout: Checkout::read(),
-    })
+    Ok((samples, selectors))
 }
 
 #[cfg(test)]
@@ -777,4 +782,27 @@ fn gate_a_selectors_exclude_the_cold_chain_variants() {
             .collect();
         assert_eq!(selected, expected, "{key}");
     }
+}
+
+#[test]
+fn arguments_select_floors_and_a_sample_count() -> Result<()> {
+    let parse = |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string()));
+    assert_eq!(parse(&[])?, (300, vec![]));
+    assert_eq!(
+        parse(&["--samples", "500", "F1-sqlite", "F18-10000-10-classes"])?,
+        (500, vec!["F1-sqlite".into(), "F18-10000-10-classes".into()])
+    );
+    for (args, error) in [
+        (&["F99"][..], "unknown native floor: F99"),
+        (
+            &["F18-500-10-classes"],
+            "unknown native floor: F18-500-10-classes",
+        ),
+        (&["--samples", "299"], "at least 300 samples are required"),
+        (&["--samples"], "--samples requires a number"),
+        (&["--samples", "many"], "invalid digit found in string"),
+    ] {
+        assert_eq!(parse(args).unwrap_err().to_string(), error, "{args:?}");
+    }
+    Ok(())
 }
