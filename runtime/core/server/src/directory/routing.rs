@@ -13308,7 +13308,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
  })};
 });"#;
         let code = match personal {
-            true => code.replace("=once(", "=once<PerUser<void>>("),
+            true => code.replace("=once(", "=once<PerUser<boolean>>("),
             false => code.into(),
         };
         let space = RuleSpace::install(&directory, &creator, &code, |_| {}).await?;
@@ -15958,11 +15958,9 @@ export const Work=pattern((s:PatternState<State>)=>{
                         }
                         Ok(attempts)
                     })?;
-                    // The last event records the refusal and runs no handler.
-                    assert_eq!(
-                        attempts,
-                        [(first.0, true), (second.0, false), (second.0, true)]
-                    );
+                    // The host refuses the second request before the commit, so
+                    // one event records the refusal and sends nothing.
+                    assert_eq!(attempts, [(first.0, true), (second.0, true)]);
                     assert_eq!(
                         live.core.store().read(|s| s.scan_relation(key))?[0].fields[&incoming],
                         Value::text(&"19".into())
