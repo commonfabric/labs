@@ -2445,6 +2445,20 @@ enum Check {
     Transitive,
     Diamond,
     Triangle,
+    Between,
+}
+
+// The reader reaches the leaf through a page in a third space. Its last value
+// stays until both spaces can be read, so the first update has the new title.
+#[tokio::test]
+async fn a_busy_space_between_reader_and_source_does_not_withdraw_the_title() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">};
+const rename=handler<void,State>((_,s)=>{s.name="After";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    foreign_windows(leaf, Check::Between).await
 }
 
 #[tokio::test]
@@ -2863,6 +2877,106 @@ export const Rooms = pattern((s:PatternState<State>)=>{
                 );
             }
         }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
+    if matches!(check, Check::Between) {
+        async fn install_bound(
+            client: &mut Client,
+            n: u8,
+            text: &str,
+            card: &Address,
+        ) -> HostResult<(Address, PlanLock)> {
+            let (create, saved) = save_source(client, n, text).await?;
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let input = lock.exports.active["input:entry#Page.card"].to_string();
+            let args = json!({
+                "lineage": saved["lineage"], "bindings": {(input): card.to_string()}, "root": false
+            });
+            let reply = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
+            Ok((instance, lock))
+        }
+        fn has_text(rows: &[u8], delta: bool, text: &str) -> bool {
+            use commonfabric_core_protocol::payload::{Edit, decode_projection};
+            let expected = commonfabric_core_store::schema::Value::text(&text.into());
+            decode_projection(rows, delta)
+                .unwrap()
+                .values()
+                .flatten()
+                .filter_map(|edit| match edit {
+                    Edit::Update { fields, .. } => Some(fields),
+                    _ => None,
+                })
+                .flat_map(|fields| fields.values().flatten())
+                .any(|field| field.value.as_ref() == Some(&expected))
+        }
+
+        let (between, _) = install_bound(
+            &mut client,
+            20,
+            r#"
+import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:s.card.title+" here"
+}));
+"#,
+            &note,
+        )
+        .await?;
+        let (page, lock) = install_bound(
+            &mut client,
+            40,
+            r#"
+import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    [UI]: <p>{s.card.title}</p>
+}));
+"#,
+            &between,
+        )
+        .await?;
+        let Some(Entity::Row(instance)) = page.entity() else {
+            panic!()
+        };
+        let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+        let (mut reader, first) = socket::subscription(
+            reader,
+            space(&page)?.to_vec(),
+            instance.to_vec(),
+            false,
+            lock.views.active["entry#Page.[UI]"],
+        )
+        .await;
+        assert!(has_text(&first.rows, false, "Before here"));
+
+        let held = shared.turn(space(&between)?).await.unwrap();
+        let mut consumer = shared.turn(space(&page)?).await.unwrap();
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        let reply = client
+            .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        // Run the refresh here, so it meets the busy space every time.
+        let leaf = space(&note)?;
+        let source = shared.turn(leaf).await.unwrap();
+        consumer.slot.update(|mut live| {
+            live.application.sources.get_mut().insert(leaf, source);
+            let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        drop(consumer);
+        drop(held);
+        let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+            panic!("Expected the renamed title")
+        };
+        assert_eq!(update.deltas.len(), 1);
+        assert!(has_text(&update.deltas[0].delta, true, "After here"));
         stop.cancel();
         server.await??;
         return Ok(());
