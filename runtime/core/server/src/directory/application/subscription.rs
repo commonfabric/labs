@@ -736,7 +736,7 @@ impl Subscription {
                 // Only the checked recipient can authorize a room. A refusal
                 // replaces all grants for this subscription with an empty set.
                 rooms.clear();
-                if let Some(cap) = peer.access(live).filter(|role| role.can_read())
+                if let Some(cap) = peer.direct_read(live).filter(|role| role.can_read())
                     && let Ok(grants) = self.window.recipient.presence_grants(sub, &verified, cap)
                 {
                     for (field, grant) in grants {

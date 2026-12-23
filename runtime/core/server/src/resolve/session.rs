@@ -251,7 +251,8 @@ impl Resolver<'_> {
         verified: Option<(PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
-        if self.access(store).is_none()
+        // Each reference among the arguments is resolved under `access`.
+        if self.writes_as(store).is_none()
             || event.space != self.space
             || !ids.permits_arguments(event, installed)
         {

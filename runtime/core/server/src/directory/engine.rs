@@ -649,7 +649,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let mut reads = self.reads.lock().unwrap();
             let turn = reads.target(&directory, target.space)?;
             let live = turn.slot.live.as_ref()?;
-            let role = peer.access(live).filter(|r| r.can_read())?;
+            let role = peer.direct_read(live).filter(|r| r.can_read())?;
             let address = Address::new(
                 peer.authority.clone(),
                 Some(crate::auth::did(&target.space)),
@@ -1293,7 +1293,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.direct_read(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }

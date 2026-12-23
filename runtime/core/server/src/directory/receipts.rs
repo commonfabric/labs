@@ -412,6 +412,14 @@ impl Live {
         handler: u32,
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
+        if !peer
+            .verified
+            .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                self.core.store().members(),
+            ))
+        {
+            receipt.disposition = call::Disposition::Undisclosed;
+        }
         let mut label = commonfabric_core_kernel::Label::default();
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {

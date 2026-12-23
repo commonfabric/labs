@@ -280,11 +280,29 @@ impl Peer {
             return None;
         }
         let person = self.verified.reader(&live.core.space_id())?;
-        live.core.role(person)?.can_read().then_some(person)
+        (live.core.role(person)?.can_read()
+            && self
+                .verified
+                .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                )))
+        .then_some(person)
+    }
+
+    /// The role under which the session itself is sent data of the space.
+    /// A bound below the space's readers leaves none (IDENT-17). It does not
+    /// limit [`Self::access`], since a write only moves data upward.
+    pub(super) fn direct_read(&self, live: &Live) -> Option<Role> {
+        self.access(live).filter(|_| {
+            self.verified
+                .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                    live.core.store().members(),
+                ))
+        })
     }
 
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
-        self.access(live)
+        self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
@@ -3335,6 +3353,11 @@ impl Shared {
                 | ClientMessage::Unsubscribe(_),
                 _,
             ) if branch.is_none() => peer.read_access(live),
+            Request::Describe(_)
+            | Request::Resolve(..)
+            | Request::View(ClientMessage::Subscribe(_) | ClientMessage::Window(_), _) => {
+                peer.direct_read(live)
+            }
             _ => peer.access(live),
         };
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
@@ -4028,10 +4051,11 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                    // Reads the disposition before the session's bound can hide it.
+                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if let crate::protocol::Outcome::Receipt(r) = &mut result {
                         live.space_observation(peer, m.handler, r)?;
                     }
-                    let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
                             slot.fence(&*error);
@@ -4150,10 +4174,11 @@ impl Shared {
                             return Err(error);
                         }
                     };
+                // Reads the disposition before the session's bound can hide it.
+                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if let crate::protocol::Outcome::Receipt(r) = &mut result {
                     live.space_observation(peer, m.handler, r)?;
                 }
-                let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
                     let publish = || {
                         for record in live.core.store().revocations(actor)? {

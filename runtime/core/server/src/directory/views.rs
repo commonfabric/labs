@@ -450,7 +450,10 @@ impl Live {
         id: Id,
         branch: Option<u64>,
     ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
-        peer.read_access(self)?;
+        // A write reaches an instance its session may not read. Each release
+        // tests the session's bound on reads with `read_access`.
+        peer.access(self)
+            .or(peer.reader(self).map(|_| Role::Reader))?;
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
         let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
@@ -949,7 +952,7 @@ impl Demand {
         let access = if self.row.is_some() {
             peer.read_access(live)
         } else {
-            peer.access(live)
+            peer.direct_read(live)
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
@@ -1055,8 +1058,8 @@ impl Demand {
                     return None;
                 }
                 let lineage = LineageId(id.as_slice().try_into().ok()?);
-                let member =
-                    peer.access(live).is_some_and(Role::can_read) && peer.verified.owner_metadata();
+                let member = peer.direct_read(live).is_some_and(Role::can_read)
+                    && peer.verified.owner_metadata();
                 if !member
                     && !live.core.store().list_publications().ok()?.iter().any(|p| {
                         p.lineage == lineage.0 && p.audience == following::Audience::Everyone

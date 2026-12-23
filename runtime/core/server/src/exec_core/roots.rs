@@ -144,7 +144,8 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
+        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
+            .then_some((person, root))
     }
 
     pub fn attach(
@@ -187,7 +188,8 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
+            && verified
+                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -898,7 +900,9 @@ impl Roots {
 
     fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
-        role(person, &self.roles)?.can_read().then_some(person)
+        let auth = self.sessions.get(&actor.id)?;
+        (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
+            .then_some(person)
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -906,6 +910,10 @@ impl Roots {
             .get(&actor.id)
             .is_none_or(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && (role(actor.principal, &self.roles).is_some_and(Role::can_read)
+                && self
+                    .sessions
+                    .get(&actor.id)
+                    .is_none_or(|auth| auth.admits_space(&self.roles))
                 || self.reader(actor).is_some())
     }
 
@@ -965,6 +973,7 @@ impl Roots {
             auth,
             (auth.covers(&self.space)
                 && auth.cap().can_read()
+                && auth.admits_space(&self.roles)
                 && role(actor.principal, &self.roles).is_some_and(Role::can_read))
             .then_some(actor.principal),
             self.reader(actor),
