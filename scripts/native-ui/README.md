@@ -494,12 +494,14 @@ against the provider's independent write policy. The native profile supports one
 event integrity name per control. A custom control supplies its UI name to
 `Stream::confirm` along with the mounted control it displayed. The host checks
 that name against its current binding and signs the full delivery record on
-activation. The installer checks that the export requires a person and records
-its verb ID and the presentation's view ID. The server checks that the presenter
-returns the exact disclosure it resolved for the provider. The Rust host checks
-the two plans, instances, IDs and template before it supplies the **Fabric ·
-binding verified** badge to the renderer. The badge describes the displayed
-binding. It certifies neither the author nor the viewer's permission to write.
+activation. The terminal, SwiftUI and Android applications return the name from
+that binding, so the check cannot detect a wrong control there. The installer
+checks that the export requires a person and records its verb ID and the
+presentation's view ID. The server checks that the presenter returns the exact
+disclosure it resolved for the provider. The Rust host checks the two plans,
+instances, IDs and template before it supplies the **Fabric · binding verified**
+badge to the renderer. The badge describes the displayed binding. It certifies
+neither the author nor the viewer's permission to write.
 
 The renderer reserves the control, and only the Rust host holds its receipt. The
 browser sends an opaque activation token. The CLI session cannot sign a review

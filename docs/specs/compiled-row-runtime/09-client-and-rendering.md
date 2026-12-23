@@ -977,9 +977,13 @@ reviewed native control: a verb without arguments, with a disclosure of one
 public number and one boolean guard, both from one space-scoped row. It
 refuses any other form. The native profile supports one integrity name and
 compares all three names with the provider's write contract before releasing
-a reviewed binding (§8.15.9). For example, the light's terminal button and
-phone button can use different wording while both show the provider's
-current level. A host
+a reviewed binding (§8.15.9). The terminal, SwiftUI and Android applications
+draw every reviewed control with a built-in control, which works for any
+presentation the operator installs. On activation they return the UI name
+from the binding they were given, so the check of CLIENT-133 cannot detect
+a wrong control in these applications. For example, the light's terminal
+button and phone button can use different wording while both show the
+provider's current level. A host
 reserves the review surface and signs only a fresh activation of the
 displayed control. Admission binds the presenter and provider plans,
 instance edge, output, target template, provider handler and row, current
