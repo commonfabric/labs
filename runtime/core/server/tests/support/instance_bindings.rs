@@ -4372,3 +4372,88 @@ export const Page = pattern((s:PatternState<State>)=>({
     shows(open(&server, 2, app, &here).await, "renamed");
     server.stop().await;
 }
+
+// STORE-83 bounds one commit. A call that needs more is refused as a whole.
+#[tokio::test]
+async fn a_call_that_needs_too_many_pages_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let lock = pattern(&mut owner, target, RING, 1).await;
+    let app = instance(&mut owner, target, &lock, 2, &[("title", text("first"))]).await;
+    invoke_unit(&mut owner, app, "rename", 3).await;
+    drop(owner);
+    server.stop().await;
+    let sql = |statements: &str| {
+        let data = sharded_path(&dir.path().join("directory/data"), target.0);
+        rusqlite::Connection::open(data.join("space.sqlite"))
+            .unwrap()
+            .execute_batch(statements)
+            .unwrap();
+    };
+    // A new instance, its removal, a new plan and a changed row each write
+    // more than a commit may.
+    let size = i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096;
+    sql(&format!(
+        "CREATE TABLE padding(data BLOB);
+         CREATE TRIGGER large_instance AFTER INSERT ON instances BEGIN
+             INSERT INTO padding VALUES(zeroblob({size}));
+         END;
+         CREATE TRIGGER large_removal AFTER INSERT ON space_admin BEGIN
+             INSERT INTO padding VALUES(zeroblob({size}));
+         END;
+         CREATE TRIGGER large_change AFTER INSERT ON change_index BEGIN
+             INSERT INTO padding VALUES(zeroblob({size}));
+         END;
+         CREATE TRIGGER large_plan AFTER INSERT ON plans BEGIN
+             INSERT INTO padding VALUES(zeroblob({size}));
+         END;"
+    ));
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let title = lock.exports.active["input:entry#Page.title"];
+    let create = |n: u8| {
+        let mut request = instantiate(target, &lock, [(title, text("second"))].into());
+        request.client_event_id = vec![n; 32];
+        request
+    };
+    let remove = |n: u8| event(target, n, SpaceVerbId::Remove, one(app.1), None);
+    let undo = |n: u8| event(target, n, SpaceVerbId::Undo, one([3; 32]), None);
+    // The same calls again answer from their receipts.
+    for _ in 0..2 {
+        for call in [create(20), remove(30), undo(31)] {
+            let reply = invoke(&mut owner, call).await;
+            assert_eq!(refusal(&reply), ReasonClass::Budget);
+        }
+        let (saved, about) = save(
+            &mut owner,
+            target,
+            LIST,
+            None,
+            options(21, Condition::First),
+        )
+        .await;
+        assert_eq!(saved, SaveResult::Refused);
+        assert_eq!(about.report.unwrap().refusal.as_deref(), Some("budget"));
+        shows(open(&server, 1, app, &lock).await, "none");
+    }
+    drop(owner);
+    server.stop().await;
+    sql(
+        "DROP TRIGGER large_instance; DROP TRIGGER large_removal; DROP TRIGGER large_plan;
+         DROP TRIGGER large_change;
+         DROP TABLE padding;",
+    );
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let reply = invoke(&mut owner, create(20)).await;
+    assert_eq!(refusal(&reply), ReasonClass::Budget);
+    let reply = invoke(&mut owner, create(22)).await;
+    assert!(matches!(result(&reply), Value::Bytes(_)), "{reply:?}");
+    pattern(&mut owner, target, LIST, 23).await;
+    let undone = invoke(&mut owner, undo(24)).await;
+    assert!(matches!(result(&undone), Value::Record(_)), "{undone:?}");
+    let removed = invoke(&mut owner, remove(25)).await;
+    assert_eq!(result(&removed), &Value::Unit);
+    server.stop().await;
+}

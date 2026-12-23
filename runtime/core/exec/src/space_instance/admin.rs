@@ -977,7 +977,7 @@ impl SpaceInstance {
             Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
             _ => return Err(INVALID.into()),
         };
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             write(tx.writer)?;
             tx.record_admin(record)?;
             Ok(result)
@@ -1654,7 +1654,14 @@ impl SpaceInstance {
                 compiled.files,
                 Some(receipt),
             )?;
-            sequencer.save_source_with_provenance(install.with_signer(signer), None, provenance)?;
+            let report = sequencer.save_source_with_provenance(
+                install.with_signer(signer),
+                None,
+                provenance,
+            )?;
+            if report.accepted == 0 {
+                return Err(Error::WalBudgetExceeded.into());
+            }
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
@@ -2612,7 +2619,7 @@ impl SpaceInstance {
         let mut rows = projection::load(&self.store, projection::BRANCHES)?;
         let key = content_hash(&id.to_le_bytes());
         rows.insert(key, projection::row(key, base, Value::Bytes(image)));
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             tx.writer.fork_branch(id, base)?;
             projection::publish(tx.writer, projection::BRANCHES, rows)?;
             tx.record_admin(AdminChange::Branch { id, base })?;
@@ -2913,7 +2920,7 @@ impl SpaceInstance {
         let call = self.invocation(actor, verb, None, [0; 32], time)?;
         let mut rows = projection::load(&self.store, projection::BRANCHES)?;
         rows.remove(&content_hash(&id.to_le_bytes()));
-        call.submit(&mut self.store, None, None, |tx| {
+        call.commit(&mut self.store, |tx| {
             tx.writer.discard_branch(id)?;
             projection::publish(tx.writer, projection::BRANCHES, rows)?;
             tx.record_admin(if verb == SpaceVerbId::Merge {
