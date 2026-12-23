@@ -17,7 +17,7 @@ impl Store {
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source'))=14
+                'issue_sources','issue_source','consume_issue_source'))=15
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -262,6 +262,7 @@ const ORIGINS: &str = "
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN

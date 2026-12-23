@@ -99,6 +99,11 @@ impl Firing {
         relation(plan, self.rule)
     }
 
+    /// Whether the event runs as a person, and not as the instance's creator.
+    pub(super) fn personal(&self, plan: &ExecutablePlan) -> bool {
+        firing::personal(&plan.rules[&self.rule].principal)
+    }
+
     /// The label of the error that the call reads where the event is refused.
     pub(super) fn refusal(
         &self,

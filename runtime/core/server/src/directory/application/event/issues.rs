@@ -3,6 +3,7 @@
 //! sequencer transaction.
 use super::*;
 use crate::directory::{
+    application::Creator,
     restore::{self, DeferredScan, Holder},
     routing::{HeldBy, RuleWriter},
 };
@@ -608,9 +609,11 @@ impl Live {
         let Some(creator) = self.core.instance_creator(id) else {
             return Ok(None);
         };
-        if !self.core.role(creator).is_some_and(Role::can_write)
-            || !reads_instance(&mut self.reader.borrow_mut(), id, creator)?
-        {
+        if !self.core.role(creator).is_some_and(Role::can_write) {
+            self.application.creators.remove(&creator);
+            return Ok(None);
+        }
+        if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
             if let Some(creator) = self.application.creators.get_mut(&creator) {
                 creator.reads.retain(|(reader, _), _| *reader != instance);
             }

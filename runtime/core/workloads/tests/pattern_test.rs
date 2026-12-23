@@ -2233,6 +2233,39 @@ export const rules = test("rules", t => {
     }
 }
 
+/// No session signs an event that runs as the creator.
+#[test]
+fn a_call_that_runs_as_the_creator_has_no_session_key() {
+    let source = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser, type Principal} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string }[], []>; signers: Default<{ key: Principal }[], []> };
+const add = handler<{ name: string }, State>(({ name }, s) => { s.items.push({ name }); });
+const sign = handler<{ name: string }, State>((_, s, ctx) => { s.signers.push({ key: ctx.sessionKey }); });
+export default pattern((s: PatternState<State>) => {
+  const signItem = sign(s);
+  return { add: add(s), signItem, signed: s.signers.length,
+    refused: s.items.map(item => CALL(signItem, { name: item.name }).error !== undefined) };
+});"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const app = Rules({});
+  return [
+    ada.sends(app.add, { name: "fig" }),
+    ada.sees(app.signed, SIGNED),
+    ada.sees(app.refused, [REFUSED]),
+  ];
+});"#;
+    for (call, signed, refused) in [
+        ("once", "0", "true"),
+        ("once<PerUser<boolean>>", "1", "false"),
+    ] {
+        let tests = tests.replace("SIGNED", signed).replace("REFUSED", refused);
+        let report = list_test(&source.replace("CALL", call), &tests);
+        assert_eq!(report.kind, ResultKind::Passed, "{call}: {report}");
+    }
+}
+
 /// The pattern may do as its creator what the member who caused it could not.
 #[test]
 fn another_members_change_reaches_what_only_the_creator_may_do() {

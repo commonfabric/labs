@@ -5913,7 +5913,10 @@ pub(super) mod tests {
         seed: u8,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
-        let delegated = matches!(case, AuthorityCase::Delegate | AuthorityCase::Revoked);
+        let delegated = matches!(
+            case,
+            AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
+        );
         let owner = SigningKey::from_seed(&[seed; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
         let session = Session {
@@ -5925,7 +5928,11 @@ pub(super) mod tests {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
                 reads: Some(vec![owner.did().clone()]),
-                verbs: Covered::Only(vec![]),
+                verbs: if matches!(case, AuthorityCase::DelegateWriter) {
+                    Covered::All
+                } else {
+                    Covered::Only(vec![])
+                },
                 ..Scope::ALL
             };
             let grant = Delegation::issue(
@@ -14728,7 +14735,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
-        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::Delegate, 5);
+        let (_b, delegate, _out_b) = connect_as(&host, AuthorityCase::DelegateWriter, 5);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -15368,6 +15375,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Agent,
         ReadsFor(u8, SpaceId),
         Delegate,
+        DelegateWriter,
         Narrowed,
         Revoked,
         Independent,
