@@ -31,9 +31,9 @@ Fix sessions started before this plan keep these. Do not start them.
 | Id | What | Owner | PR | State on 23 December |
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
-| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Green |
+| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Conflicts with `main` again |
 | SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Limit being added |
-| SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Green, draft |
+| SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | | In work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
@@ -93,7 +93,12 @@ after another. Items 1 to 3 can run beside them.
 
 Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
 
-**Files:** to be named by the owner. From reading only: `server/src/exec_core/projection.rs`.
+**Files:** to be named by the owner. #10932, #10852 and #10821 change `server/src/exec_core/projection.rs`.
+
+**Where to look first,** from reading and not from a run: `attach` in `server/src/exec_core/roots.rs` gives a wish an absent
+value only if the home is recorded as `Unregistered` and the session is unrestricted and has no read grant. In any other case
+without a usable home it supplies no value. This would explain the case with a profile wish and not the one with a `PerUser`
+value, so expect two causes. Also see `Refusal::Missing` in `projection.rs`.
 
 **Fault.** In a pattern with one `PerUser` value that has a default, the first new visitor sees the page and later ones get
 "Pattern subscription refused", also after a reload and a restart. A page with a profile wish and no `PerUser` value refused
@@ -138,7 +143,12 @@ all three scopes. Instances that are already broken work again without another s
 
 Test patterns: [`cases/3-stored-file`](cases/3-stored-file).
 
-**Files:** to be named by the owner. From reading only: `server/src/directory/files.rs`.
+**Files:** to be named by the owner; no open pull request is known to change `server/src/directory/files.rs`.
+
+**Where to look first,** from reading and not from a run: `fetch` in that file makes a new `Demand`, releases the view again
+and serves the file only if that succeeds. Every failure there becomes "not found", and nothing in `fetch` loads the reader's
+home or waits for it. `server/src/directory/routing.rs` calls `load_home` before it serves a page with such a wish. Compare
+the two.
 
 **Fault.** A page with a profile wish shows the person's name, and every stored picture and sound on it stays empty:
 `/api/fetch` answers 404. Most patterns that show people also store files.
@@ -336,6 +346,17 @@ same builder as batch 1.
 
 ## To be run again by the confirmer
 
-SHOW-4, 5, 6, 27, 28, 29, 32 (a refused signature replaces the page), 33 (no waiting state inside labeled groups), 34 (a board
-called from another view finds no profile of the caller) and 35 (a reader's button cannot send a verb that `cf call` can).
 What is still broken on `main` gets an item here.
+
+| Id | What | Known so far |
+| - | - | - |
+| SHOW-4 | A verb that also writes a tab value is refused when a button in another view presses it | #10874 is merged |
+| SHOW-5 | A component that is given a list or an action fails in the browser | Actions: #10798, merged. Lists: #10908 |
+| SHOW-6 | Saving the previous source again is refused | Thought to be fixed by #10861 |
+| SHOW-27 | After about 30 installations a save is refused and the space is gone until a restart | Seen once |
+| SHOW-28 | `cf save` says only `fault` when compiling takes more than 10 seconds | |
+| SHOW-29 | A part of a page cannot call a verb without arguments | |
+| SHOW-32 | A refused signature replaces the page with an error | |
+| SHOW-33 | No waiting state inside labeled groups and in full-width pages | |
+| SHOW-34 | A board called from another view finds no profile of the caller | Compare with #10875 |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | Compare with #10875 |
