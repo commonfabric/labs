@@ -495,6 +495,10 @@ impl<'a> Sequencer<'a> {
         self.store
     }
 
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
+        self.store
+    }
+
     /// Commits a separate authority turn through the active single writer.
     pub fn write_labels<T>(
         &mut self,

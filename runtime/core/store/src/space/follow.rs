@@ -279,7 +279,7 @@ impl SpaceTransaction<'_, '_> {
                 succession::record(self.writer, digest, u, edge)?;
             }
             let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
-            let image = migration.map(|m| m.image(self.writer)).transpose()?;
+            let image = migration.map(|m| m.image(self.writer.db())).transpose()?;
             self.writer.record_space_change(|| {
                 super::replay::Mutation::Release(bytes, restored_position.map(|_| digest), image)
             });
