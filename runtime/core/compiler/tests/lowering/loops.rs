@@ -446,3 +446,80 @@ fn an_output_depends_on_the_loops_in_its_callbacks() {
     assert!(d.message.contains("value reads secret"), "{d:?}");
     assert_eq!(open_reads(&open("s.visible")), ["visible"]);
 }
+
+#[test]
+fn a_loop_over_a_live_instance_decides_only_the_outputs_that_use_it() {
+    let source = |total: &str, open: &str| {
+        request(&format!(
+            r#"import {{pattern, type Confidential, type InstanceRef, type PatternState}} from '@commonfabric/pattern-language';
+type Alice = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
+type Bob = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "bob" }}];
+type Row = {{ n: number }};
+type Board = InstanceRef<{{ hidden: Confidential<Row[], Alice>; items: Row[] }}>;
+type State = {{ board: Board; visible: Confidential<number, Bob> }};
+type Out = {{ total: Confidential<number, Alice>; open: Confidential<number, Bob> }};
+function first(rows: readonly Row[]): number {{ for (const row of rows) {{ if (row.n > 1) return 1; }} return 0; }}
+function count(rows: readonly Row[]): number {{ let n = 0; while (true) {{ if (n >= rows.length) break; n++; }} return 0; }}
+export default pattern<State, Out>((s: PatternState<State>) => {{
+const total = {total};
+return {{ total,
+open: {open} }}; }});"#
+        ))
+    };
+    for call in [
+        "first(ROWS)",
+        "count(ROWS)",
+        "ROWS.map((row) => { for (const n of [1, 2]) { if (n > row.n) break; } return 1; }).length",
+    ] {
+        for rows in ["s.board.hidden", "s.board.hidden.slice(0, 3)"] {
+            let total = call.replace("ROWS", rows);
+            assert_eq!(open_reads(&source(&total, "s.visible")), ["visible"]);
+        }
+        for open in [call.to_owned(), format!("s.visible > 1 ? {call} : 0")] {
+            let hidden = open.replace("ROWS", "s.board.hidden");
+            let d = refused(&source("0", &hidden), "D18");
+            assert!(d.message.contains("value reads hidden"), "{hidden} {d:?}");
+            // The label of these rows is known when the view runs.
+            for rows in ["s.board.items", "s.board.items.slice(0, 3)"] {
+                let (compiled, _) = accepted(&source("0", &open.replace("ROWS", rows)));
+                let mut flows = compiled.flows.iter();
+                let flow = flows.find(|f| f.sink == "output open").unwrap();
+                assert_eq!(flow.decision, flow::Decision::DecidedAtRunTime, "{open}");
+                assert!(flow.value.iter().any(|read| read.read == "items"));
+            }
+        }
+    }
+}
+
+/// A test before a loop does not narrow a variable that the loop assigns.
+#[test]
+fn a_later_pass_does_not_keep_what_a_test_before_the_loop_showed() {
+    let source = |body: &str| {
+        let types =
+            "function maybe(n: number): string | undefined { return n > 0 ? 'a' : undefined; }";
+        let body = format!(
+            "let v = maybe(s.visible); let n = 0; if (v !== undefined) {{ {body} }} s.visible = n;"
+        );
+        handler_with(types, &body)
+    };
+    for body in [
+        "while (n < 3) { n += v.length; if (n === 2) v = undefined; }",
+        "while (v.length < 3) { n++; if (n === 2) v = undefined; }",
+        "do { n += v.length; if (n === 2) v = undefined; } while (n < 3);",
+        "do { n++; if (n === 2) v = undefined; } while (v.length < n);",
+        "for (;;) { n += v.length; if (n === 2) v = undefined; if (n > 2) break; }",
+        "for (;;) { n += v.length; if (n === 2) { v = undefined; continue; } if (n > 2) break; }",
+        "for (;; n += v.length) { if (n > 2) break; if (n === 2) v = undefined; }",
+        "for (const x of [1, 2]) { n += v.length; if (n === 2) v = undefined; }",
+    ] {
+        let d = refused(&source(body), "Type error");
+        assert!(d.message.contains("narrow the receiver"), "{body} {d:?}");
+        accepted(&source(&body.replace("v = undefined", "v = 'bb'")));
+        // A pass that assigns and leaves the loop has no later pass.
+        if body.contains("if (n === 2) v = undefined;") {
+            let last = "if (n === 2) { v = undefined; break; }";
+            let body = body.replace("if (n === 2) v = undefined;", last);
+            accepted(&source(&body));
+        }
+    }
+}

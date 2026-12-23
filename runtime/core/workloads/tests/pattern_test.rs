@@ -1459,6 +1459,135 @@ export const loops = test("loops", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+fn board_report(app: &str, board: &str, test: &str) -> Report {
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    run_test_plan(&plan, 4786, None)
+}
+
+#[test]
+fn loops_visit_the_rows_of_a_live_instance() {
+    let app = r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Item = { title: string; size: number };
+type State = { board: InstanceRef<{ items: Item[] }> };
+function upTo(items: readonly Item[], limit: number): string {
+  let titles = "";
+  for (const item of items) {
+    if (item.size === 0) continue;
+    if (item.size > limit) break;
+    titles += item.title;
+  }
+  return titles;
+}
+function longest(items: readonly Item[]): number {
+  let best = 0;
+  let i = 0;
+  while (i < items.length) {
+    best = Math.max(best, items.at(i)?.size ?? 0);
+    i++;
+  }
+  return best;
+}
+export const App = pattern((s: PatternState<State>) => ({
+  all: upTo(s.board.items, 9), some: upTo(s.board.items, 3), two: upTo(s.board.items.slice(0, 2), 9),
+  match: upTo(s.board.items.filter(item => item.title === "c").slice(0, 1), 9),
+  longest: longest(s.board.items),
+}));"#;
+    let board = r#"import {handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Item = { title: string; size: number };
+type State = { rows: Default<Item[], []> };
+const add = handler<Item, State>((item, s) => { s.rows.push(item); });
+export const Board = pattern((s: PatternState<State>) => ({
+  add: add(s), items: s.rows.map(row => ({ title: row.title, size: row.size })),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const rows = test("rows of a live instance", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({ board });
+  return [
+    ada.sees(app.all, ""), ada.sees(app.longest, 0),
+    ada.sends(board.add, { title: "a", size: 2 }),
+    ada.sends(board.add, { title: "b", size: 0 }),
+    ada.sends(board.add, { title: "c", size: 5 }),
+    ada.sends(board.add, { title: "d", size: 1 }),
+    ada.sees(app.all, "acd"), ada.sees(app.some, "a"), ada.sees(app.two, "a"),
+    ada.sees(app.match, "c"), ada.sees(app.longest, 5),
+  ];
+});"#;
+    let report = board_report(app, board, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The contract that the reader declares names no readers, so the compiler
+/// cannot refuse these outputs.
+#[test]
+fn an_output_that_a_loop_over_a_live_instance_decides_keeps_its_readers() {
+    let roles = r#"type Staff = readonly [UserRole<"staff">]; type Guests = readonly [UserRole<"guests">];"#;
+    let app = r#"import {pattern, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+ROLES
+type Item = { size: number };
+type State = { staff: Principal[]; guests: Principal[]; board: InstanceRef<{ items: Item[] }>; visible: Confidential<Default<number, 3>, Guests> };
+type Out = { total: number; open: Confidential<number, Guests>; arm: Confidential<number, Guests>; window: Confidential<number, Guests> };
+function passes(items: readonly Item[]): number {
+  for (const item of items) { if (item.size > 1) break; }
+  return 1;
+}
+export const App = pattern<State, Out>((s: PatternState<State>) => {
+  const total = passes(s.board.items);
+  return {
+    total, open: s.visible,
+    arm: s.visible > 1 ? passes(s.board.items) : 0,
+    window: s.visible > 1 ? passes(s.board.items.slice(0, 2)) : 0,
+  };
+});"#
+        .replace("ROLES", roles);
+    let board = r#"import {pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+ROLES
+type State = { staff: Principal[]; guests: Principal[]; rows: Confidential<Default<{ size: number }[], []>, Staff> };
+export const Board = pattern((s: PatternState<State>) => ({
+  items: s.rows.map(row => ({ size: row.size })),
+}));"#
+        .replace("ROLES", roles);
+    for (output, seen) in [("open", 3), ("arm", 1), ("window", 1)] {
+        for readers in ["Staff", "Guests"] {
+            let board = board.replace("[]>, Staff>", &format!("[]>, {readers}>"));
+            let tests = format!(
+                r#"import {{test}} from "@commonfabric/pattern-language/test";
+import {{App}} from "./app.ts";
+import {{Board}} from "./board.ts";
+export const labels = test("labels", t => {{
+  const ada = t.owner("Ada"); const sam = t.writer("Sam"); const lin = t.reader("Lin");
+  const board = Board({{ staff: [sam], guests: [lin] }});
+  const app = App({{ staff: [sam], guests: [lin], board }});
+  return [lin.sees(app.{output}, {seen})];
+}});"#
+            );
+            let report = board_report(&app, &board, &tests);
+            let shown = output == "open" || readers == "Guests";
+            assert_eq!(
+                report.kind == ResultKind::Passed,
+                shown,
+                "{output} {readers} {report}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_endless_loop_uses_up_the_fuel_and_changes_nothing() {
     let tests = r#"import {test} from "@commonfabric/pattern-language/test";
