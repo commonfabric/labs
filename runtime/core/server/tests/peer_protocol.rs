@@ -554,6 +554,20 @@ impl Peer {
         }
     }
 
+    /// The next image in which `name` is not [`Pending::Waiting`]. The stream
+    /// sends an image without the field while the space it comes from is busy.
+    async fn settled(&mut self, name: &str) -> Image {
+        let settled = async {
+            loop {
+                let image = self.image().await;
+                if image.pending.get(name) != Some(&Pending::Waiting) {
+                    return image;
+                }
+            }
+        };
+        timeout(LIMIT, settled).await.unwrap()
+    }
+
     async fn watch<const N: usize>(&mut self, watch_id: u64, on: &Installed, of: [&str; N]) {
         self.send(Request::Watch(Watch {
             watch_id,
@@ -1054,7 +1068,7 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
 
     let mut peer = host.open(OWNER, card.space()).await;
     peer.watch(1, &card, ["title"]).await;
-    let first = peer.image().await;
+    let first = peer.settled("title").await;
     assert_eq!(text(&first, "title"), "Ada");
     assert_eq!(first.height, 1);
     assert_eq!(Vec::from_iter(first.sources.keys()), [&profile.space()]);
@@ -1066,7 +1080,7 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
         31,
     )
     .await;
-    let second = peer.image().await;
+    let second = peer.settled("title").await;
     assert_eq!(text(&second, "title"), "Grace");
     let position = |image: &Image| image.sources[&profile.space()].position;
     assert!(position(&second) > position(&first));
@@ -1100,7 +1114,7 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
         BTreeMap::from([("title".into(), Pending::Waiting)])
     );
     host.gate.open(profile.name(), 1);
-    assert_eq!(text(&late.image().await, "title"), "Grace");
+    assert_eq!(text(&late.settled("title").await, "title"), "Grace");
     host.stop().await;
 }
 
@@ -1227,10 +1241,10 @@ async fn a_deeper_source_appears_once_it_admits_the_viewer() {
 
     let mut peer = host.open(READER, card.space()).await;
     peer.watch(1, &card, ["title"]).await;
-    let refused = peer.image().await;
+    let refused = peer.settled("title").await;
     assert!(!format!("{refused:?}").contains("Ada"), "{refused:?}");
 
     grant(&mut owner, &profile, READER, 32).await;
-    assert_eq!(text(&peer.image().await, "title"), "Ada");
+    assert_eq!(text(&peer.settled("title").await, "title"), "Ada");
     host.stop().await;
 }

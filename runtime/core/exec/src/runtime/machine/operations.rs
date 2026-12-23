@@ -175,8 +175,11 @@ impl Machine<'_, '_, '_> {
             // A failed property leaves the others available (VIEW-79). A
             // refused one stops the view.
             let value = self.datum(frame.slot(entry.value)?)?;
-            if !matches!(*value.value, Value::Reason(UnavailableReason::Error)) {
-                self.available(value.clone())?;
+            if self.isolated
+                && let Value::Reason(reason) = *value.value
+                && reason != UnavailableReason::Error
+            {
+                return Err(Failure::unavailable(value));
             }
             fields.push((entry.field, value));
         }
@@ -1236,7 +1239,8 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    event.label = self.operation_label()?;
+                    let used = self.operation_label()?;
+                    event.label = Self::join(self.labels, &event.label, &used)?;
                     pending
                         .events
                         .borrow_mut()

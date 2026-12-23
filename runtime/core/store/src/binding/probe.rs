@@ -119,6 +119,17 @@ pub(super) fn io_counts() -> [u64; 4] {
     counts
 }
 
+/// Encodes the synced record (STORE-62), which the VFS writes too.
+pub(crate) fn encode_synced(salts: &[u8; 8], end: u64) -> [u8; 32] {
+    unsafe extern "C" {
+        fn cf_store_encode_synced(salts: *const u8, end: u64, record: *mut u8);
+    }
+    let mut record = [0; 32];
+    // C reads the eight salt bytes and writes the 32 bytes of the array.
+    unsafe { cf_store_encode_synced(salts.as_ptr(), end, record.as_mut_ptr()) };
+    record
+}
+
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "macos", target_os = "linux")
@@ -130,6 +141,9 @@ pub enum FullSyncFailure {
     Commit = 1,
     CommitAndCleanup = 2,
     CommitAndCleanupSync = 3,
+    SyncedRecord = 4,
+    /// The commit is synced and recorded, and SQLite does not publish it.
+    Publication = 5,
 }
 
 #[cfg(all(

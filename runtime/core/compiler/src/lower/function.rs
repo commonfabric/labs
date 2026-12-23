@@ -2514,6 +2514,9 @@ impl<'a> Lower<'a, '_> {
                     values.push(Binding::Field(n))
                 }
                 _ => {
+                    if let Some(param) = body.params.items.get(values.len()) {
+                        self.copies_rows(f, arg, &key.0, &param.pattern);
+                    }
                     let v = self.expr(f, arg)?;
                     values.push(self.helper_argument(f, v)?)
                 }
@@ -2896,6 +2899,8 @@ impl<'a> Lower<'a, '_> {
                         let ty = self.scalar(&Ty::Record(fields.clone()))?;
                         Binding::Local(self.expected(f, e, ty)?.into())
                     } else {
+                        let file = f.file.clone();
+                        self.copies_rows(f, e, &file, &decl.id);
                         let mut value = self.expr(f, e)?;
                         if decl.type_annotation.is_some()
                             && self.variants.contains_key(&value.ty)

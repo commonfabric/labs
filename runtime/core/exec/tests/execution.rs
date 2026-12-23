@@ -4708,6 +4708,13 @@ fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
     function
 }
 
+fn oracle_key(key: &RowKey) -> oracle::RowKey {
+    oracle::RowKey {
+        relation: key.relation,
+        id: key.id,
+    }
+}
+
 fn oracle_value(datum: &Datum) -> oracle::Datum {
     let value = match &*datum.value {
         Value::Undefined => oracle::Value::Undefined,
@@ -4734,11 +4741,19 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
             })
         }
         Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
-            oracle::Value::Reference(oracle::Reference::Row(oracle::RowKey {
-                relation: row.relation,
-                id: row.id,
-            }))
+            oracle::Value::Reference(oracle::Reference::Row(oracle_key(row)))
         }
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row,
+            field,
+            writable,
+        }) => oracle::Value::Reference(oracle::Reference::Field {
+            row: oracle_key(row),
+            field: *field,
+            writable: *writable,
+        }),
+        Value::Principal(value) => oracle::Value::Principal(value.clone()),
+        Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
@@ -6413,6 +6428,10 @@ mod json;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/lookups.rs"]
+mod lookups;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
@@ -8168,6 +8187,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_events.rs"]
+mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;

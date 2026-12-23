@@ -3,7 +3,6 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     eval::{DerivationCounters, QueryOutput},
-    issues::{Failure, trigger},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -14,7 +13,7 @@ pub(super) const PUBLIC: Label = Label {
     integrity: vec![],
 };
 
-fn row_id(id: u16) -> Id {
+pub(super) fn row_id(id: u16) -> Id {
     let mut bytes = [0; 32];
     bytes[..2].copy_from_slice(&id.to_be_bytes());
     Id::from_bytes(bytes)
@@ -22,21 +21,21 @@ fn row_id(id: u16) -> Id {
 
 /// The first list of a pattern, evaluated for the user `alice`.
 pub(super) struct Tasks {
-    pub(super) plan: ExecutablePlan,
+    pub plan: ExecutablePlan,
     lock: commonfabric_core_compiler::PlanLock,
-    world: World,
-    pub(super) labels: LabelDictionary,
+    pub world: World,
+    pub labels: LabelDictionary,
 }
 
 impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{handler, isUnavailable, once, pattern, type Available, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
-interface State {{ tasks: Task[]; saved: {{ note: string }}[] }}
+interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
 export const Work = pattern((s: PatternState<State>) => {{ const send = save(s); return {list}; }});
 "#
@@ -44,12 +43,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// Compiles `list`, an expression over the state `s` and the verb `send`.
-    fn new(list: &str) -> Self {
+    pub fn new(list: &str) -> Self {
         Self::with_functions("", list)
     }
 
     /// Compiles `list` with functions that it can call.
-    pub(super) fn with_functions(functions: &str, list: &str) -> Self {
+    pub fn with_functions(functions: &str, list: &str) -> Self {
         let compiled = compile_pattern(&Self::source(functions, list));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
@@ -69,12 +68,12 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         }
     }
 
-    fn relation(&self) -> RelationId {
+    pub fn relation(&self) -> RelationId {
         RelationId(self.lock.relations.active["entry#Work.tasks"])
     }
 
     /// Adds a task whose text has `label`. Its other fields are public.
-    pub(super) fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
+    pub fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
         let relation = self.relation();
         let public = self.labels.public();
         let label = self.labels.intern(label).unwrap();
@@ -245,17 +244,6 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 }
 
-/// The label of each event that the pattern's rule sends.
-fn events(tasks: &mut Tasks) -> Result<Vec<TimedLabel>, Failure> {
-    let verified = verify_plan(&tasks.plan).unwrap();
-    let alice = session(&tasks.labels, "alice", 1);
-    let identity = SpaceIdentity::new(&[8; 32]);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
-    let world = &mut tasks.world;
-    let events = trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)?;
-    Ok(events.into_iter().map(|event| event.value.label).collect())
-}
-
 fn show(datum: &Datum, public: &TimedLabel, out: &mut String) {
     if datum.label != *public {
         out.push('#');
@@ -282,7 +270,7 @@ fn show(datum: &Datum, public: &TimedLabel, out: &mut String) {
     }
 }
 
-fn private() -> Label {
+pub(super) fn private() -> Label {
     Label {
         confidentiality: vec![vec![Atom::User("alice".into())]],
         ..PUBLIC
@@ -300,7 +288,7 @@ fn written_by(author: &str) -> Label {
 }
 
 /// Four tasks. The text of the second is private.
-fn with_secret(list: &str, secret: &str) -> Tasks {
+pub(super) fn with_secret(list: &str, secret: &str) -> Tasks {
     let mut tasks = Tasks::new(list);
     tasks.insert(1, PUBLIC, "b", None);
     tasks.insert(2, private(), secret, Some(1));
@@ -609,19 +597,6 @@ fn a_fault_has_the_label_of_every_row_read() {
         }
         assert_eq!(private, [true; 2]);
     }
-}
-
-#[test]
-fn an_event_has_the_label_of_the_whole_list() {
-    // A fault in one row stops the events of all rows, so an event of a public
-    // row says something about the private one.
-    let list = r#"{ send, list: s.tasks.map((t) => ({ v: once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending })) }"#;
-    let mut tasks = with_secret(list, "a");
-    let public = tasks.labels.public();
-    let labels = events(&mut tasks).unwrap();
-    assert_eq!(labels.len(), 4);
-    assert!(labels.iter().all(|label| *label != public));
-    assert!(events(&mut with_secret(list, "z")).is_err());
 }
 
 /// A row that a `skip` shows has its own label. The label of the whole result
