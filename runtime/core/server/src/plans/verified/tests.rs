@@ -110,7 +110,25 @@ fn a_plan_that_fails_the_checks_still_has_declarations() {
     let bytes = encode_executable(&plan).unwrap();
     let hash = executable_hash(&plan).unwrap();
     assert!(space.plan(&store, hash, &bytes).is_none());
-    let declared = space.declared(&store, hash, &bytes).unwrap();
-    assert!(matches!(declared, Declared::Decoded(_)));
-    assert_eq!(declared.header.lineage, plan.header.lineage);
+    for _ in 0..2 {
+        for declared in [
+            space.declared(&store, hash, &bytes),
+            space.declared_in_snapshot(hash, &bytes),
+        ] {
+            let declared = declared.unwrap();
+            assert!(matches!(declared, Declared::Decoded(_)));
+            assert_eq!(declared.header.lineage, plan.header.lineage);
+        }
+    }
+}
+
+#[test]
+fn a_plan_read_inside_a_snapshot_is_kept() {
+    let space = SpacePlans::default();
+    let (hash, bytes) = stored(1);
+    let declared = space.declared_in_snapshot(hash, &bytes).unwrap();
+    let Declared::Verified(plan) = declared else {
+        panic!("the plan was not verified")
+    };
+    assert!(Arc::ptr_eq(&plan, &space.verified(hash, &bytes).unwrap()));
 }

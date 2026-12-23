@@ -4798,9 +4798,8 @@ fn row_plan(
         };
         // Match the snapshot bytes as well as the store key before sharing
         // the verified executable with receipt visibility checks.
-        let verified = plans.and_then(|plans| plans.verified(hash, &bytes));
-        let plan = match verified {
-            Some(plan) => Some(Declared::Verified(plan)),
+        let plan = match plans {
+            Some(plans) => plans.declared_in_snapshot(hash, &bytes),
             None => declared(hash, &bytes),
         };
         Ok(plan

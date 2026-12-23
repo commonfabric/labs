@@ -978,16 +978,30 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let root = executable_hash(&parent).unwrap();
     store.install_plan(&child).unwrap();
     store.install_plan(&parent).unwrap();
-    let mut cache = None;
-    let initial = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    let again = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    assert!(Arc::ptr_eq(&initial, &again));
-    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
-    missing.install_plan(&parent).unwrap();
-    assert!(PlanAssets::load_retained(&missing, root, &mut cache).is_err());
-    let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
+    let plans = SpacePlans::default();
+    let initial = plans.imports(&store, root).unwrap();
+    let same = |again: &PlanAssets| {
+        assert_eq!(again.entries.len(), 2);
+        for (hash, plan) in &initial.entries {
+            assert!(Arc::ptr_eq(plan, &again.entries[hash]));
+        }
+        assert!(again.root(root).is_some() && again.root(child_hash).is_none());
+    };
+    same(&plans.imports(&store, root).unwrap());
+    let other = plans.imports(&store, child_hash).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
+    same(&plans.imports(&store, root).unwrap());
+    plans.forget_roots();
+    same(&plans.imports(&store, root).unwrap());
+
+    // A verified child does not stand in for one that the store lost.
+    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
+    missing.install_plan(&parent).unwrap();
+    plans.forget_roots();
+    assert!(plans.imports(&missing, root).is_err());
+    let bytes = encode_executable(&parent).unwrap();
+    assert!(SpacePlans::default().plan(&missing, root, &bytes).is_none());
 }
 
 #[test]

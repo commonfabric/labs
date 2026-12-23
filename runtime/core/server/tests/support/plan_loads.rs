@@ -33,10 +33,11 @@ import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfab
 type State = {marks:Default<{text:string}[],[]>; noted:Default<number,0>};
 const mark = handler<void,State>((_,s)=>{s.marks.push({text:"mark"});});
 const note = handler<{text:string},State>((_,s)=>{s.noted=s.noted+1;});
+const Total = pattern((s:PatternState<{noted:number}>)=>({[UI]:<b>{s.noted}</b>}));
 export const Page = pattern((s:PatternState<State>)=>{
     const send = note(s);
     return {
-        mark:mark(s), send, [UI]:<p>{"noted " + s.noted}</p>,
+        mark:mark(s), send, [UI]:<p>noted <Total noted={s.noted}/></p>,
         marks:s.marks.map(mark=>({pending:once(send,{text:mark.text}).pending}))
     };
 });

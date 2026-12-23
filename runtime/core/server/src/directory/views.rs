@@ -398,8 +398,8 @@ pub(super) struct InstancePlan {
 
 impl InstancePlan {
     /// Returns the plan if it can run by itself. A plan that links another one
-    /// needs the versions that its installation chose, and a private branch
-    /// has none.
+    /// runs with the imports of its installation, and a private branch has
+    /// none.
     pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
         let linked = self
             .plan

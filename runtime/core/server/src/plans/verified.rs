@@ -12,13 +12,13 @@ use commonfabric_core_ir::plan::{
     ExecutablePlan, LineageId, PlanHash, QueryId, decode_executable, executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
-use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -34,7 +34,7 @@ const EXPANSION: usize = 16;
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
-    windows: OnceLock<BTreeMap<QueryId, SortedWindow>>,
+    windows: BTreeMap<QueryId, SortedWindow>,
     used: AtomicU64,
 }
 
@@ -42,8 +42,8 @@ impl PlanAsset {
     pub(crate) fn new(bytes: Bytes, installed: InstalledPlan) -> Self {
         Self {
             bytes,
+            windows: cursor::projected_windows(installed.verified().executable()),
             installed,
-            windows: Default::default(),
             used: Default::default(),
         }
     }
@@ -54,7 +54,7 @@ impl PlanAsset {
 
     /// The windows that the engine can read through an index.
     pub(crate) fn windows(&self) -> &BTreeMap<QueryId, SortedWindow> {
-        self.windows.get_or_init(|| cursor::projected_windows(self))
+        &self.windows
     }
 
     fn cost(&self) -> usize {
@@ -208,6 +208,9 @@ pub(crate) struct SpacePlans {
     used: RefCell<BTreeMap<PlanHash, Weak<PlanAsset>>>,
     /// The lineage of each plan the store retains. The hash fixes it.
     lineages: RefCell<BTreeMap<PlanHash, LineageId>>,
+    /// Plans that link no other one and did not pass the checks. The hash
+    /// fixes that too.
+    refused: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
 }
 
@@ -247,6 +250,32 @@ impl SpacePlans {
         plan
     }
 
+    /// Verifies the plan in `bytes` if it links no other one. A plan that does
+    /// is only decoded, and its hash is not checked.
+    fn single(&self, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
+        if let Some(plan) = self.verified(hash, bytes) {
+            return Some(Declared::Verified(plan));
+        }
+        if self.refused.borrow().contains(&hash) {
+            return None;
+        }
+        let plan = decode_executable(bytes).ok()?;
+        if !plan.sub_plans.is_empty() {
+            return Some(Declared::Decoded(plan.into()));
+        }
+        match InstalledPlan::from_executable(plan, hash) {
+            Ok(installed) => {
+                let plan = PlanAsset::new(bytes.to_vec().into(), installed);
+                Some(Declared::Verified(self.keep(hash, plan)))
+            }
+            Err(PlanRejection::HashMismatch) => None,
+            Err(_) => {
+                self.refused.borrow_mut().insert(hash);
+                None
+            }
+        }
+    }
+
     /// Verifies the plan in `bytes` against its hash. A plan that links others
     /// needs the imports of its installation in `store`.
     pub(crate) fn plan(
@@ -255,13 +284,9 @@ impl SpacePlans {
         hash: PlanHash,
         bytes: &[u8],
     ) -> Option<Arc<PlanAsset>> {
-        if let Some(plan) = self.verified(hash, bytes) {
-            return Some(plan);
-        }
-        let plan = decode_executable(bytes).ok()?;
-        if plan.sub_plans.is_empty() {
-            let installed = InstalledPlan::from_executable(plan, hash).ok()?;
-            return Some(self.keep(hash, PlanAsset::new(bytes.to_vec().into(), installed)));
+        match self.single(hash, bytes)? {
+            Declared::Verified(plan) => return Some(plan),
+            Declared::Decoded(_) => {}
         }
         let assets = self.imports(store, hash).ok()?;
         assets
@@ -278,6 +303,15 @@ impl SpacePlans {
             return Some(Declared::Verified(plan));
         }
         declared(hash, bytes)
+    }
+
+    /// Does the same inside a snapshot, where the imports of a plan cannot be
+    /// read. A plan that links others is verified before it runs.
+    pub(crate) fn declared_in_snapshot(&self, hash: PlanHash, bytes: &[u8]) -> Option<Declared> {
+        match self.single(hash, bytes) {
+            Some(Declared::Verified(plan)) => Some(Declared::Verified(plan)),
+            _ => declared(hash, bytes),
+        }
     }
 
     /// Returns a root with its imports and the configured providers.
@@ -355,14 +389,19 @@ impl SpacePlans {
                     let bytes = store
                         .read(|s| s.plan_bytes(hash))?
                         .ok_or("Missing retained plan")?;
-                    let lineage = match self.verified(hash, &bytes) {
-                        Some(plan) => plan.header.lineage,
-                        None => decode_executable(&bytes)?.header.lineage,
-                    };
-                    lineages.insert(hash, lineage);
-                    lineage
+                    if let Some(plan) = self.verified(hash, &bytes) {
+                        plan.header.lineage
+                    } else {
+                        let plan = decode_executable(&bytes)?;
+                        if executable_hash(&plan)? != hash {
+                            retained.insert(plan.header.lineage);
+                            continue;
+                        }
+                        plan.header.lineage
+                    }
                 }
             };
+            lineages.insert(hash, lineage);
             retained.insert(lineage);
         }
         installed

@@ -2138,6 +2138,21 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 }
 
 #[tokio::test]
+async fn demand_stays_warm_in_a_pattern_that_renders_another() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, generateText, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Badge=pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??s.name,[UI]:<div><Badge name={s.name}/></div>};
+});
+"#,
+        Check::Clock,
+    ).await
+}
+
+#[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {
     foreign_windows(
         r#"
