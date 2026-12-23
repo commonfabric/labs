@@ -15,7 +15,7 @@ mod fixture;
 mod socket;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader},
     net::SocketAddr,
@@ -477,6 +477,10 @@ async fn describe(s: &mut Socket, (space, instance): Space) -> Described {
 }
 
 async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
+    list_source(s, n, LIST.into()).await
+}
+
+async fn list_source(s: &mut Socket, n: u8, source: String) -> (Space, Space, Described, Vec<u8>) {
     let lineage = commonfabric_core_ir::plan::LineageId([42; 32]);
     let mut g = genesis(n, 1, 7);
     g.genesis.root = Some(lineage);
@@ -487,17 +491,25 @@ async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
         .to_json()
         .unwrap()
         .into_bytes();
-    let (lock, hash) = save(s, space.0, lock, 1).await;
-    let args = arguments(
-        &[
-            (1, Value::Bytes(lineage.0.to_vec())),
-            (2, Value::Record(Default::default())),
-            (3, Value::Bool(true)),
-        ]
-        .into(),
-    )
-    .unwrap();
-    let created = invoke(s, event(space, 3, SpaceVerbId::Instantiate, args, None)).await;
+    let (lock, hash) = save_source(s, space.0, lock, 1, source).await;
+    let app = instantiate(s, space, 3, true).await;
+    let desc = describe(s, app).await;
+    assert_eq!(desc.plan_hash.0, hash);
+    assert_ne!(app.1, hash);
+    (space, app, desc, lock)
+}
+
+/// Creates an instance of the list, as the space's root if `root` is set.
+async fn instantiate(s: &mut Socket, space: Space, n: u8, root: bool) -> Space {
+    let mut args = BTreeMap::from([
+        (1, Value::Bytes(vec![42; 32])),
+        (2, Value::Record(Default::default())),
+    ]);
+    if root {
+        args.insert(3, Value::Bool(true));
+    }
+    let args = arguments(&args).unwrap();
+    let created = invoke(s, event(space, n, SpaceVerbId::Instantiate, args, None)).await;
     let Disposition::Committed {
         result: Shown::Value(Value::Bytes(instance)),
         ..
@@ -505,11 +517,7 @@ async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
     else {
         panic!("{created:?}")
     };
-    let app = (space.0, instance.as_slice().try_into().unwrap());
-    let desc = describe(s, app).await;
-    assert_eq!(desc.plan_hash.0, hash);
-    assert_ne!(app.1, hash);
-    (space, app, desc, lock)
+    (space.0, instance.as_slice().try_into().unwrap())
 }
 
 fn export(desc: &Described, name: &str) -> u32 {
@@ -779,6 +787,65 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     remove.handler = export(&upgraded, "remove");
     receipt(&invoke(&mut owner, remove).await);
     check_indexes(&db, &[0, 0], &[0, 0, 0]);
+}
+
+/// SEARCH-17. The first instance's searches publish the indexes before the
+/// second instance writes its starting row.
+#[tokio::test]
+async fn t_search_5_a_search_finds_the_starting_rows_of_a_later_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let source = LIST.replace(
+        "Default<Item[],[]>",
+        r#"Default<Item[],[{title:"alpha result";body:"beta"}]>"#,
+    );
+    assert_ne!(source, LIST);
+    let (space, app, desc, _) = list_source(&mut owner, 10, source).await;
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+    let later = instantiate(&mut owner, space, 4, false).await;
+    let desc = describe(&mut owner, later).await;
+    check_hits(&server, &mut owner, later, &desc, 1).await;
+    receipt(&invoke(&mut owner, call(later, &desc, 20, "remove")).await);
+    check_hits(&server, &mut owner, later, &desc, 0).await;
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+}
+
+/// SEARCH-17. The second revision adds an output and keeps both searches.
+#[tokio::test]
+async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (_, app, desc, lock) = list(&mut owner, 10).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    check_hits(&server, &mut owner, app, &desc, 0).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
+    check_hits(&server, &mut owner, app, &desc, 1).await;
+    check_indexes(&db, &[1, 1], &[1, 1]);
+
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TRIGGER no_postings BEFORE INSERT ON search_members
+             BEGIN SELECT RAISE(ABORT, 'unexpected posting'); END;",
+        )
+        .unwrap();
+    let (_, hash) = save(&mut owner, app.0, lock, 2).await;
+    check_indexes(&db, &[1, 1], &[1, 1]);
+    let upgraded = describe(&mut owner, app).await;
+    assert_eq!(upgraded.plan_hash.0, hash);
+    assert_ne!(hash, desc.plan_hash.0);
+    check_hits(&server, &mut owner, app, &upgraded, 1).await;
+    check_indexes(&db, &[1, 1], &[1, 1]);
+    writer.execute_batch("DROP TRIGGER no_postings").unwrap();
+    drop(writer);
+
+    receipt(&invoke(&mut owner, call(app, &upgraded, 21, "remove")).await);
+    check_hits(&server, &mut owner, app, &upgraded, 0).await;
+    receipt(&invoke(&mut owner, call(app, &upgraded, 22, "add")).await);
+    check_hits(&server, &mut owner, app, &upgraded, 1).await;
+    check_indexes(&db, &[1, 1], &[1, 1]);
 }
 
 /// Reads the public search through the directory and the displayed one

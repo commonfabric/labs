@@ -215,23 +215,11 @@ impl PreparedBatch {
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
         } else {
-            // SEARCH-17. No hook wrote the postings of the changed rows.
-            let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
-            for (key, _) in &report.changed {
-                lineages
-                    .entry(key.lineage)
-                    .or_default()
-                    .insert(key.relation);
-            }
-            let mut plans = BTreeMap::new();
-            for (lineage, relations) in lineages {
-                writer.reset_text(lineage, |site| {
-                    Ok(searched(writer.db(), &mut plans, site)?
-                        .is_none_or(|relation| relations.contains(&relation)))
-                })?;
-            }
+            // No hook wrote the postings of the changed rows.
+            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
         }
         writer.space_changes.replace(settlement);
+        writer.changed_relations.replace(Some(BTreeSet::new()));
         match plane {
             PlaneApplication::None => {}
             PlaneApplication::All(slot) => {
@@ -240,6 +228,10 @@ impl PreparedBatch {
             }
             PlaneApplication::Replay(write, records) => write(writer, &records)?,
         }
+        // The creation of an instance writes its starting rows here, and a
+        // new binding can rewrite rows. Neither writes a posting.
+        let changed = writer.changed_relations.take().unwrap_or_default();
+        unpublish_searches(writer, changed)?;
 
         if !self.classes.is_empty() {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
@@ -418,6 +410,29 @@ pub(super) fn holds_head(
         && read("batch")? == positions.batch
         && read("generation")? == positions.generation
         && read("space_position")? == positions.space_position)
+}
+
+/// Unpublishes the text indexes over relations whose rows changed without
+/// their postings (SEARCH-17).
+fn unpublish_searches(
+    writer: &Writer<'_>,
+    changed: impl IntoIterator<Item = RelationKey>,
+) -> Result<()> {
+    let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
+    for key in changed {
+        lineages
+            .entry(key.lineage)
+            .or_default()
+            .insert(key.relation);
+    }
+    let mut plans = BTreeMap::new();
+    for (lineage, relations) in lineages {
+        writer.reset_text(lineage, |site| {
+            Ok(searched(writer.db(), &mut plans, site)?
+                .is_none_or(|relation| relations.contains(&relation)))
+        })?;
+    }
+    Ok(())
 }
 
 /// Finds the relation that a text index covers, which its query scans first.

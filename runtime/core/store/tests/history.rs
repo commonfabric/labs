@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
@@ -1421,6 +1421,34 @@ fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() 
         );
         operation(&mut s);
         assert_eq!(ids(&s), [1]);
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
+/// SEARCH-17. The creation of an instance writes its starting rows this way.
+#[test]
+fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() {
+    let changes: [fn(&Writer) -> binding::Result<()>; 2] = [
+        |w| w.upsert(R, &row(3, 3)),
+        |w| w.delete(R, &[1; 32]).map(|_| ()),
+    ];
+    for change in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| change(w))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
         assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
         assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
     }

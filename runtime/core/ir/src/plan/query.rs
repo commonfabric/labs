@@ -751,3 +751,49 @@ impl ExecutablePlan {
             .collect()
     }
 }
+
+impl Operator {
+    /// Visits dependencies in declaration order without a per-node allocation.
+    pub fn visit_inputs<'a>(&'a self, mut visit: impl FnMut(&'a QueryEdge)) {
+        match self {
+            Operator::Project { from, sources, .. } => {
+                visit(from);
+                sources.iter().for_each(visit);
+            }
+            Operator::FirstRows { from, .. }
+            | Operator::Sort { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Map { from, .. }
+            | Operator::Group { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Distinct { from, .. }
+            | Operator::PerRow { from, .. }
+            | Operator::PerRowRef { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => visit(from),
+            Operator::Join { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Operator::Union { sources }
+            | Operator::Apply { sources, .. }
+            | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
+            Operator::IndexedSearch { sources, .. } => {
+                for source in sources {
+                    visit(&source.from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this operator takes rows directly from `node`.
+    pub fn reads(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.visit_inputs(|edge| found |= edge.node == node);
+        found
+    }
+}

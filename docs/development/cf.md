@@ -275,6 +275,10 @@ cf read "$app/count"
   plain scalar columns with inline values when the update only adds
   columns to that table. A default needing a separate blob or a policy
   label requires migration for existing rows.
+- An update keeps the search index of a `searchText` call that searches the
+  same stored fields in the same order. After any other change to those
+  fields, the server builds the index again when someone next opens or
+  writes to the pattern, which takes longer for a large collection.
 - A successful update can replace the handlers and paired controls
   authorized to modify existing fields or collections. Look for
   `ReauthorizedWriters` in the `check` report. It shows the target and
