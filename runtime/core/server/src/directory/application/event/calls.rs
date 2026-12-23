@@ -544,10 +544,19 @@ pub(super) struct Given {
     /// The fields of the inputs that hold what the session sent.
     session: BTreeSet<FieldUse>,
     instances: BTreeSet<(Place, Id)>,
+    /// The event's argument and the inputs.
     values: Vec<Datum>,
 }
 
 impl Given {
+    /// Starts with the event's argument, whose origin the page decides.
+    pub(super) fn new(argument: &Datum) -> Self {
+        Self {
+            values: vec![argument.clone()],
+            ..Self::default()
+        }
+    }
+
     /// Records an input. `place` is the field that holds its value, if there
     /// is one, and `supplied` says that the session sent the value.
     pub(super) fn add(
@@ -903,7 +912,7 @@ impl Live {
         mut self,
         peer: &Peer,
         message: &EventMessage,
-        queued: QueuedEvent,
+        (queued, admitted_at_ms): (QueuedEvent, i64),
         signed: Option<SignedBy>,
         call: Outgoing,
         (receipt, effects): (EventOutcome, Effects),
@@ -945,7 +954,7 @@ impl Live {
             owning_row: target.owning_row,
             event: message.client_event_id.clone(),
             created_at_ms: message.created_at_ms as i64,
-            admitted_at_ms: now() as i64,
+            admitted_at_ms,
             plan: queued.plan_hash,
             arguments: queued.arguments,
             seed: queued.random_seed,

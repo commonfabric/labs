@@ -1034,12 +1034,13 @@ impl Live {
                 _ => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
             }
         }
+        let admitted_at_ms = now() as i64;
         let Some(decision) = self.application.reserved()?.admit(
             actor,
             target,
             branch.is_none().then(|| message.client_event_id.clone()),
             message.created_at_ms as i64,
-            now() as i64,
+            admitted_at_ms,
         )?
         else {
             return Err("Missing ingress reservation".into());
@@ -1250,11 +1251,12 @@ impl Live {
                 {
                     release(&mut self.application)?;
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
+                    let admitted = (queued, admitted_at_ms);
                     let edits = ui.zip(controls).map(|(ui, controls)| {
                         calls::Edits::new(controls, ui.edits.take(), installed.hash)
                     });
                     let (live, outcome) =
-                        self.make_call(peer, message, queued, signed, call, made, edits)?;
+                        self.make_call(peer, message, admitted, signed, call, made, edits)?;
                     return Ok((live, outcome, None));
                 }
                 if prepared.is_ok()
@@ -2989,8 +2991,8 @@ impl Execution<'_> {
                 )
             }
         };
+        let mut given = calls::Given::new(&argument);
         let mut args = vec![argument];
-        let mut given = calls::Given::default();
         for &input in definition.state.values() {
             let value = match home_inputs.get(&input) {
                 Some(value) => value.clone(),

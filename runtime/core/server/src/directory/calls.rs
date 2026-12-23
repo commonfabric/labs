@@ -156,6 +156,7 @@ impl Shared {
                 }
                 Delivered::Full => Answer::refused(ReasonClass::Budget),
             };
+            drop(slot);
             waited = false;
             let settle = |shared: &Arc<Self>, turn: &mut Turn| {
                 if turn.slot.live.is_none() {

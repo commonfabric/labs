@@ -305,8 +305,7 @@ impl Machine<'_, '_, '_> {
         let stored = self.overlay.reads.stored;
         let value = self.read_stored_field(key, field, link)?;
         let supplied = self
-            .environment
-            .session_inputs
+            .supplied
             .is_some_and(|inputs| inputs.contains_key(&(key.clone(), field)));
         let instance = value.instance();
         if let Some(instance) = instance {
