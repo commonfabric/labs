@@ -1850,9 +1850,9 @@ impl Shared {
         lease.turn(guard)
     }
 
-    /// The turns of `spaces` for one read, or `None` if the gate refuses one of
-    /// them or one is fenced. Every caller that waits for a second turn takes
-    /// turns in ascending order, so no two of them wait for each other.
+    /// The turns of `spaces` for one read, taken in ascending order so that two
+    /// calls never wait for each other. Returns `None` if the gate refuses a
+    /// space, if one is fenced, or if a later turn is not free in time.
     pub(crate) async fn ordered_turns(
         &self,
         spaces: &BTreeSet<SpaceId>,
@@ -1860,7 +1860,14 @@ impl Shared {
         self.adopt_runtime();
         let mut turns = BTreeMap::new();
         for &space in spaces {
-            let mut turn = self.projection_turn(space).await;
+            let turn = self.projection_turn(space);
+            let mut turn = if turns.is_empty() {
+                turn.await
+            } else {
+                // The spaces that this read holds must not wait for long.
+                let limit = Duration::from_millis(500);
+                tokio::time::timeout(limit, turn).await.ok()?
+            };
             turn.permit = self.admit_local(space).ok()?;
             if self.fenced(space) {
                 return None;

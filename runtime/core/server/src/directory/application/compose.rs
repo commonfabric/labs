@@ -584,16 +584,41 @@ impl Projection {
     }
 }
 
+/// The turn of another space for one read. A turn that the evaluation was lent
+/// goes back to it, because a later read can need the same space.
+pub(super) struct Source<'a> {
+    turn: Option<super::super::create::Turn>,
+    lender: Option<&'a Worker>,
+}
+
+impl std::ops::Deref for Source<'_> {
+    type Target = super::super::create::Turn;
+
+    fn deref(&self) -> &Self::Target {
+        self.turn.as_ref().expect("source turn")
+    }
+}
+
+impl Drop for Source<'_> {
+    fn drop(&mut self) {
+        if let Some(lender) = self.lender
+            && let Some(turn) = self.turn.take()
+        {
+            lender.sources.borrow_mut().insert(turn.id, turn);
+        }
+    }
+}
+
 impl Live {
     // A cold miss may need installation metadata. The turn belongs to
     // the lookup and drops before evaluating the consumer, even on refusal.
-    pub(super) fn source(&self, space: Space) -> Option<super::super::create::Turn> {
-        let (turn, _) = self.acquire_source(space)?;
+    pub(super) fn source(&self, space: Space) -> Option<Source<'_>> {
+        let source = self.acquire_source(space)?;
         self.observe(space)?;
-        Some(turn)
+        Some(source)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
+    fn acquire_source(&self, space: Space) -> Option<Source<'_>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -614,7 +639,10 @@ impl Live {
             },
         };
         turn.slot.wake(&directory, space).ok()?;
-        Some((turn, reserved))
+        Some(Source {
+            turn: Some(turn),
+            lender: reserved.then_some(worker),
+        })
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -765,7 +793,7 @@ impl Live {
                     labels,
                 );
             }
-            let (remote, reserved) = self.acquire_source(address.space)?;
+            let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
                 peer,
@@ -777,12 +805,7 @@ impl Live {
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
-            let observed = self.observe(address.space);
-            // Another edge in this refresh may need the same cold source.
-            if reserved {
-                worker.sources.borrow_mut().insert(address.space, remote);
-            }
-            observed?;
+            self.observe(address.space)?;
             result
         } else {
             self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
@@ -925,7 +948,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, label),
+            (handle, address.space, interface, label),
             labels,
         )?;
         Some(ProviderExpiry(None))
@@ -2401,13 +2424,12 @@ pub(super) fn capture(
     })
 }
 
-#[tokio::test]
-async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+#[cfg(test)]
+fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2]) {
     use commonfabric_core_abi::space::{CreateResult, Genesis};
     use commonfabric_core_identity::SigningKey;
-    let root = tempfile::tempdir().unwrap();
     let directory = crate::directory::Directory::open(
-        root.path(),
+        root,
         CreationPolicy {
             default: Some(2),
             ..Default::default()
@@ -2432,8 +2454,14 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
         ));
         id
     };
-    let target = create(1);
-    let provider = create(2);
+    let spaces = [1, 2].map(create);
+    (directory, spaces)
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
     let mut turn = directory.shared.turn(target).await.unwrap();
     let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
@@ -2448,6 +2476,20 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn a_read_gives_back_the_turn_it_was_lent() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
+    let lent = directory.shared.turn(provider).await.unwrap();
+    let mut turn = directory.shared.turn(target).await.unwrap();
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.sources.get_mut().insert(provider, lent);
+    for _ in 0..2 {
+        assert_eq!(live.source(provider).unwrap().id, provider);
+        assert!(directory.shared.available(provider).is_err());
+    }
 }
 
 #[cfg(test)]

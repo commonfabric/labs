@@ -128,7 +128,7 @@ impl ExportImage {
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, label): (Id, InterfaceId, &mut TimedLabel),
+        (handle, space, interface, label): (Id, SpaceId, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -163,7 +163,8 @@ impl ExportImage {
             |name, ty, labels| {
                 Ok((!self.pending.contains(name))
                     .then(|| self.fields.get(name)?.restore(&plan, ty, labels).ok())
-                    .flatten())
+                    .flatten()
+                    .filter(|value| holds_files_of(value, &space)))
             },
         )
         .ok()?;
@@ -175,6 +176,13 @@ impl ExportImage {
         }
         Some(())
     }
+}
+
+/// Whether every file in `value` belongs to `space`. The host of one space
+/// cannot name a file of another, which this server might then hand out.
+fn holds_files_of(value: &Datum, space: &SpaceId) -> bool {
+    !matches!(&*value.value, Value::Blob(file) if file.space != *space)
+        && value.children().all(|child| holds_files_of(child, space))
 }
 
 /// What a [`RemoteView`] knows about an image.
@@ -321,6 +329,8 @@ pub(super) struct Pass {
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
+    /// Whether an image that can still arrive was lacking.
+    pub lacking: bool,
 }
 
 impl Pass {
@@ -359,6 +369,7 @@ impl Pass {
     // An event names every image it lacks before the directory requests
     // them, outside the turn. A view has no later point to do so.
     fn lack(&mut self, view: &dyn RemoteView, key: ImageKey, stale: Option<Cut>) {
+        self.lacking = true;
         if self.display {
             view.need(key);
         } else {
@@ -457,6 +468,7 @@ impl Pass {
         self.cuts.extend(other.cuts);
         self.missing.extend(other.missing);
         self.touched.extend(other.touched);
+        self.lacking |= other.lacking;
     }
 }
 

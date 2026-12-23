@@ -812,7 +812,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             {
                 return Ok(None);
             }
-            let edge = (handle, interface, mark);
+            let edge = (handle, target.space, interface, mark);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
                 .map(|()| target));

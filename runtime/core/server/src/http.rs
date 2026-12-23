@@ -2116,8 +2116,7 @@ async fn fetch_file(
 
 /// Reads the file at `at` in the page's `space`. The value can read other
 /// spaces. An attempt that lacks the turn of one of them tells which, and the
-/// next attempt takes that turn too. Another request can still hold a space
-/// that a source reads, so the answer can be [`Fetched::Needs`].
+/// next attempt takes that turn too.
 async fn read_file(
     state: &HttpState,
     space: [u8; 32],
@@ -2141,11 +2140,11 @@ async fn read_file(
             .await
             .ok()?;
         match fetched {
-            Fetched::Needs(more) => spaces.extend(more),
+            Fetched::Needs(more) if !more.is_subset(&spaces) => spaces.extend(more),
             fetched => return Some(fetched),
         }
     }
-    Some(Fetched::Needs(spaces))
+    Some(Fetched::Unavailable)
 }
 
 async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
@@ -2162,7 +2161,7 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let space = decode(&request.space)?;
     let (media, bytes) = match read_file(state, space, peer, at).await? {
         Fetched::File { media_type, bytes } => (media_type, bytes),
-        Fetched::Needs(_) => return Some(unavailable()),
+        Fetched::Needs(_) | Fetched::Unavailable => return Some(unavailable()),
         Fetched::Refused => return None,
     };
     let size = bytes.len();

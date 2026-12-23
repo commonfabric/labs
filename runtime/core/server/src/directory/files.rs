@@ -42,6 +42,10 @@ pub(crate) enum Fetched {
     },
     /// The value could not be read without a turn of each of these spaces.
     Needs(BTreeSet<SpaceId>),
+
+    /// The value cannot be read now, but a later request might succeed.
+    Unavailable,
+
     Refused,
 }
 
@@ -312,6 +316,17 @@ impl Shared {
         peer: &Peer,
         at: &Location,
     ) -> Fetched {
+        /// Gives back the lent turns, also when the evaluation panics.
+        struct Lent<'a>(&'a mut Live);
+
+        impl Drop for Lent<'_> {
+            fn drop(&mut self) {
+                self.0.application.sources.get_mut().clear();
+            }
+        }
+
+        #[cfg(any(test, debug_assertions))]
+        let _turn = super::remote::Active::enter();
         let id = turn.id;
         if turn.slot.wake(self, id).is_err() {
             return Fetched::Refused;
@@ -320,6 +335,8 @@ impl Shared {
             return Fetched::Refused;
         };
         *live.application.sources.get_mut() = sources;
+        let lent = Lent(live);
+        let live = &mut *lent.0;
         let fetched = self.fetch_from(live, id, peer, at);
         if let Err(error) = self.finish_sources(live) {
             crate::auth::log_error("Cannot release a file's sources", error);
@@ -340,12 +357,19 @@ impl Shared {
         }
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
-        let mut readable = false;
+        let mut readable = BTreeSet::new();
         let mut missing = BTreeSet::new();
         for space in sent_from(live, peer, at) {
             if space == id {
-                readable = true;
+                readable.insert(space);
                 continue;
+            }
+            // Another server's space has no files here.
+            if self.elsewhere(space) {
+                continue;
+            }
+            if self.fenced(space) {
+                return Fetched::Unavailable;
             }
             let sources = live.application.sources.get_mut();
             if !sources.contains_key(&space) {
@@ -358,29 +382,39 @@ impl Shared {
                 };
             }
             let slot = &mut sources.get_mut(&space).expect("source turn").slot;
-            readable |= slot.wake(self, space).is_ok()
-                && slot.live.as_ref().is_some_and(|live| may_read(live, peer));
+            if slot.wake(self, space).is_err() {
+                return Fetched::Unavailable;
+            }
+            if slot.live.as_ref().is_some_and(|live| may_read(live, peer)) {
+                readable.insert(space);
+            }
         }
         if !missing.is_empty() {
             return Fetched::Needs(missing);
         }
-        if !readable {
+        if readable.is_empty() {
             return Fetched::Refused;
         }
-        let Some(file) = self.evaluate(live, id, peer, at) else {
-            let busy = live.application.busy_sources.get_mut();
-            return if busy.is_empty() {
-                Fetched::Refused
+        let file = self.evaluate(live, id, peer, at);
+        // Only this request waits for these spaces. The page needs no refresh.
+        let busy = std::mem::take(live.application.busy_sources.get_mut());
+        let Some(file) = file else {
+            return if !busy.is_empty() {
+                Fetched::Needs(busy)
+            } else if live.application.remote.get_mut().lacking {
+                Fetched::Unavailable
             } else {
-                Fetched::Needs(busy.clone())
+                Fetched::Refused
             };
         };
+        if !readable.contains(&file.space) {
+            return Fetched::Refused;
+        }
         let bytes = if file.space == id {
             stored(live, &file)
         } else {
-            // A lookup inside the evaluation can give up a turn it was lent.
             let Some(turn) = live.application.sources.get_mut().get(&file.space) else {
-                return Fetched::Needs([file.space].into());
+                return Fetched::Unavailable;
             };
             turn.slot.live.as_ref().and_then(|live| stored(live, &file))
         };

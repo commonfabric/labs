@@ -49,12 +49,14 @@ describe("fileSession", () => {
     expect(server.calls.length).toBe(5);
   });
 
-  it("does not repeat a refused read", async () => {
-    const { result, server } = read([new Response(null, { status: 404 })]);
-    using _server = server;
-    expect(await result).toBeInstanceOf(Error);
-    expect(server.calls.length).toBe(1);
-  });
+  for (const status of [404, 503]) {
+    it(`does not repeat a read after ${status} without a time to wait`, async () => {
+      const { result, server } = read([new Response(null, { status })]);
+      using _server = server;
+      expect(await result).toBeInstanceOf(Error);
+      expect(server.calls.length).toBe(1);
+    });
+  }
 
   it("stops waiting when the element is retired", async () => {
     using time = new FakeTime();
