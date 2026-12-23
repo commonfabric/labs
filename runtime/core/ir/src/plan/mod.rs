@@ -919,6 +919,78 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// Whether every value of the type is self-contained data, with no
+    /// reference, file, vector or function inside it.
+    pub fn is_data(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(
+                    TypeDef::Bool
+                    | TypeDef::Number
+                    | TypeDef::Int
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Principal
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::Null
+                    | TypeDef::Enum { .. },
+                ) => {}
+                Some(TypeDef::Record { fields }) => {
+                    pending.extend(fields.values().map(|field| field.ty));
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                Some(
+                    TypeDef::Array { element: inner }
+                    | TypeDef::Set { element: inner }
+                    | TypeDef::Optional { value: inner },
+                ) => pending.push(*inner),
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns the row type of a type that stands for the rows of a list.
+    pub fn row_list(&self, ty: TypeId) -> Option<TypeId> {
+        let def = |ty: TypeId| self.types.get(ty.0 as usize);
+        let kind = match def(ty)? {
+            TypeDef::Array { element } => def(*element)?,
+            collection => collection,
+        };
+        match (def(ty)?, kind) {
+            (
+                TypeDef::Array { .. },
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+            )
+            | (
+                TypeDef::Reference { .. },
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                },
+            ) => Some(*row_type),
+            _ => None,
+        }
+    }
+
+    /// Returns the row type of an input that stands for a stored list. A list
+    /// that the instance keeps itself has a default.
+    pub fn list_input(&self, input: InputId) -> Option<TypeId> {
+        let input = self.inputs.get(&input)?;
+        let array = matches!(self.types.get(input.ty.0 as usize)?, TypeDef::Array { .. });
+        self.row_list(input.ty)
+            .filter(|_| !array || input.default.is_some())
+    }
+
     /// A linked provider uses its local contract ID for the member's empty
     /// row. Only this private list can embed the named web root directly.
     pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {

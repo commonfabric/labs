@@ -203,6 +203,9 @@ they exist:
   then.
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. No automatic check does this yet.
+- Add a line to the list in `runtime/core/compiler/src/version.rs` in every
+  change after which the compiler can give another plan for the same source.
+  No automatic check does this yet either.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

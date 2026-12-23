@@ -312,6 +312,9 @@ that holds its plan's hash and its owner.
 
 - **DATA-32.** Creating an instance writes its row, its bindings, and the
   rows of state its inputs supply. It compiles nothing and evaluates nothing.
+  A list that a creating handler writes out for a collection input supplies
+  the first rows of that collection. They belong to the new instance, and the
+  creating event writes them in its own commit.
 - **DATA-33.** Each input of an instance has one _binding_: a stored value,
   or a reference of one of the seven kinds. A binding is a row, and changing
   it is an event that is admitted like any other write.
