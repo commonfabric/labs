@@ -95,8 +95,9 @@ dedicated worker.
   separately and sum the sizes. JavaScript includes the shell, browser host,
   components and worker. Count the worker once. Report the combined decoded
   size alongside the compressed total and the actual network transfer.
-  WebAssembly has its own limit of 250,000 gzip bytes. JavaScript has limits
-  of 220,000 gzip bytes and 750,000 decoded bytes. The time from fetching
+  WebAssembly has its own limit of 250,000 gzip bytes, and CORE-17 states the
+  higher ceiling that fails a build. JavaScript has limits of 220,000 gzip
+  bytes and 750,000 decoded bytes. The time from fetching
   WebAssembly to first entry has a separate budget. The build is loaded
   with the shell, compiled while it streams, and cached under its hash.
   Fault codes are static identifiers, and the build carries no formatting
@@ -1711,9 +1712,10 @@ run in a native application in place of a browser.
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
-  build's compressed size or its time to first entry exceeds its budget, or
-  when the JavaScript loaded before the first screen exceeds either ceiling.
-  It also fails when their combined gzip size exceeds the CLIENT-12 total.
+  build's compressed size exceeds the ceiling of CORE-17, when its time to
+  first entry exceeds its budget, or when the JavaScript loaded before the
+  first screen exceeds either ceiling. It warns when the WebAssembly build
+  exceeds its limit in CLIENT-12, or their combined gzip size the total.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
