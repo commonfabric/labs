@@ -606,13 +606,13 @@ can be sent back unchanged. The Rust client returns such text as
     and names cannot be combined. `"compact":true` leaves out the hex
     `projection`, `identifiers` and `labels`.
   - `resolve` and `describe` take an `address`. `read_row` reads the row at an
-    `address` that this connection has received. `lineage` and
-    `initial_release` take a `space` and a `lineage`: the first returns the
-    installed plan and revision, and the second checks the whole publication
-    history and returns the `publisher` with the `number` of the newest release
-    that a new installation can use. The `number` is `null` if there is none. `source` takes a `space` and a
-    `plan_hash`. `preview` takes an `address`, an `invitation` and an optional
-    hex `secret`.
+    `address` that this connection has received. `lineage` and `initial_release`
+    take a `space` and a `lineage`: the first returns the installed plan and
+    revision, and the second checks the whole publication history and returns
+    the `publisher` with the `number` of the newest release that a new
+    installation can use. The `number` is `null` if there is none. `source`
+    takes a `space` and a `plan_hash`. `preview` takes an `address`, an
+    `invitation` and an optional hex `secret`.
   - `call` takes an `address`, an `args` record and an explicit hex event
     ID in `event`. A request requiring interactive consent is declined.
   - `create` takes optional `home` and `root`, `save` takes a `space`, an
