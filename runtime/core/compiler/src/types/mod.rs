@@ -134,8 +134,6 @@ pub(crate) enum Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     Local,
-    /// A field of a record that an enclosing function made.
-    LocalField,
     State,
 }
 use Ty as T;
@@ -519,24 +517,12 @@ impl<'a> Source<'a> {
         }
     }
 }
-/// What a test or an assignment shows about a variable or a field.
-#[derive(Clone)]
-struct Fact {
-    ty: Ty,
-    /// The number of loops around the test.
-    loops: usize,
-}
-type FactMap = Map<Path, Fact>;
+/// The types that tests and assignments show for variables and fields.
+type FactMap = Map<Path, Ty>;
 
 /// Keeps what holds on both of two ways to the same place.
 fn meet(facts: &mut FactMap, other: &FactMap) {
-    facts.retain(|path, fact| {
-        let Some(same) = other.get(path).filter(|same| same.ty == fact.ty) else {
-            return false;
-        };
-        fact.loops = fact.loops.min(same.loops);
-        true
-    });
+    facts.retain(|path, ty| other.get(path) == Some(ty));
 }
 
 /// Adds one more way to a place that several ways reach.
@@ -552,16 +538,6 @@ struct Flow {
     facts: FactMap,
     /// The first change of the strongest kind.
     effect: Option<(Effect, Span)>,
-}
-
-/// A loop whose body is being checked.
-#[derive(Default)]
-struct Loop {
-    /// The facts from before the loop that the loop relies on, each with the
-    /// first read that does. They have to hold again when a round ends.
-    relied: Map<Path, (Ty, Span)>,
-    /// What holds at every `continue`.
-    next: Option<FactMap>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -610,9 +586,20 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
-    loops: Vec<Loop>,
+    /// The number of loops around the code being checked.
+    loops: usize,
+    /// What holds at every `continue` of the innermost loop.
+    continues: Option<FactMap>,
     /// What holds at every `break` of the innermost loop or `switch`.
     breaks: Option<FactMap>,
+    /// What held before a loop and not at the end of its rounds, by the
+    /// position of the loop.
+    dropped: Map<(String, u32), FactMap>,
+    /// Comparisons in a loop that can only have one result. Checking the loop
+    /// again removes those that depend on what a round does not keep.
+    comparisons: Vec<Diagnostic>,
+    /// The places that change a field.
+    changes: Set<(String, u32)>,
     /// The parameters that hold the event of a handler.
     events: Set<Key>,
     // A request depends on the reads of its options and the branch that selects it.
@@ -653,8 +640,12 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
-        loops: vec![],
+        loops: 0,
+        continues: None,
         breaks: None,
+        dropped: Map::new(),
+        comparisons: vec![],
+        changes: Set::new(),
         events: Set::new(),
         session_reads: 0,
         session_bindings: Set::new(),

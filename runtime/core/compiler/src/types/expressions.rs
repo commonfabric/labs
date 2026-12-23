@@ -13,8 +13,7 @@ impl<'a> Checker<'a, '_> {
         self.change(Effect::State, span);
     }
 
-    /// Records what an expression changes and forgets the facts about fields
-    /// that the change can invalidate.
+    /// Records what an expression changes.
     pub(super) fn change(&mut self, effect: Effect, span: Span) {
         if effect == Effect::Pure {
             return;
@@ -22,129 +21,166 @@ impl<'a> Checker<'a, '_> {
         if self.flow.effect.is_none_or(|(prior, _)| effect > prior) {
             self.flow.effect = Some((effect, span));
         }
-        if effect > Effect::Local {
-            let mut facts = std::mem::take(&mut self.flow.facts);
-            facts.retain(|path, _| path.1.is_empty() || self.in_event(path));
-            self.flow.facts = facts;
+        if effect == Effect::State {
+            self.forget_fields(span);
         }
+    }
+
+    /// Ends the narrowing of fields. Two names can hold the same row, so a
+    /// change to a field can change the field that a test read.
+    fn forget_fields(&mut self, span: Span) {
+        self.changes.insert((self.file.clone(), span.start));
+        let mut facts = std::mem::take(&mut self.flow.facts);
+        facts.retain(|path, _| path.1.is_empty() || self.in_event(path));
+        self.flow.facts = facts;
+    }
+
+    /// Ends the narrowing of the variables that the code in `span` assigns.
+    pub(super) fn forget_assigned(&mut self, span: Span) {
+        let mut facts = std::mem::take(&mut self.flow.facts);
+        for (_, symbol) in self.source().assigned.range(span.start..span.end) {
+            facts.retain(|((file, root), _), _| *file != self.file || root != symbol);
+        }
+        self.flow.facts = facts;
     }
 
     /// Whether the field belongs to the event itself and not to a row that the
     /// event refers to. Nothing can change an event.
-    fn in_event(&self, (root, fields): &Path) -> bool {
-        let mut ty = self
-            .facts
-            .bindings
-            .get(root)
-            .filter(|_| self.events.contains(root));
-        for name in fields {
-            let Some(T::Record(members)) = ty else {
-                return false;
+    pub(super) fn in_event(&self, (root, fields): &Path) -> bool {
+        fn owned(ty: &Ty, fields: &[String]) -> bool {
+            let Some((name, rest)) = fields.split_first() else {
+                return true;
             };
-            ty = members.get(name).map(|field| &field.ty);
-        }
-        ty.is_some()
-    }
-
-    /// Records a fact for the code that follows.
-    pub(super) fn learn(&mut self, path: Path, ty: Ty) {
-        let loops = self.loops.len();
-        self.flow.facts.insert(path, Fact { ty, loops });
-    }
-
-    /// Notes that the loops which started after a test rely on its result.
-    fn rely(&mut self, path: &Path, fact: &Fact, span: Span) {
-        for current in self.loops.iter_mut().skip(fact.loops) {
-            current
-                .relied
-                .entry(path.clone())
-                .or_insert_with(|| (fact.ty.clone(), span));
-        }
-    }
-
-    /// The type that a test gave to a variable or a field.
-    pub(super) fn narrowed(&mut self, path: &Path, span: Span) -> Option<Ty> {
-        let fact = self.flow.facts.get(path)?.clone();
-        self.rely(path, &fact, span);
-        Some(fact.ty)
-    }
-
-    /// Forgets what a test before the loop showed about `e`, because the loop
-    /// tests it for a value which that test excluded.
-    pub(super) fn test_again(&mut self, e: &Expression, value: &Ty) -> Result<()> {
-        if let Some(path) = self.path(e)
-            && let Some(fact) = self.flow.facts.get(&path).cloned()
-            && fact.loops < self.loops.len()
-            && !self.assignable(value, &fact.ty)?
-        {
-            self.flow.facts.remove(&path);
-        }
-        Ok(())
-    }
-
-    /// Checks one round of a loop. `rest` is what follows the body and each
-    /// `continue`. The round starts with the facts from before the loop. A
-    /// later round starts with what holds at the end of this one, so the facts
-    /// that the loop relies on have to hold there too.
-    pub(super) fn round(
-        &mut self,
-        body: impl FnOnce(&mut Self) -> Result<bool>,
-        rest: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
-        let before = self.flow.facts.clone();
-        let breaks = self.breaks.take();
-        self.loops.push(Loop::default());
-        let ended = body(self)?;
-        let mut next = self.loops.last_mut().and_then(|round| round.next.take());
-        if !ended {
-            arrive(&mut next, &self.flow.facts);
-        }
-        let repeats = next.is_some();
-        self.flow.facts = next.unwrap_or_default();
-        if repeats {
-            rest(self)?;
-        }
-        let round = self.loops.pop().unwrap_or_default();
-        if repeats {
-            for ((root, fields), (ty, span)) in round.relied {
-                let field = !fields.is_empty();
-                let held = self.flow.facts.get(&(root, fields));
-                if held.is_none_or(|fact| fact.ty != ty) {
-                    return Err(self.not_in_every_round(span, field));
-                }
+            match ty {
+                T::Optional(ty) | T::Nullable(ty) => owned(ty, fields),
+                T::Union(cases) => cases.iter().all(|case| owned(case, fields)),
+                T::Record(members) => members.get(name).is_none_or(|field| owned(&field.ty, rest)),
+                _ => false,
             }
-            meet(&mut self.flow.facts, &before);
-        } else {
-            self.flow.facts = before;
         }
-        if let Some(left) = std::mem::replace(&mut self.breaks, breaks) {
-            meet(&mut self.flow.facts, &left);
+        self.events.contains(root)
+            && self.sources[root.0.as_str()].stable.contains(&root.1)
+            && self
+                .facts
+                .bindings
+                .get(root)
+                .is_some_and(|ty| owned(ty, fields))
+    }
+
+    /// Checks a loop. Each round starts with what holds before the loop and at
+    /// the end of every round. So the loop is checked again without what the
+    /// end of a round does not keep, until it keeps everything. `rest` is what
+    /// follows the body and each `continue`. The loop ends only at a `break`,
+    /// and `round` and `rest` add the other ways out as breaks.
+    pub(super) fn repeat(
+        &mut self,
+        span: Span,
+        mut round: impl FnMut(&mut Self) -> Result<bool>,
+        mut rest: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let place = (self.file.clone(), span.start);
+        let around = (self.breaks.take(), self.continues.take());
+        let comparisons = self.comparisons.len();
+        // An outer loop checks this one again with the same facts or fewer.
+        let mut dropped = self.dropped.remove(&place).unwrap_or_default();
+        let mut start = self.flow.facts.clone();
+        start.retain(|path, ty| dropped.get(path) != Some(ty));
+        self.loops += 1;
+        loop {
+            self.flow.facts = start.clone();
+            (self.breaks, self.continues) = (None, None);
+            let result = round(self).and_then(|ended| {
+                let mut next = self.continues.take();
+                if !ended {
+                    arrive(&mut next, &self.flow.facts);
+                }
+                let Some(next) = next else {
+                    return Ok(None);
+                };
+                self.flow.facts = next;
+                rest(self)?;
+                Ok(Some(std::mem::take(&mut self.flow.facts)))
+            });
+            let end = result.map_err(|error| self.changed_in_loop(error, &dropped))?;
+            let before = start.len();
+            for (path, ty) in std::mem::take(&mut start) {
+                let keeps = end.as_ref().is_none_or(|end| end.get(&path) == Some(&ty));
+                if keeps { &mut start } else { &mut dropped }.insert(path, ty);
+            }
+            if start.len() == before {
+                break;
+            }
+            // Forget the types of the variables that the loop declares.
+            let source = &self.sources[self.file.as_str()];
+            self.values.retain(|(file, symbol), _| {
+                *file != self.file
+                    || source.decls.get(symbol).is_none_or(|declaration| {
+                        let inner = declaration.span();
+                        inner.start < span.start || span.end < inner.end
+                    })
+            });
+            self.comparisons.truncate(comparisons);
         }
+        self.dropped.insert(place, dropped);
+        self.loops -= 1;
+        if self.loops == 0 && !self.comparisons.is_empty() {
+            return Err(self.comparisons.remove(0));
+        }
+        self.flow.facts = self.breaks.take().unwrap_or(start);
+        (self.breaks, self.continues) = around;
         Ok(())
     }
 
-    fn not_in_every_round(&self, span: Span, field: bool) -> Diagnostic {
-        let text = self.source().program.source_text;
-        let name = &text[span.start as usize..span.end as usize];
-        let message = if field {
-            format!(
-                "`{name}` was tested before this loop, and the loop can change it before its \
-                 next round. Read it into a `const` before the loop, or test it in the loop."
-            )
-        } else {
-            format!(
-                "`{name}` was tested before this loop, and the loop assigns it a value that \
-                 the test excluded. Test it in the loop."
-            )
-        };
-        self.error(span, &message)
+    /// Explains an error on a line that uses something which the loop changes.
+    fn changed_in_loop(&self, mut error: Diagnostic, dropped: &FactMap) -> Diagnostic {
+        const ADVICE: &str = "Test it in the loop, or read it into a `const` before the loop.";
+        let source = self.source();
+        let text = source.program.source_text;
+        let line = text.lines().nth(error.line.saturating_sub(1));
+        let changed = dropped.keys().find_map(|((_, root), fields)| {
+            let (&start, _) = source.refs.iter().find(|(_, symbol)| *symbol == root)?;
+            let end = |c: char| !c.is_alphanumeric() && c != '_' && c != '$';
+            let mut name = text[start as usize..].split(end).next()?.to_owned();
+            for field in fields {
+                name = format!("{name}.{field}");
+            }
+            line?.contains(&name).then_some(name)
+        });
+        if let Some(name) = changed
+            && !error.message.ends_with(ADVICE)
+        {
+            error.message = format!(
+                "{}. The loop changes `{name}`, so what the code before the loop shows about \
+                 it does not hold in every round. {ADVICE}",
+                error.message.trim_end_matches('.')
+            );
+        }
+        error
+    }
+
+    /// Forgets what is known about a value and about the records around it.
+    fn forget_value(&mut self, (root, path): &Path) {
+        self.flow
+            .facts
+            .retain(|(other, fields), _| other != root || !path.starts_with(fields));
     }
 
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
         let Some(path) = self.path(e) else {
             return Ok(());
         };
-        let ty = self.expr(e, None)?;
+        let mut ty = self.expr(e, None)?;
+        // The test finds a value that the known type excludes. That happens in
+        // a later round of a loop, which starts from the declared type.
+        let excluded = if equal {
+            !self.equality_overlap(&ty, v)?
+        } else {
+            ty == *v && matches!(v, T::Undefined | T::Null | T::Literal(_))
+        };
+        if excluded {
+            self.forget_value(&path);
+            ty = self.expr(e, None)?;
+        }
         let narrowed = match (&ty, v) {
             (T::Optional(t), T::Undefined) | (T::Nullable(t), T::Null) => {
                 if equal {
@@ -191,24 +227,11 @@ impl<'a> Checker<'a, '_> {
                 .collect();
             if !keep.is_empty() {
                 let t = self.union(keep, e.span())?;
-                self.learn((key, fields), t);
+                self.flow.facts.insert((key, fields), t);
             }
         }
-        self.learn(path, narrowed);
+        self.flow.facts.insert(path, narrowed);
         Ok(())
-    }
-    /// Checks an expression that decides which code runs next.
-    pub(super) fn condition(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
-        let mut tested = e;
-        loop {
-            tested = match tested {
-                Expression::ParenthesizedExpression(p) => &p.expression,
-                Expression::UnaryExpression(u) if u.operator.as_str() == "!" => &u.argument,
-                _ => break,
-            };
-        }
-        self.test_again(tested, &T::Undefined)?;
-        self.expr(e, None)
     }
     pub(super) fn narrow(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
         match e {
@@ -220,6 +243,19 @@ impl<'a> Checker<'a, '_> {
                 if matches!((l.operator.as_str(), yes), ("&&", true) | ("||", false)) =>
             {
                 self.narrow(&l.left, yes)?;
+                // The right side runs after the left test and can change what
+                // that test read.
+                let span = l.right.span();
+                self.forget_assigned(span);
+                let place = |position| (self.file.clone(), position);
+                if self
+                    .changes
+                    .range(place(span.start)..place(span.end))
+                    .next()
+                    .is_some()
+                {
+                    self.forget_fields(span);
+                }
                 self.narrow(&l.right, yes)?
             }
             Expression::BinaryExpression(b) if matches!(b.operator.as_str(), "===" | "!==") => {
@@ -243,7 +279,19 @@ impl<'a> Checker<'a, '_> {
                     && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
                     && let Some(k) = self.path(arg)
                 {
-                    let t = self.expr(arg, None)?;
+                    let mut t = self.expr(arg, None)?;
+                    // An earlier guard found this value ready or unavailable.
+                    // A later round of a loop can find the opposite.
+                    if !matches!(t, T::Available(_))
+                        && let Some(known) = self.flow.facts.remove(&k)
+                    {
+                        let declared = self.expr(arg, None)?;
+                        if matches!(declared, T::Available(_)) {
+                            t = declared;
+                        } else {
+                            self.flow.facts.insert(k.clone(), known);
+                        }
+                    }
                     let narrowed = match (n.as_str(), yes, t) {
                         ("isReady", true, T::Available(x))
                         | ("isUnavailable", false, T::Available(x)) => (*x).clone(),
@@ -264,13 +312,17 @@ impl<'a> Checker<'a, '_> {
                         }
                         _ => return Ok(()),
                     };
-                    self.learn(k, narrowed);
+                    self.flow.facts.insert(k, narrowed);
                 }
             }
             _ => {
                 if yes && let Some(p) = self.path(e) {
-                    let ty = self.expr(e, None)?;
-                    self.learn(p, ty.present());
+                    let mut ty = self.expr(e, None)?;
+                    if matches!(ty, T::Undefined | T::Null) {
+                        self.forget_value(&p);
+                        ty = self.expr(e, None)?;
+                    }
+                    self.flow.facts.insert(p, ty.present());
                 }
             }
         }
@@ -513,11 +565,7 @@ impl<'a> Checker<'a, '_> {
                                     )
                             )) =>
             {
-                if member {
-                    Effect::LocalField
-                } else {
-                    Effect::Local
-                }
+                Effect::Local
             }
             _ => Effect::State,
         }
@@ -563,10 +611,11 @@ impl<'a> Checker<'a, '_> {
             .ok_or_else(|| self.bad(t.span(), "write a field or binding"))?;
         self.read(m, true)
     }
-    /// Ends the narrowing of a variable, unless the assigned value has the
-    /// narrowed type too.
+    /// Ends the narrowing of what an assignment changes. A variable keeps it if
+    /// the assigned value has the narrowed type too.
     fn assign(&mut self, target: &SimpleAssignmentTarget<'a>, value: &Ty) -> Result<()> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target else {
+            self.forget_fields(target.span());
             return Ok(());
         };
         let Some(key) = self.symbol(id) else {
@@ -574,10 +623,10 @@ impl<'a> Checker<'a, '_> {
         };
         let known = self.flow.facts.remove(&(key.clone(), vec![]));
         self.flow.facts.retain(|(root, _), _| *root != key);
-        if let Some(Fact { ty, .. }) = known
+        if let Some(ty) = known
             && self.assignable(value, &ty)?
         {
-            self.learn((key, vec![]), ty);
+            self.flow.facts.insert((key, vec![]), ty);
         }
         Ok(())
     }
@@ -767,9 +816,24 @@ impl<'a> Checker<'a, '_> {
             }
         };
         let (a, b) = (operand(&l), operand(&r));
+        let invalid = |c: &Self| {
+            let operands = format!("{} and {}", a.plan(), b.plan());
+            c.error(s, &format!("invalid operands for {op}: {operands}"))
+        };
         match op {
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
-            "===" | "!==" if a == b => Err(self.error(s, "compared literals have no overlap")),
+            "===" | "!==" => {
+                let error = if a == b {
+                    self.error(s, "compared literals have no overlap")
+                } else {
+                    invalid(self)
+                };
+                if self.loops == 0 {
+                    return Err(error);
+                }
+                self.comparisons.push(error);
+                Ok(T::Bool)
+            }
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -778,10 +842,7 @@ impl<'a> Checker<'a, '_> {
                 Ok(a)
             }
             "<<" | ">>" | "&" | "|" | "^" if a == T::Int && b == T::Int => Ok(a),
-            _ => Err(self.error(
-                s,
-                &format!("invalid operands for {op}: {} and {}", a.plan(), b.plan()),
-            )),
+            _ => Err(invalid(self)),
         }
     }
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
@@ -834,20 +895,9 @@ impl<'a> Checker<'a, '_> {
             c.session_reads += 1;
         }
         if let Some(path) = c.path(e)
-            && let Some(fact) = c.flow.facts.get(&path)
+            && let Some(t) = c.flow.facts.get(&path)
         {
-            // A field can change in a loop after the test before the loop. A
-            // place that takes the declared type does not rely on the test.
-            if fact.loops < c.loops.len()
-                && let (Some(target), Some(m)) = (expected, e.as_member_expression())
-                && let Ok(declared) = c.read(m, false)
-                && c.assignable(&declared, target)?
-            {
-                return Ok(declared);
-            }
-            if let Some(ty) = c.narrowed(&path, s) {
-                return Ok(ty);
-            }
+            return Ok(t.clone());
         }
         let t = match e {
             BooleanLiteral(x) => T::Boolean(x.value),
@@ -900,16 +950,6 @@ impl<'a> Checker<'a, '_> {
             FunctionExpression(f) => c.function(f)?,
             BinaryExpression(b) => {
                 let op = b.operator.as_str();
-                if matches!(op, "===" | "!==") && !c.loops.is_empty() {
-                    for (tested, value) in [(&b.left, &b.right), (&b.right, &b.left)] {
-                        if matches!(value, Identifier(_) | NullLiteral(_) | StringLiteral(_)) {
-                            let value = c.expr(value, None)?;
-                            if matches!(value, T::Undefined | T::Null | T::Literal(_)) {
-                                c.test_again(tested, &value)?;
-                            }
-                        }
-                    }
-                }
                 let a = c.expr(&b.left, None)?;
                 let r = c.expr(&b.right, None)?;
                 if matches!(op, "<" | ">" | "<=" | ">=" | "===" | "!==") {
@@ -959,11 +999,7 @@ impl<'a> Checker<'a, '_> {
             LogicalExpression(l) => {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
-                let a = if op == "??" {
-                    c.expr(&l.left, None)?
-                } else {
-                    c.condition(&l.left)?
-                };
+                let a = c.expr(&l.left, None)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
@@ -992,7 +1028,7 @@ impl<'a> Checker<'a, '_> {
             }
             ConditionalExpression(x) => {
                 let reads = c.session_reads;
-                c.condition(&x.test)?;
+                c.expr(&x.test, None)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();

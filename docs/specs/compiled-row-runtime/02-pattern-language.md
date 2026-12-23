@@ -1529,26 +1529,30 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of a literal with a value typed as a literal union or with the tag of a
   tagged union; a `switch` over such a value; the truth of a value whose
   type includes `undefined` or `null`; `?.` and `??`; and a guard of the
-  authoring module (LANG-91, LANG-92). After an `if` whose guarded branch
+  authoring module (LANG-91, LANG-92). The first value of a `let` with a
+  written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
   the block has the narrowing of the other branch. What is narrowed is a
-  `const`, a parameter, a `let` that no closure assigns, or a field read
-  from one of these through constant property names. An assignment to the
-  binding ends its narrowing, unless the assigned value has the narrowed
-  type too. The narrowing of a field ends at the next write, at the next
+  variable, a parameter, or a field read from one of these through constant
+  property names. An assignment to the binding ends its narrowing, unless
+  the assigned value has the narrowed type too, and so does a function
+  expression that assigns it. Inside a function expression, only what is
+  never assigned keeps its narrowing. The narrowing of a field ends at the next write, at the next
   assignment to any field, and at the next call of a function that writes
   (LANG-73), because the field may then hold another value. A field of an
-  event keeps its narrowing, because nothing can change an event. Comparing
+  event keeps its narrowing, because nothing can change an event. The right
+  side of `&&` or `||` runs after the test on its left, so a change there
+  ends the narrowing by that test. Comparing
   distinct literal types by `===` or `!==` is a type error even where both
   widen to the same base type.
-  - A loop begins with the narrowing from before it. If its body uses such a
-    narrowing, the narrowing must still hold wherever a round ends, because
-    the next round starts there. Otherwise the loop is a compile error. The
-    author can repeat the test in the loop, or read a field into a `const`
-    before the loop. Passing a field where its declared type is accepted
-    does not use its narrowing.
-  - After a loop, a narrowing holds if it held before the loop, at the end of
-    every round, and at every `break`.
+  - In a loop, a narrowing from before the loop holds if it also holds at the
+    end of every round, because the next round starts there. So a variable
+    that the loop assigns, or a field when the loop writes, has its declared
+    type at the start of the body, unless every round ends with the narrowing.
+    An error that follows from this names what the loop changes. The author
+    can test the value in the loop, or read it into a `const` before the loop.
+  - After a loop, a narrowing holds if it holds on every way out of it, also at
+    each `break`.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
   that type (PLAN-5). Of a tagged union that has not been narrowed, an

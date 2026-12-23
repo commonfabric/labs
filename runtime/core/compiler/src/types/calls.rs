@@ -607,9 +607,12 @@ impl<'a> Checker<'a, '_> {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
-                if let Expression::ArrowFunctionExpression(arrow) = cb.without_parentheses()
-                    && let Some(first) = arrow.params.items.first()
-                {
+                let params = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some(&f.params),
+                    Expression::FunctionExpression(f) => Some(&f.params),
+                    _ => None,
+                };
+                if let Some(first) = params.and_then(|params| params.items.first()) {
                     for id in first.pattern.get_binding_identifiers() {
                         let key = self.key(id)?;
                         self.events.insert(key);

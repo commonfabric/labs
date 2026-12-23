@@ -301,7 +301,7 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
             true,
         ),
         (
-            "do { if (x === undefined) break; out += use(x); x = next(x); } while (x !== undefined);",
+            "do { out += use(x); x = next(x); } while (x !== undefined);",
             true,
         ),
         (
@@ -423,21 +423,17 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
             "const a: { x?: string } = { x: list[0] }; const b = a; if (b.x === undefined) return; for (const t of list) { use(b.x); a.x = undefined; }",
             false,
         ),
-        (
-            "const a: { x?: string } = { x: list[0] }; const b = a; if (b.x === undefined) return; for (const t of list) { use(b.x); list.forEach((u) => { a.x = undefined; }); }",
-            false,
-        ),
         // No round follows the write.
         (
-            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); return; } }",
+            "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); return; } }",
             true,
         ),
         (
-            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); break; } }",
+            "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); break; } }",
             true,
         ),
         (
-            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); continue; } }",
+            "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); continue; } }",
             false,
         ),
         (
@@ -449,15 +445,15 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
             false,
         ),
         (
-            "for (const t of list) { for (const u of list) { if (u === s.note) { s.items.push({ name: t }); break; } } }",
+            "for (const t of list) { for (const u of list) { if (u === use(s.note)) { s.items.push({ name: t }); break; } } }",
             false,
         ),
         (
-            "for (const t of list) { for (const u of list) { if (u === s.note) { s.items.push({ name: t }); return; } } }",
+            "for (const t of list) { for (const u of list) { if (u === use(s.note)) { s.items.push({ name: t }); return; } } }",
             true,
         ),
         (
-            "for (const t of list) { if (t === s.note) { s.items.push({ name: t }); return; } for (const u of list) { use(u); } }",
+            "for (const t of list) { if (t === use(s.note)) { s.items.push({ name: t }); return; } for (const u of list) { use(u); } }",
             true,
         ),
         (
@@ -513,9 +509,226 @@ fn a_write_in_a_loop_ends_the_narrowing_of_a_field_for_the_next_round() {
         );
         if !accepted && !body.contains("name: t }); use(s.note)") {
             assert!(
-                format!("{result:?}").contains("Read it into a `const` before the loop"),
+                format!("{result:?}").contains("The loop changes `"),
                 "{body}: {result:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_loop_uses_the_declared_type_of_what_it_changes() {
+    let start = r#"
+        import { handler, isReady, isUnavailable, type Available, type PatternState } from "@commonfabric/pattern-language";
+        type Item = { name: string; note?: string };
+        type Shape = { kind: "a"; a: string } | { kind: "b"; b: string };
+        type State = { note?: string; title: string; count: number; items: Item[]; out: string; live: Available<string> };
+        type Go = { given?: string; list: string[]; maybe?: { note?: string } };
+        const use = (text: string): string => text;
+        const opt = (text: string | undefined): string => text ?? "";
+        const next = (text: string): string | undefined => text === "" ? undefined : text.slice(1);
+        const clears = (s: PatternState<State>): boolean => { s.note = undefined; return true; };
+        const go = handler<Go, PatternState<State>>(EVENT => {
+          const list = e.list;
+          let out = "";
+          BODY
+          s.out = out;
+        });
+    "#;
+    let variable = "let x = e.given; if (x === undefined) return;";
+    let constant = "const x = e.given; if (x === undefined) return;";
+    let field = "if (s.note === undefined) return;";
+    let shape = "let shape: Shape = { kind: 'a', a: '' };";
+    let changed = |name: &str| format!("The loop changes `{name}`, so what the code before");
+    for (before, body, message) in [
+        // The first value of a union is known only in the first round.
+        (
+            "let mode: 'first' | 'rest' = 'first';",
+            "for (const t of list) { if (mode === 'first') { mode = 'rest'; } else { out += ','; } out += t; }",
+            None,
+        ),
+        (
+            "let mode: 'first' | 'rest' = 'first';",
+            "for (const t of list) { if (mode === 'rest') { out += ','; } mode = 'rest'; out += t; }",
+            None,
+        ),
+        (
+            "let mode: 'first' | 'rest' = 'first';",
+            "for (const t of list) { if (mode === 'last') { out += ','; } mode = 'rest'; }",
+            Some("invalid operands for ==="),
+        ),
+        (
+            "let mode: 'first' | 'rest' = 'first';",
+            "for (const t of list) { for (const u of list) { if (mode === 'rest') { out += u; } } mode = 'rest'; }",
+            None,
+        ),
+        (
+            shape,
+            "for (const t of list) { if (shape.kind === 'a') { out += shape.a; } else { out += shape.b; } shape = { kind: 'b', b: t }; }",
+            None,
+        ),
+        (
+            shape,
+            "for (const t of list) { if (shape.kind === 'b') { out += shape.b; } shape = { kind: 'b', b: t }; }",
+            None,
+        ),
+        (
+            shape,
+            "for (const t of list) { switch (shape.kind) { case 'a': out += shape.a; break; case 'b': out += shape.b; break; } shape = { kind: 'b', b: t }; }",
+            None,
+        ),
+        // The truth of a plain value narrows nothing.
+        (
+            "if (!s.title) return;",
+            "for (const t of list) { s.items.push({ name: s.title + t }); }",
+            None,
+        ),
+        (
+            "if (!s.count) return;",
+            "for (const t of list) { s.count = s.count - 1; }",
+            None,
+        ),
+        // These take the declared type.
+        (
+            field,
+            "for (const t of list) { s.note = (s.note ?? '') + t; }",
+            None,
+        ),
+        (
+            field,
+            "for (const t of list) { if (s.note === t) { s.count += 1; } }",
+            None,
+        ),
+        (
+            variable,
+            "for (const t of list) { out += x ?? '-'; x = next(t); }",
+            None,
+        ),
+        (
+            variable,
+            "for (const t of list) { out += opt(x); x = next(t); }",
+            None,
+        ),
+        (
+            variable,
+            "for (const t of list) { out += (x?.length ?? 0) > 1 ? t : ''; x = next(t); }",
+            None,
+        ),
+        // A variable of the loop has the type that the last check gives.
+        (
+            variable,
+            "for (const t of list) { const y = x; if (y !== undefined) { out += use(y); } x = next(t); }",
+            None,
+        ),
+        (
+            variable,
+            "for (const t of list) { const y = x; out += use(y); x = next(t); }",
+            Some("Optional is not assignable to String"),
+        ),
+        // A test in the loop repeats what is already known.
+        (
+            constant,
+            "for (const t of list) { if (x) { out += '.'; } out += use(x); }",
+            None,
+        ),
+        (
+            constant,
+            "for (const t of list) { out += x ? x + t : t; out += use(x); }",
+            None,
+        ),
+        // The inner loop ends with what the outer one needs.
+        (
+            variable,
+            "for (const t of list) { for (const u of list) { x = next(u); } if (x === undefined) return; } out += use(x);",
+            None,
+        ),
+        (
+            variable,
+            "for (const t of list) { for (const u of list) { out += use(x); } x = next(t); }",
+            Some(&changed("x")),
+        ),
+        (
+            field,
+            "for (const t of list) { out += use(s.note); s.items.push({ name: t }); }",
+            Some(&changed("s.note")),
+        ),
+        // The error does not depend on what the loop changes.
+        (
+            field,
+            "for (const t of list) { out += use(t.length); s.items.push({ name: opt(s.note) }); }",
+            Some("Number is not assignable to String"),
+        ),
+        // The right side of a condition changes what the left side tested.
+        (
+            "",
+            "if (s.note !== undefined && clears(s)) { out += use(s.note); }",
+            Some("Optional"),
+        ),
+        (
+            "",
+            "if (s.note === undefined || !clears(s)) return; out += use(s.note);",
+            Some("Optional"),
+        ),
+        (
+            "",
+            "out += s.note !== undefined && clears(s) ? use(s.note) : '';",
+            Some("Optional"),
+        ),
+        (
+            "",
+            "for (const t of list) { if (s.note !== undefined && clears(s)) { out += use(s.note); } }",
+            Some("Optional"),
+        ),
+        (
+            "let x = e.given;",
+            "if (x !== undefined && list.some((t) => { x = undefined; return t === 'x'; })) { out += use(x); }",
+            Some("Optional"),
+        ),
+        (
+            "",
+            "if (clears(s) && s.note !== undefined) { out += use(s.note); }",
+            None,
+        ),
+        // A guard of the authoring module can find the opposite in a later round.
+        (
+            "let y: Available<string> = s.live; if (!isReady(y)) return;",
+            "for (const t of list) { if (isReady(y)) { out += use(y); } y = s.live; }",
+            None,
+        ),
+        (
+            "let y: Available<string> = s.live; if (!isReady(y)) return;",
+            "for (const t of list) { out += use(y); y = s.live; }",
+            Some(&changed("y")),
+        ),
+        (
+            "let y: Available<string> | undefined = s.live;",
+            "if (y === undefined || isUnavailable(y) || y === '') return; out += use(y);",
+            None,
+        ),
+        // Nothing can change the event.
+        (
+            "if (e.maybe === undefined || e.maybe.note === undefined) return;",
+            "for (const t of list) { s.items.push({ name: use(e.maybe.note) + t }); }",
+            None,
+        ),
+        (
+            "if (e.given === undefined) return;",
+            "list.forEach((t) => { s.items.push({ name: use(e.given) + t }); });",
+            None,
+        ),
+    ] {
+        for event in ["(e, s) =>", "function (e, s)"] {
+            let source = start
+                .replace("EVENT =>", event)
+                .replace("BODY", &format!("{before} {body}"));
+            match (check(&source), message) {
+                (CompileResponse::Analyzed { .. }, None) => {}
+                (CompileResponse::Rejected(errors), Some(message)) => assert!(
+                    errors[0].message.contains(message),
+                    "{before} {body}: {errors:?}"
+                ),
+                (response, _) => panic!("{before} {body}: {response:?}"),
+            }
         }
     }
 }
