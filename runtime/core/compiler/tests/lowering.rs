@@ -13103,6 +13103,12 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
                 .into(),
         ),
         (
+            "Other[]",
+            create("s.mine"),
+            "PLAN-61",
+            "because its rows are `Other` and the rows of `mine` are `Review`".into(),
+        ),
+        (
             "Review[]",
             create("s.mine"),
             "PLAN-61",
@@ -13134,7 +13140,16 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "missing required row field `text`".into(),
         ),
     ] {
-        let diagnostic = refused(&bakery(list, &call), rule);
+        let mut shop = bakery(list, &call);
+        let source = shop.modules.values_mut().next().unwrap();
+        *source = source.replace(
+            "interface Review ",
+            "interface Other { text: string } interface Review ",
+        );
+        if list.ends_with("null") {
+            *source = source.replace("s.reviews.length", "(s.reviews?.length ?? 0)");
+        }
+        let diagnostic = refused(&shop, rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
         assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
     }
@@ -13218,9 +13233,24 @@ export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
         assert_refused(&page(child, own), reason, 9);
     }
 
+    // A wish finds a list of another space.
+    let mut wished = page("links: Link[]", r#"saved: Wish<Link[], "home", "links">"#);
+    let source = wished.modules.values_mut().next().unwrap();
+    *source = source
+        .replace(
+            "type PatternState}",
+            "type PatternState, type Wish, isReady}",
+        )
+        .replace("s.saved &&", "isReady(s.saved) &&");
+    let diagnostic = refused(&wished, "PLAN-61");
+    let message = "because `saved` is a wish. Show its rows in this pattern";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 9, "{diagnostic:?}");
+
     let list = r#"import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
 interface Link { url: string }
-export default pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));"#;
+const List = pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));
+export default List;"#;
     let main = r#"import {pattern, UI, type Default, type PatternState} from '@commonfabric/pattern-language';
 import List from './list.tsx';
 interface Link { url: string }

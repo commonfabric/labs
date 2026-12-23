@@ -50,8 +50,8 @@ pub(super) fn collections(patterns: &Map<String, Pattern>) -> Map<String, Vec<sc
 
 impl<'a> Lower<'a, '_> {
     /// Says why the input `name` of `target`, which has the type `ty`, cannot
-    /// take the rows of the list `source`. Returns `None` if both name one
-    /// relation, and for an input that holds no list of rows.
+    /// take the rows of the list `source`. Returns `None` if it can, and for an
+    /// input that holds no list of rows.
     pub(super) fn separate_rows(
         &self,
         target: &str,
@@ -59,9 +59,22 @@ impl<'a> Lower<'a, '_> {
         ty: &Ty,
         source: &str,
     ) -> Option<String> {
+        let input = self.list_input(target, name);
+        if input.is_none() && !matches!(ty, Ty::Optional(_) | Ty::Nullable(_)) {
+            return None;
+        }
+        let pattern = target.rsplit('#').next().unwrap_or(target);
+        let problem = format!(
+            "the input `{name}` of `{pattern}` cannot take the rows of `{source}`, because"
+        );
+        if self.is_wished(source) {
+            return Some(format!(
+                "{problem} `{source}` is a wish. Show its rows in this pattern"
+            ));
+        }
         let list = &self.state[source];
         let relations = &self.lock.relations.active;
-        let stored = |row: &&schema::Row| relations.get(&row.path) == Some(&list.relation.0);
+        let stored = |row: &schema::Row| relations.get(&row.path) == Some(&list.relation.0);
         let interface = |row: &schema::Row| {
             let (file, symbol) = row.key.as_ref()?;
             match self.graph.sources[file.as_str()].decls.get(symbol)? {
@@ -69,10 +82,9 @@ impl<'a> Lower<'a, '_> {
                 _ => None,
             }
         };
-        let mut rows = self.collections[target].iter();
-        let reason = match rows.find(|row| row.input.as_deref() == Some(name)) {
-            Some(input) if stored(&input) => return None,
-            _ if list.field.is_some() => format!("`{source}` can be absent or `null`"),
+        let reason = match input {
+            Some(input) if stored(input) => return None,
+            Some(_) if list.field.is_some() => format!("`{source}` can be absent or `null`"),
             // An input without a default has the row of the pattern that owns
             // the list, with the owner's default.
             Some(input)
@@ -82,7 +94,8 @@ impl<'a> Lower<'a, '_> {
                 "it has a default".into()
             }
             Some(input) => {
-                let owner = self.collections.values().flatten().find(stored);
+                let mut rows = self.collections.values().flatten();
+                let owner = rows.find(|row| stored(row));
                 match (interface(input), owner.and_then(interface)) {
                     (Some((own, file)), Some((other, from))) => {
                         let [own, other] = if own == other {
@@ -95,15 +108,22 @@ impl<'a> Lower<'a, '_> {
                     _ => "the type of its rows is not an `interface`".into(),
                 }
             }
-            None if matches!(ty, Ty::Optional(_) | Ty::Nullable(_)) => {
-                "it can be absent or `null`".into()
-            }
-            None => return None,
+            None => "it can be absent or `null`".into(),
         };
-        let pattern = target.rsplit('#').next().unwrap_or(target);
         Some(format!(
-            "the input `{name}` of `{pattern}` cannot take the rows of `{source}`, because {reason}. To share the list, declare both as lists of the same `interface`, without `?` or `null`, and give the input no default"
+            "{problem} {reason}. To share the list, declare both as lists of the same `interface`, without `?` or `null`, and give the input no default"
         ))
+    }
+
+    /// The list of rows that a pattern takes as the input `name`.
+    fn list_input(&self, target: &str, name: &str) -> Option<&schema::Row> {
+        let mut rows = self.collections[target].iter();
+        rows.find(|row| row.input.as_deref() == Some(name))
+    }
+
+    fn is_wished(&self, source: &str) -> bool {
+        let input = self.plan.inputs.get(&self.state[source].input);
+        input.is_some_and(|input| input.wish.is_some())
     }
 
     /// Passes a collection of the creating pattern by reference (LANG-59).
@@ -126,11 +146,14 @@ impl<'a> Lower<'a, '_> {
         } else {
             format!("a handler cannot pass `{source}` by reference, because it has a default")
         };
-        Err(self.plan_error(
-            &f.file,
-            span,
-            format!("{problem}. To copy the rows, write `{source}.map((row) => ({{ ... }}))` with the fields to copy."),
-        ))
+        let copy = if self.is_wished(source) || self.list_input(target, name).is_none() {
+            String::new()
+        } else {
+            format!(
+                " To copy the rows, write `{source}.map((row) => ({{ ... }}))` with the fields to copy."
+            )
+        };
+        Err(self.plan_error(&f.file, span, format!("{problem}.{copy}")))
     }
 
     /// A pattern reference can create an instance of a plan that its caller
