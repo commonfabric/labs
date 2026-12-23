@@ -153,6 +153,7 @@ impl Lower<'_, '_> {
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
         Some(match self.binding(f, e)? {
             Binding::Local(value) => RowPlace::Value(value.id),
+            Binding::Row(_, id) => RowPlace::Value(id),
             Binding::Mutable(local, ..) => RowPlace::Local(local),
             Binding::EventField(name) => RowPlace::Event(name, vec![]),
             Binding::EventPath(name, path) => RowPlace::Event(name, path),
