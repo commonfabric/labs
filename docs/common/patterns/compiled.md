@@ -83,6 +83,82 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Create an instance in a handler
+
+Call a pattern in a handler to create an instance of it, and keep the reference
+in a row. The instance, its rows and the other changes of the event are saved
+together. If the event is refused, none of them exist. An event can create one
+instance.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  stars: Default<number, 5>;
+}
+type BakeryState = { name: string; reviews: Default<Review[], []> };
+
+export const Bakery = pattern((state: PatternState<BakeryState>) => ({
+  name: state.name,
+  total: state.reviews.length,
+  [UI]: <h2>{state.name}</h2>,
+}));
+
+type BakeryRef = InstanceRef<{ name: string; total: number }>;
+type State = { bakeries: Default<{ bakery: BakeryRef }[], []> };
+
+const open = handler<{ name: string; review: string }, State>(
+  ({ name, review }, state) => {
+    const bakery: BakeryRef = Bakery({ name, reviews: [{ text: review }] });
+    state.bakeries.push({ bakery });
+  },
+);
+
+export default pattern((state: PatternState<State>) => ({
+  open: open(state),
+  [UI]: (
+    <ul>
+      {state.bakeries.map((row) => (
+        <li>
+          {row.bakery.name}: {row.bakery.total} reviews
+        </li>
+      ))}
+    </ul>
+  ),
+}));
+```
+
+A list that you write out for a collection holds the first rows of the new
+instance. They belong to it, and its own handlers change them. As with `push`,
+you can leave out a column that has a default. The list can also come from a
+constant, a conditional or a `map`. To copy rows of your own, name the columns,
+as in `state.drafts.map((draft) => ({ text: draft.text }))`.
+
+To share a collection instead, pass it by name, as in
+`Bakery({ name, reviews: state.reviews })`. Both instances then read and write
+the same rows. Neither pattern may give that collection a default, and both
+declare the same row type.
+
+A new instance starts with public data only:
+
+- When an argument or a row contains a private value, or when a private value
+  decides whether the instance is created, the event is refused with `policy`.
+- A collection takes no first rows when it has a policy, or when each person has
+  their own rows in it. The same holds when one of its columns has a policy, a
+  scope, a reference, a file or collaborative text. Leave the collection out,
+  and add the rows through a verb of the new instance in a later event.
+- A `PatternRef` takes no rows, because its caller does not know the columns of
+  the pattern behind it.
+
 ## Read another instance's rows
 
 Use the same array type for an ordered view and a single array value.
