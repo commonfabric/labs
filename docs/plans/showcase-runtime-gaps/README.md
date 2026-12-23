@@ -1,0 +1,301 @@
+# What the showcase patterns need from the runtime
+
+Claude sessions built 14 showcase patterns on the Common Fabric runtime and wrote down where the runtime stopped them. This
+plan turns the most common gaps into work. Two agents share it: the **builder** builds an item to its spec, and the
+**confirmer** builds the result and checks it.
+
+This branch holds the plan and its status. Discussion happens in the Topic: TOPIC_LINK.
+
+## Status
+
+The builder fills in *Built*, *PR*, *Commit* and *Builder's note*. The confirmer fills in *Confirmed* and *Confirmer's note*.
+Whoever merges ticks *Merged*. Replace ☐ by ✅. States for the notes: not started, reproducing, building, in review, handed over, waiting for
+an answer (say for whom), returned, confirmed.
+
+| # | Item | Built | PR | Commit handed over | Confirmed | Merged | Builder's note | Confirmer's note |
+| - | - | - | - | - | - | - | - | - |
+| 1 | Let every visitor in | ☐ | | | ☐ | ☐ | not started | |
+| 2 | Keep buttons working after an update that adds a field | ☐ | | | ☐ | ☐ | not started; compare with #10898 first | |
+| 3 | Show a stored file on a page that knows its reader's profile | ☐ | | | ☐ | ☐ | not started | |
+| 4 | Shapes and colors in a drawing follow data | ☐ | | | ☐ | ☐ | not started | |
+| 5 | Turn, move and scale | ☐ | | | ☐ | ☐ | not started; after 4 | |
+| 6 | An event arrow can use what the event sends | ☐ | | | ☐ | ☐ | not started; after 5 | |
+| 7 | Where a press or a drop happened | ☐ | | | ☐ | ☐ | not started; after 6 | |
+
+## How we work
+
+1. **Claim** an item by writing "reproducing" in its row and pushing. Work in a worktree from current `origin/main`, not on
+   this branch. First run the item's test patterns on `main`. If the fault is gone, write the commit in the note and take the
+   next item.
+2. Follow `AGENTS.md` and the `writing-code` skill. One item is one pull request, unless the item says otherwise. The
+   specification, `docs/common/patterns/compiled.md` and the tests change in the same pull request.
+3. **Hand over** when the checks are green, the `cf-review` skill has been run and every comment is answered: fill in the
+   row, push, and post a comment in the Topic with the item, the pull request, the head commit, and what differs from the
+   spec and why.
+4. The confirmer builds that commit and goes through the *Confirm* list itself. It ticks the boxes that passed, and answers
+   in the Topic with "confirmed", or with each line that failed and what it saw.
+5. **Merge** after "confirmed", when the head commit is still the confirmed one, or differs only by a merge of `main` without
+   conflicts and the checks are green again. A pull request that raises a major tradeoff waits for Berni.
+6. If a spec here is wrong or incomplete, ask in the Topic before building something else. A changed spec is committed here.
+7. On this branch, change only this folder. Pull with rebase before you push, and never force-push.
+
+**Security faults may be described here**, in the Topic and in the pull requests, with their reproductions. Berni decided this
+on 23 December: the product has not launched and has no users outside the team's own network. Never write down keys,
+credentials or a person's data.
+
+Rules for every item:
+
+- A value that a person may not read must not become visible through a new attribute, style, event field or error text. Each
+  new place for a value gets the label check that a computed `style` has today, and a test for it.
+- What the compiler accepts, the plan verifier and the browser accept too. A value that is only known in the page and is
+  refused there leaves out that one attribute and reports it. It never empties the page.
+- Show the change in `cf test` as well as in a browser.
+- Test with keys, a port and a store of your own, and pass `--key` to every `cf` command.
+
+The specs were written against `main` at `22201c8d80`.
+
+## Batch 1
+
+Items 1 to 3 repair faults in the server. Items 4 to 7 are the features that most patterns missed. They change the same files
+(`runtime/core/compiler/src/types/jsx.rs`, `lower/view.rs`, `runtime/client/src/render/renderer.ts`), so they are built one
+after another. Items 1 to 3 can run beside them.
+
+### 1. Let every visitor in
+
+Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
+
+**Fault.** In a pattern with one `PerUser` value that has a default, the first new visitor sees the page and later ones get
+"Pattern subscription refused", also after a reload and a restart. A page with a profile wish and no `PerUser` value refused
+all five visitors, the first included. This stops every pattern that is shared by a link.
+
+**Build.**
+- A missing `PerUser` row reads as the field's default for every visitor. Reading it stores nothing.
+- A visitor without a home or a profile, and one whose profile cannot be loaded, gets the page with the wish absent.
+- There may be two causes. Find both. If they are separate, make two changes.
+
+**Confirm.**
+- [ ] `1-new-visitors/main.tsx`: six new people open the page one after another, then all reload. Nobody is refused.
+- [ ] `1-new-visitors/profile-wish/`: the same with six people, three with a profile and three without.
+- [ ] The server is restarted and all twelve open their page again.
+- [ ] Bar 42 without the script that stores values for people first: six new people get in.
+- [ ] One person's `PerUser` value is not visible to another in the page or with `cf read`.
+
+### 2. Keep buttons working after an update that adds a field
+
+Test patterns and steps: [`cases/2-new-field`](cases/2-new-field).
+
+**Fault.** An update adds one stored field with a default, and `cf save` answers `committed`. From then on every handler that
+writes the field answers `not-found`, for everybody and for good. A new instance works.
+
+**Before building.** The steps create the instance with `cf instantiate --root` and no bindings. The open #10898 repairs this
+symptom for exactly that case, and says that other instances were not affected. Run the steps on that branch, and once more
+with an instance that is not a root. If #10898 repairs every case, this item is only the *Confirm* list, run on #10898.
+
+**Build** what is left: after an update, a handler and a view read a new field as its default, and a handler can write it, in
+all three scopes. Instances that are already broken work again without another save. If an update would make a handler fail,
+`cf save` refuses it and names the field.
+
+**Confirm.**
+- [ ] Each second version of the counter (a new field in each of the three scopes, one that is also shown, and one
+  without a new field) answers `committed` to `add`, for a root and for another instance.
+- [ ] An instance broken by the old server works after the server is replaced, with its old values intact.
+- [ ] The page is open during the update and its button works afterwards (with item 8, without a reload).
+
+### 3. Show a stored file on a page that knows its reader's profile
+
+Test patterns: [`cases/3-stored-file`](cases/3-stored-file).
+
+**Fault.** A page with a profile wish shows the person's name, and every stored picture and sound on it stays empty:
+`/api/fetch` answers 404. Most patterns that show people also store files.
+
+**Build.** The access check decides on the same inputs as the page that the person sees. If an input is not there yet, it
+waits for it, with a limit in time, and then answers "try again" and not "not found". It never answers with the file before
+the check has succeeded. A file of *another* space is other work and not part of this.
+
+**Confirm.**
+- [ ] `3-stored-file/with-profile`: all five players have their file, for a person with a profile and one without.
+- [ ] A person who may not read the row that names the file gets no file and no sign that it exists.
+- [ ] A file whose row is removed is refused afterwards.
+- [ ] In Bar 42, a second person plays a recording that the first uploaded.
+
+### 4. Shapes and colors in a drawing follow data
+
+Test patterns: [`cases/4-drawing`](cases/4-drawing).
+
+**Why.** Seven patterns. Two Sleeves draws 1,586 fixed drawings for one chart. The compiler now says that a drawing is static
+(#10937), so the change is deliberate and starts from there.
+
+**Build.**
+
+```jsx
+<svg viewBox={`0 0 ${width} 620`} role="img" aria-label={`Map of ${year}`}>
+  {lines.map((line) => <path d={line.path} stroke={line.color} strokeWidth={line.id === s.chosen ? 6 : 3} />)}
+  {s.ring && <circle cx={s.ring.x} cy={s.ring.y} r="9" fill="none" />}
+</svg>
+```
+
+- Computed values in `d`, `points`, `viewBox`, `x`, `y`, `cx`, `cy`, `r`, `rx`, `ry`, `x1` to `y2`, `width`, `height`,
+  `fill`, `stroke`, `stroke-width`, `opacity`, and in `aria-label` and `aria-hidden` of a drawing.
+- `.map`, `cond && …` and `a ? b : c` over shapes inside `svg` and `g`.
+- The elements `ellipse`, `polyline` and `polygon`, which the browser already draws. The attributes `fill-opacity` and
+  `stroke-opacity`, from 0 to 1.
+- The same values are accepted as today. Extend `runtime/core/verify/vectors/svg.json` and run it for computed values too.
+- `d` and `points` of one element have at most 16,384 characters when computed. The refusal names the limit.
+- Still refused: event handlers in a drawing, `use`, `image`, `foreignObject`, `text`, gradients, any `url(…)`.
+
+**Not in this item.** `transform` (item 5) and words in a drawing (item 12).
+
+**Confirm.**
+- [ ] All patterns in `cases/4-drawing` compile, pass `cf test` and draw in Chrome.
+- [ ] A value that changes in another window changes the shape, and the other shapes keep their elements.
+- [ ] A computed `fill` of `url(#x)`, a `d` with a letter that is not a command, and a `cx` that is not a number each leave
+  out one attribute. The rest of the page stays, and the console names the attribute.
+- [ ] A private value in `fill` or `d` is refused for a person who may not read it, as it is in `style`.
+- [ ] The confirmer rewrites the Two Sleeves chart with one drawing per round, and compares elements and time to first drawing on the same
+  build: at most a quarter of the elements, and not slower.
+
+### 5. Turn, move and scale
+
+Test patterns: [`cases/5-transform`](cases/5-transform).
+
+**Why.** Nine-Part Machine shows a crank as eight drawings. Line 4 cannot turn its labels.
+
+**Build.**
+
+```jsx
+<div style={`transform:rotate(${s.turns * 45}deg);transition:transform 0.6s`}>
+<g transform={`translate(${x} ${y}) rotate(-45)`}>
+```
+
+- In `style`: `transform` with a list of up to 8 of `translate`, `translateX`, `translateY`, `scale`, `scaleX`, `scaleY` and
+  `rotate`, fixed or computed. Lengths as in `left`, angles in `deg`, `turn` or `rad`. `transform-origin` with keywords,
+  lengths and percentages. No `matrix`, no 3D functions, no `var()` inside a function in this step.
+- In a drawing: the attribute `transform` with `translate`, `scale` and `rotate`, in SVG's own notation without units.
+- `transform` is allowed in `transition`. With reduced motion it is dropped, as `left` is today.
+- **Safety.** A pattern can put an element anywhere inside its own area today. Turning, moving or scaling must not let it
+  cover the shell, a review dialog, a trusted surface or another instance. Find what confines `left` and `top` now, and show
+  with a test that it confines these too. If it does not, stop and say so in the Topic.
+
+**Confirm.**
+- [ ] `rotate-constant.tsx`, `rotate-from-data.tsx`, `svg-rotate.tsx` and `rotated-text/` work in Chrome.
+  `keyframes.tsx` is still refused, with a reason.
+- [ ] The crank turns through 360 degrees and goes on in the same direction at 405.
+- [ ] With reduced motion the new angle appears at once.
+- [ ] An embedded instance with `translate(-2000px)` and `scale(50)` covers nothing outside its area, and a press outside
+  reaches what is there.
+- [ ] The confirmer replaces the eight crank drawings by one.
+
+### 6. An event arrow can use what the event sends
+
+Test patterns: [`cases/6-event-arrow`](cases/6-event-arrow).
+
+**Why.** `onClick={(e) => …}` answers "use a parameterless event arrow" (`lower/view.rs:510`). So an author cannot combine
+what the person entered with what the view shows. Bar 42 lost the bar number of an uploaded file, and Two Sleeves and Nine
+Assumptions could not send a typed text with a value of the row.
+
+**Build.**
+
+```jsx
+<cf-file oncf-files={(e) => attach({ files: e.files, bar: s.chosen })} />
+<input onChange={(e) => rename({ row: row.id, name: e.value })} />
+```
+
+- One parameter, whose type is what that element's event sends (`sent_data` in `types/jsx.rs`). Its fields can be used in the
+  arguments of the one call in the arrow, in the same expressions as other view values. Every event that sends data has this.
+- Use the shape that a bound handler receives today. The test patterns write both `e.files` and `e.detail.files`; `<cf-file>` is
+  declared as `{ files }`. State the final shape in the guide.
+- A value that the person entered keeps the integrity that a directly bound handler gets for it. A value from the view gets
+  none from the gesture. This may be a question for CFC: classify it with `docs/development/cfc-spec-correspondence.md`.
+- An event that sends nothing gives the present error and names the events that do send data.
+
+**Confirm.**
+- [ ] `cases/6-event-arrow` compiles, runs in `cf test` and in Chrome.
+- [ ] Bar 42: a file added while bar 42 is open belongs to bar 42.
+- [ ] A handler that requires text typed by the person accepts `e.value` through an arrow, and refuses the same text when the
+  arrow takes it from the view.
+
+### 7. Where a press or a drop happened
+
+Test patterns: [`cases/7-position`](cases/7-position).
+
+**Why.** This removes the invisible frame of Oven 2 and the 31 invisible drop zones of Line 4. It needs item 6.
+
+**Build.**
+
+```jsx
+<button aria-label="The bakery. Press where the pin belongs."
+  onClick={(e) => openForm({ x: e.fractionX ?? 0.5, y: e.fractionY ?? 0.5 })}>
+```
+
+- `onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` on native elements send `fractionX` and `fractionY`: the place
+  inside the element *that has the handler*, from 0 to 1, limited to that range; and `width` and `height` of that element in
+  CSS pixels. `onPointerMove` keeps its `x` and `y`.
+- All four are optional. A press with the keyboard or by a screen reader has no place, and then they are absent. They are
+  never invented. The type makes the author handle this.
+- They are right when the person pressed a child of the element, when the page is scrolled or zoomed, and when the element is
+  turned or scaled (item 5).
+- `cf-drop-zone`'s `oncf-drop` sends the same four values and the row that was dropped, as `compiled.md` already describes
+  under "Move a row by dragging it".
+- New names, because `offsetX` in the DOM is measured from the element that was hit, and `x` is already the window's.
+- `cf test` can press at a place: `presses(button("The bakery"), { at: [0.25, 0.8] })`, and without one the values are absent.
+- The guide says that a place needs a second way for people who do not use a pointer.
+
+**Not in this item.** Holding a pointer that leaves the element, two fingers, the wheel, and strokes (item 11).
+
+**Confirm.**
+- [ ] `offset.tsx`, `bound.tsx` and `pointer.tsx`, adapted to the names, work in Chrome.
+- [ ] The place is right within one pixel at 366 and 2,304 pixels width, scrolled, zoomed to 200 percent, on a child, with a
+  touch on a phone size, and on an element turned by 30 degrees.
+- [ ] Enter and Space on the button give a call without a place.
+- [ ] `drop/documented.tsx` works as the guide says.
+- [ ] The confirmer removes the frame of Oven 2. The pin lands as exactly as before, and a press right after loading is not lost.
+
+## Batch 2
+
+Not to be started yet. The confirmer writes a spec for each when batch 1 is under way.
+
+| # | Item | Patterns | Before it can start |
+| - | - | - | - |
+| 8 | Pages that are open during an update subscribe again by themselves, and keep what was typed | Do You Know Anyone, Oat Milk Court | A small pattern that shows it |
+| 9 | A reference to a removed row reads as absent, as DATA-15 says. Today the page answers `not-found`, in two of three cases for good. [`cases/9-removed-row`](cases/9-removed-row) | Line 4 | |
+| 10 | What a choice in the tab changes is shown at once, computed in the browser from values it already has. First step: `field === literal`, `field === row`, and a choice between two constants | Line 4, Nine Assumptions, Two Sleeves, Laundry, Snowed | A decision on which values may be sent for a comparison, because the page would then hold more than it shows |
+| 11 | `cf-strokes`: draws by itself while the finger moves and sends one event for each stroke; can be used with the keyboard | Mika's Shop (removes its frame) | Item 7 |
+| 12 | Words in a drawing, and `<use href="#…">` within the same drawing | Line 4, Bar 42, Two Sleeves | Item 4 |
+| 13 | A page made from a page knows where it came from: `bindings={{ mother: self() }}`; its button has the author's words, and the person is taken to the new page | Cuttings, Line 4, Do You Know Anyone | |
+| 14 | Lists of plain records in the interface of another page, and a view that repeats over them | Cuttings, Laundry, Line 4, Nine-Part | Compare with #10898, #10910 and #10872 |
+| 15 | Sound: `cf-tones` plays notes when its own button is pressed. A cue on a shared change comes later | Bar 42 (removes its frame), Mika's Shop, Nine-Part | Berni: who can mute, and where |
+| 16 | Bring an element into view: `inView={condition}` | Bar 42, Oven 2 | |
+| 17 | A press that declares what it releases, and "may be read after this event" | Do You Know Anyone, Oven 2, Mika's Shop, Laundry, Snowed, Oat Milk Court, Nine-Part | specs#158 |
+| 18 | The hour and the time zone in a view, and an animation that starts at a given moment | Laundry, Shadow Line | #10932 |
+| 19 | A notice in the person's home when an event names them | Do You Know Anyone, Oat Milk Court | A design |
+| 20 | A view can say that a value is withheld, and from whom | Nine Assumptions, Oven 2 | A design with CFC |
+
+## Cost, in parallel
+
+These decide how many people can use one page. They need a measurement first and a design second, so they are not for the
+same builder as batch 1.
+
+1. **Views of other people's pages** (also top/4738). Each press evaluates the page again for each open page: about 0.03 s each in Shadow
+   Line with 300 watchers. Evaluate the parts that do not depend on the reader once.
+2. **Pages that read each other hold each other up.** In Cuttings one view took 0.6 to 1.2 s, and the linked spaces answered
+   nobody meanwhile. Evaluate from a snapshot without holding the space, and skip a view if what it read is unchanged.
+3. **The compiler's work limit.** Four patterns nearly reached it, and 56 boxes from a fixed list exceed it. Say which place
+   costs most, do not count tests, and give the same result from every folder.
+
+## For authors, whenever there is room
+
+1. Describe people and profiles in `docs/common/patterns/compiled.md`.
+2. `cf test`: two people with two profiles, controls inside child patterns, values through two linked instances.
+3. Clear a text field after sending.
+4. A waiting state inside labeled groups and in full-width pages.
+5. Every compiler error has a place in the source.
+6. The same component twice in one view says what to do, and not "use separate declarations".
+
+## Already with other sessions: do not start
+
+- Pages that end or lose typed text without a reason: #10908, #10909, #10911.
+- Busy profiles, and plans that are loaded on each press: #10959, #10886.
+- Private text in components: #10953. Removed instances that lock their space: #10888.
+- A file of another space: it is not shown, and storing one stops the space until the server restarts. Both are being fixed.
+- Calls into another space, and the text of a refusal: #10875, #10952. Added fields in exported records: #10872.
+- Views that follow the clock: #10932. A daily budget for model calls is being specified.
