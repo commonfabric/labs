@@ -306,16 +306,20 @@ the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
 run or starts its next turn. Without a prompt it prints how the resumed run
 ended, however soon that was, and a session with no run in flight is an error.
-An interrupt of the terminal cancels the run and waits for its end, and a second
-one ends the wait. One that arrives while the session is being opened waits for
-at most ten seconds for the harness to open it, and closes it.
+Where the run cannot be resumed, for example because a required tool endpoint
+cannot be reached, the command says why and ends with the status 2. The run
+stays in flight, and a later command can resume it. The session of a child is
+refused, because its parent alone resumes its run. An interrupt of the terminal
+cancels the run and waits for its end, and a second one ends the wait. One that
+arrives while the session is being opened waits for at most ten seconds for the
+harness to open it, and closes it.
 
-| Status | Means                                                                                                  |
-| ------ | ------------------------------------------------------------------------------------------------------ |
-| 0      | The run completed                                                                                      |
-| 1      | The run failed, or the harness could not go on                                                         |
-| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
-| 3      | The run was canceled, or the command was interrupted before its run started                            |
+| Status | Means                                                                                                             |
+| ------ | ----------------------------------------------------------------------------------------------------------------- |
+| 0      | The run completed                                                                                                 |
+| 1      | The run failed, or the harness could not go on                                                                    |
+| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started or resumed |
+| 3      | The run was canceled, or the command was interrupted before its run started                                       |
 
 ## Export, audit, and retention
 

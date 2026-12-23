@@ -462,7 +462,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
         service.spawn({
             let service = service.clone();
             async move {
-                if let Err(problem) = service.resume(None).await {
+                if let Err(problem) = service.resume().await {
                     eprintln!("cf-harness: {problem}");
                 }
             }

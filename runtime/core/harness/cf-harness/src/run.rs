@@ -21,7 +21,7 @@ use crate::{
     configuration::{CommandLine, Configuration},
     connection::{self, Access, Admission},
     home::Home,
-    service::{Grant, Injected, Service},
+    service::{Grant, Injected, Service, child_session},
     socket, surfaces,
 };
 
@@ -176,7 +176,7 @@ fn ended(frame: &EventFrame, run: &RunId) -> Option<SentReport> {
 
 /// How many events before the end of a session's log a follow of a run in
 /// flight starts, so that the run's terminal event is not missed where it is
-/// stored before or while the session's state is read.
+/// stored while the session's state is read.
 const BEFORE: u64 = 64;
 
 /// How long the command waits for the harness to open a session it was
@@ -195,22 +195,12 @@ async fn unless_interrupted<T>(
     }
 }
 
-/// The command's connection to a harness.
-struct Connected {
-    client: Client,
-    /// The harness, where it is in this process.
-    service: Option<Arc<Service>>,
-    /// The run of the stated session that was in flight when this process
-    /// opened the store. It may have ended since.
-    resumed: Option<RunId>,
-}
-
-/// Connects to the harness that serves the home, or to one in this process.
+/// A client of the harness that serves the home, or of one in this process.
 async fn connected(
     home: &Home,
     configuration: &Configuration,
     options: &Options,
-) -> Result<Connected, Stopped> {
+) -> Result<(Client, Option<Arc<Service>>), Stopped> {
     if let Some((stream, secret)) = socket::connect(&home.socket()).await? {
         let mut client = Client::new(Box::new(stream));
         let connect = Call::Connect(ConnectParams {
@@ -218,22 +208,16 @@ async fn connected(
             keys: Vec::new(),
         });
         let _: harness_records::ConnectResult = client.request(&connect).await?;
-        return Ok(Connected {
-            client,
-            service: None,
-            resumed: None,
-        });
+        return Ok((client, None));
     }
     let service = Service::open(home, configuration, &options.injected)?;
     service.retain().await?;
-    let mut resumed = None;
-    if let Some(session) = &options.session {
-        if options.prompt.is_some() || options.declaration.is_some() {
-            service
-                .check_prompt(session, &options.prompt_label())
-                .map_err(Stopped::Refused)?;
-        }
-        resumed = service.resume(Some(session)).await?.pop();
+    if let Some(session) = &options.session
+        && (options.prompt.is_some() || options.declaration.is_some())
+    {
+        service
+            .check_prompt(session, &options.prompt_label())
+            .map_err(Stopped::Refused)?;
     }
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (reader, writer) = tokio::io::split(far);
@@ -243,11 +227,7 @@ async fn connected(
         faults: options.injected,
     };
     tokio::spawn(connection::serve(service.clone(), reader, writer, access));
-    Ok(Connected {
-        client: Client::new(Box::new(near)),
-        service: Some(service),
-        resumed,
-    })
+    Ok((Client::new(Box::new(near)), Some(service)))
 }
 
 /// Runs one turn and returns its terminal report.
@@ -261,10 +241,10 @@ pub(crate) async fn run(
     let mut interrupts = signal(SignalKind::interrupt())
         .map_err(|error| format!("The interrupt cannot be listened for: {error}."))?;
     let connected = connected(home, configuration, &options);
-    let mut connected = unless_interrupted(&mut interrupts, connected).await?;
+    let (mut client, service) = unless_interrupted(&mut interrupts, connected).await?;
     let line = configuration.command_line.as_ref();
-    let turn = one_turn(&mut connected, &options, line, &mut interrupts).await;
-    if let Some(service) = connected.service {
+    let turn = one_turn(&mut client, &options, line, &mut interrupts).await;
+    if let Some(service) = service {
         service.stop().await?;
     }
     turn
@@ -273,14 +253,11 @@ pub(crate) async fn run(
 /// Opens or finds the session, runs its turn, and closes it where the
 /// command opened it, however the turn came out.
 async fn one_turn(
-    connected: &mut Connected,
+    client: &mut Client,
     options: &Options,
     line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
-    let Connected {
-        client, resumed, ..
-    } = connected;
     let closes = options.session.is_none() && !options.keep_open;
     let (opened, interrupted) = {
         let opening = session(client, options);
@@ -288,6 +265,10 @@ async fn one_turn(
         tokio::select! {
             opened = &mut opening => (Some(opened?), false),
             _ = interrupts.recv() => {
+                // Nothing is to be closed of a session the command names.
+                if options.session.is_some() {
+                    return Err(Stopped::Interrupted);
+                }
                 // The harness may be opening the session, and only its
                 // response names it. A harness that has not responded by the
                 // bound, or a second interrupt, ends the wait.
@@ -310,7 +291,7 @@ async fn one_turn(
             return Err(Stopped::Interrupted);
         }
     };
-    let turn = turn(client, &state, resumed.as_ref(), options, line, interrupts).await;
+    let turn = turn(client, &state, options, line, interrupts).await;
     if closes {
         let closed = close(client, state.session).await;
         // What became of the turn is said first.
@@ -372,12 +353,14 @@ async fn session(client: &mut Client, options: &Options) -> Result<SessionState,
 async fn turn(
     client: &mut Client,
     state: &SessionState,
-    resumed: Option<&RunId>,
     options: &Options,
     line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
     let session = state.session.clone();
+    if state.parent.is_some() {
+        return Err(Stopped::Refused(child_session()));
+    }
     let follow = Call::EventsFollow(EventsFollowParams {
         session: session.clone(),
         from: state.next_position.saturating_sub(BEFORE),
@@ -386,10 +369,9 @@ async fn turn(
     let followed = client.request::<EventsFollowResult>(&follow);
     unless_interrupted(interrupts, followed).await?;
 
-    let taken_up = in_flight(state).or_else(|| ended_since(state, resumed));
-    let run = match (taken_up, options.prompt.as_deref()) {
-        // The session's run was in flight when its process ended, and the
-        // service has resumed it (RUN-25).
+    let run = match (in_flight(state), options.prompt.as_deref()) {
+        // The harness resumed this run, or ended it, after it read the
+        // state (RUN-25).
         (Some(run), None) => run,
         (_, Some(prompt)) => {
             let part = match line {
@@ -427,15 +409,6 @@ async fn turn(
         }
     };
     client.report(&session, &run, interrupts).await
-}
-
-/// The run this process resumed, where `state` shows that it has ended. Its
-/// terminal event is then among the last of the session's log, which the
-/// follow sends. The state of a session whose log cannot be read shows no
-/// run, and no event of it can be waited for.
-fn ended_since(state: &SessionState, resumed: Option<&RunId>) -> Option<RunId> {
-    let last = &state.run.as_ref()?.run;
-    resumed.filter(|resumed| *resumed == last).cloned()
 }
 
 fn in_flight(state: &SessionState) -> Option<RunId> {
@@ -496,112 +469,4 @@ pub(crate) fn profile_file(path: &Path) -> Result<ProfileChoice, String> {
     Ok(ProfileChoice::Inline(Box::new(crate::home::parse(
         path, &bytes,
     )?)))
-}
-
-#[cfg(test)]
-mod tests {
-    use harness_kit::{
-        binary,
-        driver::Setup,
-        gateway::{Gateway, Script},
-        names::NameTable,
-        scenario::{Tier, kit_base_profile},
-        temp::TempDir,
-        wire::WireFormat,
-    };
-    use harness_records::RunStatus;
-    use serde_json::json;
-
-    use super::*;
-
-    const LIMIT: Duration = Duration::from_secs(60);
-
-    #[test]
-    fn run_25_a_resumed_run_is_reported_where_it_ends_before_the_state_is_read() {
-        let hello = json!({ "message": { "text": "Hello." } });
-        let script: Script = serde_json::from_value(json!({
-            "format": WireFormat::Responses,
-            "steps": [{ "respond": hello, "hold": true }, { "respond": hello }],
-        }))
-        .unwrap();
-        let gateway = Gateway::start(script, NameTable::same()).unwrap();
-        let root = TempDir::new("resumed").unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let profile = binary::placed(&kit_base_profile().unwrap(), &workspace);
-        let place = binary::prepare(&Setup {
-            tier: Tier::First,
-            profile: &profile,
-            profiles: &Default::default(),
-            gateway: gateway.url().trim_end_matches('/'),
-            format: WireFormat::Responses,
-            gateways: json!({ &profile.model.gateway: { "credential": { "kind": "none" } } })
-                .as_object()
-                .unwrap(),
-            workspace: &workspace,
-            state: root.path(),
-            halt_after_events: None,
-        })
-        .unwrap();
-        let home = Home::open(Some(place.home().to_owned())).unwrap();
-        let configuration = home.configuration().unwrap();
-
-        // The end of the first runtime ends every task that holds the store,
-        // with the run in flight.
-        let options = Options {
-            profile: Some(ProfileChoice::Inline(Box::new(profile))),
-            prompt: Some("Say hello.".into()),
-            ..Options::default()
-        };
-        let first = tokio::runtime::Runtime::new().unwrap();
-        let (session, started) = first.block_on(async {
-            let mut first = connected(&home, &configuration, &options).await.unwrap();
-            let session = session(&mut first.client, &options).await.unwrap().session;
-            let start = Call::TurnStart(TurnStartParams {
-                prompt_confidentiality: None,
-                session: session.clone(),
-                parts: vec![PromptPart {
-                    role: PromptRole::Context,
-                    content: "Say hello.".into(),
-                    label: None,
-                    evidence: None,
-                    data: None,
-                }],
-                idempotency_key: None,
-            });
-            let started: TurnResult = first.client.request(&start).await.unwrap();
-            assert!(gateway.wait_for_requests(1, LIMIT));
-            first.service.unwrap().stop().await.unwrap();
-            (session, started.run)
-        });
-        drop(first);
-
-        let options = Options {
-            session: Some(session.clone()),
-            ..Options::default()
-        };
-        let next = tokio::runtime::Runtime::new().unwrap();
-        next.block_on(async {
-            let mut next = connected(&home, &configuration, &options).await.unwrap();
-            let service = next.service.take().unwrap();
-            let (mut durable, _) = service.followed(&session).unwrap();
-            let completed = durable.wait_for(|_| {
-                let run = service.state(&session).unwrap().run.unwrap();
-                run.status == RunStatus::Completed
-            });
-            let waited = tokio::time::timeout(LIMIT, completed).await;
-            waited.unwrap().unwrap();
-
-            let mut interrupts = signal(SignalKind::interrupt()).unwrap();
-            let report = one_turn(&mut next, &options, None, &mut interrupts)
-                .await
-                .unwrap();
-            assert_eq!(report.run, started);
-            assert!(matches!(
-                report.outcome,
-                SentRunOutcome::Completed { message: Some(message), .. } if message == "Hello."
-            ));
-            service.stop().await.unwrap();
-        });
-    }
 }
