@@ -568,7 +568,15 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(x.span, "index is not writable"));
                 }
                 let key = self.expr(&x.expression, None)?;
-                self.index(obj, key, x.span)?
+                let element = matches!(obj, T::Array(..) | T::String | T::Literal(_))
+                    && !matches!(key, T::Literal(_));
+                let ty = self.index(obj, key, x.span)?;
+                // An index can name no element.
+                if element && !write && !crate::frontend::first_segment(x) {
+                    ty.optional()
+                } else {
+                    ty
+                }
             }
             MemberExpression::PrivateFieldExpression(x) => {
                 return Err(self.bad(x.span, "private field"));
@@ -611,6 +619,11 @@ impl<'a> Checker<'a, '_> {
     fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
         let (id, member) = match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
+            SimpleAssignmentTarget::ComputedMemberExpression(m)
+                if m.static_property_name().is_none() =>
+            {
+                return self.changed_array(&m.object);
+            }
             _ => match target
                 .as_member_expression()
                 .map(|m| m.object().get_inner_expression())

@@ -693,11 +693,18 @@ impl<'a> Lower<'a, '_> {
             self.use_row(f, links[0].object(), links[0].span())?;
         }
         for link in links {
-            let (_, name) = link
-                .static_property_info()
-                .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
-            value = self.map_optional(f, value, |lower, frame, row| {
-                lower.member(frame, row, name, link.span())
+            value = self.map_optional(f, value, |lower, frame, object| match link {
+                MemberExpression::ComputedMemberExpression(m)
+                    if m.static_property_name().is_none() =>
+                {
+                    lower.read_element(frame, object, m)
+                }
+                _ => {
+                    let (_, name) = link
+                        .static_property_info()
+                        .ok_or_else(|| frame.fail("use a named property in an optional chain"))?;
+                    lower.member(frame, object, name, link.span())
+                }
             })?;
         }
         Ok(value)
@@ -1681,7 +1688,7 @@ impl<'a> Lower<'a, '_> {
 }
 
 /// Adds the reads of `branch` that were made on some of the ways to a place.
-fn some_reads(reads: &mut Trace, branch: &Trace) {
+pub(super) fn some_reads(reads: &mut Trace, branch: &Trace) {
     for mut read in branch.difference(reads).cloned().collect::<Vec<_>>() {
         Rc::make_mut(&mut read).dynamic = true;
         reads.insert(read);

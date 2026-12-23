@@ -3074,7 +3074,12 @@ impl<'a> ProjectionEffects<'a> {
                 function::allocates_collection(op)
                     || matches!(
                         op,
-                        MapSet { .. } | SetAdd { .. } | ArrayReverse { .. } | ArraySort { .. }
+                        MapSet { .. }
+                            | SetAdd { .. }
+                            | ArraySet { .. }
+                            | ArrayReverse { .. }
+                            | ArrayFill { .. }
+                            | ArraySort { .. }
                     )
             }
         };

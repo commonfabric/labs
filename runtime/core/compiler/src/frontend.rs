@@ -16,7 +16,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
+        Argument, BindingPattern, ComputedMemberExpression, Expression, MemberExpression,
+        PropertyKey, StringLiteral, TemplateElement,
     },
 };
 use oxc_parser::{ParseOptions, Parser};
@@ -1063,6 +1064,23 @@ pub(crate) fn analyze_with(
         handlers,
         diagnostics,
     })
+}
+
+/// Whether `m` reads the first part of a split text. A separator that is not
+/// empty always gives one, even for an empty text.
+pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
+    let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
+        return false;
+    };
+    let Expression::CallExpression(call) = m.object.get_inner_expression() else {
+        return false;
+    };
+    index.value == 0.
+        && matches!(call.callee.get_inner_expression(),
+            Expression::StaticMemberExpression(method) if method.property.name == "split")
+        && matches!(call.arguments.as_slice(),
+            [Argument::StringLiteral(separator), Argument::NumericLiteral(limit)]
+                if !separator.value.is_empty() && limit.value == 1.)
 }
 
 /// The first optional access starts the short-circuit region. A nested

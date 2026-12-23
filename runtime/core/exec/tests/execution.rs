@@ -4728,6 +4728,7 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 
 /// The library operations that the compared queries call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
@@ -4736,6 +4737,17 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
         (StringLength, LibraryOp::String("length")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringSplit, LibraryOp::String("split")),
+        (MathTrunc, LibraryOp::Numeric("trunc")),
+        (MathMin, LibraryOp::Numeric("min")),
+        (MathMax, LibraryOp::Numeric("max")),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()
@@ -8155,3 +8167,6 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
+
+#[path = "execution/arrays.rs"]
+mod arrays;

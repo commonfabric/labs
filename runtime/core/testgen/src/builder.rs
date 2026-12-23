@@ -1546,7 +1546,7 @@ impl Builder<'_> {
             }
             "ArrayShift" => {
                 let array = self.owned(t.ints)?;
-                self.push(ArrayShift { array }, Some(t.ints), 0)
+                self.push(ArrayShift { array }, Some(t.maybe_int), 0)
             }
             "ArraySplice" => {
                 let array = self.owned(t.ints)?;

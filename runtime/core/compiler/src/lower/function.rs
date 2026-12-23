@@ -146,6 +146,7 @@ pub(super) fn allocates_collection(op: &Operation) -> bool {
         Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
+            | Operation::ArraySplice { .. }
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
@@ -1644,44 +1645,9 @@ impl<'a> Lower<'a, '_> {
                 let v = self.expr(f, &m.object)?;
                 self.tuple_field(f, &v, index.value as u32)
             }
-            Expression::ComputedMemberExpression(m)
-                if matches!(
-                    m.expression.get_inner_expression(),
-                    Expression::NumericLiteral(_)
-                ) =>
-            {
-                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
-                    unreachable!()
-                };
-                let v = self.expr(f, &m.object)?;
-                let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize] else {
-                    return Err(f.fail("expected an indexed array"));
-                };
-                // A nonempty separator always produces a first segment when
-                // the limit is one, even for an empty source string.
-                if index.value != 0.
-                    || !matches!(m.object.get_inner_expression(),Expression::CallExpression(call)
-                    if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,method) if method=="split")
-                    && matches!(call.arguments.as_slice(),[Argument::StringLiteral(sep),Argument::NumericLiteral(limit)] if !sep.value.is_empty() && limit.value==1.))
-                {
-                    return Err(f.fail("use at() for a possibly absent array element"));
-                }
-                let i = self.literal(
-                    f,
-                    TypeDef::Int,
-                    Literal::Int {
-                        value: index.value as i64,
-                    },
-                );
-                Ok(f.push(
-                    element,
-                    Operation::ArrayGet {
-                        array: v.id,
-                        index: i.id,
-                        out_of_range: OutOfRange::Fault,
-                    },
-                    v.trace,
-                ))
+            Expression::ComputedMemberExpression(m) if m.static_property_name().is_none() => {
+                let object = self.expr(f, &m.object)?;
+                self.read_element(f, object, m)
             }
             Expression::StaticMemberExpression(m)
                 if m.property.name == "version"
@@ -3326,9 +3292,12 @@ impl<'a> Lower<'a, '_> {
                     .left
                     .as_member_expression()
                     .ok_or_else(|| f.fail("write a named state field"))?;
-                let (_, name) = m
-                    .static_property_info()
-                    .ok_or_else(|| f.fail("dynamic assignment"))?;
+                let Some((_, name)) = m.static_property_info() else {
+                    let MemberExpression::ComputedMemberExpression(m) = m else {
+                        return Err(f.fail("write a named field"));
+                    };
+                    return self.write_element(f, m, &a.right);
+                };
                 if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
                     return self.write_column(
                         f,
@@ -3438,7 +3407,8 @@ impl<'a> Lower<'a, '_> {
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
                     if matches!((t.as_ref(), n.as_str()),
                         (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") | (Ty::Array(..), "forEach")
-                        | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
+                        | (Ty::Array(_, crate::types::Mode::Mutable),
+                            "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill"))) =>
             {
                 self.intrinsic(f, c)?;
                 Ok(())
