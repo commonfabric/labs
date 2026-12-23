@@ -212,9 +212,91 @@ about two thirds of it, and a field that you do not declare counts as well. Ask
 a service for small pages, or for only the fields that you use, if it can send
 more.
 
+One item that does not match refuses the whole text. To keep the others, declare
+the items as `unknown` and check each one with `decode`. Nothing else can be
+done with an `unknown` value, except to write it with `JSON.stringify` or, if it
+can be absent, to compare it with `undefined`:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Order = { id: string; loaves: number };
+type State = { loaves: Default<number, 0>; problems: Default<string, ""> };
+
+const receive = handler<{ text: string }, State>(({ text }, state) => {
+  const page: { items: unknown[]; next?: string } = JSON.parse(text);
+  for (const item of page.items) {
+    const order = decode<Order>(item);
+    if (order.status === "fulfilled") state.loaves += order.value.loaves;
+    else state.problems += order.reason + "\n";
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  loaves: state.loaves,
+  problems: state.problems,
+  receive: receive(state),
+}));
+```
+
+One event can check and store about 2,900 items with 3 short fields each, or
+about 700 with 20. Text outside ASCII costs more. Of items in Japanese, about
+half as many fit. If a service can send more, ask it for smaller pages and send
+one event for each.
+
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Convert HTML to Markdown
+
+A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its
+visible content as Markdown, which is shorter to store, search and send to a
+model:
+
+```tsx
+import {
+  type Default,
+  handler,
+  htmlToMarkdown,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  address: string;
+  text: string;
+}
+
+type State = { pages: Default<Page[], []> };
+
+const save = handler<{ address: string; html: string }, State>(
+  ({ address, html }, s) => {
+    s.pages.push({ address, text: htmlToMarkdown(html) });
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  pages: s.pages,
+  save: save(s),
+}));
+```
+
+The result holds the whole visible page, with its menus and footers. Choose the
+part you need afterwards, for example from the first heading on. Convert the
+text in the handler that receives it and store the result. The browser does not
+have the function, so a view cannot call it, and the result appears when the
+server has run the handler. Such a handler cannot change `PerSession` state,
+which only the browser has: clear a draft in another handler. One handler run
+can store about 450,000 bytes of Markdown, which is far more than an ordinary
+page has. LANG-144 lists what is kept.
 
 ## Read a response and its headers
 
@@ -395,7 +477,7 @@ export default pattern((s: PatternState<State>) => {
         system: "Name the topic of this review in one word.",
         prompt: review.text,
       });
-      const event = answer.result
+      const event = answer.result !== undefined
         ? { review, topic: answer.result }
         : undefined;
       return once(save, event, review.text).pending;
@@ -410,12 +492,13 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 - Adding a review sends one request. Rows with equal prompts share one
-  request and its answer.
+  request and its answer if the same people can read them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is not repeated. Store `answer.error` in the same way to
-  show it.
+- A failed request is sent again only when the text changes, when the time in
+  `freshness_interval_ms` has passed if you set it, or after the server has
+  removed the stored answer. Store `answer.error` in the same way to show it.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000

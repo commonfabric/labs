@@ -873,6 +873,7 @@ impl Runner<'_> {
     pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
         self.check_readable(actor)?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
         if let Some(host) = self.requests(index, Default::default())? {
             snap.world.requests = Some(host);
         }

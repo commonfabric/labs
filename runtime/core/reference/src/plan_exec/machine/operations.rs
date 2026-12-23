@@ -159,8 +159,7 @@ impl Machine<'_, '_, '_> {
                     self.inspect(argument, true)?;
                 }
                 let label = self.operation_label()?;
-                let value = if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
-                {
+                let value = if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(RunFault::InvalidPlan.into());
                     };

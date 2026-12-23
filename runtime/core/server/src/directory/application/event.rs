@@ -2910,11 +2910,15 @@ impl Execution<'_> {
                     .map_err(|error| self.application.unread(&world, error.into()))?,
             })
         }
-        let (execution, observation) =
-            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
-        if world.withheld.read().is_some() {
-            return Err(self.application.unread(&world, ReasonClass::Unavailable));
-        }
+        let invoke = |args, labels: &mut _| {
+            let invoked =
+                evaluator.invoke_labeled(handler, args, event.ingress, labels, fuel, &display);
+            if world.withheld.read().is_some() {
+                return Err(self.application.unread(&world, ReasonClass::Unavailable));
+            }
+            Ok(invoked)
+        };
+        let (execution, observation) = invoke(args, &mut labels)?;
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -2929,14 +2933,7 @@ impl Execution<'_> {
             }
         };
         for argument in batch {
-            let (execution, _) = evaluator.invoke_labeled(
-                handler,
-                vec![argument],
-                event.ingress,
-                &mut labels,
-                fuel,
-                &display,
-            );
+            let (execution, _) = invoke(vec![argument], &mut labels)?;
             // The row reads as pending until a later projection asks again.
             if let Ok((next, _)) = execution {
                 run.changes.extend(next.changes);

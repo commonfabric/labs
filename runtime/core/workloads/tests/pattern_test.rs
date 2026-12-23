@@ -657,6 +657,42 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
 }
 
 #[test]
+fn a_handler_stores_html_as_markdown_and_a_view_shows_it() {
+    let main = r##"import {type Default, handler, htmlToMarkdown, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; all: Default<string, ""> };
+const save = handler<{ html: string }, State>(({ html }, s) => {
+  s.text = htmlToMarkdown(html);
+});
+const join = (pages: string[]): string => pages.map((html) => htmlToMarkdown(html)).join("|");
+const saveAll = handler<{ pages: string[] }, State>(({ pages }, s) => {
+  s.all = join(pages);
+});
+export const App = pattern((s: PatternState<State>) => ({
+  text: s.text,
+  all: s.all,
+  save: save(s),
+  saveAll: saveAll(s),
+  [UI]: <div role="group" aria-label="Text">{s.text}</div>,
+}));"##;
+    let tests = r##"import {control, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const converts = test("converts", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.text, ""),
+    ada.sends(app.save, { html: "<script>x()</script><h1>Plan</h1><p>See <a href='/a'>this</a>." }),
+    ada.sees(app.text, "# Plan\n\nSee [this](/a)."),
+    ada.sees(control("group", "Text").textContent, "# Plan\n\nSee [this](/a)."),
+    ada.sends(app.saveAll, { pages: ["<b>a</b>", "<i>b</i>"] }),
+    ada.sees(app.all, "**a**|*b*"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_loop_reads_what_its_last_round_assigned() {
     let main = r##"import {type Default, handler, pattern, type PatternState} from "@commonfabric/pattern-language";
 type State = { out: Default<string, ""> };
@@ -2272,13 +2308,17 @@ const editReview = handler<{ from: string; to: string }, State>(({ from, to }, s
   const review = s.reviews.find(r => r.text === from);
   if (review) review.text = to;
 });
+const removeReview = handler<{ text: string }, State>(({ text }, s) => {
+  const review = s.reviews.find(r => r.text === text);
+  if (review) s.reviews.remove(review);
+});
 const setTopic = handler<{ review: Review; topic: string }, State>(({ review, topic }) => {
   review.topic = topic;
 });
 export default pattern((s: PatternState<State>) => {
   const save = setTopic(s);
   return {
-    add: addReviews(s), edit: editReview(s), save, reviews: s.reviews,
+    add: addReviews(s), edit: editReview(s), remove: removeReview(s), save, reviews: s.reviews,
     waiting: s.reviews.map((review) => {
       const answer = generateText({ system: "Name the topic.", prompt: review.text });
       const topic = answer.error ? `error ${answer.error}` : answer.result;
@@ -2316,6 +2356,55 @@ fn a_rule_stores_the_reply_to_each_row_in_row_order() {
     ada.sends(app.edit, { from: "sweet", to: "large" }),
     wait(1),
     ada.sees(app.reviews, [{ topic: "price" }, { topic: "error Timeout" }, { topic: "size" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The reply that waits is for the row that is left, so the request of the
+/// removed row was canceled before it was sent.
+#[test]
+fn removing_a_row_cancels_its_request() {
+    let report = topics_test(
+        r#"ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    ada.sends(app.remove, { text: "cheap" }),
+    mock("model", { ok: "taste" }),
+    wait(1),
+    ada.sees(app.reviews, [{ text: "sweet", topic: "taste" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Both requests of a row get their replies before the ones of the next row.
+#[test]
+fn two_requests_of_each_row_get_their_replies_in_row_order() {
+    let report = list_test(
+        r#"import {generateText, handler, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Review { text: string }
+type State = { reviews: Default<Review[], []> };
+const addReviews = handler<{ texts: string[] }, State>(({ texts }, s) => {
+  for (const text of texts) s.reviews.push({ text });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: addReviews(s),
+  found: s.reviews.map((review) => ({
+    topic: generateText({ system: "Name the topic.", prompt: review.text }).result,
+    mood: generateText({ system: "Name the mood.", prompt: review.text }).result,
+  })),
+}));"#,
+        r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Reviews from "./main.tsx";
+export const topics = test("topics", t => {
+  const ada = t.owner("Ada");
+  const app = Reviews({});
+  return [
+    ada.sends(app.add, { texts: ["cheap", "sweet"] }),
+    ada.sees(app.found, [{}, {}]),
+    mock("model", { ok: "price" }), mock("model", { ok: "glad" }),
+    mock("model", { ok: "taste" }), mock("model", { ok: "calm" }),
+    wait(1),
+    ada.sees(app.found, [{ topic: "price", mood: "glad" }, { topic: "taste", mood: "calm" }]),
+  ];
+});"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
@@ -2569,4 +2658,35 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert_eq!(failure.step, send, "{report}");
         assert!(failure.detail.contains(expected), "{report}");
     }
+}
+
+/// An import stores each page as it arrives and converts it in the event of a
+/// rule.
+#[test]
+fn a_rule_converts_a_stored_page_through_its_handler() {
+    let source = r#"import {handler, htmlToMarkdown, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { pages: Default<{ html: string }[], []>; texts: Default<{ text: string }[], []> };
+const receive = handler<{ html: string }, State>(({ html }, s) => { s.pages.push({ html }); });
+const convert = handler<{ html: string }, State>(({ html }, s) => { s.texts.push({ text: htmlToMarkdown(html) }); });
+export default pattern((s: PatternState<State>) => {
+  const convertPage = convert(s);
+  return {
+    receive: receive(s), convertPage, texts: s.texts,
+    converted: s.pages.map(page => once(convertPage, { html: page.html })),
+  };
+});"#;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import Pages from "./main.tsx";
+export const pages = test("converts each page once", t => {
+  const ada = t.owner("Ada");
+  const app = Pages({});
+  return [
+    ada.sends(app.receive, { html: "<h1>Plan</h1><p>A <b>bold</b> step<script>x()</script>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }]),
+    ada.sends(app.receive, { html: "<ul><li>one<li>two</ul>" }),
+    ada.sees(app.texts, [{ text: "# Plan\n\nA **bold** step" }, { text: "- one\n- two" }]),
+  ];
+});"##;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

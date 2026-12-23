@@ -41,7 +41,11 @@ The default feature set replays these suites directly in the Rust library tests.
 | Boolean, array, collection | Typed truthiness and selection, dense reads and edits, callback traversal and stable sorting, detached ordered row edits                 |
 | Record, Map, Set, JSON     | Own-field order, typed patches, insertion order, SameValueZero for scalar keys, parsing into a declared boundary type and serialization  |
 | RegExp                     | Validation, matching, capture records, search, splitting, and string substitution                                                        |
+| HTML                       | Conversion to Markdown: inline marks, blocks, lists, tables, preformatted text, links, hidden content and escaped text                   |
 | Search                     | Shared tokenizer and UTF-16 offsets, text scores and spans, vector conversion, cosine and Euclidean distance                             |
+
+JavaScript has no function that converts HTML, so `html.json` is written by hand
+and `generate-vectors.ts` leaves it alone.
 
 String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also
@@ -53,7 +57,9 @@ marks, strips them after Latin, Greek, and Cyrillic letters, and retains their
 original UTF-16 spans. Each letter of an unspaced script has its own token with
 its attached marks. Search vectors compare BM25 score bits, including when the
 final prefix repeats an earlier exact term. Math approximation and vector square
-roots use the pinned software implementation.
+roots use the pinned software implementation. To move to a later Unicode
+version, follow
+[Changing Unicode or time zone data](../../../docs/common/concepts/updating-patterns-and-the-runtime.md#changing-unicode-or-time-zone-data).
 
 ## Operation boundaries
 

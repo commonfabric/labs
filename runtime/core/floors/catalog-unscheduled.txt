@@ -60,3 +60,11 @@ T-EFFECT-23
 # Effects and agents: other events run between the responses that arrived. Run by
 # server/src/directory/engine.rs and server/tests/effects_outbox.rs.
 T-EFFECT-24
+
+# Core execution: a core with later data versions (CORE-113).
+T-CORE-20
+
+# Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
+# LIFE-93), which are proposed and not built.
+T-LIFE-26
+T-LIFE-27

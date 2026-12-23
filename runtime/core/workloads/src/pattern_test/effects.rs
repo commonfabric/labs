@@ -289,6 +289,27 @@ impl Effects {
         }
         OutboxResponse::Ok(bytes)
     }
+
+    /// Sends the requests of one site that no response answers, and cancels
+    /// the ones that nothing demands anymore.
+    fn fire(
+        &mut self,
+        store: &mut Writer,
+        time: i64,
+        hash: Id,
+        at: (usize, RuleId),
+        site: &Site,
+    ) -> Result<()> {
+        let queued = event(store, time, self.installer, hash, site.target())?;
+        let check = OutboxCheck {
+            sinks: &self.sinks,
+            subject: did,
+        };
+        if let Some(requests) = self.requests.get_mut(&at) {
+            requests.fire(&mut store.0, &check, queued).map_err(debug)?;
+        }
+        Ok(())
+    }
 }
 
 impl Runner<'_> {
@@ -381,28 +402,33 @@ impl Runner<'_> {
         let order = row_order(&snap.world);
         let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
         // Rows with equal prompts share a request, which has the first one's place.
+        // Requests outside a list have the order of their rules.
         asked.sort_by_cached_key(|(_, request)| {
-            (request.owners.iter().map(place).min(), request.order)
+            let first = request.owners.iter().map(place).min();
+            let rule = first.flatten().is_none().then_some(request.rule);
+            (first, rule, request.order)
         });
-        let mut refused = Map::new();
+        let mut keys = vec![];
+        for (key, request) in &asked {
+            let mut classes = LabelStore::open(&self.store).map_err(debug)?;
+            let class = match classes.find_class(&request.label) {
+                Some(class) => class,
+                None => classes
+                    .write(&mut self.store, |tx| tx.intern_class_shape(&request.label))
+                    .map_err(debug)?,
+            };
+            keys.push(DerivedRequestKey {
+                label_class: class,
+                ..**key
+            });
+        }
+        let asked = Vec::from_iter(keys.into_iter().zip(asked.into_iter().map(|(_, r)| r)));
+        let demand = |key: &DerivedRequestKey| Demand {
+            consumer,
+            row: key.row_id(&snap.identity),
+        };
         for (&id, (site, sink_id)) in &projected.sites {
-            let mut rows = Set::new();
-            let mut sent = vec![];
-            for (key, request) in asked.iter().filter(|(_, r)| r.rule == id) {
-                let mut classes = LabelStore::open(&self.store).map_err(debug)?;
-                let class = match classes.find_class(&request.label) {
-                    Some(class) => class,
-                    None => classes
-                        .write(&mut self.store, |tx| tx.intern_class_shape(&request.label))
-                        .map_err(debug)?,
-                };
-                let key = DerivedRequestKey {
-                    label_class: class,
-                    ..**key
-                };
-                rows.insert(key.row_id(&snap.identity));
-                sent.push((key, *request));
-            }
+            let sent = Vec::from_iter(asked.iter().filter(|(_, r)| r.rule == id));
             let requests = self.effects.requests.entry((index, id));
             if sent.is_empty() && matches!(requests, Entry::Vacant(_)) {
                 continue;
@@ -425,62 +451,52 @@ impl Runner<'_> {
                     },
                 )
             });
-            requests.retain(consumer, &rows);
-            let demand = |key: &DerivedRequestKey| Demand {
-                consumer,
-                row: key.row_id(&snap.identity),
-            };
-            let mut absent = vec![];
-            for (key, request) in &sent {
+            let rows = sent.iter().map(|(key, _)| demand(key).row).collect();
+            let released = requests.retain(consumer, &rows);
+            for (key, request) in sent {
                 if request.absent {
                     // An earlier projection can have left it over the rate.
                     requests.release(demand(key));
-                    absent.push((key, *request));
                 } else {
                     let (class, payload) = (key.label_class, request.payload.clone());
                     requests.demand(demand(key), viewer, class, payload, now);
                 }
             }
-            // The outbox orders the requests of one batch by their keys, so each
-            // is a batch of its own.
-            let mut full = Set::new();
-            for (key, request) in absent {
-                let class = key.label_class;
-                if full.contains(&class) {
-                    refused.insert(*key, "Budget");
-                    continue;
-                }
-                requests.demand(demand(key), viewer, class, request.payload.clone(), now);
-                let queued = event(
-                    &mut self.store,
-                    self.time,
-                    installer,
-                    plan.hash().0,
-                    site.target(),
-                )?;
-                requests
-                    .fire(
-                        &mut self.store.0,
-                        &OutboxCheck {
-                            sinks: &self.effects.sinks,
-                            subject: did,
-                        },
-                        queued,
-                    )
-                    .map_err(debug)?;
-                let error = match requests.refusal(key) {
-                    None => continue,
-                    Some(DerivedFailure::MissingPayer) => "MissingPayer",
-                    Some(DerivedFailure::Budget) => {
-                        requests.release(demand(key));
-                        full.insert(class);
-                        "Budget"
-                    }
-                    Some(DerivedFailure::Unknown) => "Unknown",
-                    Some(DerivedFailure::Sink(_)) => "Denied",
-                };
-                refused.insert(*key, error);
+            if released {
+                self.effects
+                    .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             }
+        }
+        // The outbox orders the requests of one batch by their keys, so each
+        // is a batch of its own.
+        let mut refused = Map::new();
+        let mut full = Set::new();
+        for (key, request) in asked.iter().filter(|(_, request)| request.absent) {
+            let (id, class) = (request.rule, key.label_class);
+            if full.contains(&(id, class)) {
+                refused.insert(*key, "Budget");
+                continue;
+            }
+            let site = &projected.sites[&id].0;
+            let requests = self.effects.requests.get_mut(&(index, id));
+            let requests = requests.ok_or("missing request site")?;
+            requests.demand(demand(key), viewer, class, request.payload.clone(), now);
+            self.effects
+                .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
+            let requests = self.effects.requests.get_mut(&(index, id));
+            let requests = requests.ok_or("missing request site")?;
+            let error = match requests.refusal(key) {
+                None => continue,
+                Some(DerivedFailure::MissingPayer) => "MissingPayer",
+                Some(DerivedFailure::Budget) => {
+                    requests.release(demand(key));
+                    full.insert((id, class));
+                    "Budget"
+                }
+                Some(DerivedFailure::Unknown) => "Unknown",
+                Some(DerivedFailure::Sink(_)) => "Denied",
+            };
+            refused.insert(*key, error);
         }
         Ok(refused)
     }
