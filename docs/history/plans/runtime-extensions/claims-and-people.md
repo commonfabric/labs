@@ -64,8 +64,10 @@ citations missed 17 to 32% of the claims that had changed.
 const clashes = standing.flatMap((a) =>
   standing.filter((b) =>
     b.subject.kind === a.subject.kind && b.subject.key === a.subject.key &&
-    b.predicate.name === a.predicate.name &&
-    b.value !== a.value && a.predicate.single && before(a, b)
+    b.predicate.name === a.predicate.name && before(a, b) &&
+    (sameAnswer(a, b)                    // compares value and object
+      ? a.says !== b.says                // "is" against "is not"
+      : a.predicate.single && a.says === "is" && b.says === "is")
   ).map((b) => ({ a, b, evidence: digest(a, b) }))      // NEW: digest()
 );
 ```
