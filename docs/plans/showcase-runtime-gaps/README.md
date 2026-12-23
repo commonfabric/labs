@@ -18,7 +18,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | - | - | - | - | - | - | - | - | - | - | - |
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building in #10989, a draft; nobody who is let in later has rows for `PerUser` values. The second cause is item 23 |
 | 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | | ☐ | | | ☐ | ☐ | decided: unavailable at its own place, not absent |
-| 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after #10872 |
+| 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | `claude/pattern-page-boundary-7bdd15` | ✅ | #10891 | `51d3b8feec` | ☐ | ☐ | the browser cases pass; not confirmed yet, because the server does not compile at this commit (`follow/stage.rs:251`) |
@@ -35,7 +35,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | Id | What | Owner | PR | State on 23 December |
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
-| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Conflicts with `main` again |
+| SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6); to be run again by the confirmer |
 | SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Limit being added |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
@@ -144,6 +144,9 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - The server logs the name of the wish and the reason, such as "shape". The page's author sees the reason too, where one is
   shown today.
 - The branch `claude/part-lookup` (SHOW-21) changes how a wish in a part of a page is found. Compare before you start.
+- The reason tells a reader nothing about data that they may not know of (VIEW-79 and the rules after it): "may not be read" and
+  "is not there" look the same to a person who may not know the difference. A wish for a value of the home and one for a value
+  of the space behave the same.
 - If this turns out to be much larger than one pull request, say so in the Topic first. Do not use "absent" in between.
 
 **Confirm.**
@@ -153,6 +156,9 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [ ] A page that offers to make a profile does not offer it to a person whose profile does not fit.
 - [ ] When the home changes to a shape that fits, the open page shows the value.
 - [ ] The log names the wish and "shape".
+- [ ] The same cases with a wish for a value of the space.
+- [ ] A person who may not read the offered value cannot tell from the page or from `cf read` whether it exists, unless the
+  policy lets them know.
 
 ### 24. A page can wish for some of the fields of a record
 
@@ -160,7 +166,9 @@ the whole page is refused with "Pattern subscription refused", for people with a
 a source export fields that the reader does not ask for. #10872 builds this for exported values that are read through an
 `InstanceRef`, and leaves wishes exact.
 
-**Build.** After #10872, apply its matching by name to wishes: extra fields in the offered record are left out, a missing or
+**Build.** After item 23, because both change how a wish is matched. Use what #10872 added, and no second matcher:
+`field_result` and `copies_field` in `verify/src/plan/member_query.rs`, and `bare_fields` in `exec/src/eval/member.rs`. DATA-93
+now says that a wish takes the whole value of a field, so that sentence changes too. Apply the matching by name to wishes: extra fields in the offered record are left out, a missing or
 retyped field is item 23's "does not fit". The label of each delivered field stays as #10872 defines it.
 
 **Confirm.**
