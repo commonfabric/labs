@@ -193,9 +193,10 @@ cf read "$app/count"
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
-  that other users can read or write, and a file in a directory where other
-  users can replace it. The message gives the `chmod` command to run. A sticky
-  directory such as `/tmp` is accepted.
+  that other users can read or write. It also refuses one that they can replace,
+  because they own or can write to a directory or link on the way to it. The
+  message says what to change. A sticky directory such as `/tmp` is accepted when
+  the administrator owns it.
   A file in any other form, such as the PEM key files of the earlier tools,
   is refused with exit status 2 and a message that names the file and says
   which form it is in, without showing its content.
