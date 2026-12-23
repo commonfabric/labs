@@ -5,10 +5,15 @@ use super::*;
 
 /// A pattern whose handler has the statements `body`.
 fn handler(body: &str) -> CompileRequest {
+    handler_with("", body)
+}
+
+/// Like [`handler`], with the functions `helpers` on the line before it.
+fn handler_with(helpers: &str, body: &str) -> CompileRequest {
     request(&format!(
         r#"import {{handler, pattern, type Confidential, type Default, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}];
-type State = {{ secret: Confidential<number, Team>; visible: Default<number, 0>; gate: boolean; out: Default<string, ""> }};
+type State = {{ secret: Confidential<number, Team>; visible: Default<number, 0>; gate: boolean; out: Default<string, ""> }}; {helpers}
 const run = handler<void, State>((_, s) => {{
 {body}
 }});
@@ -117,6 +122,21 @@ fn a_public_write_after_a_jump_on_a_secret_is_refused() {
         let d = refused(&handler(body), "D18");
         assert_eq!(d.line, 6, "{body} {d:?}");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
+    }
+}
+
+#[test]
+fn a_read_in_a_helper_reaches_the_write_after_the_jump() {
+    let helpers = "function inner(s: PatternState<Pick<State, 'secret'>>): boolean { return s.secret > 0; } function outer(s: PatternState<Pick<State, 'secret'>>): boolean { return inner(s); }";
+    for body in [
+        "for (const x of [1, 2]) { if (outer(s)) break;\ns.visible = x; }",
+        "for (const x of [1, 2]) { if (outer(s)) continue;\ns.visible = x; }",
+        "while (outer(s)) { break; }\ns.visible = 1;",
+        "do { if (outer(s)) continue; } while (s.gate);\ns.visible = 1;",
+    ] {
+        let d = refused(&handler_with(helpers, body), "D18");
+        assert_eq!(d.line, 6, "{body} {d:?}");
+        assert!(d.message.contains("reads secret at main.tsx:3:"), "{d:?}");
     }
 }
 

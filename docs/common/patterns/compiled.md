@@ -68,6 +68,64 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Write a loop
+
+A handler or a function at module scope can use `for (const item of items)`,
+`for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
+leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
+`break` leaves the `switch` and `continue` goes on with the loop around it. A
+pattern function has no loops, so a view calls a function that has one.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { words: Default<number, 0> };
+
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text.slice(i, i + 1) === " ") {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) words++;
+    inWord = true;
+  }
+  return words;
+}
+
+const read = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  for (const line of lines) {
+    if (line === "END") break;
+    state.words += countWords(line);
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  words: state.words,
+  read: read(state),
+}));
+```
+
+A loop that does not end uses up the budget of its event. The event is refused
+and changes nothing.
+
+Labels are not supported. To leave two loops at once, move the inner loops to a
+function and leave them with `return`. In place of `for ... in`, write
+`for (const key of Object.keys(record))`. Declare variables with `const` or
+`let`, not `var`.
+
+A `break`, `continue` or `return` that depends on a private value makes the
+rest of the loop, its later passes and the statements after the loop depend on
+that value too. A write there to a field with more readers is refused.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

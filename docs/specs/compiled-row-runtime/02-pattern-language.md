@@ -525,8 +525,15 @@ ends.
   is attributed only after the handler has found it among rows the acting
   principal represents.
 - **LANG-35.** A handler body is ordinary code: records, arrays, optional
-  values, tagged unions, `if`, `switch`, loops, `for ... of` over an array
-  or a collection, destructuring, and calls to helper functions.
+  values, tagged unions, `if`, `switch`, loops, destructuring, and calls to
+  helper functions. The loops are `for ... of` over an array or a
+  collection, `for (init; test; update)` with each part optional, `while`,
+  and `do ... while`. `break` and `continue` act on the innermost loop, and
+  `break` in a `switch` leaves the `switch`. A helper function, and a
+  function that a pattern function calls, has the same statements. What runs
+  after a `break`, a `continue`, a `return`, or the test of a loop depends on
+  the values that decided it (LANG-80). This covers the rest of the pass, the
+  passes after it, and the statements after the loop.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -1705,7 +1712,9 @@ not in this table is a compile error that names the method.
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
 collection visits the rows the collection held when the loop started, so it
-does not visit a row that its body adds. An `Array.from` mapper over a
+does not visit a row that its body adds. A loop that takes its work from an
+array which its body extends can also use an index:
+`for (let i = 0; i < queue.length; i++)`. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
@@ -1739,6 +1748,9 @@ Each exclusion has a replacement in the language or outside it.
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
+| Labels, and `break` or `continue` with a label | A jump leaves one loop or one `switch` | The inner loop in a function of its own, which ends with `return` |
+| `for ... in` | It visits property names, and the names of a record are known when the pattern is compiled | `for ... of` over the array, or over `Object.keys(record)` |
+| `var` | A name belongs to the block that declares it | `const` or `let` |
 | Recursion with no end, or a loop with no end | Work is bounded | Fuel and a call depth. Recursion that ends is permitted (PLAN-44). An event that exhausts either is refused. |
 
 ### The language survey
