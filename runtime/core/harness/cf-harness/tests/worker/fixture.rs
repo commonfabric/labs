@@ -593,14 +593,22 @@ impl Worker {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.contains(text) {
-                    let _ = tx.send(());
+                if tx.send(line).is_err() {
                     break;
                 }
             }
         });
-        rx.recv_timeout(super::support::LIMIT)
-            .unwrap_or_else(|_| panic!("the worker never reported {text:?}"));
+        let deadline = std::time::Instant::now() + super::support::LIMIT;
+        let mut said = vec![];
+        while let Ok(line) =
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            if line.contains(text) {
+                return;
+            }
+            said.push(line);
+        }
+        panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
     fn next(&mut self) -> ClientMessage {

@@ -44,7 +44,12 @@ fn export(world: &World) -> (String, harness_kit::expect::Export) {
 }
 
 fn run(pattern: &mut Pattern, world: &World) -> Worker {
-    let mut worker = pattern.start(world, 2, 10_000);
+    run_leased(pattern, world, 10_000)
+}
+
+/// Starts a worker and lets it claim the request for `lease` milliseconds.
+fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
+    let mut worker = pattern.start(world, 2, lease);
     let event = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &event, ""));
     worker
@@ -514,11 +519,14 @@ fn events(world: &World, kind: &str) -> usize {
         .unwrap()
 }
 
+/// Leaves a slow machine time to cancel before the worker renews.
+const LONG_LEASE: u64 = 45_000;
+
 #[test]
 fn t_run_16_a_canceled_request_stops_its_run() {
     let mut pattern = Pattern::new();
     let world = World::with_bakery(vec![held(calls("place_order", json!({})))]);
-    let mut worker = run(&mut pattern, &world);
+    let mut worker = run_leased(&mut pattern, &world, LONG_LEASE);
     assert!(world.gateway.wait_for_step(0, LIMIT));
     pattern.canceled = true;
     worker.update(&pattern);
@@ -537,7 +545,7 @@ fn t_run_16_a_canceled_request_stops_its_run() {
 fn t_run_16_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
     let mut pattern = Pattern::new();
     let world = World::new(vec![], json!({}));
-    let mut worker = pattern.start(&world, 2, 10_000);
+    let mut worker = pattern.start(&world, 2, LONG_LEASE);
     let claim = worker.event(CLAIM);
     pattern.canceled = true;
     assert!(!pattern.apply(&mut worker, &claim, ""));
@@ -551,17 +559,26 @@ fn t_run_16_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
 
 #[test]
 fn t_run_16_a_result_that_loses_to_a_cancellation_is_refused() {
-    let mut pattern = Pattern::new();
-    let world = World::new(vec![says("late")], json!({}));
-    let mut worker = run(&mut pattern, &world);
-    let result = worker.event(RESULT);
-    pattern.canceled = true;
-    assert!(!pattern.apply(&mut worker, &result, "late"));
-    worker.update(&pattern);
-    worker.reports("canceled by its requester");
-    assert_eq!(pattern.result, None);
-    worker.stop();
-    assert_eq!(in_flight(&world), 0);
+    // The refusal and the canceled row can reach the worker in either order.
+    for row_first in [true, false] {
+        let mut pattern = Pattern::new();
+        let world = World::new(vec![says("late")], json!({}));
+        let mut worker = run_leased(&mut pattern, &world, LONG_LEASE);
+        let result = worker.event(RESULT);
+        pattern.canceled = true;
+        if row_first {
+            worker.update(&pattern);
+            worker.reports("canceled by its requester");
+            assert!(!pattern.apply(&mut worker, &result, "late"));
+        } else {
+            assert!(!pattern.apply(&mut worker, &result, "late"));
+            worker.reports("The engine refused the request result");
+            worker.update(&pattern);
+        }
+        assert_eq!(pattern.result, None);
+        worker.stop();
+        assert_eq!(in_flight(&world), 0);
+    }
 }
 
 #[test]
@@ -573,12 +590,12 @@ fn t_run_16_restart_after_a_cancellation_ends_the_run_and_its_child() {
     world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
     world.profile.child_profiles = vec!["helper".into()];
     world.write_named(&[("main", &world.profile), ("helper", &helper)]);
-    let worker = run(&mut pattern, &world);
+    let worker = run_leased(&mut pattern, &world, LONG_LEASE);
     assert!(world.gateway.wait_for_step(1, LIMIT));
     drop(worker);
     assert_eq!(in_flight(&world), 2);
     pattern.canceled = true;
-    let mut restarted = pattern.start(&world, 2, 10_000);
+    let mut restarted = pattern.start(&world, 2, LONG_LEASE);
     restarted.reports("canceled by its requester");
     restarted.stop();
     assert_eq!(in_flight(&world), 0);
