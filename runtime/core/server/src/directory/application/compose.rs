@@ -704,7 +704,12 @@ impl Live {
             ) {
                 continue;
             }
-            let (owner, installed) = self.member_owner(peer, instance, &required.name).ok()??;
+            // A missing entry refuses only the calls to this query.
+            let Some((owner, installed)) =
+                self.member_owner(peer, instance, &required.name).ok()?
+            else {
+                continue;
+            };
             if installed.existence != Default::default() {
                 return None;
             }

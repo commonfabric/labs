@@ -2201,18 +2201,14 @@ fn address(server: &Server, instance: Space) -> Value {
     ))
 }
 
-// A page with a text editor keeps its session projection. Its queries need the
-// same answers as on other pages, for the spread's own members and inherited ones.
-#[tokio::test]
-async fn a_page_with_a_text_editor_queries_through_a_spread() {
-    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
-    let source = r#"
+const DETAIL: &str = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({
     detail:(q:{prefix:string})=>q.prefix+s.title
 }));
 "#;
-    let wrapper = r#"
+
+const DETAIL_SPREAD: &str = r#"
 import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 type Card={detail:(q:{prefix:string})=>string};
 export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
@@ -2220,6 +2216,12 @@ export const Page=pattern(({page}:PatternState<{page:InstanceRef<Card>}>)=>({
     local:(q:{prefix:string})=>q.prefix+" here"
 }));
 "#;
+
+// A page with a text editor keeps its session projection. Its queries need the
+// same answers as on other pages, for the spread's own members and inherited ones.
+#[tokio::test]
+async fn a_page_with_a_text_editor_queries_through_a_spread() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
     let consumer = r#"
 import {pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Card={detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
@@ -2229,9 +2231,9 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
     <p>{s.card.detail({prefix:s.title})+s.card.local({prefix:" and"})}</p>
 </div>}));
 "#;
-    let board = pattern(&mut owner, near, source, 1).await;
+    let board = pattern(&mut owner, near, DETAIL, 1).await;
     let leaf = instance(&mut owner, near, &board, 2, &[("title", text("A"))]).await;
-    let middle = pattern(&mut owner, near, wrapper, 3).await;
+    let middle = pattern(&mut owner, near, DETAIL_SPREAD, 3).await;
     let page = [("page", Value::Ref(leaf.1))];
     let page = instance(&mut owner, near, &middle, 4, &page).await;
     let lock = pattern(&mut owner, near, consumer, 5).await;
@@ -2242,6 +2244,39 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
     assert_value(&direct_delta(&mut reader).await, text("two A and here"));
     bind_title(&mut owner, near, leaf.1, &board, 8, text("B")).await;
     assert_value(&direct_delta(&mut reader).await, text("two B and here"));
+    server.stop().await;
+}
+
+// A query needs the instance that declares it. When that instance is gone, the
+// page keeps the spread's other members, within a space and across spaces.
+#[tokio::test]
+async fn a_missing_query_keeps_the_other_members_of_a_spread() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card={detail:(q:{prefix:string})=>string;local:(q:{prefix:string})=>string};
+export const Page=pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
+    [UI]: <p>{s.card.local({prefix:"still"})}</p>
+}));
+"#;
+    let board = pattern(&mut owner, middle, DETAIL, 1).await;
+    let leaf = instance(&mut owner, middle, &board, 2, &[("title", text("A"))]).await;
+    let spread = pattern(&mut owner, middle, DETAIL_SPREAD, 3).await;
+    let page = [("page", Value::Ref(leaf.1))];
+    let page = instance(&mut owner, middle, &spread, 4, &page).await;
+    let mut apps = vec![];
+    for (n, space) in [(5, middle), (7, near)] {
+        let lock = pattern(&mut owner, space, consumer, n).await;
+        let card = [("card", address(&server, page))];
+        let app = instance(&mut owner, space, &lock, n + 1, &card).await;
+        shows(open(&server, 2, app, &lock).await, "still here");
+        apps.push((app, lock));
+    }
+    let remove = event(middle, 9, SpaceVerbId::Remove, one(leaf.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    for (app, lock) in &apps {
+        shows(open(&server, 2, *app, lock).await, "still here");
+    }
     server.stop().await;
 }
 
