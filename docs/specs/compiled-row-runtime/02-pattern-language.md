@@ -1786,6 +1786,36 @@ declarations. Compiling a pattern requires no TypeScript type check.
     700 with 20. Text outside ASCII costs more: with 12 Japanese characters in
     each of 20 fields, about 350 items fit. The handler's base pays for decoding
     an `unknown` value that `decode` returned.
+- **LANG-143.** `Uint8Array` is the type of bytes. A function makes bytes from
+  text with `Uint8Array.fromBase64(text)`, `Uint8Array.fromHex(text)` and
+  `new TextEncoder().encode(text)`, and text from bytes with `toBase64()`,
+  `toHex()` and `new TextDecoder().decode(bytes)`. Each gives the result that
+  ECMAScript and the Encoding Standard define.
+  - The options are constants in the call: `alphabet` for both base64
+    directions, `omitPadding` for `toBase64`, and `fatal` and `ignoreBOM` for
+    `TextDecoder`. Another option is a compile error that lists these.
+    `lastChunkHandling` is not supported: `fromBase64` accepts missing padding,
+    as the default `"loose"` does. `TextDecoder` reads UTF-8 only.
+  - A `TextEncoder` and a `TextDecoder` are not values. The call is written on
+    the new object.
+  - Text that is not base64 or not hexadecimal, and bytes that are not UTF-8
+    with `fatal: true`, end the event as `throw` does. The message names the
+    conversion and what it expects, and repeats none of the text. In a derived
+    value it is a fault, so the view that reads the value is unavailable.
+  - The result carries the label of the source, and so does the message.
+  - A text has at most 1,048,576 UTF-16 code units. So one base64 text holds
+    786,432 bytes, and one hexadecimal text 524,288. A conversion to a longer
+    text is refused with that limit. The work follows the length of the source.
+    An event that carries the source pays for decoding it (CORE-111), so a
+    handler can decode a text of the longest length. Further work on the bytes
+    comes out of the handler's own fuel, at up to about four units for each byte
+    that is converted and stored.
+  - `sha256(bytes)` gives the SHA-256 hash (FIPS 180-4) as 32 bytes. JavaScript
+    offers this only as an asynchronous function, and a function of a pattern
+    does not wait. It takes two units for each byte, so a handler can hash up to
+    about 490,000 bytes.
+  - A field stores bytes in its row, and every reader of the field receives all
+    of them. `BlobRef` (LANG-124) is the type for a file that a person picks.
 - **LANG-144.** `htmlToMarkdown(html)` converts the visible content of an HTML
   document or fragment to CommonMark text, with the tables and strikethrough
   of GitHub's dialect. It accepts any string, however malformed, and has no
@@ -1851,6 +1881,7 @@ not in this table is a compile error that names the method.
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
 | `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
+| `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |

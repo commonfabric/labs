@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod bytes;
 mod composition;
 mod data;
 mod derived;
@@ -321,6 +322,7 @@ pub(crate) fn build(
         }
     }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
