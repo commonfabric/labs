@@ -61,6 +61,17 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+To look up a row in a handler, compare its fields with `===` to values that you
+have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
+An index then answers the call, so the call reads only the rows it returns.
+`filter` and `some` work the same way, and `&&` can combine several fields. Put
+any other test into a second call, as in
+`rows.filter((row) => row.flavor === flavor).find((row) => !row.sold)`. When a
+call has to read every row, `cf check` and `cf save` list a notice with the rule
+`LANG-126` that says why. The server loads a list whole before the lookup when
+its rows hold a reference, a record or an array, or when the same handler also
+reads the list in another way.
+
 Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
 can start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
@@ -177,9 +188,9 @@ example `JSON.parse at [2].loaves: expected a number, found a string`.
 You can `push` to the array that `JSON.parse` returns. To add to an array inside
 the result, make a new one: `const items = [...page.items, item]`.
 
-`JSON.parse` takes no `null`: the compiler refuses a declared type that contains
-it, and `JSON.stringify` refuses to write one. If a service sends `null` in a
-field that you do not use, leave the field out of the type.
+If a service sends `null` for a field, declare `note: string | null`. If it can
+also leave the field out, declare `note?: string | null`. A `null` in a field
+declared `note?: string` does not match.
 
 An array or object with more than 4,096 entries is refused, and so is a text of
 more than 1,048,576 UTF-16 code units, the unit that `length` counts. The work
@@ -191,6 +202,35 @@ more.
 Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
+
+## Tell `null` from a missing value
+
+A field that is left out and a field that holds `null` are different values.
+`note?: string` can be left out, `note: string | null` can hold `null`, and
+`note?: string | null` allows both. Compare with `=== undefined` and
+`=== null` to tell them apart.
+
+`??` replaces only a missing value. It keeps a `null`, which differs from
+JavaScript:
+
+```ts
+// Shown as a compiled pattern.
+export const shown = (note: string | null): string =>
+  note === null ? "none" : note;
+```
+
+With `note ?? "none"`, the result can be `null`, so the compiler refuses it
+where a `string` is needed. Your editor shows the type `string` there, because
+it uses the rules of TypeScript. `note || "none"` replaces `null` and the empty
+string.
+
+`row?.note` reads nothing from a missing row or from `null` and gives
+`undefined`. If you have to tell a missing row from a missing note, check the
+row first.
+
+A stored field cannot hold `null` yet. If a missing value can stand for `null`,
+store it in an optional field: `issue.closed = closed === null ? undefined :
+closed`. The stored field then no longer tells the two apart.
 
 ## Choose the lifetime and the readers
 
@@ -223,11 +263,11 @@ Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
 **Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
-`Private` value only when its edit handler writes that field and nothing else.
-If the handler also writes another field, the runtime withholds the value and
-the control goes blank while the person types. Derive the other values in the
-view. For example, a search box writes `s.query`, and the view passes
-`s.query` to `searchText`.
+`Private` value only if it is a `PerUser` or `PerSession` text field, and the
+control's one edit handler writes that field and nothing else. The compiler
+refuses a control that would stay blank. Derive the other values in the view.
+For example, a search box writes `s.query`, and the view passes `s.query` to
+`searchText`.
 
 When an edit must also change state that the view cannot derive, bind a second
 handler to `onInput`. It runs after the edit handler, receives no text, and
@@ -447,6 +487,84 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Send an event for each row
+
+`once(verb, event)` inside a `map` calls a verb once for each row of a stored
+list. The change of the row causes the call, so nobody has to have the page
+open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  cake: string;
+  ready: boolean;
+}
+
+interface State {
+  greeting: Default<string, "Good news">;
+  orders: Default<Order[], []>;
+  notices: Default<{ text: string }[], []>;
+}
+
+const notify = handler<{ text: string }, State>(({ text }, s) => {
+  s.notices.push({ text });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const send = notify(s);
+  return {
+    send,
+    notices: s.notices,
+    waiting: s.orders.map((order) =>
+      once(
+        send,
+        order.ready
+          ? { text: `${s.greeting}: your ${order.cake} is ready.` }
+          : undefined,
+      ).pending
+    ),
+  };
+});
+```
+
+The call runs as the person whose change caused it. Members can share a list in
+which one of them may not read every row, or not every result of a call. Write
+the callback so that this does not stop the other rows:
+
+- **Read only the row and single values.** The callback above reads its order,
+  and `s.greeting`, which is one stored value. Each row is then evaluated on
+  its own. An order that the person may not read, or whose text cannot be
+  computed, sends no event, and every other order does. Once the order can be
+  read and its text computed, the next change in the space sends the event, as
+  the person who made that change.
+- **Keep other lists out of the callback.** A row that the order refers to, such
+  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
+  list such as `s.cakes` inside the callback joins all rows. One row that the
+  person may not read then stops every event, and each event has the readers of
+  the whole list. Where each row needs a text made from another list, let the
+  handler that changes that list also store the text in a single field, and read
+  the field.
+- **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
+  `flatMap` before the call also joins all rows.
+- **Compute texts inside the callback.** In a list that the pattern returns, as
+  `waiting` above, a constant that is computed before the `map` and used in the
+  callback joins all rows too. A list on the page does not have this limit.
+- **Keep the work for one row small in a long list.** Each of up to eight
+  orders may do as much work as a call without a list. The orders of a longer
+  list divide the work of eight equally. With 1,000 orders, each can put
+  together a text of about 2,600 characters, and with 10,000 orders one of about
+  250. Orders that not every reader of the list may see are done last, with the
+  work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
+  a long stored text unchanged instead of building a new one around it.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,
@@ -624,7 +742,9 @@ elements inside it and `aria-labelledby` are not read.
 ## Static vector graphics
 
 Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
-`rect` and `line` elements. Use a literal `viewBox`, coordinates and paint.
+`rect` and `line` elements. Use a literal `viewBox`, coordinates, sizes and
+paint. A coordinate or a size is a number, as in `cx={6}`, or a text, as in
+`width="50%"`.
 For example, a dot can be drawn with
 `<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
 Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside

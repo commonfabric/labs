@@ -3829,3 +3829,53 @@ async fn a_bound_value_replaces_stored_state_of_every_kind() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_remote_reader_can_be_first_to_open_a_provider_with_private_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let other = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let provider = r#"
+import {pattern,type PatternState,type PerUser,type Confidential,type CurrentPrincipal,type Default} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State = {title:string;shown:PerUser<Private<Default<number,50>>>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,shown:s.shown}));
+"#;
+    let consumer = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Board = {title:string};
+export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
+    [UI]: <p>{s.board.title}</p>
+}));
+"#;
+    let board = pattern(&mut owner, other, provider, 1).await;
+    let remote = instance(&mut owner, other, &board, 2, &[("title", text("first"))]).await;
+    let page = pattern(&mut owner, target, consumer, 3).await;
+    let address = text(&format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&remote.0),
+        hex::encode(remote.1)
+    ));
+    let app = instance(&mut owner, target, &page, 4, &[("board", address)]).await;
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        other,
+        6,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = watch(&server, 2, app, &page, "first").await;
+    bind_title(&mut owner, other, remote.1, &board, 7, text("second")).await;
+    assert_value(&direct_delta(&mut reader).await, text("second"));
+    shows(open(&server, 1, app, &page).await, "second");
+    server.stop().await;
+}
