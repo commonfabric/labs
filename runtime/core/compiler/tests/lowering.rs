@@ -9,9 +9,6 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
-#[path = "lowering/lists.rs"]
-mod lists;
-
 const COUNTER: &str = r#"
 import {handler,pattern,type PatternState,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
 interface State { count:PerSpace<Default<number,0>>; step:PerUser<Default<number,1>>; seen:PerSession<Default<boolean,false>> }
@@ -335,6 +332,79 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <div>
     };
     assert_eq!(export(*strict), Ok(()));
     assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
+}
+
+#[test]
+fn a_union_that_can_be_absent_takes_a_value_of_one_of_its_types() {
+    let source = |body: &str| {
+        request(&format!(
+            r#"import {{ handler, pattern, type Confidential, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Color = "green" | "yellow";
+type State = {{ on: Default<boolean, false>; count: Default<number, 3>; color: Default<Color, "green">; spare?: Color; maybe?: number; limit?: number | string; mixed?: boolean | number | string; must: number | string; all: boolean | number | string; secret: Confidential<number, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }}]> }};
+function pick(flag: boolean): number | string | undefined {{ if (flag) return 1.5; return "few"; }}
+function maybe(flag: boolean): number | undefined {{ if (flag) return 2; return undefined; }}
+const run = handler<{{ given?: number }}, State>(({{ given }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ limit: s.limit, run: run(s) }}));"#
+        ))
+    };
+    for value in [
+        "1.5",
+        "s.count",
+        "s.maybe",
+        "given",
+        "s.color",
+        "s.spare",
+        "s.on ? 1.5 : 'few'",
+        "s.on ? 1.5 : 2",
+        "s.on ? 1.5 : undefined",
+        "s.on ? undefined : 'few'",
+        "s.on ? s.maybe : s.color",
+        "s.maybe && 3",
+        "s.maybe ?? s.limit",
+        "maybe(s.on)",
+        "pick(s.on)",
+    ] {
+        accepted(&source(&format!("s.limit = {value};")));
+        accepted(&source(&format!(
+            "let value: number | string | undefined = undefined; value = {value}; s.limit = value;"
+        )));
+        accepted(&source(&format!(
+            "const held: {{ value?: number | string }} = {{ value: {value} }}; s.limit = held.value;"
+        )));
+    }
+    // A union with more types takes one with fewer.
+    accepted(&source("s.mixed = s.limit;"));
+    accepted(&source("s.mixed = s.on;"));
+    // A test shows that the value is there for a union that cannot be absent.
+    for (field, value) in [
+        ("must", "maybe"),
+        ("must", "spare"),
+        ("must", "limit"),
+        ("all", "spare"),
+        ("all", "limit"),
+        ("all", "mixed"),
+    ] {
+        accepted(&source(&format!(
+            "s.{field} = s.{value} !== undefined ? s.{value} : 2;"
+        )));
+        accepted(&source(&format!(
+            "if (s.{value} !== undefined) s.{field} = s.{value};"
+        )));
+    }
+    // Without the test, the value can be absent.
+    for value in ["maybe", "spare", "limit"] {
+        let refused = refused(&source(&format!("s.must = s.{value};")), "Type error");
+        assert!(refused.message.contains("not assignable"), "{refused:?}");
+    }
+    // The converted value keeps its readers.
+    for value in [
+        "s.secret",
+        "s.on ? s.secret : 'few'",
+        "s.secret > 0 ? 1.5 : 2",
+    ] {
+        let refused = refused(&source(&format!("s.limit = {value};")), "D18");
+        assert!(refused.message.contains("secret"), "{refused:?}");
+    }
 }
 
 #[test]
@@ -3162,7 +3232,7 @@ fn for_each_does_not_authorize_state_writes_in_a_projection() {
 }
 
 #[test]
-fn a_callback_with_an_index_reads_the_whole_collection() {
+fn indexed_query_results_require_an_explicit_snapshot() {
     let source = r#"
         import {pattern,type PatternState} from '@commonfabric/pattern-language';
         interface Item {n:number}
@@ -3170,18 +3240,11 @@ fn a_callback_with_an_index_reads_the_whole_collection() {
             result:s.items.slice(1).map((x,i)=>i+x.n)
         }));
     "#;
-    let operators = |source: &str| {
-        let (analyzed, plan) = accepted(&request(source));
-        assert!(analyzed.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
-        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
-        nodes
-            .map(|node| std::mem::discriminant(&node.operator))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        operators(source),
-        operators(&source.replace("s.items.slice", "Array.from(s.items).slice"))
-    );
+    let diagnostic = refused(&request(source), "PLAN-61");
+    assert!(diagnostic.message.contains("Array.from"));
+    accepted(&request(
+        &source.replace("s.items.slice", "Array.from(s.items).slice"),
+    ));
 }
 
 #[test]
@@ -8489,7 +8552,7 @@ fn assert_separate_equality_index(plan: &ExecutablePlan) {
 
 #[test]
 fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
-    use commonfabric_core_ir::plan::{Operator, Text};
+    use commonfabric_core_ir::plan::TypeDef;
 
     let (_, plan) = accepted(&request(
         r#"import {pattern,type PatternState,type Default,type PerSpace,type Principal,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
@@ -8504,19 +8567,20 @@ fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
             };
         });"#,
     ));
-    let (view, _) = plan
-        .interface
-        .outputs
-        .iter()
-        .find(|(_, output)| output.name.current == Text::from("spaceActReceipts"))
-        .unwrap();
-    let query = &plan.queries[&plan.views[view].query];
-    assert!(
-        query
-            .nodes
-            .iter()
-            .any(|n| matches!(n.operator, Operator::Scan { .. }))
-    );
+    let view = plan
+        .views
+        .values()
+        .find(|view| {
+            matches!(
+                &plan.types[view.row_type.0 as usize],
+                TypeDef::Row { fields } if fields.values().any(|f| matches!(&plan.types[f.ty.0 as usize], TypeDef::Array { .. }))
+            )
+        })
+        .expect("expected spaceActReceipts singleton array export");
+    let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
+        panic!("expected row type");
+    };
+    assert_eq!(fields.len(), 1);
     assert!(plan.interface.index_reads.is_empty());
 }
 
