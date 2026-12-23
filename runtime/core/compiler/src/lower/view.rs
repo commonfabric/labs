@@ -1396,10 +1396,11 @@ impl<'a> Lower<'a, '_> {
         let mut shown = e.get_inner_expression();
         while let Expression::LogicalExpression(choice) = shown
             && matches!(choice.operator.as_str(), "??" | "||")
-            && matches!(
-                choice.right.get_inner_expression(),
-                Expression::StringLiteral(_)
-            )
+            && match choice.right.get_inner_expression() {
+                Expression::StringLiteral(_) => true,
+                Expression::TemplateLiteral(text) => text.expressions.is_empty(),
+                _ => false,
+            }
         {
             shown = choice.left.get_inner_expression();
         }

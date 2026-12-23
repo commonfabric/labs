@@ -167,6 +167,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
             "<TAG value={s.query} />",
             "<TAG value={s.query} oncf-input={both(s)} />",
             "<TAG value={s.query || 'none'} oncf-input={both(s)} />",
+            "<TAG value={s.query ?? ``} oncf-input={both(s)} />",
             "<TAG value={s.query} oncf-input={name(s)} />",
             "<TAG value={s.query} oncf-input={set(s)} oncf-change={set(s)} />",
             "<TAG value={s.query} oncf-input={s.all ? undefined : both(s)} />",
