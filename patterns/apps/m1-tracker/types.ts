@@ -433,13 +433,13 @@ export interface M1TrackerState {
   /** Viewer's Home profile (optional wish). */
   profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 
-  /** Live Watershed Topics board (`patterns/apps/topics/ui.tsx`), bound via input or `linkTopicsBoard`. */
+  /** Live Watershed Topics board (`patterns/apps/topics/ui.tsx`), bound via input or `linkSources`. */
   topicsBoard?: InstanceRef<TopicsBoardView>;
 
-  /** Live `cf-github-store` instance, bound via input or `linkGithubStore`. */
+  /** Live `cf-github-store` instance, bound via input or `linkSources`. */
   githubStore?: InstanceRef<GithubStoreView>;
 
-  /** Live `EvalRunStore` instance (`patterns/apps/eval-run-store`), bound via input or `linkEvalRunStore`. */
+  /** Live `EvalRunStore` instance (`patterns/apps/eval-run-store`), bound via input or `linkSources`. */
   evalRunStore?: InstanceRef<EvalRunStoreView>;
 
   /** Synced GitHub PR snapshot metadata & rows. */
