@@ -4,7 +4,8 @@ This plan finishes parts of the compiled row runtime that are specified and not
 built, and adds a few small features. Importers, pipelines that react to stored
 rows, and agents that use patterns all need them, and so do ordinary patterns.
 Larger systems, such as a host for connectors or a queue for model work, are
-planned separately once these exist.
+planned separately once these exist. The research behind this plan is in the
+[historical record](../history/plans/runtime-extensions/README.md).
 
 Each step is one pull request or a few. A step that changes the language or a
 contract changes its document under
@@ -55,14 +56,18 @@ the same pull request.
    LANG-136 passes as the third argument of `once` moves into the same options.
    A wake works in a space with nothing in memory (STORE-60). A wake that was
    missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). A run at a set time has the
-   authority of the person who set the time, checked again when it fires. A
+   event of the rule's principal (VIEW-63). The time and the event stay live, so
+   a run sends what the data says at its time. It has the authority of the
+   person who last changed the time or the event, checked again when it fires. A
+   change behind a reference in the event is not a change of the event, so the
+   documentation for authors says how to limit who can change such a field. A
    repeating run has the authority of the person who created the instance. Write
-   both into the specification first.
-   _Done when_ a reminder fires in a parked space, a period repeats, a wake
-   missed while the server was down fires once, a person who lost access after
-   setting a time causes no run, and a restart neither loses nor repeats one.
-   _Needs_ steps 1 and 2.
+   these rules into the specification first.
+   _Done when_ a reminder fires in a parked space and sends the data as it then
+   is, a period repeats, a wake missed while the server was down fires once, the
+   run has the authority of the last person who changed the time or the event, a
+   person who lost access after that change causes no run, and a restart neither
+   loses nor repeats one. _Needs_ steps 1 and 2.
 4. [ ] **Settle time, stated by the author.** Let `once` and `agent` wait for
    further changes before they run, written `settle: { minutes: 5 }` in the
    options. That extends LANG-136, by which a later change under the same key
@@ -214,21 +219,72 @@ result on every target
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
 
+## Failed values
+
+19. [ ] **A failed value stays local.** When a derived value of a view throws,
+    the whole view becomes unavailable. VIEW-79 and VIEW-80 say that only that
+    value and the values computed from it do, with the reason `error`, and that
+    an expression can guard it (VIEW-81). A reason is delivered as VIEW-83 says.
+    Also, an expression that gives a string in one case and a number in the
+    other, as `n > 100 ? "big" : n`, shows an empty text for the number.
+    [#10844](https://github.com/commonfabric/labs/pull/10844) fixes this second
+    part.
+    _Done when_ a page shows every value that does not depend on the failed one,
+    a guard shows its own text for the failed value and the value itself
+    otherwise, and the same holds for a list whose filter or order throws, which
+    stays distinct from an empty list.
+
+## Events of a shared list
+
+20. [ ] **Events of a shared list are independent.** Send the `once` event of
+    each row of a shared list whatever the results of the other rows are.
+    _Done when_ each row's event is sent on a first run, after a change of a
+    single value, and on a retry. _Needs_ steps 1 and 2.
+
+## Lists that show what a reader may see
+
+21. [ ] **Document `AllowListingSkip` and `listWithSkip` for authors.** A stored
+    collection of type `AllowListingSkip<T>` lets a list leave out the rows that
+    a reader may not see, and `listWithSkip(rows)` asks for that (LABEL-40,
+    LABEL-91). The documentation for authors does not name either, and no
+    pattern under `patterns/` uses them. Without them, one row that a reader may
+    not see can make the whole list unavailable to that reader (LABEL-39).
+    _Done when_ the documentation for authors says when to use them, why counts
+    and totals still need every row, and what the label of each row and of the
+    whole list is, with an example that is compiled in continuous integration
+    and tested with two members who see different rows. The skills for writing
+    patterns point to it.
+
+## Asking a model again
+
+22. [ ] **A key for model calls.** A model call replays its stored answer while
+    the request and its label class are the same (EFFECT-24, EFFECT-25). An
+    author can limit how long an answer stays fresh (EFFECT-27), but cannot ask
+    again on demand, as a "Try again" button does. Accept an optional `key` in
+    `generateText` and `generateObject`, as in `generateText({ prompt:
+    review.text, key: review.attempt })`, with the types of key that `once`
+    takes (LANG-136). A change of the prompt or of the key asks again. This
+    differs from `once` and `agent`, where a change under the same key sends
+    nothing. The key is not sent to the model, and its label joins the request's
+    label.
+    _Done when_ the same prompt and key replay the stored answer, a changed key
+    causes one call, the key does not reach the model service, and in a list
+    only the row whose key changed asks again. _Needs_ step 5.
+
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15 and 18 can start at once. Step 3 follows 1 and 2,
-step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12, and
-step 17 follows 1 and 7. Step 10 waits for a ruling. Pull requests #10798 to
-#10804 carry out the plan for [live
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
+and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
+step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22 follows 5. Step 10
+waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-The browser module is one byte under the size that continuous integration
-enforces (`runtime/core/wasm-size-ceiling.txt`), and CORE-17 does not allow a
-raise. Steps 3, 11 and 18 add code that the browser needs, and steps 12 and 14
-may. A separate change that makes room merges before the first of them. Every
-step keeps code that only the server runs out of the browser build, and measures
-what it adds.
+Continuous integration enforces a size limit for the browser module
+(`runtime/core/wasm-size-ceiling.txt`), and CORE-17 does not allow a raise.
+Steps 3, 11 and 18 add code that the browser needs, and steps 12 and 14 may.
+Every step keeps code that only the server runs out of the browser build, and
+measures what it adds.
 
 ## After the cutover
 
@@ -240,6 +296,9 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   total. A single hard total for a space discloses activity, so it is optional
   and off by default. Let an author set a daily limit on `once` and `agent` in
   the same way, where a run over the limit is held and shown.
+- **Requests in sub-patterns.** Let a sub-pattern that is used as an element of
+  a view make a request of its own. Until then the author makes it in the outer
+  pattern and passes the answer in.
 
 ## Not in this plan
 

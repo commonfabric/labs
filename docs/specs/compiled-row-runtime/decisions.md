@@ -22,7 +22,7 @@ These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
-| A native control can attest to a gesture | The owner. D55, CLIENT-132, SPACE-25 | The application names the UI it implements and vouches for what it showed. The host and server retain the checks on the rendered state, action and write. |
+| A native control can attest to a gesture | The owner. D55, CLIENT-133, SPACE-25 | The application names the UI it implements and vouches for what it showed. The host and server retain the checks on the rendered state, action and write. |
 | A native presentation may wrap the pattern that provides its verbs, reviewed ones included, with verification of its publisher to follow | The owner. LABEL-103 | Until that verification exists the operator installs each such presentation and accepts its wording. |
 | The system mints every identity | D5, DATA-17 | An address holds an identifier the engine minted. No address holds a key an author built |
 | A reference designates and carries no rights | D6, DATA-10, DATA-60 | An address grants nothing, and a string becomes a reference only at a declared reference position |
@@ -61,6 +61,7 @@ These decisions govern the modules listed here.
 | An entry of a room goes when its session does, by whatever the transport's keepalive is, and no time removes one. A room is per space | The owner | CLIENT-94, SERVER-58 |
 | Publishing presence is a write, and who may publish is decided as any write is | The owner | LABEL-106: a `writer` publishes by default, and a field's integrity requirements narrow that |
 | A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
+| The address bar is a display to the viewer. A pattern may put a value private to the viewer in the URL of the viewer's page, after the `#`, which no browser sends to a server | The owner, 2026-12-22 | CLIENT-132 and SHARE-29. §8.10.6 of the specification gives a display the acting user as its audience |
 | A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
 | A derived position causes a change only by issuing an event once for a key, which runs as the principal whose write caused it. `agent` is issued this way, is run by the harness the requester delegated to in their home, and may change only what the prompt's authored parts command | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62. D14 stands as written |
 | A request to an agent harness is announced by a notice in its requester's home space, which is what a harness follows. The request, its inputs, and its result stay in the space that asked | The owner | EFFECT-62, EFFECT-64, RUN-15 |

@@ -10,6 +10,10 @@ T-VIEW-29
 T-CLIENT-33
 T-CLIENT-34
 
+# Client and rendering: a parameter of the URL. Written with CLIENT-132 in
+# runtime/shell/test/row-shell-browser.test.ts, outside any package.
+T-CLIENT-36
+
 # Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
 T-REPLICA-1
 T-REPLICA-2

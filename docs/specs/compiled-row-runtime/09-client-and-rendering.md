@@ -179,7 +179,7 @@ browser's.
   evidence. A render host's report cannot change what the evidence says
   was shown.
 
-- **CLIENT-132.** The application may draw a reviewed control itself.
+- **CLIENT-133.** The application may draw a reviewed control itself.
   A custom control supplies the name of the UI it implements when the
   person acts. The native host checks the name against the binding of
   the displayed control. It draws the action, target, disclosure, labels,
@@ -402,7 +402,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -828,6 +832,31 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-132.** `cf-url-param` shares one string with a parameter in the
+  fragment of the page's URL, the part after the `#`. Its `name` is a
+  constant of up to 32 lowercase letters, digits, `-`, and `_` that begins
+  with a letter. The shell keeps `panel`, `k`, and every name that begins
+  with `cf-`. When the page opens with the parameter and the pattern shows
+  another `value`, the host sends the control's `change` event once with the
+  text from the URL. The text stays in the URL until `value` changes, so a
+  handler that refuses it leaves it there. After that the URL follows
+  `value`, with no new entry in the page's history, and an empty `value`
+  removes the parameter. Copying the URL therefore copies the state it
+  names. Where a control has read the URL, a change of the fragment by the
+  person opens the page again.
+  - A person can be led to open a link without choosing what it says, so
+    the event counts as no gesture. A plan is refused unless the event is
+    bound to a handler that runs on the client (CLIENT-52), and such a
+    handler writes only session-scope rows. The text is untrusted: the
+    handler checks it.
+  - The address bar is a display to the viewer, so `value` may hold what
+    that viewer may read, a private value included (CLIENT-62). A browser
+    sends no fragment to a server. It does keep the URL in its history, and
+    a person who copies the URL shares what it holds.
+  - Only the root template of the page's own pattern controls the URL. The
+    control does nothing in a sub-pattern, in an item of a list, in one arm
+    of a conditional, in an instance the page shows inside another, in a
+    past version, or in a frame.
 - **CLIENT-92.** The file control lets a person pick files. When the
   person picks, the host uploads each file (EFFECT-57) and then sends the
   control's event once, with the name and the blob reference of each
@@ -2045,6 +2074,16 @@ run in a native application in place of a browser.
   synthetic click dispatched by a script in the page opens nothing. A guest
   frame that calls `window.open` or sets its parent's location opens and moves
   nothing.
+- **T-CLIENT-36. A parameter of the URL.** A pattern binds `cf-url-param`
+  to a session-scope field. Opening the page with the parameter shows what
+  it names, and changing the field changes the URL with no reload and no
+  new entry in the history. The URL opened in a second browser shows the
+  same. An empty value removes the parameter. A plan that binds the event
+  to a handler that writes a space-scope field is refused, as is one whose
+  name is `panel` or is not a constant. A value private to the viewer
+  reaches the URL, no request carries it, and a value the viewer may not
+  read does not reach it. The control in a sub-pattern neither reads nor
+  changes the URL.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -2270,7 +2309,7 @@ Three items remain open in that table.
   also serves one core for the tabs of a browser
   ([Client replica](30-client-replica.md#open-questions)).
 - **A reviewed surface apart from pattern content.** CLIENT-126 draws the
-  surface in the web view that draws the pattern. CLIENT-132 allows the
+  surface in the web view that draws the pattern. CLIENT-133 allows the
   host to draw it directly. Whether a web renderer should instead use a
   separate web view for the surface remains open.
 - **A widget that acts.** CLIENT-130 lets a widget open the application

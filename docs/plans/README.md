@@ -10,6 +10,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
+  build after the switch and says how they run, how their timings stay
+  comparable, and how a slowdown fails a check.
 - [Language and runtime features that patterns in general need](language-and-runtime-features.md)
   finishes rules, model calls, lookups, search and tools for agents, and adds
   bytes, dates and parsers for outside data.

@@ -202,13 +202,19 @@ description is missing, invalid or names another deployment, the run
 fails without falling back to another client. The model loop gets its
 tools from the target's `described` interface.
 
-| Run setting | Environment default | Meaning on a row session |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
-| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
-| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
-| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
+A profile lists the session as a built-in `fabric` provider, whose trust is
+`mediator` and whose mediator is `server`. These are its settings, and the
+harness reads none of them from the environment:
+
+| Setting | Meaning on a row session |
+| --- | --- |
+| `target` | The address of the target instance, a bound name, `~root` or `~space`. Its authority is the server the harness connects to. |
+| `deployment` | The deployment identifier. A run without a person present must verify which deployment it reached. |
+| `identity` | The path of the agent's own signing key, in the form written by `cf keygen`. |
+| `delegation` | The paths of the `acts-for` chain from the person to the agent, in issuer order. |
+| `journal` | A private directory for the session's journal. |
+
+The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -287,7 +293,7 @@ prototype follows those outputs through a shared remote session.
 | Draw a target output | READ-14, CLIENT-89 | The prototype follows a labeled export and applies deltas in order. |
 | Remove content after revocation | CLIENT-21, CLIENT-22 | A live host drops withdrawn rows and cached controls. |
 | Show a cached widget | CLIENT-127 to CLIENT-131, SPACE-11 | The application gives the widget a snapshot only if every label has empty confidentiality and everyone can read its space. |
-| Confirm a reviewed action across two pattern plans | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-132 | The operator installs the presentation for its provider. The host confirms the current disclosure, and the server checks both plans and the provider's contract at commit. |
+| Confirm a reviewed action across two pattern plans | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-133 | The operator installs the presentation for its provider. The host confirms the current disclosure, and the server checks both plans and the provider's contract at commit. |
 | Install a presentation with a reviewed control as someone other than the operator | Not served | LABEL-103 admits only a presentation the operator installed, and verification of publishers is an open question of module 09. |
 
 ## Weaver
@@ -344,7 +350,7 @@ and sends gestures to the application (CLIENT-117 to CLIENT-126).
 | Receive notices of roster and membership changes | READ-14, SPACE-15 | CFS follows the views that hold them and is sent a `refusal` when its access ends. |
 | Make a named instance and change its source in place | LIFE-69, ADDR-17, LIFE-12, LIFE-67 | The tool instantiates, binds a name, and saves, and a `save` with `check` says whether stored data fits the new plan and why not. |
 | Confirm a reviewed space action in a native control | SPACE-18, SPACE-25, D55, IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
-| Confirm a pattern's reviewed action in a native control | CLIENT-65, CLIENT-73, CLIENT-132 | The application names its UI on activation. The native host attests to what it showed and signs evidence from the confirmed render record. |
+| Confirm a pattern's reviewed action in a native control | CLIENT-65, CLIENT-73, CLIENT-133 | The application names its UI on activation. The native host attests to what it showed and signs evidence from the confirmed render record. |
 | Copy the root key to a new device by a code or a link | Not served | IDENT-10 gives each device a key of its own and keeps the root key out of storage. |
 | Open an address or identifier of the runtime this engine replaces | Not served | LIFE-27 carries nothing of that runtime, LIFE-31 resolves none of its identifiers, and ADDR-20 refuses the earlier forms. |
 

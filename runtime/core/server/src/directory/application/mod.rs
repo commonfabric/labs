@@ -61,6 +61,15 @@ pub(super) use subscription::{Fanout, Preview, Released};
 
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
+/// A rule of an instance, its writer, and whether the writer's own session
+/// ran it. Work without that session can load less.
+pub(super) type RuleRun = (
+    [u8; 32],
+    RuleId,
+    commonfabric_core_store::events::PrincipalId,
+    bool,
+);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -71,6 +80,8 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The plan and the cause that the operator was told of each failed rule.
+    pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
@@ -88,6 +99,13 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The spaces whose turns the callers of the current read hold,
+    /// outermost first. Empty while this space reads for itself.
+    pub held: RefCell<Vec<super::SpaceId>>,
+    /// The edges the current read could not follow because of `held`.
+    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The number of edges on the longest path the current read followed.
+    pub height: std::cell::Cell<usize>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -373,6 +391,7 @@ impl Worker {
             response_writer: None,
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            failed_triggers: Default::default(),
             #[cfg(test)]
             issue_time: None,
             changed: None,
@@ -391,6 +410,9 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            held: Default::default(),
+            cuts: Default::default(),
+            height: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,

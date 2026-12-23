@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use harness_records::{CallId, EndpointAddress, ProviderSource, SecretValue};
@@ -157,8 +157,7 @@ pub struct Options {
     pub pause: Duration,
 }
 
-/// What the store of a process that ended held, read from an export of the
-/// process that was started again: the events from before that start.
+/// What the store of a process that ended held, read from an export of it.
 #[derive(Debug, Default)]
 struct Stored {
     /// How many events of the session it held.
@@ -174,7 +173,7 @@ struct Stored {
 }
 
 impl Stored {
-    fn before(export: &Export, ended: u64) -> Self {
+    fn of(export: &Export) -> Self {
         let mut stored = Self::default();
         let events = export
             .iter()
@@ -187,13 +186,11 @@ impl Stored {
             })
             .filter_map(|(own, line)| Some((own, serde_json::from_slice::<Value>(line).ok()?)));
         for (own, event) in events {
-            let Some(time) = event["time"].as_u64() else {
-                continue;
-            };
-            stored.names_calls = true;
-            if time > ended {
+            // An event of the control protocol states its time.
+            if !event["time"].is_u64() {
                 continue;
             }
+            stored.names_calls = true;
             stored.events += usize::from(own);
             match event["kind"].as_str() {
                 Some("model-attempt") => stored.attempts += 1,
@@ -270,6 +267,12 @@ impl<'a> Acting<'a> {
     /// whether it had. A request that was in flight at a held step of the
     /// gateway's script is expected a second time, and a call an endpoint
     /// held is abandoned.
+    ///
+    /// The store is read before the next process starts, because that
+    /// process sends its request again at once, and its limit on a silent
+    /// gateway runs while the request waits for [`Gateway::resumed`]. A
+    /// limit that passes there is a failed attempt the run that was not
+    /// interrupted does not have.
     fn revive(&mut self) -> Result<bool, DriverError> {
         if !self.resumes || !self.session.halted()? {
             return Ok(false);
@@ -278,17 +281,14 @@ impl<'a> Acting<'a> {
         self.gateway.interrupted();
         self.reopened();
         let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
-        let ended = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
         let stored = self
             .session
-            .start_again()
-            .and_then(|()| self.session.export())
-            .map(|export| Stored::before(&export, ended));
+            .stored_export()
+            .map(|export| Stored::of(&export));
         self.gateway
             .resumed(stored.as_ref().map_or(0, |stored| stored.attempts));
         let stored = stored?;
+        self.session.start_again()?;
         // A harness that has stored no response yet, or that writes no
         // call into its export, is one the kit cannot tell this of.
         if stored.names_calls {

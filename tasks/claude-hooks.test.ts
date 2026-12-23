@@ -199,7 +199,7 @@ describe("claude-hooks", () => {
 
     it("says nothing for a `.tsx` file in a directory named for patterns elsewhere", async () => {
       expect(
-        await contextFor("runtime/toolshed/routes/patterns/fixture.tsx"),
+        await contextFor("runtime/client/test/patterns/fixture.tsx"),
       ).toBe("");
       expect(
         await contextFor("runtime/generated-patterns/integration/x.tsx"),

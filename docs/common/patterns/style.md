@@ -101,6 +101,12 @@ This changes the filled primary button's background, text color, hover family,
 and radius for that subtree. Use the same pattern around a larger section when
 several controls should share the treatment.
 
+A theme can read state, as in `theme={{ accentColor: state.accent }}`, and every
+entry it leaves out comes from the theme around it. Give a color for both
+schemes as `{ light: "#121826", dark: "#dfe5f2" }`. `cf-theme` ignores an entry
+that could load a resource, such as one with `url()`, and a `density`,
+`colorScheme` or `animationSpeed` that it does not know.
+
 ## Theme Variables in Inline Styles
 
 A native element takes the theme's values through `var(--cf-theme-*)` in its

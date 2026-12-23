@@ -381,6 +381,8 @@ dependencies = [
  "commonfabric-core-server",
  "commonfabric-core-store",
  "commonfabric-core-workloads",
+ "harness-fabric",
+ "harness-records",
  "hex",
  "http-body-util",
  "hyper",
