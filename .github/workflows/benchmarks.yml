@@ -106,6 +106,15 @@ jobs:
             tasks/add-topics-engine-benchmarks.ts \
             "$RUNNER_TEMP/topics-figures.jsonl" bench-results/results.json
 
+      # What a pattern's author waits for, with release builds of cf, its server
+      # and the compiler. The Topics page below uses the same builds.
+      - name: 🏋️ Time compiling and installing patterns
+        timeout-minutes: 30
+        run: |
+          deno task bench-patterns --output "$RUNNER_TEMP/patterns.json"
+          deno run --allow-read --allow-write tasks/add-pattern-benchmarks.ts \
+            "$RUNNER_TEMP/patterns.json" bench-results/results.json
+
       - name: 🔧 Verify Playwright and its stable Chrome channel
         working-directory: runtime/client
         run: |

@@ -2,7 +2,7 @@
 //! value on the renderer's style channel.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-use commonfabric_core_verify::refused_declaration;
+use commonfabric_core_verify::{drawing_attribute, refused_declaration};
 
 fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
     if key.is_empty()
@@ -25,6 +25,30 @@ fn property(f: &Frame, text: &mut String, key: &str) -> Result<()> {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Says why a drawing does not have the attribute with this literal, or
+    /// with a value that is none. The verifier's refusal has no position.
+    pub(super) fn refused_drawing(
+        &self,
+        f: &Frame,
+        span: Span,
+        (tag, key): (&str, &str),
+        value: Option<&Literal>,
+    ) -> Error {
+        let any = Literal::Bool { value: true };
+        let known = drawing_attribute(&key.into(), value.unwrap_or(&any)).is_some();
+        let message = if !known {
+            format!("A drawing has no attribute `{key}`. Put it on an element around the drawing.")
+        } else if value.is_some() {
+            format!("`{key}` on `{tag}` does not accept this value")
+        } else {
+            format!(
+                "`{key}` on `{tag}` takes only a literal, because a drawing cannot change. Choose \
+                 between two drawings instead."
+            )
+        };
+        self.graph.error(&f.file, span, "PLAN-7", message)
+    }
+
     /// Reports the first literal declaration in `text` that no style can hold.
     /// The names in `var()` are not checked here. The renderer knows which
     /// variables the theme and the surrounding elements define.

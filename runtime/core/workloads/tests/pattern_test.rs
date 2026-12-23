@@ -1656,6 +1656,63 @@ fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The value of a call is private to the member whose field its handler read.
+/// Another member may not read it, and their own calls run all the same.
+#[test]
+fn a_private_result_does_not_stop_the_calls_of_another_member() {
+    let source = r#"import {handler, once, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type State = {
+  items: Default<{ name: string; ready: boolean }[], []>;
+  copies: PerUser<Confidential<Default<{ name: string }[], []>, Own>>;
+  mine: PerUser<Confidential<Default<string, "x">, Own>>;
+};
+const add = handler<{ name: string; ready: boolean }, State>(({ name, ready }, s) => { s.items.push({ name, ready }); });
+const addMany = handler<{ names: string[] }, State>(({ names }, s) => {
+  for (const name of names) s.items.push({ name, ready: true });
+});
+const finish = handler<{ name: string }, State>(({ name }, s) => {
+  for (const item of s.items) if (item.name === name) item.ready = true;
+});
+const copy = handler<{ name: string }, State>(({ name }, s) => {
+  if (s.mine === "") throw new Error("unset");
+  s.copies.push({ name });
+});
+export default pattern((s: PatternState<State>) => {
+  const copyItem = copy(s);
+  return {
+    add: add(s), addMany: addMany(s), finish: finish(s), copyItem, copies: s.copies,
+    sent: s.items.filter(item => item.ready).map(item => once(copyItem, { name: item.name })),
+  };
+});"#;
+    let names = serde_json::to_string(&(0..65).map(|i| format!("item {i}")).collect::<Vec<_>>());
+    let tests = r#"import {test, wait} from "@commonfabric/pattern-language/test";
+import Shared from "./main.tsx";
+export const shared = test("shared", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Shared({});
+  return [
+    ada.sends(app.add, { name: "fig", ready: true }),
+    ada.sees(app.copies, [{ name: "fig" }]),
+    ada.sees(app.sent, [{ pending: false }]),
+    ben.sends(app.add, { name: "plum", ready: true }),
+    ben.sees(app.copies, [{ name: "plum" }]),
+    ada.sends(app.add, { name: "pear", ready: false }),
+    ben.sends(app.finish, { name: "pear" }),
+    ben.sees(app.copies, [{ name: "plum" }, { name: "pear" }]),
+    ada.sees(app.copies, [{ name: "fig" }]),
+    ben.sends(app.addMany, { names: NAMES }),
+    // The three calls before these used the same interval.
+    ben.sees(app.copies, rows => rows.length === 63),
+    wait(1000),
+    ben.sees(app.copies, rows => rows.length === 67),
+  ];
+});"#;
+    let report = list_test(source, &tests.replace("NAMES", &names.unwrap()));
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 #[test]
 fn a_rule_that_faults_fails_the_step_that_caused_it() {
     let send = r#"ada.sends(app.addItem, { name: "fig" })"#;
@@ -1679,7 +1736,7 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         (
             COPY,
             body("item.name.repeat(-1)"),
-            "`once(copyItem)` could not run because",
+            "`once(copyItem)` could not run for a row of its list because",
         ),
     ] {
         let report = rule_test(handlers, &body, send);

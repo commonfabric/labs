@@ -550,15 +550,30 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
-- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
-  fields for equality with values the handler holds is a lookup by those
-  values. Its work is the rows it returns, at any size of the collection,
-  so it is not work over a large collection under LANG-39. A handler that
-  is sent a thousand records, looks each up by its key, and changes the
-  row it finds or creates one does a thousand lookups and reads no other
-  row. The language has no operation that creates a row or replaces one
-  under a key (LANG-37): the lookup and the write that follows it are the
-  whole of it, and they are safe for the reason LANG-38 gives.
+- **LANG-126.** A `find`, a `filter` or a `some` in a handler whose
+  predicate compares fields for equality with values the handler holds is
+  a lookup by those values. The value can be a constant, the event or one
+  of its fields, a variable, a destructured parameter, a field of a row,
+  the caller's principal, or a reference to a row. The field can be
+  optional: a row without it does not match. The handler reads each value
+  once, before the lookup and also when the collection is empty. So a
+  value that is read from a removed row fails the event, whatever the
+  collection holds. The call is made on the collection itself, a field of
+  the state. A helper gets the collection itself when its first statement
+  returns the call or assigns it to a `const`, nothing else in the helper
+  uses the parameter, and the arguments after the collection are
+  constants, names or fields. Any other variable or parameter that is
+  given the collection holds a copy of its rows. The compiler reports a
+  notice at each of these calls that no index serves, also on a copy that
+  a `const` or a parameter holds. The notice says why, and what to write
+  instead. A lookup's work is the rows it returns, at any size of the
+  collection, so it is not work over a large collection under LANG-39. A
+  handler that is sent a thousand records, looks each up by its key, and
+  changes the row it finds or creates one does a thousand lookups and
+  reads no other row. The language has no operation that creates a row or
+  replaces one under a key (LANG-37): the lookup and the write that
+  follows it are the whole of it, and they are safe for the reason LANG-38
+  gives.
 - **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
   then writes nothing, and its outcome is a refusal with that reason,
   labeled as [Labels and policy](08-labels-and-policy.md#observations)
@@ -1281,7 +1296,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. An
+  result carries that of what the verb returned. A row of a list that cannot
+  be evaluated does not hold back the events of the other rows where each
+  callback reads only its own row
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.

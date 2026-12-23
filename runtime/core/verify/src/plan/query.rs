@@ -289,7 +289,31 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Checks the order of a window.
     pub fn order(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| self.ordered(ty))
+    }
+
+    /// Checks the key of a declared index. A lookup compares its fields for
+    /// equality, so it also accepts values that have no order.
+    pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| {
+            let row = matches!(
+                self.ty(ty)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    fn key_columns(
+        &self,
+        row: TypeId,
+        keys: &[OrderKey],
+        accepts: &dyn Fn(TypeId) -> Check<bool>,
+    ) -> Check {
         require(
             matches!(
                 keys.last().map(|key| &key.column),
@@ -300,7 +324,7 @@ impl Schema<'_> {
         for key in &keys[..keys.len() - 1] {
             match key.column {
                 OrderColumn::Field { field } => {
-                    require(self.ordered(self.row_field(row, field)?.ty)?, QueryOrder)?
+                    require(accepts(self.row_field(row, field)?.ty)?, QueryOrder)?
                 }
                 OrderColumn::InputOrder => {}
                 OrderColumn::RowIdentity => return Err(QueryOrder),
