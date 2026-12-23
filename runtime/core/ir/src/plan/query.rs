@@ -500,6 +500,21 @@ tagged! {
     } operands([0u32; 2])
 }
 
+/// The shortest time bucket that a view may read, and the shortest freshness
+/// interval of a request, in seconds (LANG-47, EFFECT-27).
+pub const MIN_PERIOD_SECONDS: u64 = 60;
+
+impl ViewInput {
+    /// The length in seconds of the date or time bucket that this input reads.
+    pub fn period(&self) -> Option<u64> {
+        match self {
+            Self::CurrentDate => Some(86_400),
+            Self::TimeBucket { seconds } => Some(*seconds).filter(|&seconds| seconds > 0),
+            _ => None,
+        }
+    }
+}
+
 tagged! {
     RowSetMode {
         0 => Strict,
@@ -916,6 +931,52 @@ impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
             }
         }
         Some(())
+    }
+}
+
+impl Operator {
+    /// Visits dependencies in declaration order without a per-node allocation.
+    pub fn visit_inputs<'a>(&'a self, mut visit: impl FnMut(&'a QueryEdge)) {
+        match self {
+            Operator::Project { from, sources, .. } => {
+                visit(from);
+                sources.iter().for_each(visit);
+            }
+            Operator::FirstRows { from, .. }
+            | Operator::Sort { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Map { from, .. }
+            | Operator::Group { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Distinct { from, .. }
+            | Operator::PerRow { from, .. }
+            | Operator::PerRowRef { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => visit(from),
+            Operator::Join { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Operator::Union { sources }
+            | Operator::Apply { sources, .. }
+            | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
+            Operator::IndexedSearch { sources, .. } => {
+                for source in sources {
+                    visit(&source.from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this operator takes rows directly from `node`.
+    pub fn reads(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.visit_inputs(|edge| found |= edge.node == node);
+        found
     }
 }
 
