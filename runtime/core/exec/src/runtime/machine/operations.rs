@@ -8,6 +8,15 @@ use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
+/// Operations of the library that convert the text in their first argument. An
+/// event pays for that text if it carries it (CORE-111).
+const CONVERTS_TEXT: [u32; 4] = [
+    BootstrapLibraryOp::BytesFromBase64 as u32,
+    BootstrapLibraryOp::BytesFromHex as u32,
+    BootstrapLibraryOp::BytesFromText as u32,
+    BootstrapLibraryOp::HtmlToMarkdown as u32,
+];
+
 // The compiled member loop pairs each handle with its exported fields.
 // It copies even unused columns. Forward a refused leaf through that copy
 // only when no other instruction or branch can inspect this slot. A later
@@ -188,11 +197,9 @@ impl Machine<'_, '_, '_> {
     ) -> Step<(Vec<Datum>, u64)> {
         let arguments = self.frozen_args(frame, ids)?;
         self.branch_on()?;
-        let unspent = match arguments.as_slice() {
-            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
-                self.parses(text)
-            }
-            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+        let unspent = match (op, arguments.first()) {
+            (LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE, Some(text)) => self.parses(text),
+            (_, Some(text)) if CONVERTS_TEXT.contains(&op.0) => {
                 self.parses(text);
                 0
             }

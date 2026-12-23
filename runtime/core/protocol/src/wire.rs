@@ -417,6 +417,8 @@ impl Writer {
         match value {
             Data::Scalar(value) => self.scalar(value),
             Data::Null => self.byte(5),
+            // No operation of the test interface takes or returns bytes.
+            Data::Bytes(_) => Err(Error::Encoding),
             Data::Array(values) => {
                 self.byte(6)?;
                 self.len(values.len())?;
