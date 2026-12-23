@@ -107,6 +107,88 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
 }
 
 #[test]
+fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
+    let source = |fields: &str, body: &str, view: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSession<Default<boolean, false>> }}
+type Typed={{ detail: {{ value: string }} }};
+const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
+const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
+const reset=handler<void, State>((_, s) => {{ s.query = ""; s.all = false; }});
+const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
+export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>
+  {view}
+</div> }}; }});"#
+        ))
+    };
+    let private = |scope: &str| format!("query: {scope}<Private<Default<string, \"\">>>");
+    let shown = |fields: &str, body: &str, view: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let request = source(fields, body, &view.replace("TAG", tag));
+            assert!(
+                !matches!(parity(&request), CompileResponse::Rejected(_)),
+                "{fields} {body} {view}"
+            );
+        }
+    };
+    let blank = |fields: &str, view: &str, advice: &str| {
+        for tag in ["cf-input", "cf-textarea"] {
+            let error = refused(&source(fields, "", &view.replace("TAG", tag)), "CLIENT-62");
+            assert_eq!(error.line, 11, "{view}: {error:?}");
+            assert!(error.message.contains(advice), "{view}: {error:?}");
+        }
+    };
+    let one = "one edit handler that writes its text to `query`";
+    let draft = "in a `PerUser` or `PerSession` field";
+    for scope in ["PerSession", "PerUser"] {
+        let fields = private(scope);
+        for view in [
+            "<TAG value={s.query} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-change={set(s)} />",
+            "<TAG value={s.query ?? ''} oncf-input={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : set(s)} />",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} oncf-input={set(s)} /></div>",
+            // A public field, and values that can hold public text.
+            "<TAG value={s.title} oncf-input={name(s)} />",
+            "<TAG value={s.all ? s.query : s.title} oncf-input={name(s)} />",
+            "<p title={s.title}>{s.query}<TAG /></p>",
+        ] {
+            shown(&fields, "", view);
+        }
+        shown(
+            &fields,
+            "const form = { query: s.query, title: s.title };",
+            "<TAG value={form.title} oncf-input={name(s)} />",
+        );
+        for view in [
+            "<TAG value={s.query} />",
+            "<TAG value={s.query} oncf-input={both(s)} />",
+            "<TAG value={s.query || 'none'} oncf-input={both(s)} />",
+            "<TAG value={s.query ?? ``} oncf-input={both(s)} />",
+            "<TAG value={s.query} oncf-input={name(s)} />",
+            "<TAG value={s.query} oncf-input={set(s)} oncf-change={set(s)} />",
+            "<TAG value={s.query} oncf-input={s.all ? undefined : both(s)} />",
+            "<div onClick={s.all ? undefined : reset(s)}><TAG value={s.query} /></div>",
+        ] {
+            blank(&fields, view, one);
+        }
+    }
+    let control = "<TAG value={s.query} oncf-input={set(s)} />";
+    let shared = "query: Private<Default<string, \"\">>";
+    blank(shared, control, draft);
+    let public = "query: PerSession<Default<string, \"\">>";
+    shown(public, "", "<TAG value={s.query} oncf-input={both(s)} />");
+    // The first control in the source is reported, also inside a branch.
+    let view =
+        "{s.all ? <cf-input value={s.query} /> : null}<b />\n<cf-textarea value={s.query} />";
+    let error = refused(&source(&private("PerUser"), "", view), "CLIENT-62");
+    assert_eq!(error.line, 11, "{error:?}");
+}
+
+#[test]
 fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
     let source = |names: &str, list: &str| {
         request(&format!(
