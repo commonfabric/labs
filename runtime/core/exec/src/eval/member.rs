@@ -124,15 +124,17 @@ pub fn result(
         membership = join(labels, &membership, &row.record.label)?;
         values.push(value);
     }
+    // The caller reads the whole list, so each value has the label of all rows.
+    for value in &mut values {
+        value.label = join(labels, &value.label, &membership)?;
+    }
     if shape.sequence {
         return Ok(Datum::new(Value::Array(values), membership));
     }
     if values.len() != 1 {
         return Err(Refusal::InvalidInput);
     }
-    let mut value = values.pop().ok_or(Refusal::Missing)?;
-    value.label = join(labels, &value.label, &membership)?;
-    Ok(value)
+    values.pop().ok_or(Refusal::Missing)
 }
 
 /// A cross-space transfer rebuilds nested values, even where the provider
@@ -302,12 +304,18 @@ export const Store=pattern((s:PatternState<State>)=>({
         );
         let identity = SpaceIdentity::new(&[7; 32]);
         let text = |s: &str| Datum::new(Value::Text(s.into()), public.clone());
-        for n in [100u64, 10_000] {
+        let own = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        for (n, class) in [(100u64, &public), (10_000, &public), (100, &own)] {
             let mut world = World::default();
             world.existence.insert(relation, public.clone());
             world
                 .field_labels
-                .insert((relation, key.field), public.clone());
+                .insert((relation, key.field), class.clone());
             for i in 0..n {
                 let mut bytes = [0; 32];
                 bytes[..8].copy_from_slice(&i.to_be_bytes());
@@ -315,12 +323,16 @@ export const Store=pattern((s:PatternState<State>)=>({
                     relation,
                     id: Id::from_bytes(bytes),
                 };
+                let word = if i < 3 { "match" } else { "unrelated" };
                 world.rows.insert(
                     id.clone(),
                     crate::Row {
                         existence: public.clone(),
-                        fields: [(key.field, text(if i < 3 { "match" } else { "unrelated" }))]
-                            .into(),
+                        fields: [(
+                            key.field,
+                            Datum::new(Value::Text(word.into()), class.clone()),
+                        )]
+                        .into(),
                     },
                 );
                 world.row_order.insert(id.clone(), (n - i, public.clone()));
@@ -401,6 +413,9 @@ export const Store=pattern((s:PatternState<State>)=>({
             let (empty, miss) = read("missing", true);
             assert_eq!(empty, read("missing", false).0);
             assert_eq!((miss.index_rows, miss.rows_scanned), (0, 1));
+            // The caller does not read the rows that the seek left out, but
+            // its answer depends on them.
+            assert_eq!([&empty.0, &warm.0], [class; 2]);
 
             let private = labels
                 .intern(commonfabric_core_kernel::Label {
@@ -434,5 +449,39 @@ export const Store=pattern((s:PatternState<State>)=>({
             );
             assert_eq!(counts.index_rows, 1);
         }
+    }
+
+    #[test]
+    fn each_value_of_a_list_has_the_label_of_all_its_rows() {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let own = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let row = |label: &TimedLabel| OutputRow {
+            id: Id::from_bytes([1; 32]),
+            record: Datum::new(Value::Text("a".into()), label.clone()),
+            order: std::rc::Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
+        };
+        let output = QueryOutput {
+            existence: own.clone(),
+            rows: vec![row(&public), row(&own)],
+            cursors: Default::default(),
+        };
+        let shape = MemberResult {
+            view: ViewId(0),
+            column: None,
+            value: Translation::Copy,
+            sequence: true,
+        };
+        let list = result(&shape, &output, None, &mut labels, &mut 100).unwrap();
+        let Value::Array(values) = &*list.value else {
+            panic!("{list:?}");
+        };
+        let found: Vec<_> = values.iter().map(|value| &value.label).collect();
+        assert_eq!((&list.label, found), (&own, vec![&own, &own]));
     }
 }
