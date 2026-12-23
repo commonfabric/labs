@@ -419,9 +419,10 @@ over authenticated peer connections as follows:
   the grant. If the session ends, the server restarts, or the calling space is
   opened again after a failure, before the call runs, the call is refused as
   `unavailable`. A rule in another space that runs because of what the call
-  changed has the limits of the same session (VIEW-90). A rule that reads the
-  exports of another instance runs only while that session is open, as after a
-  direct call. The runtime does not support it without one yet. A session that
+  changed has the limits of the same session (VIEW-90). As after a direct call,
+  such a rule runs only while that session is open if the session has a
+  delegation chain, or if the rule reads the exports of another instance. The
+  runtime does not support these rules without the session yet. A session that
   has all of the person's access adds no limit to a call. The call then
   depends on the person's access when it runs, and not on that session or its
   key.

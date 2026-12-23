@@ -1104,12 +1104,17 @@ fn scope(spaces: &[u8], verbs: Covered<([u8; 32], String)>, role: Ceiling) -> Sc
 
 /// A session of an agent that acts for person 2.
 async fn agent(spaces: &Spaces, scope: Scope) -> Socket {
+    delegate(spaces, Kind::ActsFor, scope).await
+}
+
+/// A session of another key that has a delegation from person 2.
+async fn delegate(spaces: &Spaces, kind: Kind, scope: Scope) -> Socket {
     let start = now() / 1000 * 1000;
     let link = Delegation::issue(
         &key(2),
         key(4).did().clone(),
         Some(key(99).did().clone()),
-        Kind::ActsFor,
+        kind,
         scope,
         start,
         Some(start + 55000),
@@ -1198,7 +1203,7 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     // The first agent may also write in the watcher's space, and the second may
     // not. The last call is the person's own.
     for (count, covered) in [
-        (1.0, Some(&[10, 11, 12][..])),
+        (1.0_f64, Some(&[10, 11, 12][..])),
         (2.0, Some(&[10, 11][..])),
         (3.0, None),
     ] {
@@ -1240,6 +1245,54 @@ export const Watcher = pattern((s:PatternState<State>)=>{
         outcome.unwrap().applied()
     });
     assert_eq!(applied.count(), 2, "one for each call except the second");
+}
+
+/// A rule can send 64 events in a second. The others keep the session of the
+/// device that made the call.
+#[tokio::test]
+async fn events_over_a_rules_rate_run_after_a_call_by_a_device() {
+    let board = r#"
+import {pattern,handler,once,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {tasks:Default<{text:string}[],[]>;n:Default<number,0>};
+const fill = handler<{rows:number[]},State>(({rows},s)=>{
+    for (const row of rows) {
+        for (const column of [0,1,2,3,4,5,6,7,8,9]) s.tasks.push({text:`${row}${column}`});
+    }
+});
+const tell = handler<{text:string},State>((_,s)=>{s.n=s.n+1;});
+export const Board = pattern((s:PatternState<State>)=>{
+    const send=tell(s);
+    return {n:s.n,fill:fill(s),send,[UI]:<p>{s.n}</p>,
+        tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});
+"#;
+    let view = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;fill:Verb<{rows:number[]}>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const start = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.fill({rows:[0,1,2,3,4,5,6]});
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),start:start(s),[UI]:<button onClick={start(s)}>Start</button>
+}));
+"#;
+    let mut spaces = Spaces::with(board, view).await;
+    let mut device = delegate(&spaces, Kind::Represents, Scope::ALL).await;
+    let mut reader = spaces.server.as_ref().unwrap().connect(1).await;
+    let (board, n) = (spaces.board, export(&spaces.board_shape, "n").id);
+    subscribe(&mut reader, board, n).await;
+    let event = spaces.exported("start", []);
+    let called = reply(&mut device, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let all = Value::Number(70.0_f64.to_bits());
+    while !contains_value(&rows(&mut spaces.owner, board, n, None).await, all.clone()) {
+        receive(&mut reader).await;
+    }
+    spaces.stop().await;
 }
 
 /// The grant ends with the session, and the server does not store it.

@@ -178,7 +178,8 @@ impl Delivery {
 
     /// The session that made the call, while it is open.
     pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
-        self.maker.as_ref().and_then(Weak::upgrade)
+        let maker = self.maker.as_ref().and_then(Weak::upgrade);
+        maker.filter(|peer| peer.active())
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
@@ -1143,7 +1144,7 @@ impl Live {
             if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
                 return Ok((self, Delivered::refused(ReasonClass::NotFound)));
             }
-            if peer.verified.live(now()).is_err() || !peer.active() {
+            if peer.verified.live(now()).is_err() {
                 return Ok((self, Delivered::refused(ReasonClass::Policy)));
             }
         }

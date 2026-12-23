@@ -14,7 +14,7 @@ use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::Rea
 use commonfabric_core_exec::space_instance::{Busy, PrincipalId, QueueSlot};
 use std::{
     collections::BTreeSet,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -278,9 +278,12 @@ impl Shared {
         let maker = delivery.maker();
         let home = turn.slot.home(id);
         let mut delivered = None;
-        let updated = turn.slot.update(|live| {
+        let updated = turn.slot.update(|mut live| {
             let before = live.application.changed.as_ref().map(|c| c.0);
+            // An event that waits for its rule's allowance keeps this session.
+            live.application.writer = maker.as_ref().map(Arc::downgrade).unwrap_or_default();
             let (mut live, reply) = live.receive_call(delivery, &self.policy, admitted, charge)?;
+            live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
             if before != live.application.changed.as_ref().map(|c| c.0) {
                 self.invalidate_from(id, Some(delivery.cause(maker.as_ref())))?;

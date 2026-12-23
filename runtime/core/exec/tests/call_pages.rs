@@ -37,25 +37,14 @@ impl View {
 
     /// Compiles a view that also has the statements in `body`.
     fn with(declarations: &str, body: &str, markup: &str) -> Self {
-        Self::exporting(declarations, body, ("", ""), markup)
+        Self::exporting(declarations, body, "", markup)
     }
 
-    /// Compiles a view that also has exports, given by their declared types, if
-    /// it declares any, and their values.
-    fn exporting(
-        declarations: &str,
-        body: &str,
-        (types, exports): (&str, &str),
-        markup: &str,
-    ) -> Self {
-        let head = if types.is_empty() {
-            "((s:PatternState<State>)".to_owned()
-        } else {
-            format!("<State,{{{types}}}>((s)")
-        };
+    /// Compiles a view that also has the given exports.
+    fn exporting(declarations: &str, body: &str, exports: &str, markup: &str) -> Self {
         let source = format!(
             "{DECLARATIONS}{declarations}
-export const View = pattern{head}=>{{
+export const View = pattern((s:PatternState<State>)=>{{
     const {{board,other,main}}=s;
     {body}
     return {{{exports}[UI]:<div>{markup}</div>}};
@@ -547,7 +536,9 @@ fn a_draft_can_hold_an_export_of_an_instance_that_the_view_named_before() {
 #[test]
 fn a_draft_can_hold_a_constant_that_an_export_chose() {
     let press = |body: &str, by: &str| {
-        let tag = format!("const tag = handler<{{by:number}},State>(({{by}},s)=>{{{body}}});");
+        let check = r#"const check = (n:number)=>{ if (n>9) throw new Error("Full."); };"#;
+        let tag =
+            format!("{check} const tag = handler<{{by:number}},State>(({{by}},s)=>{{{body}}});");
         let markup = format!("{DRAFT}<button onClick={{()=>tag(s)({{by:{by}}})}}>Tag</button>");
         draft(&format!("{EDIT}{SEND}{tag}"), &markup)
     };
@@ -558,38 +549,97 @@ fn a_draft_can_hold_a_constant_that_an_export_chose() {
         ),
         (r#"if (s.main.n>9) return; s.draft="open";"#, true),
         (r#"s.draft=s.main.n>9?"full":"open";"#, true),
+        // The draft stays as it was if the handler throws.
         (
             r#"if (s.main.n>9) throw new Error("Full."); s.draft="open";"#,
+            true,
+        ),
+        (
+            r#"s.draft="open"; if (s.saved>9) throw new Error("Full.");"#,
+            true,
+        ),
+        (r#"check(s.saved); s.draft="open";"#, true),
+        (r#"check(1); s.draft="open";"#, false),
+        (r#"if (s.saved>9) check(1); s.draft="open";"#, true),
+        (r#"const n=s.main.n; s.draft="open";"#, false),
+        (r#"s.draft="open"; s.tab=s.note;"#, false),
+        (
+            r#"if (s.saved>9) s.tab="full"; else s.tab="open"; s.draft="open";"#,
             false,
         ),
-        (r#"const n=s.main.n; s.draft="open";"#, false),
+        // A local value, and one that is chosen inside a loop.
+        (r#"let v="open"; if (s.saved>9) v="full"; s.draft=v;"#, true),
+        (
+            r#"for (const i of s.items) if (i>9) return; s.draft="open";"#,
+            true,
+        ),
+        (
+            r#"for (const i of s.items) { if (i>9) s.draft="open"; }"#,
+            true,
+        ),
+        (r#"if (s.draft==="") s.draft="open";"#, false),
     ] {
         assert_eq!(press(body, "1"), stored, "{body}");
     }
-    let body = r#"if (by>9) s.draft="full";"#;
-    assert!(press(body, "main.n"));
-    assert!(!press(body, "1"));
+    for body in [
+        r#"if (by>9) s.draft="full";"#,
+        r#"if (by>9) throw new Error("Full."); s.draft="open";"#,
+    ] {
+        assert!(press(body, "main.n"), "{body}");
+        assert!(!press(body, "1"), "{body}");
+    }
+}
+
+#[test]
+fn a_draft_can_tell_which_case_an_event_had() {
+    let tag = r#"type Kind={kind:"a"}|{kind:"b"};
+    const tag = handler<{item:Kind},State>(({item},s)=>{
+        switch (item.kind) {
+            case "a": s.draft="first"; break;
+            case "b": s.draft="second"; break;
+        }
+    });"#;
+    for (item, stored) in [
+        (r#"{kind:"a"}"#, false),
+        (r#"s.saved>9?{kind:"a"}:{kind:"b"}"#, true),
+    ] {
+        let markup = format!("{DRAFT}<button onClick={{()=>tag(s)({{item:{item}}})}}>Tag</button>");
+        assert_eq!(
+            draft(&format!("{EDIT}{SEND}{tag}"), &markup),
+            stored,
+            "{item}"
+        );
+    }
 }
 
 /// Which instance a view named before is data of its space.
 #[test]
 fn a_draft_can_tell_whether_the_view_named_an_instance_before() {
-    let mark = r#"const mark = handler<void,State>((_,s)=>{
-        s.draft=s.board===undefined?"none":"some";
-    });"#;
-    let markup = format!("{DRAFT}<button onClick={{mark(s)}}>Mark</button>");
-    let handlers = format!("{EDIT}{SEND}{mark}");
-    assert!(!draft(&handlers, &markup), "the view has one board");
-    let markup = format!("{markup}<button onClick={{()=>connect(s)({{to:main}})}}>Switch</button>");
-    assert!(draft(&format!("{handlers}{CONNECT}"), &markup));
+    for body in [
+        r#"s.draft=s.board===undefined?"none":"some";"#,
+        r#"if (s.board!==undefined) s.draft="some";"#,
+    ] {
+        let mark = format!("const mark = handler<void,State>((_,s)=>{{{body}}});");
+        let markup = format!("{DRAFT}<button onClick={{mark(s)}}>Mark</button>");
+        let handlers = format!("{EDIT}{SEND}{mark}");
+        assert!(!draft(&handlers, &markup), "the view has one board");
+        let switch = "<button onClick={()=>connect(s)({to:main})}>Switch</button>";
+        let markup = format!("{markup}{switch}");
+        assert!(draft(&format!("{handlers}{CONNECT}"), &markup), "{body}");
+    }
 }
 
 #[test]
 fn a_handler_that_clears_drafts_puts_nothing_into_them() {
     let clear = r#"s.draft=""; s.pick=undefined; s.marks=[];"#;
+    let throws = r#"if (s.board===undefined) throw new Error("Not connected.");"#;
     for body in [
         format!("if (s.board===undefined) return; s.board.post({{text:s.draft}}); {clear}"),
         format!("if (s.board!==undefined) {{ s.board.post({{text:s.draft}}); {clear} }}"),
+        format!("{throws} s.board.post({{text:s.draft}}); {clear}"),
+        // The argument and another field do not decide what a draft gets.
+        format!("{throws} s.board.post({{text:`${{s.draft}}${{s.saved}}`}}); {clear}"),
+        format!("{throws} s.board.post({{text:s.draft}}); {clear} s.tab=s.tab+\"1\";"),
     ] {
         let send = format!("const send = handler<void,State>((_,s)=>{{{body}}});");
         let markup =
@@ -630,15 +680,10 @@ fn a_draft_that_other_instances_can_write_is_not_supplied() {
         s.board.post({text:s.pad.get()});
     });"#;
     let markup = "<button onClick={send(s)}>Send</button>";
-    for (exports, stored) in [
-        (("", ""), false),
-        // Without a declared type, the export is read-only.
-        (("", "pad:s.pad,"), false),
-        (("pad:Writable<Text>", "pad:s.pad,"), true),
-    ] {
+    for (exports, stored) in [("", false), ("pad:s.pad,", true)] {
         let view = View::exporting(send, "", exports, markup);
         let session = view.page().session;
-        assert_eq!(session.contains(&view.field("pad")), stored, "{exports:?}");
+        assert_eq!(session.contains(&view.field("pad")), stored, "{exports}");
     }
 }
 
