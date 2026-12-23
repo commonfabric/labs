@@ -1248,8 +1248,10 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
-        // Skip queries operate on the visible set before windowing. Keep
-        // exact queries and invocation inputs intact for their release check.
+        // Skip queries operate on the visible set before windowing. The rows
+        // left out here still refuse a query that needs the whole collection.
+        // Keep exact queries and invocation inputs intact for their release check.
+        let mut withheld = Vec::new();
         if skip {
             let mut visible = Vec::new();
             for row in rows {
@@ -1264,6 +1266,12 @@ impl Execution<'_> {
                     })
                 {
                     visible.push(row);
+                } else if !row.expired(time) {
+                    let key = commonfabric_core_exec::RowKey {
+                        relation: row.relation,
+                        id: Id::from_bytes(row.row.id),
+                    };
+                    withheld.push((key, ()));
                 }
             }
             rows = visible;
@@ -1665,6 +1673,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none())
@@ -1699,6 +1708,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && pending_search.is_none()
             && mounted.sites.is_empty()
             && plan.interface.requires.is_empty()
@@ -1743,6 +1753,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
+            *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
