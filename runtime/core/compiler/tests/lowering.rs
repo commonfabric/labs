@@ -8013,6 +8013,7 @@ interface Event { name:string; maybe?:string; row:Item; other?:Item }
 const WANTED='x', FIRST='a';
 const byName=(rows:Item[],name:string)=>rows.find((r)=>r.name===name);
 const busy=(rows:Item[])=>rows.some((r)=>!r.done);
+const outer=(rows:Item[],name:string)=>{ const same=rows; return same.find((r)=>r.name===name); };
 const late=(rows:Item[],name:string)=>{ const wanted=name.trim(); return rows.find((r)=>r.name===wanted); };
 const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
 export default pattern((s:PatternState<State>)=>({run:run(s)}));
@@ -8020,9 +8021,9 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
     let tests = "An index serves only fields compared by `===` with a value from outside the row.";
     let others = "Give those tests a `filter` of their own";
     let constant = "Assign the value that a field is compared with to a `const`";
-    let missing = "handle the case that it is `undefined` before the call";
+    let missing = "compare it with `undefined` before the call";
     let absent = "An index does not find the rows that have no value in a field.";
-    let form = "Write the test as one expression over the row";
+    let form = "An index serves only a test written as one expression over the row";
     let copy = "A variable or a parameter holds a copy of the rows.";
     let own_type = "An index serves only values of the field's own type.";
     for (call, reason) in [
@@ -8043,6 +8044,7 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===WANTED)", None),
         ("s.items.find((r)=>r.kind===FIRST)", None),
         ("byName(s.items,e.name)", None),
+        ("byName(s.items,'x')", None),
         ("s.items.filter((r)=>r.done)", Some(tests)),
         ("s.items.filter((r)=>r.name===r.kind)", Some(tests)),
         ("s.items.filter((r)=>r.name===r.kind.trim())", Some(tests)),
@@ -8054,6 +8056,7 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ),
         ("busy(s.items)", Some(tests)),
         ("late(s.items,e.name)", Some(copy)),
+        ("outer(s.items,e.name)", Some(copy)),
         ("s.items.some((r)=>r.count>e.row.count)", Some(tests)),
         ("s.items.find((r)=>r.name===e.name||r.done)", Some(tests)),
         ("s.items.find((r)=>r.name===e.name&&!r.done)", Some(others)),

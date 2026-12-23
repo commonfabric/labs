@@ -35,15 +35,15 @@ fn reads_held_values(instructions: &[Instruction]) -> bool {
     })
 }
 
-const SCAN_FORM: &str = "Write the test as one expression over the row, such as `(row) => row.name === name`, so that an index can serve it.";
+const SCAN_FORM: &str = "An index serves only a test written as one expression over the row, such as `(row) => row.name === name`.";
 const SCAN_TESTS: &str =
     "An index serves only fields compared by `===` with a value from outside the row.";
 const SCAN_OTHERS: &str = "An index serves only fields compared by `===` with a value from outside the row. Give those tests a `filter` of their own, and apply the others to its result.";
 const SCAN_KEY: &str = "Assign the value that a field is compared with to a `const` before the call, so that an index can serve it.";
 const SCAN_TYPES: &str = "An index serves only values of the field's own type.";
-const SCAN_OPTIONAL: &str = "Assign the compared value to a `const` and handle the case that it is `undefined` before the call, so that an index can serve it.";
+const SCAN_OPTIONAL: &str = "Assign the compared value to a `const` and compare it with `undefined` before the call, so that an index can serve it.";
 const SCAN_ABSENT: &str = "An index does not find the rows that have no value in a field.";
-const SCAN_COPY: &str = "A variable or a parameter holds a copy of the rows. Call the method on the field of the state, as in `state.rows.find(test)`, so that an index can serve it.";
+const SCAN_COPY: &str = "A variable or a parameter holds a copy of the rows. An index serves only a call on the field of the state, as in `state.rows.find(test)`.";
 
 pub(super) struct ComparatorArray<'f> {
     caller: &'f mut Frame,
@@ -608,17 +608,31 @@ impl<'a> Lower<'a, '_> {
         file: &str,
         name: &BindingPattern,
     ) {
+        let stored = || {
+            let Some(Binding::Field(field)) = self.binding(f, source) else {
+                return self.is_copy(f, source);
+            };
+            self.state.get(&field).is_some_and(|slot| {
+                let relation = self.plan.relations.get(&slot.relation);
+                slot.field.is_none()
+                    && relation.is_some_and(|r| matches!(r.source, RelationSource::Stored))
+            })
+        };
         if !f.pure
-            && let Some(Binding::Field(field)) = self.binding(f, source)
-            && let Some(slot) = self.state.get(&field)
-            && slot.field.is_none()
-            && let Some(relation) = self.plan.relations.get(&slot.relation)
-            && matches!(relation.source, RelationSource::Stored)
+            && stored()
             && let Some(id) = name.get_binding_identifier()
             && let Some(symbol) = id.symbol_id.get()
         {
             self.copies.insert((file.into(), symbol));
         }
+    }
+
+    fn is_copy(&self, f: &Frame, e: &Expression) -> bool {
+        let Expression::Identifier(id) = e.get_inner_expression() else {
+            return false;
+        };
+        let key = self.graph.symbol(&f.file, id);
+        key.is_some_and(|key| self.copies.contains(&key))
     }
 
     // A helper can take a snapshot of a collection. Keep its relation binding
@@ -634,7 +648,10 @@ impl<'a> Lower<'a, '_> {
         // of the snapshot and entry into the helper.
         fn read(e: &Expression) -> bool {
             match e.get_inner_expression() {
-                Expression::Identifier(_) => true,
+                Expression::Identifier(_)
+                | Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_) => true,
                 Expression::StaticMemberExpression(field) => read(&field.object),
                 _ => false,
             }
@@ -737,12 +754,9 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return Ok(Lookup::Scan(SCAN_FORM)),
         }
-        let Some(test) = body.returned() else {
+        let (Some(test), [_]) = (body.returned(), body.body.statements.as_slice()) else {
             return Ok(Lookup::Scan(SCAN_FORM));
         };
-        if body.body.statements.len() != 1 {
-            return Ok(Lookup::Scan(SCAN_FORM));
-        }
         let row_type = rel.row_type;
         let refs = &self.graph.sources[f.file.as_str()].refs;
         let column = |expr: &Expression| {
@@ -1272,9 +1286,7 @@ impl<'a> Lower<'a, '_> {
             }
         } else if !f.pure
             && matches!(name.as_str(), "find" | "filter" | "some")
-            && let Expression::Identifier(id) = m.object().get_inner_expression()
-            && let Some(key) = self.graph.symbol(&f.file, id)
-            && self.copies.contains(&key)
+            && self.is_copy(f, m.object())
         {
             scan = Some(SCAN_COPY);
         }
