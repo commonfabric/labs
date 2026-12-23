@@ -50,6 +50,10 @@ fn narrowing() {
     fixtures("narrowing");
 }
 #[test]
+fn null_and_absence() {
+    fixtures("null_and_absence");
+}
+#[test]
 fn written_types_and_inference() {
     fixtures("written_types_and_inference");
 }
@@ -323,12 +327,17 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
         ),
     ] {
         let source = source(&format!("{start} {body}"));
-        let result = check(&source);
-        assert_eq!(
-            matches!(result, CompileResponse::Analyzed { .. }),
-            accepted,
-            "{body}: {result:?}"
-        );
+        for (missing, source) in [
+            ("null", source.replace("undefined", "null")),
+            ("undefined", source),
+        ] {
+            let result = check(&source);
+            assert_eq!(
+                matches!(result, CompileResponse::Analyzed { .. }),
+                accepted,
+                "{body} with {missing}: {result:?}"
+            );
+        }
     }
     for (body, accepted) in [
         // The first value of a union narrows it, up to a loop that assigns it.
@@ -1227,7 +1236,10 @@ fn json_parse_reads_only_types_that_json_can_write() {
         ("Item[]", true),
         ("{ kind: 'a'; n: number } | { kind: 'b' }", true),
         ("'all' | number", true),
+        ("{ closed: string | null; left?: number | null }", true),
+        ("(null | [number, null])[]", true),
         ("Principal", false),
+        ("Principal | null", false),
         ("{ by?: Principal }[]", false),
         ("[string, Principal]", false),
         ("{ total: bigint }", false),
@@ -1258,45 +1270,20 @@ fn json_parse_reads_only_types_that_json_can_write() {
 }
 
 #[test]
-fn json_conversions_refuse_null_and_name_the_alternative() {
-    let parse = "JSON.parse cannot give a null. Leave the field out of the declared type";
-    let write = "JSON.stringify cannot write a null. Leave the field out of the record";
-    for ty in [
-        "string | null",
-        "{ closed: string | null }",
-        "{ closed?: string | null }[]",
-        "[number, null]",
-    ] {
-        for (source, message) in [
-            (
-                format!(
-                    "function read(text: string) {{ const value: {ty} = JSON.parse(text); return value }}"
-                ),
-                parse,
-            ),
-            (
-                format!("function show(value: {ty}) {{ return JSON.stringify(value) }}"),
-                write,
-            ),
-        ] {
-            let CompileResponse::Rejected(ds) = check(&source) else {
-                panic!("accepted {source}")
-            };
-            assert!(ds[0].message.starts_with(message), "{source}: {ds:?}");
-        }
-    }
-}
-
-#[test]
 fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
     let source = |body: &str| {
         format!(
             r#"
             type Inner = {{ kind: "a"; x: number }} | {{ kind: "b"; y: string }};
-            type Outer = {{ tag: "x"; inner: Inner }} | {{ tag: "y"; n: number }};
+            type Outer = {{ tag: "x"; inner: Inner; z: number }} | {{ tag: "y"; n: number }};
             type Nested = {{ tag: "x"; inner: Inner }} | {{ tag: "y"; inner: Inner }};
             type Partly = {{ tag: "x"; opt?: string }} | {{ tag: "y"; n: number }};
-            function run(v: Outer, p: Partly, r: Inner | undefined, list: string[]): number {{
+            type Maybe = {{ tag: "x"; opt?: Inner; z: number }} | {{ tag: "y"; n: number }};
+            function made(s: string): Inner | undefined {{
+                if (s === "") return undefined;
+                return {{ kind: "a", x: 1 }};
+            }}
+            function run(v: Outer, p: Partly, q: Maybe, r: Inner | undefined, t: Inner | null, list: string[]): number {{
                 let out = 0;
                 {body}
                 return out;
@@ -1304,70 +1291,83 @@ fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
             "#
         )
     };
-    for (body, accepted) in [
+    for body in [
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') out = v.inner.x; else if (v.inner.kind === 'b') out = v.inner.y.length; }",
+        "if (v.tag === 'x') { if (v.inner.kind !== 'a' && v.inner.kind !== 'b') out = 1; out = v.z; }",
+        "out = v.tag !== 'x' ? v.n : v.inner.kind === 'a' ? v.inner.x : v.inner.kind === 'b' ? 2 : v.z;",
+        "if (v.tag === 'x') { switch (v.inner.kind) { case 'a': out = v.inner.x; break; case 'b': out = v.inner.y.length; break; } out += v.z; }",
+        "if (r === undefined) out = 1; else if (r.kind === 'a') out = r.x; else if (r.kind === 'b') out = r.y.length;",
+        "if (t === null) out = 1; else if (t.kind === 'a') out = t.x; else if (t.kind === 'b') out = t.y.length;",
+        "out = r === undefined ? 1 : r.kind === 'a' ? r.x : r.kind === 'b' ? r.y.length : 3;",
+        "if (r !== undefined) { switch (r.kind) { case 'a': out = r.x; break; case 'b': out = r.y.length; break; } }",
+        "if (r) { if (r.kind === 'a') { out = r.x; } else if (r.kind === 'b') { out = 2; } else { out = 3; } }",
+        "if (v.tag === 'y') { const o: { m?: string } = {}; if (o.m === undefined) { if (o.m) out = v.n; } }",
+        "if (p.tag === 'x') { if (p.opt === undefined) out = 1; else if (p.opt) out = 2; if (p.opt === undefined && p.opt) out = 3; }",
+        // The code after the last case still knows the records around it.
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { if (v.inner.kind === 'a') out = v.inner.x + v.z; } }",
+        "if (v.tag === 'x') { if (v.inner.kind === 'a') return 1; else if (v.inner.kind === 'b') {} out = v.inner.y.length + v.z; }",
+        "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') return 1; if (q.opt.kind === 'b') return 2; out = q.z; }",
+        "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') {} else if (q.opt.kind === 'b') {} else { out = q.z; } out += q.z; }",
+        // A later round of a loop has another value, also of the record around.
+        "let i: Inner = { kind: 'a', x: 1 }; for (const s of list) { if (i.kind === 'a') { i = { kind: 'b', y: s }; } else { out = i.y.length; } }",
+        "let n: Nested = { tag: 'x', inner: { kind: 'a', x: 1 } }; for (const s of list) { if (n.inner.kind === 'b') { out = n.inner.y.length; } else { n = { tag: 'y', inner: { kind: 'b', y: s } }; } }",
+        "let u = made(''); if (u === undefined || u.kind !== 'b') return 0; for (const s of list) { if (u !== undefined && u.kind === 'a') { out = u.x; } u = made(s); }",
+        // Every way out of the tests that goes on leaves the last case.
+        "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { c = { kind: 'b', y: '' }; return 2; } else if (c.kind === 'b') { out = c.y.length; } out += c.y.length;",
+    ] {
+        let result = check(&source(body));
+        assert!(
+            matches!(result, CompileResponse::Analyzed { .. }),
+            "{body}: {result:?}"
+        );
+    }
+    // Each program is refused at the mark.
+    for (body, message) in [
         (
-            "if (v.tag === 'x') { if (v.inner.kind === 'a') out = v.inner.x; else if (v.inner.kind === 'b') out = v.inner.y.length; }",
-            true,
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { out = ^v.n; } }",
+            "unknown field n",
         ),
         (
-            "if (v.tag === 'x') { if (v.inner.kind !== 'a' && v.inner.kind !== 'b') out = 1; }",
-            true,
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') { out = ^v.inner.x; } }",
+            "unknown field x",
         ),
         (
-            "out = v.tag !== 'x' ? v.n : v.inner.kind === 'a' ? v.inner.x : v.inner.kind === 'b' ? 2 : 3;",
-            true,
+            "if (r === undefined) {} else if (r.kind === 'a') {} else if (r.kind === 'b') out = ^r.x;",
+            "unknown field x",
         ),
         (
-            "if (r === undefined) out = 1; else if (r.kind === 'a') out = r.x; else if (r.kind === 'b') out = r.y.length;",
-            true,
+            "if (r !== undefined) { switch (r.kind) { case 'a': break; case 'b': out = ^r.x; break; } }",
+            "unknown field x",
         ),
         (
-            "if (r) { if (r.kind === 'a') { out = r.x; } else if (r.kind === 'b') { out = 2; } else { out = 3; } }",
-            true,
-        ),
-        (
-            "if (v.tag === 'y') { const o: { m?: string } = {}; if (o.m === undefined) { if (o.m) out = v.n; } }",
-            true,
-        ),
-        (
-            "if (p.tag === 'x') { if (p.opt === undefined) out = 1; else if (p.opt) out = 2; if (p.opt === undefined && p.opt) out = 3; }",
-            true,
-        ),
-        // The code after the last case still knows the record around it.
-        (
-            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { if (v.inner.kind === 'a') out = v.inner.x; } }",
-            true,
-        ),
-        (
-            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} else { out = v.n; } }",
-            false,
+            "if (q.tag === 'x' && q.opt !== undefined) { if (q.opt.kind === 'a') {} else if (q.opt.kind === 'b') {} else { out = ^q.n; } }",
+            "unknown field n",
         ),
         // What follows the tests knows no more than before them.
         (
-            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} out = v.inner.x; }",
-            false,
+            "if (v.tag === 'x') { if (v.inner.kind === 'a') {} else if (v.inner.kind === 'b') {} out = ^v.inner.x; }",
+            "unknown field x",
         ),
         (
-            "if (v.tag === 'x') { if (v.inner.kind === 'a') return 1; else if (v.inner.kind === 'b') {} out = v.inner.y.length; }",
-            true,
-        ),
-        // A later round of a loop has another value, also of the record around.
-        (
-            "let i: Inner = { kind: 'a', x: 1 }; for (const s of list) { if (i.kind === 'a') { i = { kind: 'b', y: s }; } else { out = i.y.length; } }",
-            true,
+            "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { c = undefined; } else if (c.kind === 'b') { out = c.y.length; } out += ^c.y.length;",
+            "narrow the receiver",
         ),
         (
-            "let n: Nested = { tag: 'x', inner: { kind: 'a', x: 1 } }; for (const s of list) { if (n.inner.kind === 'b') { out = n.inner.y.length; } else { n = { tag: 'y', inner: { kind: 'b', y: s } }; } }",
-            true,
+            "let c: Inner | undefined = r; if (c === undefined) { return 1; } else if (c.kind === 'a') { return 2; } else if (c.kind === 'b') { c = { kind: 'a', x: 1 }; } out += ^c.y.length;",
+            "narrow the receiver",
         ),
     ] {
-        let source = source(body);
-        let result = check(&source);
-        assert_eq!(
-            matches!(result, CompileResponse::Analyzed { .. }),
-            accepted,
-            "{body}: {result:?}"
-        );
+        let marked = source(body);
+        let place = marked
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| Some((line + 1, text.find('^')? + 1)))
+            .unwrap();
+        let CompileResponse::Rejected(ds) = check(&marked.replace('^', "")) else {
+            panic!("accepted {body}")
+        };
+        assert!(ds[0].message.contains(message), "{body}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].column), place, "{body}: {ds:?}");
     }
 }
 
@@ -1389,4 +1389,49 @@ export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent
         );
     }
     assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
+}
+
+#[test]
+fn a_value_that_can_be_null_says_how_to_check_it() {
+    let read = |body| {
+        format!(
+            "type Note = {{ text?: string }};
+             function text(x: string | null): string {{ return {body} }}
+             function note(x: string | null): Note {{ return {{ text: 'a' }} }}"
+        )
+    };
+    let check_first = "The value can be `null`, and this type does not allow it. Check the value \
+                       with `=== null` first. `??` replaces an absent value and keeps `null`.";
+    for (body, refusal) in [
+        ("x", check_first),
+        ("x ?? 'none'", check_first),
+        ("null", "This type does not allow `null`."),
+    ] {
+        let CompileResponse::Rejected(ds) = check(&read(body)) else {
+            panic!("accepted {body}")
+        };
+        assert_eq!(ds[0].message, refusal, "{body}");
+    }
+    let absent = read("x || 'none'").replace("{ text: 'a' }", "{ text: null }");
+    let CompileResponse::Rejected(ds) = check(&absent) else {
+        panic!("accepted {absent}")
+    };
+    assert_eq!(
+        ds[0].message,
+        "This type allows an absent value and not `null`. Write `undefined`, or leave the field \
+         out."
+    );
+    let keep = "function keep(x: string | null): string | null { return x ?? undefined }";
+    let response = check(keep);
+    assert!(
+        matches!(response, CompileResponse::Analyzed { .. }),
+        "{response:?}"
+    );
+    for body in ["x === null ? 'none' : x", "x || 'none'"] {
+        let response = check(&read(body));
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{body}: {response:?}"
+        );
+    }
 }

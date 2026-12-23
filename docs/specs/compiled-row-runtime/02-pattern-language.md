@@ -341,7 +341,11 @@ State is declared by TypeScript types, and by nothing else.
   `undefined` element. In a record or array literal an expression that
   produces absence contributes no entry. A search result of absence
   followed by `??` evaluates its fallback. A result of `null` keeps
-  `null` and does not evaluate the fallback, even for decoded data.
+  `null` and does not evaluate the fallback, even for decoded data. The
+  type of `x ?? "a"` for `x?: string | null` is therefore
+  `string | null`, where TypeScript gives `string`. The compiler reports
+  the difference where a `string` is required. `note?.text` reads nothing
+  from an absent `note` or from `null`, and gives absence in both cases.
 - **LANG-97.** A decoder preserves a present JSON null where the declared
   type permits `null` and a missing key where the field is optional.
   It rejects either case where the declaration forbids it. An opaque
@@ -350,10 +354,10 @@ State is declared by TypeScript types, and by nothing else.
   nulls. Absence and `null` compare unequal. Filters, joins, grouping
   and distinct keys preserve these distinctions independently of SQL
   comparison rules.
-- **LANG-18.** The result of a lookup is narrowed before a field that may
-  itself hold no value is read through it. `mine?.note`, where `mine` may be
-  absent and `note` may hold no value, is a compile error, because its
-  result does not say which of the two was the case.
+- **LANG-18.** `mine?.note` gives absence when `mine` is absent and when
+  `note` holds no value. Where `note` holds `null`, the result is `null`
+  (LANG-96). An author who has to tell a missing row from a missing value
+  checks `mine` first, as in `mine === undefined ? "no row" : mine.note`.
 - **LANG-19.** Creation requires every field without a default unless
   the field is optional. A missing field with a default takes the
   default. An explicit `null` never selects the default. An update
@@ -546,15 +550,30 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
-- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
-  fields for equality with values the handler holds is a lookup by those
-  values. Its work is the rows it returns, at any size of the collection,
-  so it is not work over a large collection under LANG-39. A handler that
-  is sent a thousand records, looks each up by its key, and changes the
-  row it finds or creates one does a thousand lookups and reads no other
-  row. The language has no operation that creates a row or replaces one
-  under a key (LANG-37): the lookup and the write that follows it are the
-  whole of it, and they are safe for the reason LANG-38 gives.
+- **LANG-126.** A `find`, a `filter` or a `some` in a handler whose
+  predicate compares fields for equality with values the handler holds is
+  a lookup by those values. The value can be a constant, the event or one
+  of its fields, a variable, a destructured parameter, a field of a row,
+  the caller's principal, or a reference to a row. The field can be
+  optional: a row without it does not match. The handler reads each value
+  once, before the lookup and also when the collection is empty. So a
+  value that is read from a removed row fails the event, whatever the
+  collection holds. The call is made on the collection itself, a field of
+  the state. A helper gets the collection itself when its first statement
+  returns the call or assigns it to a `const`, nothing else in the helper
+  uses the parameter, and the arguments after the collection are
+  constants, names or fields. Any other variable or parameter that is
+  given the collection holds a copy of its rows. The compiler reports a
+  notice at each of these calls that no index serves, also on a copy that
+  a `const` or a parameter holds. The notice says why, and what to write
+  instead. A lookup's work is the rows it returns, at any size of the
+  collection, so it is not work over a large collection under LANG-39. A
+  handler that is sent a thousand records, looks each up by its key, and
+  changes the row it finds or creates one does a thousand lookups and
+  reads no other row. The language has no operation that creates a row or
+  replaces one under a key (LANG-37): the lookup and the write that
+  follows it are the whole of it, and they are safe for the reason LANG-38
+  gives.
 - **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
   then writes nothing, and its outcome is a refusal with that reason,
   labeled as [Labels and policy](08-labels-and-policy.md#observations)
@@ -1276,7 +1295,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. An
+  result carries that of what the verb returned. A row of a list that cannot
+  be evaluated does not hold back the events of the other rows where each
+  callback reads only its own row
+  ([VIEW-110](07-queries-views-and-rules.md#rules)). An
   event that reads a session-scope or a presence field is a compile error
   (CLIENT-56). So is `once` in a handler, which sends a verb an event by
   calling it (LANG-41). The spelling is a placeholder.
@@ -1534,7 +1556,11 @@ declarations. Compiling a pattern requires no TypeScript type check.
   authoring module (LANG-91, LANG-92). The first value of a `let` with a
   written union type narrows it too. After an `if` whose guarded branch
   always ends in `return`, `throw`, `break`, or `continue`, the rest of
-  the block has the narrowing of the other branch. What is narrowed is a
+  the block has the narrowing of the other branch. Where a test leaves no
+  case, as in the last `else` of a chain over every case, the code never
+  runs and the tested value has its declared type there. The records around
+  the value stay narrowed, unless only their declared types give it another
+  case. What is narrowed is a
   variable, a parameter, or a field read from one of these through constant
   property names. An assignment to the binding ends its narrowing, unless
   the assigned value has the narrowed type too. A function expression that
@@ -1666,9 +1692,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
   (LANG-106).
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
-  `as`. The type is built from booleans, numbers, strings, literals of these,
-  arrays, tuples, records, unions of scalars, and unions of records that a
-  field with a string literal type tells apart. A `bigint` is refused at
+  `as`. The type is built from booleans, numbers, strings, `null`, literals of
+  these, arrays, tuples, records, unions of scalars, and unions of records
+  that a field with a string literal type tells apart. A `bigint` is refused at
   compilation, as is an `interface` in a union, which declares a row.
   - A value that does not match ends the event as `throw` does. In a derived
     value it is a fault, so the view that reads the value is unavailable. The
@@ -1687,8 +1713,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
     A value of a row type is refused, because it can be a reference to a
     stored row. The author copies the fields into a record. A value that can
     be absent as a whole is refused, because the result would not be a string.
-  - A type that contains `null` is refused at compilation, for reading and for
-    writing.
+  - A JSON `null` is read where the declared type has `null`, and only there
+    (LANG-97). `null` for a field declared `note?: string` does not match.
   - One text has at most 1,048,576 UTF-16 code units, 4,096 entries in one
     array or object, 32 levels of nesting, and 32 MiB of values. The message
     for a larger one names these limits. The work follows the length of the
@@ -1860,8 +1886,9 @@ implementation plan sets out.
 - **T-LANG-5. Absence.** A lookup that finds nothing, a row whose optional
   field holds no value, a row whose field holds zero and the empty string,
   and an update that omits a field are four fixtures with four different
-  results, through an outer join as well as directly. `mine?.note` over a
-  possibly absent row and a possibly empty field fails to compile.
+  results, through an outer join as well as directly. `mine?.note` gives
+  absence for the first two, `null` for a `note` that holds it, and a check
+  of `mine` tells the first two apart.
 - **T-LANG-6. Identity.** No fixture can create a row under an identity it
   chose. Creating twice gives two rows. After a row is removed and another
   is created by the same handler, nothing that referred to the first refers

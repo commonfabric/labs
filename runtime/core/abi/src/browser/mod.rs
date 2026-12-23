@@ -855,6 +855,7 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
         5 => Literal::Bytes {
             value: Bytes(blob(read)?.to_vec()),
         },
+        6 => Literal::Null,
         UNIT_LITERAL => Literal::Unit,
         8 => Literal::Array {
             elements: list(read, |read| literal(read, depth + 1))?,

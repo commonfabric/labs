@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
 mod list;
@@ -1534,6 +1535,17 @@ impl<'a> Lower<'a, '_> {
                         continue;
                     }
                     if let Some(event) = key.strip_prefix("on") {
+                        if vector {
+                            return Err(self.graph.error(
+                                &f.file,
+                                a.span,
+                                "PLAN-7",
+                                format!(
+                                    "A drawing handles no events. Put `{key}` on an element \
+                                     around it."
+                                ),
+                            ));
+                        }
                         let event = event.to_ascii_lowercase().as_str().into();
                         let e = e.get_inner_expression();
                         if matches!(e, Expression::ConditionalExpression(_)) {
@@ -1555,16 +1567,14 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
-                    if key == "style" {
+                    if key == "style" && !vector {
                         self.style(f, p, e)?
-                    } else if vector
-                        && matches!(key, "aria-label" | "aria-hidden" | "role")
-                        && let Expression::StringLiteral(s) = e.get_inner_expression()
-                    {
-                        let ty = self.ty(TypeDef::String);
-                        let value = crate::frontend::literal(s);
+                    } else if vector {
+                        let (ty, value) = drawn(e)
+                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                        let ty = self.ty(ty);
                         Attribute::Constant {
-                            value: self.constant(ty, Literal::String { value }),
+                            value: self.constant(ty, value),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -1677,6 +1687,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported attribute value")),
             };
+            if vector
+                && let Attribute::Constant { value } = value
+                && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
+                && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
+            {
+                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+            }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
             }
@@ -3426,7 +3443,7 @@ fn block_operands(
     use Operation::*;
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
         Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
@@ -3669,7 +3686,6 @@ fn block_operands(
             bindings.values_mut().for_each(visit)
         }
         ReasonOf { .. } => {}
-        Null => {}
         IntNegate { value }
         | DecimalNegate { value }
         | UnionTag { value }
@@ -3729,6 +3745,18 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a literal attribute of a drawing. The template holds a number as text.
+fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let value = match (e.get_inner_expression(), scalar(e)) {
+        (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (_, Some((_, Literal::Number { value }))) => {
+            to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
+        }
+        (_, literal) => return literal,
+    };
+    Some((TypeDef::String, Literal::String { value }))
 }
 
 /// Reads a number or a boolean written directly as a component property.
