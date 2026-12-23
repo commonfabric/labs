@@ -47,6 +47,7 @@ async fn t_read_9_and_t_effect_18() {
     let link = Delegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         scope,
         start,

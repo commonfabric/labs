@@ -5453,6 +5453,7 @@ pub(super) mod tests {
             let grant = Delegation::issue(
                 &owner,
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 Kind::ActsFor,
                 Scope::ALL,
                 start,
@@ -5496,6 +5497,7 @@ pub(super) mod tests {
             let grant = ReadDelegation::issue(
                 &SigningKey::from_seed(&[issuer; 32]),
                 signer.did().clone(),
+                Some(host.key.did().clone()),
                 ReadsFor,
                 Scope {
                     spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
