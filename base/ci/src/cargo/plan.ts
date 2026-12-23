@@ -20,8 +20,8 @@ export type PlannedTarget = Pick<
 
 /** One `cargo build` a batch runs first, and the units it is run for. */
 export interface PlannedBuild {
-  /** What follows `cargo build`. */
-  args: string[];
+  /** The binaries it builds, by name. */
+  bins: string[];
 
   /** The batch's units whose tests need what it builds. */
   units: string[];
@@ -49,12 +49,6 @@ export interface CargoPlan {
 
   /** The directory holding the workspace manifest, absolute. */
   workspace: string;
-
-  /**
-   * Every package of the suite, which the batch's build selects whatever
-   * targets it runs, so that every batch resolves features alike.
-   */
-  packages: string[];
 
   /** Arguments every `cargo` command takes, such as `--locked`. */
   cargoArgs: string[];
@@ -95,7 +89,7 @@ export function parsePlan(text: string): CargoPlan {
   const plan: unknown = JSON.parse(text);
   if (
     !isObjectNotArray(plan) || typeof plan.root !== "string" ||
-    typeof plan.workspace !== "string" || !isStringList(plan.packages) ||
+    typeof plan.workspace !== "string" ||
     !isStringList(plan.cargoArgs) || !isStringList(plan.features) ||
     !isObjectNotArray(plan.env) || !Array.isArray(plan.builds) ||
     !Array.isArray(plan.prepares) ||
@@ -116,7 +110,6 @@ export function parsePlan(text: string): CargoPlan {
   return {
     root: plan.root,
     workspace: plan.workspace,
-    packages: plan.packages,
     cargoArgs: plan.cargoArgs,
     features: plan.features,
     env,
@@ -150,12 +143,12 @@ function targetOf(target: unknown): PlannedTarget {
 /** Helper for `parsePlan()`, which reads one build step. */
 function buildOf(build: unknown): PlannedBuild {
   if (
-    !isObjectNotArray(build) || !isStringList(build.args) ||
+    !isObjectNotArray(build) || !isStringList(build.bins) ||
     !isStringList(build.units)
   ) {
     throw new Error("the Rust test plan has a build step it does not describe");
   }
-  return { args: build.args, units: build.units };
+  return { bins: build.bins, units: build.units };
 }
 
 /** Helper for `parsePlan()`, which reads one preparation. */
