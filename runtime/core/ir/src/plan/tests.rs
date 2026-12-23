@@ -2832,3 +2832,117 @@ fn a_relation_is_local_to_a_session_only_without_policies_on_its_writes() {
         assert_eq!(relation.session_local(&policies), local, "{relation:?}");
     }
 }
+
+// A policy on data names its module's rules by this digest. Rules that differ
+// in any part must not share one.
+#[test]
+fn a_policy_digest_covers_every_part_of_its_rules() {
+    let export = |symbol: &str| WitnessStep::Export {
+        symbol: symbol.into(),
+    };
+    let through =
+        |chain: Vec<WitnessStep>, to_seal| ExchangeGuard::Transformation { chain, to_seal };
+    let reader = |variable: &str| ExchangeGuard::Reader {
+        variable: variable.into(),
+    };
+    let policy = |module, symbol: &str, rules: &[(&str, ExchangeGuard)]| ModulePolicy {
+        module: [module; 32],
+        symbol: symbol.into(),
+        rules: rules
+            .iter()
+            .map(|(name, guard)| ExchangeRule {
+                name: (*name).into(),
+                guard: guard.clone(),
+            })
+            .collect(),
+    };
+    let long = "release".repeat(10);
+    let chain = vec![export("summary"), export("redact")];
+    let sealed = vec![export("summary"), WitnessStep::CustodySeal];
+    let policies = [
+        policy(1, "Release", &[("read", reader("viewer"))]),
+        policy(2, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Publish", &[("read", reader("viewer"))]),
+        policy(1, &long, &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("show", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader("member"))]),
+        policy(1, "Release", &[("read", through(chain.clone(), false))]),
+        policy(1, "Release", &[("read", through(chain.clone(), true))]),
+        policy(
+            1,
+            "Release",
+            &[("read", through(chain[..1].to_vec(), false))],
+        ),
+        policy(1, "Release", &[("read", through(sealed.clone(), false))]),
+        policy(
+            1,
+            "Release",
+            &[
+                ("read", reader("viewer")),
+                ("share", through(chain.clone(), false)),
+            ],
+        ),
+        policy(
+            1,
+            "Release",
+            &[
+                ("share", through(chain.clone(), false)),
+                ("read", reader("viewer")),
+            ],
+        ),
+    ];
+    let digests: PlanKeys<_> = policies.iter().map(|p| p.digest().unwrap()).collect();
+    assert_eq!(digests.len(), policies.len());
+
+    let both = &policies[10];
+    let named: Vec<_> = both.transformations().cloned().collect();
+    assert_eq!(named, ["summary".into(), "redact".into()]);
+    assert!(both.mentions(&"redact".into()));
+    assert!(!both.mentions(&"viewer".into()));
+
+    let unordered = vec![WitnessStep::CustodySeal, export("summary")];
+    let early = vec![
+        export("summary"),
+        WitnessStep::CustodySeal,
+        export("redact"),
+    ];
+    let deep = vec![export("summary"); 5];
+    for refused in [
+        policy(0, "Release", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[]),
+        policy(1, "", &[("read", reader("viewer"))]),
+        policy(1, "Release", &[("", reader("viewer"))]),
+        policy(1, "Release", &[("read", reader(""))]),
+        policy(1, "Release", &[("read", through(vec![], false))]),
+        policy(1, "Release", &[("read", through(unordered, false))]),
+        policy(1, "Release", &[("read", through(early, false))]),
+        policy(1, "Release", &[("read", through(deep, false))]),
+    ] {
+        assert_eq!(refused.digest(), None, "{refused:?}");
+    }
+}
+
+#[test]
+fn only_a_module_policy_atom_refers_to_a_module() {
+    let atom = PolicyAtom {
+        kind: atom_kind::MODULE_POLICY,
+        parameters: vec![
+            AtomParameter::Digest { bytes: [1; 32] },
+            AtomParameter::Text {
+                value: "Release".into(),
+            },
+            AtomParameter::Digest { bytes: [2; 32] },
+        ],
+        guards: PlanTable::new(),
+        evidence: PlanTable::new(),
+    };
+    let reference = (&[1; 32], &"Release".into(), &[2; 32]);
+    assert_eq!(atom.module_reference(), Some(reference));
+
+    let mut other = atom.clone();
+    other.kind = atom_kind::AUTHORED_BY;
+    assert_eq!(other.module_reference(), None);
+    let mut short = atom;
+    short.parameters.pop();
+    assert_eq!(short.module_reference(), None);
+}

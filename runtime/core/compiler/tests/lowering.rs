@@ -2106,6 +2106,89 @@ fn svg_geometry_requires_static_attributes() {
 }
 
 #[test]
+fn native_elements_take_language_and_accessibility_attributes() {
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        type State={{n:number;open:boolean;tongue:string;tab:"one"|"two"}};
+        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    for content in [
+        r#"<h1 lang="pl" dir="ltr">Dzień dobry</h1>"#,
+        r#"<p lang={s.tongue} dir={s.open ? "rtl" : undefined}>{s.tongue}</p>"#,
+        r#"<span aria-hidden="true">*</span>"#,
+        r#"<span aria-hidden>*</span>"#,
+        r#"<span aria-hidden={s.open}>*</span>"#,
+        r#"<button aria-expanded={s.open} aria-controls="list" aria-describedby="hint">List</button>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : undefined}>One</a>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : false}>One</a>"#,
+        r#"<div role="progressbar" aria-valuemin={0} aria-valuenow={s.n} aria-valuetext={`${s.n} of 9`}/>"#,
+        r#"<div role="status" aria-live="polite" aria-atomic="true">{s.n}</div>"#,
+        r#"<div role="checkbox" aria-checked="mixed"/>"#,
+        r#"<div role="heading" aria-level={2}>Part</div>"#,
+        r#"<input aria-labelledby="name" aria-invalid={s.open} aria-required="true"/>"#,
+        r#"<svg aria-hidden="true"/>"#,
+        r#"<svg aria-hidden/>"#,
+        r#"<svg aria-hidden={true}><path aria-hidden={false} d="M0 0"/></svg>"#,
+        r#"<svg role="img" aria-label="Full moon"><circle r="4"/></svg>"#,
+        r#"<svg role={"img"} aria-label={"Full moon"}/>"#,
+        r#"<svg aria-hidden={"true"}/>"#,
+        r#"<button aria-hidden={false}>Add</button>"#,
+        r#"<cf-cfc-render-boundary maxConfidentiality={[]}>
+            <div role="heading" aria-level={2}>Part</div>
+        </cf-cfc-render-boundary>"#,
+    ] {
+        accepted(&view(content));
+    }
+    for (content, message) in [
+        (r#"<p dir="up"/>"#, "is not assignable"),
+        (r#"<p lang={s.n}/>"#, "is not assignable"),
+        (r#"<p aria-hidden="yes"/>"#, "is not assignable"),
+        (r#"<p aria-live="loud"/>"#, "is not assignable"),
+        (r#"<p aria-level="two"/>"#, "is not assignable"),
+        (r#"<p aria-owns="other"/>"#, "invalid attribute aria-owns"),
+        (
+            r#"<div role="dialog" aria-modal="true"/>"#,
+            "invalid attribute aria-modal",
+        ),
+        (r#"<p aria-lable="Name"/>"#, "invalid attribute aria-lable"),
+        (r#"<cf-text lang="pl"/>"#, "invalid attribute lang"),
+        (r#"<svg lang="pl"/>"#, "invalid attribute lang"),
+        (
+            r#"<button aria-hidden="true">Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<button aria-hidden={s.open}>Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<svg aria-expanded="true"/>"#,
+            "invalid attribute aria-expanded",
+        ),
+        (
+            "<svg aria-hidden={s.open}/>",
+            "write `aria-hidden` on `svg` as a literal",
+        ),
+        (
+            "<svg><path aria-label={s.tongue}/></svg>",
+            "write `aria-label` on `path` as a literal",
+        ),
+        (
+            r#"<svg role="button"/>"#,
+            "`svg` takes the role `img`, `none` or `presentation`",
+        ),
+    ] {
+        let diagnostic = refused(&view(content), "Type error");
+        assert!(
+            diagnostic.message.contains(message),
+            "{content}: {diagnostic:?}"
+        );
+    }
+}
+
+#[test]
 fn svg_numbers_are_finite_decimals() {
     let svg = |content: &str| {
         request(&format!(
