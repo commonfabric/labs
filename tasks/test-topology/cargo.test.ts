@@ -13,7 +13,10 @@ describe("cargo", () => {
       const [suite] = await loadCargoSuites(ROOT);
       expect(suite?.id).toBe("ci-cargo");
       expect(suite?.needs).toEqual(["deno", "cargo"]);
-      expect(suite?.units).toEqual(["base/ci/test/cargo/cargo-suite.test.ts"]);
+      expect(suite?.units).toEqual([
+        "base/ci/test/cargo/cargo-suite.test.ts",
+        "base/ci/test/cargo/modules.test.ts",
+      ]);
     });
 
     it("returns the runtime's suites, each crate measured by its own targets", async () => {
@@ -77,6 +80,10 @@ describe("cargo", () => {
       expect(checks).toContain("native-compiler-agreement");
       expect(checks.filter((name) => /^cargo-(fmt|clippy)/.test(name)))
         .toEqual([]);
+      // A source file changes no lockfile, and a crate's manifest can.
+      expect(checks).not.toContain("review-lockfile");
+      expect(reached("cargo-checks", "runtime/core/oplib/Cargo.toml"))
+        .toContain("review-lockfile");
     });
 
     it("gives each crate's coverage member its counted Rust files alone", async () => {

@@ -101,45 +101,144 @@ fn number_input(value: &Json) -> Option<f64> {
 }
 
 pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
-    Ok(match value {
-        Value::Unit => Json::Null,
-        Value::Bool(v) => json!(v),
-        Value::Number(n) => number_output(f64::from_bits(*n)),
-        Value::Int(n) => json!(n),
-        Value::Text(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => json!(text),
-            Err(_) => json!({"utf16": unpaired_units(bytes)?}),
-        },
-        Value::Bytes(bytes) | Value::Opaque(bytes) => json!(hex::encode(bytes)),
-        Value::Ref(id) => json!(at(base, Entity::Row(*id), vec![])?.to_string()),
-        Value::Enum(n) => json!(n),
-        Value::Decimal { coefficient, scale } => json!({"coefficient":coefficient,"scale":scale}),
-        Value::Array(a) => Json::Array(
-            a.iter()
-                .map(|v| {
-                    Ok(v.as_ref()
-                        .map(|v| output(v, base))
-                        .transpose()?
-                        .unwrap_or_default())
-                })
-                .collect::<Result<_>>()?,
-        ),
-        Value::Record(fields) => Json::Object(
-            fields
-                .iter()
-                .map(|(k, v)| Ok((k.to_string(), output(v, base)?)))
-                .collect::<Result<_>>()?,
-        ),
-        Value::Union(tag, value) => {
-            json!({"tag":tag,"value":value.as_ref().map(|v|output(v,base)).transpose()?})
-        }
-        Value::Vector(v) => json!(v),
-        Value::Blob(v) => {
-            json!({"hash":hex::encode(v.hash),"mediaType":v.media_type,"size":v.size})
-        }
-    })
+    NameBudget::default().output_as(value, base, None)
 }
 
+/// One small value can reference a long name many times. Share the
+/// expansion limit across all rows, nested fields and cases in a delivery.
+pub(crate) struct NameBudget(usize);
+impl Default for NameBudget {
+    fn default() -> Self {
+        Self(commonfabric_core_protocol::MAX_FRAME_BYTES)
+    }
+}
+impl NameBudget {
+    fn copy(&mut self, name: &str) -> Result<String> {
+        self.0 = self
+            .0
+            .checked_sub(name.len())
+            .ok_or("Expanded names exceed the frame limit")?;
+        Ok(name.to_owned())
+    }
+    /// Nested record fields use dense positions. Top-level columns have permanent
+    /// IDs, and a description can list them in any order.
+    pub(crate) fn column<'a>(
+        &mut self,
+        schema: Option<&'a Type>,
+        id: u32,
+    ) -> Result<(String, Option<&'a Type>)> {
+        if let Some(Type::Record(fields)) = schema
+            && let Some(field) = fields
+                .get(id as usize)
+                .filter(|field| field.id == id)
+                .or_else(|| fields.iter().find(|field| field.id == id))
+        {
+            return Ok((self.copy(&field.name)?, Some(&field.ty)));
+        }
+        Ok((id.to_string(), None))
+    }
+
+    pub(crate) fn output_as(
+        &mut self,
+        value: &Value,
+        base: &Address,
+        mut schema: Option<&Type>,
+    ) -> Result<Json> {
+        while let Some(Type::Optional(inner)) = schema {
+            schema = Some(inner);
+        }
+        Ok(match value {
+            Value::Unit => Json::Null,
+            Value::Bool(v) => json!(v),
+            Value::Number(n) => number_output(f64::from_bits(*n)),
+            Value::Int(n) => json!(n),
+            Value::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => json!(text),
+                Err(_) => json!({"utf16": unpaired_units(bytes)?}),
+            },
+            Value::Bytes(bytes) | Value::Opaque(bytes) => json!(hex::encode(bytes)),
+            Value::Ref(id) => json!(at(base, Entity::Row(*id), vec![])?.to_string()),
+            Value::Enum(n) => {
+                if let Some(Type::Union(cases)) = schema
+                    && let Some(case) = cases.iter().find(|case| case.id == *n)
+                {
+                    Json::String(self.copy(&case.name)?)
+                } else {
+                    json!(n)
+                }
+            }
+            Value::Decimal { coefficient, scale } => {
+                json!({"coefficient":coefficient,"scale":scale})
+            }
+            Value::Array(a) => Json::Array(
+                a.iter()
+                    .map(|v| {
+                        Ok(v.as_ref()
+                            .map(|v| {
+                                self.output_as(
+                                    v,
+                                    base,
+                                    match schema {
+                                        Some(Type::Array(element)) => Some(element),
+                                        _ => None,
+                                    },
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or_default())
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            Value::Record(fields) => {
+                let mut decoded = serde_json::Map::new();
+                for (&id, child) in fields {
+                    let (name, ty) = self.column(schema, id)?;
+                    if decoded
+                        .insert(name, self.output_as(child, base, ty)?)
+                        .is_some()
+                    {
+                        return Err("Ambiguous record field name".into());
+                    }
+                }
+                Json::Object(decoded)
+            }
+            Value::Union(tag, value) => {
+                // A call takes `null` and the other values of `T | null` without
+                // the name of a case.
+                let unnamed = |case: &&Field| case.id == *tag;
+                let null = match schema {
+                    Some(Type::Union(cases)) => cases.iter().find(|case| case.ty.is_null()),
+                    _ => None,
+                };
+                let beside = schema.and_then(Type::beside_null);
+                if null.filter(unnamed).is_some() {
+                    Json::Null
+                } else if let (Some(case), Some(value)) = (beside.filter(unnamed), value) {
+                    self.output_as(value, base, Some(&case.ty))?
+                }
+                // A named case has the form a call takes.
+                else if let Some(Type::Union(cases)) = schema
+                    && let Some(case) = cases.iter().find(|case| case.id == *tag)
+                {
+                    let name = self.copy(&case.name)?;
+                    match value {
+                        Some(v) => {
+                            let payload = self.output_as(v, base, Some(&case.ty))?;
+                            Json::Object([(name, payload)].into_iter().collect())
+                        }
+                        None => Json::String(name),
+                    }
+                } else {
+                    json!({"tag":tag,"value":value.as_ref().map(|v|self.output_as(v,base,None)).transpose()?})
+                }
+            }
+            Value::Vector(v) => json!(v),
+            Value::Blob(v) => {
+                json!({"hash":hex::encode(v.hash),"mediaType":v.media_type,"size":v.size})
+            }
+        })
+    }
+}
 pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
     json!({"id":entry.id,"label":entry.label})
 }
@@ -191,6 +290,15 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
         }
         _ => return Err("Expected full event reply".into()),
     })
+}
+
+/// The case that a value written without a case name belongs to. JSON null
+/// needs no name in any union, and the other values of `T | null` need none.
+fn unnamed_case<'a>(union: &'a Type, v: &Json) -> Option<&'a Field> {
+    match union {
+        Type::Union(cases) if v.is_null() => cases.iter().find(|f| f.ty.is_null()),
+        _ => union.beside_null(),
+    }
 }
 
 fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Json)>> {
@@ -335,7 +443,7 @@ async fn input(
         },
         Type::Opened(_) => return Err(invalid().into()),
         Type::Optional(t) => {
-            if v.is_null() {
+            if v.is_null() && !t.admits_null() {
                 Input::Undefined
             } else {
                 Input::Some(Box::new(
@@ -384,6 +492,12 @@ async fn input(
             }
         }
         Type::Union(fs) => {
+            if let Some(f) = unnamed_case(t, v) {
+                return Ok(Input::Union {
+                    tag: f.id,
+                    payload: Box::new(Box::pin(input(client, instances, &f.ty, v, base)).await?),
+                });
+            }
             if v.as_object().is_some_and(|object| object.len() != 1) {
                 return Err(invalid().into());
             }
@@ -670,6 +784,129 @@ mod tests {
             binding(&json!([{"2":true}])).unwrap(),
             Value::Array(vec![Some(Value::Record([(2, Value::Bool(true))].into()))])
         );
+    }
+
+    #[test]
+    fn a_nullable_argument_needs_no_case_name() {
+        let case = |id, name: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(name.into()),
+        };
+        let [null, text, flag] = [case(0, "null"), case(1, "string"), case(2, "bool")];
+        let found = |cases: &[&Field], v: Json| {
+            let union = Type::Union(cases.iter().map(|case| (*case).clone()).collect());
+            unnamed_case(&union, &v).map(|f| f.id)
+        };
+
+        assert_eq!(found(&[&null, &text], Json::Null), Some(0));
+        assert_eq!(found(&[&null, &text], json!("2026-01-02")), Some(1));
+
+        assert_eq!(found(&[&null, &text, &flag], Json::Null), Some(0));
+        assert_eq!(
+            found(&[&null, &text, &flag], json!({"1": "2026-01-02"})),
+            None
+        );
+
+        assert_eq!(found(&[&text, &flag], Json::Null), None);
+    }
+
+    #[test]
+    fn a_delivery_charges_repeated_field_and_literal_names() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let field = |name: &str, ty| Field {
+            id: 0,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        };
+        let status = Type::Union(vec![field("open", Type::Scalar("unit".into()))]);
+        let schema = Type::Array(Box::new(Type::Record(vec![field("status", status)])));
+        let item = Value::Record([(0, Value::Enum(0))].into());
+        let rows = Value::Array(vec![Some(item.clone()), Some(item)]);
+        let mut budget = NameBudget(20);
+        assert_eq!(
+            budget.output_as(&rows, &base, Some(&schema))?,
+            json!([{"status":"open"},{"status":"open"}])
+        );
+        assert_eq!(budget.0, 0);
+        assert!(budget.output_as(&rows, &base, Some(&schema)).is_err());
+        assert!(
+            NameBudget(19)
+                .output_as(&rows, &base, Some(&schema))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_case_has_the_form_a_call_takes() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let field = |id, name: &str, ty| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        };
+        let done = Type::Record(vec![field(0, "by", Type::Scalar("string".into()))]);
+        let schema = Type::Union(vec![
+            field(3, "open", Type::Scalar("unit".into())),
+            field(5, "done", done),
+        ]);
+        let done = Value::Record([(0, Value::Text(b"Ada".to_vec()))].into());
+        let done = Value::Union(5, Some(Box::new(done)));
+        let mut names = NameBudget::default();
+        assert_eq!(
+            names.output_as(&done, &base, Some(&schema))?,
+            json!({"done":{"by":"Ada"}})
+        );
+        assert_eq!(
+            names.output_as(&Value::Union(3, None), &base, Some(&schema))?,
+            json!("open")
+        );
+        assert_eq!(
+            names.output_as(&done, &base, None)?,
+            json!({"tag":5,"value":{"0":"Ada"}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn null_and_the_value_beside_it_print_without_a_case_name() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let case = |id: u32, ty: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(ty.into()),
+        };
+        let mut names = NameBudget::default();
+        let mut print = |cases: &[Field], tag, value: Option<Value>| {
+            let value = Value::Union(tag, value.map(Box::new));
+            names.output_as(&value, &base, Some(&Type::Union(cases.to_vec())))
+        };
+        let [null, text, flag, unit] = [
+            case(0, "null"),
+            case(1, "string"),
+            case(2, "bool"),
+            case(1, "unit"),
+        ];
+        let milk = || Some(Value::Text(b"milk".to_vec()));
+        let two = [null.clone(), text.clone()];
+        assert_eq!(print(&two, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&two, 1, milk())?, json!("milk"));
+        // Three cases need their names, and `null` does not.
+        let three = [null.clone(), text, flag];
+        assert_eq!(print(&three, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&three, 1, milk())?, json!({"1":"milk"}));
+        // A case without a value is known only by its name.
+        assert_eq!(print(&[null, unit], 1, None)?, json!("1"));
+        Ok(())
     }
 
     #[test]

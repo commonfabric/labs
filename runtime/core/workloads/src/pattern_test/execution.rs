@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::{Session, resolve_readers},
+    cfc::{self, Session, resolve_readers},
     client::views,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
@@ -27,6 +27,66 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
+
+/// Starts the failure of a view with a declaration that no style can hold.
+pub(super) const REFUSED_STYLE: &str = "a style holds a refused declaration:";
+
+/// Returns a refused declaration that a computed style on the page of `view`
+/// holds. A style in a branch that is not shown does not count.
+fn refused_style(
+    plan: &ExecutablePlan,
+    delivered: &views::Delivered,
+    view: ViewId,
+) -> Option<String> {
+    let rows = |view: ViewId, slot| {
+        let output = delivered.get(&(plan.views[&view].query, slot));
+        output.into_iter().flat_map(|output| &output.rows)
+    };
+    let root = plan.views[&view].template?;
+    let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
+    while let Some((row, id)) = shown.pop() {
+        let template = &plan.templates[&id];
+        for hole in template.holes.values() {
+            if hole.sink != SinkClass::Style {
+                continue;
+            }
+            let style = row.field(hole.field).ok();
+            let style = style.and_then(|style| cfc::disclosure_text(plan, hole.ty, style));
+            if let Some(style) = style
+                && let Some(refused) = commonfabric_core_verify::refused_declaration(&style)
+            {
+                return Some(refused.trim().to_owned());
+            }
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    let selector = row.field(template.holes[selector].field).ok()?;
+                    let Some(arm) = controls::selected_arm(selector).ok()? else {
+                        continue;
+                    };
+                    shown.extend(arms.get(&arm).or(default.as_ref()).map(|&arm| (row, arm)));
+                }
+                TemplateNode::List {
+                    view, item, window, ..
+                } => {
+                    let slot = views::window_id(plan, window).ok()?;
+                    shown.extend(rows(*view, slot).map(|row| (row, *item)));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
@@ -723,6 +783,8 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
+        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
+            .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -776,12 +838,37 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(views::Delivered, Snapshot)> {
-        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
-            return Err("read refused: not-found".into());
-        }
+        self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
         self.demand(actor, index, view, &mut snap)?;
+        let delivered = self.delivered(index, view, params, &snap)?;
+        Ok((delivered, snap))
+    }
+
+    fn check_readable(&self, actor: usize) -> Result<()> {
+        if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
+            return Err("read refused: not-found".into());
+        }
+        Ok(())
+    }
+
+    /// Evaluates `view` for `actor` as its state stands, without the rules and
+    /// requests that a read of the view causes.
+    pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
+        self.check_readable(actor)?;
+        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.delivered(index, view, None, &snap).map(|_| ())
+    }
+
+    /// Evaluates `view` over `snap` as the server delivers it.
+    fn delivered(
+        &mut self,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+        snap: &Snapshot,
+    ) -> Result<views::Delivered> {
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
         let mut args = vec![];
@@ -851,7 +938,7 @@ impl Runner<'_> {
             }
             evaluator.query_bindings = Some(&inputs);
             let mut output =
-                evaluator.query(query, &args, &mut self.labels, FUEL, &mut counters)?;
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
             if let Some(window) = window {
                 output = evaluator.template_window(
                     query,
@@ -889,19 +976,23 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            views::check(
+            if let Err(error) = views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            )
-            .map_err(|e| format!("display refused: {e:?}"))?;
+            ) {
+                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+                return Err(match refused_style(&plan, &delivered, view) {
+                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
+                    None => format!("display refused: {error:?}"),
+                });
+            }
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-        Ok((delivered, snap))
+        views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
 
     pub(super) fn read(
@@ -1051,6 +1142,19 @@ impl Runner<'_> {
                 _,
                 Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
             ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (
+                TypeDef::Union { cases },
+                Shape::Union(shapes),
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => {
+                let (tag, ty) = value::nullable_case(&plan, cases, false)
+                    .ok_or("unsupported union argument")?;
+                let shape = shapes.get(tag as usize).ok_or("missing union case")?;
+                Value::Union {
+                    tag,
+                    payload: self.event_value(actor, index, ty, shape, expr)?,
+                }
+            }
             (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
                 let element = *element;
                 Value::Array(
@@ -1120,7 +1224,13 @@ impl Runner<'_> {
         row_type: TypeId,
         expr: &Expr,
     ) -> Result<Datum> {
-        let Expr::Index(list, position) = expr else {
+        let mut row = expr;
+        let mut path = Vec::new();
+        while let Expr::Field(source, name) = row {
+            path.push(name);
+            row = source;
+        }
+        let Expr::Index(list, position) = row else {
             return Err("expected a row from read".into());
         };
         let Expr::Read(target, parameters) = &**list else {
@@ -1145,6 +1255,86 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
+        // A keyed view can explicitly export a row handle alongside its
+        // display columns. Only a delivered reference to this row type fits.
+        if !path.is_empty() {
+            let sequence = plan.interface.sequences.contains(&view);
+            let column = if sequence {
+                let name = path.pop().unwrap();
+                out.fields
+                    .values()
+                    .find(|column| text(&column.name.current) == *name)
+            } else {
+                out.fields
+                    .values()
+                    .find(|column| column.name.current == out.name.current)
+            }
+            .ok_or("expected an exported column")?;
+            let field = column.field;
+            let mut ty = column.ty.ty;
+            if !sequence {
+                let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+                    return Err("expected an array export".into());
+                };
+                ty = element;
+            }
+            let mut indices = Vec::new();
+            for name in path.into_iter().rev() {
+                let TypeDef::Record { fields } = &plan.types[ty.0 as usize] else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                let id = plan
+                    .interface
+                    .record_names
+                    .get(&ty)
+                    .and_then(|names| names.iter().position(|n| text(n) == *name))
+                    .ok_or("missing row reference field")? as u32;
+                indices.push(id);
+                ty = fields[&id].ty;
+            }
+            if !matches!(plan.types[ty.0 as usize], TypeDef::Reference {
+                kind: RefKind::RowRef{row_type:ty}
+            } if ty == row_type)
+            {
+                return Err("expected an exported row reference".into());
+            }
+            let (output, _) = self.query(actor, index, view, params)?;
+            let row = output
+                .rows
+                .get(if sequence { i } else { 0 })
+                .ok_or("missing row")?;
+            let mut value = row.field(field).map_err(debug)?;
+            let mut membership = self
+                .labels
+                .join_ids(&output.existence, &row.record.label)
+                .map_err(debug)?;
+            if !sequence {
+                let Value::Array(items) = &*value.value else {
+                    return Err("expected an array export".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = items.get(i).ok_or("missing row")?;
+            }
+            for id in indices {
+                let Value::Record(fields) = &*value.value else {
+                    return Err("expected a record on the path to a row reference".into());
+                };
+                membership = self
+                    .labels
+                    .join_ids(&membership, &value.label)
+                    .map_err(debug)?;
+                value = fields.get(&id).ok_or("missing row reference field")?;
+            }
+            let mut reference = value.clone();
+            reference.label = self
+                .labels
+                .observe(&reference.label, &membership)
+                .map_err(debug)?;
+            return Ok(reference);
+        }
         let view_def = &plan.views[&view];
         let scanned = (view_def.row_type == row_type).then(|| {
             let query = &plan.queries[&view_def.query];
@@ -1271,6 +1461,10 @@ impl Runner<'_> {
         };
         if !space::admit_sender_verb(role, declared, true) {
             return Ok(refused(ReasonClass::Policy));
+        }
+        // An event with an unavailable argument is refused (VIEW-84).
+        if arg.reason().is_some() {
+            return Ok(refused(ReasonClass::Invalid));
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
@@ -1581,6 +1775,7 @@ impl Runner<'_> {
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
+        let mut first = vec![];
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
@@ -1589,7 +1784,7 @@ impl Runner<'_> {
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
-                pending.prepare(&mut self.store, principal).map_err(debug)?;
+                first = pending.prepare(&mut self.store, principal).map_err(debug)?;
                 Some((pending, state))
             } else {
                 changes.clear();
@@ -1835,7 +2030,8 @@ impl Runner<'_> {
                     .chain(deletes.iter().map(|(rel, _)| rel))
                     .any(|r| plan.relations[&r.relation].scope == scope)
             };
-            positions.space = durable.space_position + u64::from(changed(Scope::PerSpace));
+            positions.space =
+                durable.space_position + u64::from(!first.is_empty() || changed(Scope::PerSpace));
             positions.user = changed(Scope::PerUser).then(|| {
                 durable
                     .partition_positions
@@ -1877,6 +2073,7 @@ impl Runner<'_> {
                 .collect();
             overlay.upserts.push((rel, stored));
         }
+        overlay.upserts.extend(first);
         let mut options = BatchOptions {
             coarse_time_ms: self.time,
             ..Default::default()
@@ -1928,6 +2125,12 @@ impl Runner<'_> {
         .map_err(|e| format!("commit: {e:?}"))?;
         if report.outcomes[0].1.applied() {
             if let Some(state) = created {
+                if instance.children.sends_events(&state) {
+                    self.rules.note(
+                        "`cf test` runs no event of an instance that a handler created, so its `once` and `agent` calls sent nothing"
+                            .into(),
+                    );
+                }
                 instance.children.insert(state);
             }
             let rows = instance.sessions.entry(actor).or_default();
@@ -1988,15 +2191,19 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
+    compile_modules(&[("main.tsx", pattern), ("main.test.ts", test)])
+}
+
+#[cfg(test)]
+fn compile_modules(modules: &[(&str, &str)]) -> TestPlan {
     use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 
     compile_test_bundle(&CompileRequest {
         entry: "main.test.ts".into(),
-        modules: [
-            ("main.tsx".into(), pattern.into()),
-            ("main.test.ts".into(), test.into()),
-        ]
-        .into(),
+        modules: modules
+            .iter()
+            .map(|&(path, source)| (path.into(), source.into()))
+            .collect(),
         lock: None,
         lock_mode: LockMode::Init,
         edits: Default::default(),
@@ -2119,6 +2326,211 @@ export const add = test("create a row", t => {
     assert_eq!(actual.fuel_label, expected.fuel_label);
 }
 
+// The executors stage the first rows as plain data. The host that commits the
+// creation reads the lists from it (DATA-32).
+#[test]
+fn both_engines_stage_the_first_rows_of_a_new_instance() {
+    use commonfabric_core_reference::plan_exec as reference;
+
+    macro_rules! shape {
+        ($name:ident, $module:path) => {
+            fn $name(value: &$module, public: &TimedLabel) -> String {
+                use $module as V;
+                let inner = |v: &V| $name(v, public);
+                match value {
+                    V::Record(fields) => fields
+                        .iter()
+                        .map(|(id, v)| {
+                            assert_eq!(v.label, *public);
+                            format!("{id}={}", inner(&v.value))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    V::Array(items) => items
+                        .iter()
+                        .map(|v| {
+                            assert_eq!(v.label, *public);
+                            format!("[{}]", inner(&v.value))
+                        })
+                        .collect(),
+                    V::Some(v) => format!("some {}", inner(&v.value)),
+                    V::Text(v) => text(v),
+                    V::Bool(v) => v.to_string(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+    }
+    shape!(actual_shape, Value);
+    shape!(expected_shape, reference::Value);
+
+    let plan = compile_scenario(
+        r#"import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; done: Default<boolean, false>; by?: string }
+export const Card = pattern((s: PatternState<{ lines: Default<Line[], []> }>) => ({ total: s.lines.length, [UI]: <p>card</p> }));
+type Ref = InstanceRef<{ total: number }>;
+type State = { cards: { card: Ref }[] };
+const add = handler<{ more: boolean }, State>(({ more }, s) => {
+  const card: Ref = Card({ lines: [{ text: "one" }, { text: "two", done: more, by: "Bo" }] });
+  s.cards.push({ card });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.cards.map(c => c.card.total) }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("create a card", t => {
+  const ada = t.owner("Ada");
+  const app = List({ cards: [] });
+  return [ada.sends(app.add, { more: true }), ada.sees(app.totals, [2])];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    for step in &plan.tests[0].steps {
+        runner.step(&step.action).unwrap();
+    }
+    let snap = runner.snapshot(0, 0).unwrap();
+    let decl = runner.instances[0].declaration(1).unwrap();
+    let handler = decl.handler("add").unwrap();
+    let cards = decl.relation("cards").unwrap();
+    let card = decl.field(cards, "card").unwrap();
+    let (&site, _) = decl.plan.sub_plans.first_key_value().unwrap();
+    let argument = decl.plan.handlers[&handler].argument_row_type;
+    let TypeDef::Row { fields } = &decl.plan.types[argument.0 as usize] else {
+        panic!("expected an event row");
+    };
+    let more = fields.first_key_value().unwrap().0.0;
+    let state: Vec<_> = decl.plan.handlers[&handler]
+        .state
+        .values()
+        .copied()
+        .collect();
+    let labels = &mut runner.labels;
+    let public = labels.public();
+
+    let world = World {
+        destinations: [
+            Destination::Membership(cards),
+            Destination::Field(cards, card),
+            Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        inputs: snap.world.inputs.clone(),
+        ..Default::default()
+    };
+    let oracle = reference::World {
+        destinations: [
+            reference::Destination::Membership(cards),
+            reference::Destination::Field(cards, card),
+            reference::Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, reference::WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        ..Default::default()
+    };
+    // The handler receives its collection as a handle, which neither
+    // executor reads for this body.
+    let mut events = vec![Datum::new(
+        Value::Record([(more, Datum::new(Value::Bool(true), public.clone()))].into()),
+        public.clone(),
+    )];
+    let mut inputs = vec![reference::Datum::new(
+        reference::Value::Record(
+            [(
+                more,
+                reference::Datum::new(reference::Value::Bool(true), public.clone()),
+            )]
+            .into(),
+        ),
+        public.clone(),
+    )];
+    for input in state {
+        let id = world.inputs[&input].0.id;
+        events.push(Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+            public.clone(),
+        ));
+        inputs.push(reference::Datum::new(
+            reference::Value::Reference(reference::Reference::Handle(id)),
+            public.clone(),
+        ));
+    }
+    let actual = Evaluator::new(
+        &decl.plan,
+        &world,
+        &snap.session,
+        &snap.identity,
+        &Map::new(),
+        &Map::new(),
+    )
+    .trace_handler(handler, events, 1, labels, FUEL)
+    .unwrap();
+    let expected = reference::interpret_handler(
+        decl.plan.executable(),
+        handler,
+        inputs,
+        &reference::Environment {
+            origin: Default::default(),
+            world: &oracle,
+            clearance: snap.session.clearance(),
+            reader: None,
+            library: &Map::new(),
+            identity: &snap.identity,
+            ingress: 1,
+        },
+        labels,
+        FUEL,
+    )
+    .unwrap();
+    assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
+    assert_eq!((actual.changes.len(), expected.changes.len()), (2, 2));
+    let (
+        Change::CreateInstance { target, instance },
+        reference::Change::CreateInstance {
+            target: other,
+            instance: created,
+        },
+    ) = (&actual.changes[0].change, &expected.changes[0].change)
+    else {
+        panic!("expected an instance creation");
+    };
+    let (
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }),
+        reference::Value::Reference(reference::Reference::Pattern {
+            bindings: others, ..
+        }),
+    ) = (&*target.value, &*other.value)
+    else {
+        panic!("expected a pattern reference");
+    };
+    assert_eq!((bindings.len(), others.len()), (1, 1));
+    let (input, value) = bindings.first_key_value().unwrap();
+    let first = actual_shape(&value.value, &public);
+    assert_eq!(first, expected_shape(&others[input].value, &public));
+    for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
+        assert!(first.contains(part), "{first}");
+    }
+    assert_eq!(target.label, other.label);
+    assert_eq!(instance.label, created.label);
+    let (
+        Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+        reference::Value::Reference(reference::Reference::Handle(other)),
+    ) = (&*instance.value, &*created.value)
+    else {
+        panic!("expected an instance handle");
+    };
+    assert_eq!(id, other);
+    assert_eq!(actual.fuel_used, expected.fuel_used);
+    assert_eq!(actual.fuel_label, expected.fuel_label);
+}
+
 #[test]
 fn projection_faults_only_when_the_void_guard_throws() {
     let plan = compile_scenario(
@@ -2144,6 +2556,152 @@ export const check = test("guard a projection", t => {
         runner.step(&test.steps[1].action).unwrap_err(),
         "query refused: Refused"
     );
+}
+
+#[test]
+fn a_failed_value_carries_the_label_of_what_it_read() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    let plan = compile_scenario(
+        r#"import { type Confidential, isUnavailable, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  open: string;
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const first = (code: string): string => {
+  if (code === "") throw new Error("empty");
+  return code.slice(0, 1);
+};
+export default pattern((s: PatternState<State>) => ({
+  code: first(s.code),
+  state: isUnavailable(first(s.code)) ? "failed" : "fine",
+  open: s.open.slice(0, 1),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("read a code", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const lin = t.reader("Lin");
+  const failed = App({ staff: [sam], open: "xy", code: "" });
+  const fine = App({ staff: [sam], open: "xy", code: "ab" });
+  return [
+    sam.sees(failed.open, "x"),
+    sam.sees(failed.state, "failed"),
+    sam.sees(fine.code, "a"),
+    lin.sees(failed.code, "a"),
+    lin.sees(fine.code, "a"),
+    lin.sees(failed.open, "x"),
+    lin.sees(fine.open, "x"),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps[..3] {
+        runner.step(&step.action).unwrap();
+    }
+    // A viewer who may not read the code is told the same in both cases
+    // (VIEW-83).
+    let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
+    assert_eq!(refused, ["query refused: Refused"; 2]);
+    for step in [5, 6] {
+        runner.step(&test.steps[step].action).unwrap();
+    }
+    let mut read = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("code").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("code"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        output.rows[0].field(field).unwrap().clone()
+    };
+    let [failed, fine] = [read(0), read(1)];
+    assert_eq!(*failed.value, Value::Reason(UnavailableReason::Error));
+    assert_eq!(*fine.value, Value::Text("a".into()));
+    let shown = |label| {
+        runner
+            .labels
+            .resolve(label)
+            .unwrap()
+            .confidentiality()
+            .to_vec()
+    };
+    assert_eq!(shown(&failed.label), shown(&fine.label));
+    assert!(!shown(&failed.label).is_empty());
+}
+
+#[test]
+fn a_guard_on_a_child_that_failed_as_a_whole_has_the_label_of_the_child() {
+    let plan = compile_modules(&[
+        (
+            "door.tsx",
+            r#"import { type Confidential, pattern, type PatternState,
+  type Principal, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  staff: Principal[];
+  code: Confidential<string, readonly [UserRole<"staff">]>;
+};
+const check = (code: string): void => {
+  if (code === "") throw new Error("empty");
+};
+export const Door = pattern((s: PatternState<State>) => {
+  check(s.code);
+  return { ok: true };
+});"#,
+        ),
+        (
+            "main.tsx",
+            r#"import { type InstanceRef, isUnavailable, pattern, type PatternState }
+  from "@commonfabric/pattern-language";
+type Door = { ok: boolean };
+export default pattern((s: PatternState<{ door: InstanceRef<Door> }>) => ({
+  state: isUnavailable(s.door.ok) ? "failed" : "fine",
+}));"#,
+        ),
+        (
+            "main.test.ts",
+            r#"import { test } from "@commonfabric/pattern-language/test";
+import { Door } from "./door.tsx";
+import App from "./main.tsx";
+export const check = test("ask about a door", t => {
+  const ada = t.owner("Ada");
+  const sam = t.writer("Sam");
+  const shut = Door({ staff: [sam], code: "" });
+  const open = Door({ staff: [sam], code: "ab" });
+  const failed = App({ door: shut });
+  const fine = App({ door: open });
+  return [sam.sees(failed.state, "failed"), sam.sees(fine.state, "fine")];
+});"#,
+        ),
+    ]);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let mut label = |index: usize| {
+        let decl = runner.instances[index].declaration(0).unwrap();
+        let view = decl.output("state").unwrap();
+        let fields = &decl.plan.interface.outputs[&view].fields;
+        let field = fields
+            .values()
+            .find(|f| f.name.current == Text::from("state"))
+            .unwrap()
+            .field;
+        let (output, _) = runner.query(1, index, view, None).unwrap();
+        let label = output.rows[0].field(field).unwrap().label.clone();
+        let label = runner.labels.resolve(&label).unwrap();
+        label.confidentiality().to_vec()
+    };
+    let [failed, fine] = [label(2), label(3)];
+    assert_eq!(failed, fine);
+    assert!(!failed.is_empty());
 }
 
 #[test]
@@ -2978,4 +3536,50 @@ fn repeated_sibling_references_share_one_projection_budget() {
         recursive_entries(&body, &format!("{steps} ada.sees(app.entries, [])")).unwrap_err(),
         "projection node limit exceeded"
     );
+}
+
+// Creating the list passes no rows, and must accept that the row captured by
+// `open` has no value yet. A test cannot supply a stored pattern, so it does
+// not call `open`.
+#[test]
+fn a_pattern_with_a_captured_row_starts_from_its_defaults() {
+    let plan = compile_scenario(
+        r#"import {
+  handler, pattern, type Default, type InstanceRef, type PatternRef, type PatternState, type Verb,
+} from "@commonfabric/pattern-language";
+interface Kind { finish: Verb<void> }
+interface Item { name: string; done: boolean }
+interface Entry { kind: PatternRef<Kind, {}> }
+interface Made { one: InstanceRef<{}> }
+type State = {
+  items: Default<Item[], []>;
+  entries: Default<Entry[], []>;
+  made: Default<Made[], []>;
+};
+const finish = handler<void, { row: Item }>((_, s) => { s.row.done = true; });
+const open = handler<{ entry: Entry }, State>(({ entry }, s) => {
+  s.items.push({ name: "new", done: false });
+  const row = s.items.at(-1);
+  if (row === undefined) throw new Error("Missing row.");
+  s.made.push({ one: entry.kind({ finish: finish({ row }) }) });
+});
+const add = handler<{ name: string }, State>(({ name }, s) => {
+  s.items.push({ name, done: false });
+});
+export default pattern((s: PatternState<State>) => ({
+  count: s.items.length, open: open(s), add: add(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("add an item", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [ada.sends(app.add, {name: "first"}), ada.sees(app.count, 1)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
 }

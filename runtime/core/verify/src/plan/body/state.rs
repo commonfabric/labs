@@ -211,10 +211,9 @@ impl InstructionCheck<'_, '_, '_> {
                         return Err(QueryOrder);
                     };
                     let column = rel.fields.get(&field).ok_or(InvalidRelationShape)?;
+                    // A key is never absent, so it matches no absent field.
                     require(
-                        !column.ty.optional
-                            && column.ty.requires_integrity.is_none()
-                            && column.nested_path.is_none(),
+                        column.ty.requires_integrity.is_none() && column.nested_path.is_none(),
                         OperandType,
                     )?;
                     self.typed(*value, column.ty.ty)?;
@@ -916,6 +915,7 @@ impl InstructionCheck<'_, '_, '_> {
                 InvalidBinding,
             )?;
         }
+        let mut filled = PlanKeys::new();
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {
@@ -934,8 +934,15 @@ impl InstructionCheck<'_, '_, '_> {
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
                     let expected = remote.inputs.get(&input).ok_or(UnknownInput(input))?;
-                    self.schema()
-                        .import_type(self.value(value)?.ty, remote, expected.ty)?;
+                    let ty = self.value(value)?.ty;
+                    if let TypeDef::Record { fields } = self.schema().ty(ty)?
+                        && let Some(row) = remote.list_input(input)
+                    {
+                        let relation = self.schema().first_rows(fields, remote, row)?;
+                        require(filled.insert(relation), InvalidBinding)?;
+                    } else {
+                        self.schema().import_type(ty, remote, expected.ty)?;
+                    }
                 }
             }
         }

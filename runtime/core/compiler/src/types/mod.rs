@@ -30,6 +30,10 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
+/// What to write instead of an operation that does not take `unknown`.
+pub(crate) const UNKNOWN: &str =
+    "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -95,6 +99,8 @@ pub(crate) enum Ty {
     View,
     Regex,
     Record(Rc<Fields>),
+    /// The requested headers of a response, under the names of the request.
+    Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
     Tuple(Rc<Vec<Ty>>),
@@ -127,14 +133,27 @@ pub(crate) enum Ty {
     Builtin(String),
     Method(Rc<Ty>, String),
 }
-/// What a function changes that its caller can see.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Effect {
-    Pure,
+/// What a call of a function does besides giving a result, as a set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Effect(u8);
+impl Effect {
+    pub const PURE: Self = Self(0);
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
-    Local,
-    State,
+    pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
+    pub const STATE: Self = Self(4);
+
+    pub fn has(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+    const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 use Ty as T;
 
@@ -208,9 +227,26 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
+            _ => self.clone(),
+        }
+    }
+    /// Reports whether `null` is one of the type's values.
+    pub(crate) fn admits_null(&self) -> bool {
+        match self {
+            Self::Null | Self::Nullable(_) => true,
+            Self::Optional(x) => x.admits_null(),
+            _ => false,
+        }
+    }
+    /// The type of `value` in `value ?? fallback` where the fallback is not
+    /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
+    /// replaces both.
+    fn without_absence(&self) -> Self {
+        match self {
+            Self::Optional(x) => (**x).clone(),
             _ => self.clone(),
         }
     }
@@ -239,11 +275,12 @@ impl Ty {
         let (Self::Map(key, _) | Self::Set(key)) = self else {
             return Ok(());
         };
-        let key = match key.as_ref() {
-            Self::Optional(inner) => inner.as_ref(),
-            key => key,
-        };
+        let mut key = key.as_ref();
+        while let Self::Optional(inner) | Self::Nullable(inner) = key {
+            key = inner;
+        }
         match key {
+            Self::Null => true,
             Self::Row(id, _) | Self::Ref(id) => linked(id),
             Self::Principal | Self::Blob | Self::Instance(_) => true,
             _ => key.printable(),
@@ -308,7 +345,7 @@ impl Ty {
     fn shape_in_union(&self, tagged: bool) -> String {
         let kind = self.plan();
         match self {
-            T::Record(fs) | T::Row(_, fs) => {
+            T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                 let fields = fs
                     .iter()
                     .map(|(name, field)| {
@@ -361,7 +398,7 @@ impl Ty {
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
-            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
@@ -408,6 +445,10 @@ pub(crate) struct Source<'a> {
     parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
+    /// The variables that assignments write, by the position of the assignment.
+    assigned: Map<u32, SymbolId>,
+    /// The variables that a function inside their own function assigns.
+    captured: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -430,6 +471,8 @@ impl<'a> Source<'a> {
             parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
+            assigned: Map::new(),
+            captured: Set::new(),
             forbidden: vec![],
             calls: Map::new(),
         }
@@ -457,12 +500,21 @@ impl<'a> Source<'a> {
                 None
             }
             AstKind::IdentifierReference(id) => {
-                if let Some(s) = id
-                    .reference_id
-                    .get()
-                    .and_then(|r| scopes.get_reference(r).symbol_id())
+                if let Some(reference) = id.reference_id.get().map(|r| scopes.get_reference(r))
+                    && let Some(s) = reference.symbol_id()
                 {
                     self.refs.insert(id.span.start, s);
+                    if reference.is_write() {
+                        self.assigned.insert(id.span.start, s);
+                        let declared = scopes.symbol_scope_id(s);
+                        if scopes
+                            .scope_ancestors(reference.scope_id())
+                            .take_while(|scope| *scope != declared)
+                            .any(|scope| scopes.scope_flags(scope).is_function())
+                        {
+                            self.captured.insert(s);
+                        }
+                    }
                 }
                 None
             }
@@ -513,11 +565,51 @@ impl<'a> Source<'a> {
         }
     }
 }
+/// The types that tests and assignments show for variables and fields.
+type FactMap = Map<Path, Ty>;
+
+/// What is known at one place in a function.
+#[derive(Default, Clone)]
+struct Known {
+    facts: FactMap,
+    /// Only a test that the facts exclude leads here.
+    unreachable: bool,
+}
+impl std::ops::Deref for Known {
+    type Target = FactMap;
+    fn deref(&self) -> &FactMap {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for Known {
+    fn deref_mut(&mut self) -> &mut FactMap {
+        &mut self.facts
+    }
+}
+
+/// Keeps what holds on both of two ways to the same place.
+fn meet(known: &mut Known, other: &Known) {
+    if known.unreachable {
+        known.clone_from(other);
+    } else if !other.unreachable {
+        known.retain(|path, ty| other.get(path) == Some(ty));
+    }
+}
+
+/// Adds one more way to a place that several ways reach.
+fn arrive(place: &mut Option<Known>, from: &Known) {
+    match place {
+        _ if from.unreachable => {}
+        Some(known) => meet(known, from),
+        None => *place = Some(from.clone()),
+    }
+}
+
 #[derive(Default, Clone)]
 struct Flow {
-    facts: Map<Path, Ty>,
-    first_write: Option<Span>,
-    first_local: Option<Span>,
+    facts: Known,
+    /// The effects so far, and the first place with the strongest of them.
+    effect: Option<(Effect, Span)>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
@@ -566,6 +658,23 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// The number of loops around the code being checked.
+    loops: usize,
+    /// What holds at every `continue` of the innermost loop.
+    continues: Option<Known>,
+    /// What holds at every `break` of the innermost loop or `switch`.
+    breaks: Option<Known>,
+    /// What held before a loop and not at the end of its rounds, by the
+    /// position of the loop.
+    dropped: Map<(String, u32), FactMap>,
+    /// Comparisons in a loop that can only have one result. Checking the loop
+    /// again removes those that depend on what a round does not keep.
+    comparisons: Vec<Diagnostic>,
+    /// The places that change a field, and whether each is a call of a function
+    /// that can also assign captured variables.
+    changes: Map<(String, u32), bool>,
+    /// The parameters that hold the event of a handler.
+    events: Set<Key>,
     // A request depends on the reads of its options and the branch that selects it.
     session_reads: usize,
     session_bindings: Set<Key>,
@@ -604,6 +713,13 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        loops: 0,
+        continues: None,
+        breaks: None,
+        dropped: Map::new(),
+        comparisons: vec![],
+        changes: Map::new(),
+        events: Set::new(),
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
@@ -764,7 +880,7 @@ impl<'a> Checker<'a, '_> {
     fn charge_type(&mut self, t: &Ty) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Record(fs) | T::Row(_, fs) => {
+                T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                     for (k, f) in fs.iter() {
                         c.budget.charge(&c.file, k.len())?;
                         c.charge_type(&f.ty)?;
@@ -836,6 +952,32 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.present() == T::Opaque {
+                message = if b.present() == T::Opaque {
+                    "This value of type `unknown` can be absent. Compare it with `undefined` first."
+                } else {
+                    UNKNOWN
+                }
+                .into();
+            } else if b.present() == T::Opaque {
+                message = "Only a value from parsed JSON can have the type `unknown`, as in \
+                           `const page: { items: unknown[] } = JSON.parse(text)`. Write the type \
+                           of this value."
+                    .into();
+            } else if a.admits_null() && !b.admits_null() {
+                message = match (a, b) {
+                    (T::Null, T::Optional(_)) => {
+                        "This type allows an absent value and not `null`. Write `undefined`, or \
+                         leave the field out."
+                    }
+                    (T::Null, _) => "This type does not allow `null`.",
+                    _ => {
+                        "The value can be `null`, and this type does not allow it. Check the \
+                         value with `=== null` first. `??` replaces an absent value and keeps \
+                         `null`."
+                    }
+                }
+                .into();
             }
             Err(self.error(s, &message))
         }
@@ -843,8 +985,7 @@ impl<'a> Checker<'a, '_> {
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
             Ok(match (a, b) {
-                (_, T::Opaque)
-                | (T::Undefined, T::Void | T::Optional(_))
+                (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)

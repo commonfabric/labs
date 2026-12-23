@@ -2,9 +2,9 @@
 
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{search, vector};
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
 
-use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
 // The compiled member loop pairs each handle with its exported fields.
@@ -172,10 +172,35 @@ impl Machine<'_, '_, '_> {
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            fields.push((entry.field, self.arg(frame, entry.value)?));
+            // A failed property leaves the others available (VIEW-79).
+            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
+    }
+
+    fn inspected_args(
+        &mut self,
+        frame: &Frame<'_>,
+        op: LibraryOpId,
+        ids: &[ValueId],
+    ) -> Step<(Vec<Datum>, u64)> {
+        let arguments = self.frozen_args(frame, ids)?;
+        self.branch_on()?;
+        let unspent = match arguments.as_slice() {
+            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
+                self.parses(text)
+            }
+            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+                self.parses(text);
+                0
+            }
+            _ => 0,
+        };
+        for argument in &arguments {
+            self.inspect(argument, false)?;
+        }
+        Ok((arguments, unspent))
     }
 
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
@@ -250,7 +275,12 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.arg(frame, id)?;
+        let value = self.datum(frame.slot(id)?)?;
+        let value = if matches!(op, ReasonIs { .. }) {
+            value
+        } else {
+            self.available(value)?
+        };
         if matches!(
             op,
             IntNegate { .. }
@@ -520,19 +550,26 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
-                let arguments = self.frozen_args(frame, arguments)?;
-                self.branch_on()?;
-                if let (LibraryOpId::JSON_PARSE, [text]) = (*op, arguments.as_slice()) {
-                    self.parses(text);
+                if *op == LibraryOpId::UNAVAILABLE
+                    && let [value] = arguments.as_slice()
+                    && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
+                {
+                    self.branch_on()?;
+                    self.charge(1)?;
+                    return self.immutable_result(Value::Bool(true));
                 }
-                for argument in &arguments {
-                    self.inspect(argument, false)?;
-                }
+                let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
+                    Err(Failure(kind))
+                        if *op == LibraryOpId::UNAVAILABLE
+                            && matches!(*kind, FailureKind::Unavailable) =>
+                    {
+                        self.branch_on()?;
+                        return self.immutable_result(Value::Bool(true));
+                    }
+                    arguments => arguments?,
+                };
                 if *op == LibraryOpId::UNAVAILABLE {
-                    return self.immutable_result(Value::Bool(matches!(
-                        *arguments[0].value,
-                        Value::Reason(_)
-                    )));
+                    return self.immutable_result(Value::Bool(false));
                 }
                 if let Some((kind, receiver, field)) = op.member_parts() {
                     let TypeDef::Reference {
@@ -543,40 +580,74 @@ impl Machine<'_, '_, '_> {
                     };
                     let handle = Self::handle(&arguments[0])?;
                     let world = self.environment.world;
-                    if kind == LibraryOpId::MEMBER_QUERY {
+                    if matches!(kind, LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW) {
                         #[cfg(target_arch = "wasm32")]
                         return Err(Failure::read_refused());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            use crate::eval::member::Member;
+                            let member = if kind == LibraryOpId::MEMBER_WINDOW {
+                                world
+                                    .withheld
+                                    .read_member(&(handle, interface, Some(field)));
+                                Member::Window(field)
+                            } else {
+                                world.withheld.read_instance(&handle);
+                                Member::Method(ExportQueryId(field.0))
+                            };
                             let source = world
                                 .member_queries
                                 .get(&(handle, interface))
-                                .and_then(|sources| sources.get(&ExportQueryId(field.0)))
-                                .ok_or_else(Failure::read_refused)?;
+                                .and_then(|sources| sources.get(&member));
                             let contract = self
                                 .plan
                                 .interface
                                 .requires
                                 .get(&interface)
-                                .and_then(|c| c.queries.get(&ExportQueryId(field.0)))
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let (value, bytes) = source
-                                .call(
+                            let result = if let Some(source) = source {
+                                let result = source.call(
                                     self.environment,
                                     contract,
-                                    &arguments[1],
+                                    member,
+                                    &arguments[1..],
+                                    self.labels,
+                                    &mut remaining,
+                                );
+                                world.withheld.record(source.withheld_read());
+                                result
+                            } else {
+                                let slot = (handle, interface, Some(field));
+                                let array = world
+                                    .member_values
+                                    .get(&slot)
+                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let Some(array) = array else {
+                                    // VIEW-83. The refusal carries the label of the reason.
+                                    if kind == LibraryOpId::MEMBER_WINDOW
+                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    {
+                                        self.use_read_label(&reason.label)?;
+                                    }
+                                    return Err(Failure::read_refused());
+                                };
+                                crate::eval::member::window(
+                                    array,
+                                    &arguments[1..],
                                     self.labels,
                                     &mut remaining,
                                 )
-                                .map_err(|err| match err {
-                                    crate::Refusal::Limit => Failure::limit(),
-                                    _ => Failure::read_refused(),
-                                })?;
+                            };
+                            let (value, bytes) = result.map_err(|err| match err {
+                                crate::Refusal::Limit => Failure::limit(),
+                                _ => Failure::read_refused(),
+                            })?;
                             self.charge(budget - remaining)?;
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
+                            self.whole(&value)?;
                             return self.select(&arguments[0], &value);
                         }
                     }
@@ -584,13 +655,15 @@ impl Machine<'_, '_, '_> {
                         kind,
                         LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
+                        let member = (
+                            handle,
+                            interface,
+                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                        );
+                        world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
-                            .get(&(
-                                handle,
-                                interface,
-                                (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
-                            ))
+                            .get(&member)
                             .ok_or_else(Failure::read_refused)?;
                         if !matches!(*status.value, Value::Bool(_)) {
                             return Err(Failure::invalid_value());
@@ -598,16 +671,21 @@ impl Machine<'_, '_, '_> {
                         self.use_read_label(&status.label)?;
                         return self.select(&arguments[0], status);
                     }
-                    let mut value = world
-                        .member_values
-                        .get(&(
-                            handle,
-                            interface,
-                            (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
-                        ))
-                        .cloned()
-                        .ok_or_else(Failure::read_refused)?;
+                    let slot = (
+                        handle,
+                        interface,
+                        (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
+                    );
+                    world.withheld.read_member(&slot);
+                    let Some(mut value) = world.member_values.get(&slot).cloned() else {
+                        // VIEW-83. The refusal carries the label of the reason.
+                        if let Some(reason) = world.member_unavailable.get(&slot) {
+                            self.use_read_label(&reason.label)?;
+                        }
+                        return Err(Failure::read_refused());
+                    };
                     self.use_read_label(&value.label)?;
+                    self.whole(&value)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
                             .plan
@@ -647,7 +725,7 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
-                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(Failure::invalid_plan());
                     };
@@ -660,7 +738,13 @@ impl Machine<'_, '_, '_> {
                         &label,
                         &mut self.fuel,
                     )?;
-                    return self.library_result(value);
+                    let result = self.library_result(value)?;
+                    if let (1.., Some(result)) = (unspent, &result) {
+                        let array = result.mutable.as_ref().map(|cell| cell.borrow());
+                        let value = array.as_ref().map_or(&result.datum, |array| &array.datum);
+                        self.input.pass_on(unspent, value);
+                    }
+                    return Ok(result);
                 }
                 let regex = regex
                     .map(|id| {
@@ -769,7 +853,10 @@ impl Machine<'_, '_, '_> {
                     // A membership probe observes the requested collection even for
                     // a reference owned by another relation of the same row type.
                     if key.relation != *relation {
-                        let label = self.relation_existence(*relation)?;
+                        let label = self.row_existence(&crate::RowKey {
+                            relation: *relation,
+                            id: key.id,
+                        })?;
                         self.use_read_label(&label)?;
                         Value::Undefined
                     } else if self.exists(&link)? {
@@ -1157,7 +1244,8 @@ impl Machine<'_, '_, '_> {
                         Value::Some(inner) => inner.clone(),
                         _ => event,
                     };
-                    event.label = self.operation_label()?;
+                    let used = self.operation_label()?;
+                    event.label = Self::join(self.labels, &event.label, &used)?;
                     pending
                         .events
                         .borrow_mut()
@@ -1242,7 +1330,7 @@ impl Machine<'_, '_, '_> {
         input: ParameterId,
         calls: usize,
     ) -> Step<Slot> {
-        let argument = self.arg(root, ValueId(input.0))?;
+        let argument = self.datum(root.slot(ValueId(input.0))?)?;
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler

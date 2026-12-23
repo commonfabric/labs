@@ -289,7 +289,48 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Checks the order of a window.
     pub fn order(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| self.ordered(ty))
+    }
+
+    /// Checks the key of a declared index. A lookup compares its fields for
+    /// equality, so it also accepts values that have no order, and `null`.
+    pub fn index_key(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        self.key_columns(row, keys, &|ty| {
+            let ty = self.beside_null(ty)?;
+            let row = matches!(
+                self.ty(ty)?,
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+            Ok(row || self.equality_key(ty)?)
+        })
+    }
+
+    /// Returns the type `T` of a value of type `T | null`, which is a union of
+    /// `null` and `T`. Returns any other type unchanged.
+    fn beside_null(&self, ty: TypeId) -> Check<TypeId> {
+        let TypeDef::Union { cases } = self.ty(ty)? else {
+            return Ok(ty);
+        };
+        let (Some(&null), Some(&value), 2) = (cases.get(&0), cases.get(&1), cases.len()) else {
+            return Ok(ty);
+        };
+        Ok(if *self.ty(null)? == TypeDef::Null {
+            value
+        } else {
+            ty
+        })
+    }
+
+    fn key_columns(
+        &self,
+        row: TypeId,
+        keys: &[OrderKey],
+        accepts: &dyn Fn(TypeId) -> Check<bool>,
+    ) -> Check {
         require(
             matches!(
                 keys.last().map(|key| &key.column),
@@ -300,7 +341,7 @@ impl Schema<'_> {
         for key in &keys[..keys.len() - 1] {
             match key.column {
                 OrderColumn::Field { field } => {
-                    require(self.ordered(self.row_field(row, field)?.ty)?, QueryOrder)?
+                    require(accepts(self.row_field(row, field)?.ty)?, QueryOrder)?
                 }
                 OrderColumn::InputOrder => {}
                 OrderColumn::RowIdentity => return Err(QueryOrder),
@@ -324,6 +365,24 @@ impl Schema<'_> {
 
     fn ordered(&self, ty: TypeId) -> Check<bool> {
         Ok(kind::accepts(self.ty(ty)?, kind::ORDERED))
+    }
+
+    /// Whether rows can be grouped by this type. A field that is absent is a
+    /// key of its own. `null` and other unions are not keys.
+    pub(super) fn groups(&self, ty: TypeId) -> Check<bool> {
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            self.charge(1)?;
+            match self.ty(ty)? {
+                TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } => {}
+                _ if self.ordered(ty)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -545,6 +604,48 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// One function supplies every shared value of a projection. It takes the
+    /// arguments that stay the same for each row and returns one record.
+    fn shared_arguments(
+        &self,
+        sources: usize,
+        fixed: &[QueryArgument],
+        shared: &[QueryArgument],
+        inputs: &[TypeId],
+        values: &[TypeId],
+    ) -> Check {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let record = self.function(*function, inputs)?;
+        self.consumer_arguments(*function, &inputs[sources..], fixed)?;
+        let TypeDef::Record { fields } = self.schema.ty(record)? else {
+            return Err(FunctionSignature);
+        };
+        // The evaluator hands over the operands of the last instruction.
+        let body = &self.schema.plan.functions[function.0 as usize].body;
+        let results = body.instructions.iter().filter(|i| i.result.is_some());
+        let slots = (inputs.len() + results.count()) as u32;
+        require(
+            matches!(
+                body.instructions.last().map(|i| &i.operation),
+                Some(Operation::RecordNew { fields })
+                    if fields.iter().zip(0..).all(|(entry, field)| entry.field == field)
+            ) && matches!(body.exit, Exit::Return { value: Some(id) } if id.0.checked_add(1) == Some(slots)),
+            FunctionSignature,
+        )?;
+        for (argument, ty) in shared.iter().zip(values) {
+            require(
+                matches!(argument, QueryArgument::Shared { function: f, field }
+                if f == function && fields.get(field).is_some_and(|f| {
+                    f.ty == *ty && !f.optional && f.requires_integrity.is_none()
+                })),
+                FunctionSignature,
+            )?;
+        }
+        Ok(())
+    }
+
     fn consumer_argument(
         &self,
         function: FunctionId,
@@ -586,6 +687,8 @@ impl QueryCheck<'_, '_> {
         match argument {
             QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
             QueryArgument::GuardedParameter { .. } => Err(InvalidAvailability),
+            // Only a projection has the rows that share one of these values.
+            QueryArgument::Shared { .. } => Err(QueryOperatorType),
             QueryArgument::Constant { id } => self.schema.value_constant(*id),
             QueryArgument::Column { field } => {
                 let ty = self
@@ -967,6 +1070,13 @@ impl QueryCheck<'_, '_> {
                         equal(*row_type)?;
                         require(arguments.is_empty(), InvalidParameter)?;
                     }
+                    TypeDef::Optional { value } if matches!(binding.kind, InputKind::Value) => {
+                        let TypeDef::Array { element } = s.ty(*value)? else {
+                            return Err(QueryOperatorType);
+                        };
+                        equal(*element)?;
+                        require(arguments.is_empty(), InvalidParameter)?;
+                    }
                     TypeDef::Reference {
                         kind: kind @ RefKind::Members { .. },
                     } => {
@@ -1094,17 +1204,7 @@ impl QueryCheck<'_, '_> {
             } => {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
-                require(
-                    s.ordered(key)?
-                        || matches!(
-                            s.ty(key)?,
-                            TypeDef::Record { .. }
-                                | TypeDef::Reference {
-                                    kind: RefKind::RowRef { .. }
-                                }
-                        ),
-                    QueryOperatorType,
-                )?;
+                require(s.groups(key)?, QueryOperatorType)?;
                 let columns = s.row(out)?;
                 require(columns.len() == aggregates.len() + 1, QueryOperatorType)?;
                 for (&field, ty) in columns {
@@ -1211,7 +1311,10 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 self.array_sources(index, sources, actual)?;
-                self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                self.consumer_arguments(*function, &actual[sources.len()..], fixed)?;
+                let (inputs, values) = actual.split_at(sources.len() + fixed.len());
+                self.shared_arguments(sources.len(), fixed, shared, inputs, values)?;
                 let source = edge(from)?;
                 require(actual.last() == Some(&source), FunctionSignature)?;
                 self.function_dependencies(*function)?;

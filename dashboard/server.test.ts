@@ -2307,6 +2307,23 @@ boardTest("routes: /runners/key serves the runners socket's key, never cached", 
   assertEquals(await (await handle(req("/runners/key"))).text(), key);
 });
 
+boardTest("routes: /runners/changed accepts a POST, and refuses any other method, or a page's POST, with a 405 or 403", async () => {
+  const posted = await handle(new Request("http://localhost/runners/changed", { method: "POST" }));
+  assertEquals(posted.status, 202);
+  await posted.body?.cancel();
+
+  const read = await handle(req("/runners/changed"));
+  assertEquals(read.status, 405);
+  assertEquals(read.headers.get("allow"), "POST");
+  await read.body?.cancel();
+
+  const fromPage = await handle(
+    new Request("http://localhost/runners/changed", { method: "POST", headers: { origin: "https://example.com" } }),
+  );
+  assertEquals(fromPage.status, 403);
+  await fromPage.body?.cancel();
+});
+
 boardTest("routes: a /runners/socket upgrade without the served key is a 403", async () => {
   const key = await (await handle(req("/runners/key"))).text();
   for (const query of ["", `?key=${encodeURIComponent(`${key}x`)}`]) {

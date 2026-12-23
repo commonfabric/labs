@@ -345,15 +345,36 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+        // One field of the record that `function` returns for the source
+        // arrays and the arguments before the first shared one. A projection
+        // calls it once, when it reaches its first row.
+        6 => Shared { function: FunctionId, field: u32 },
     }
 }
 
 impl QueryArgument {
+    /// Splits a projection's arguments at the first shared value.
+    pub fn split_shared(arguments: &[Self]) -> (&[Self], &[Self]) {
+        let fixed = arguments
+            .iter()
+            .position(|argument| matches!(argument, Self::Shared { .. }))
+            .unwrap_or(arguments.len());
+        arguments.split_at(fixed)
+    }
+
+    /// The function whose results a projection's rows share.
+    pub fn shared_function(arguments: &[Self]) -> Option<FunctionId> {
+        arguments.iter().find_map(|argument| match argument {
+            Self::Shared { function, .. } => Some(*function),
+            _ => None,
+        })
+    }
+
     fn computation(&self) -> Option<FunctionId> {
         match self {
-            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
-                Some(*function)
-            }
+            Self::Compute { function }
+            | Self::ComputeWithParameter { function, .. }
+            | Self::Shared { function, .. } => Some(*function),
             Self::Parameter { .. }
             | Self::Constant { .. }
             | Self::Column { .. }
@@ -881,5 +902,51 @@ impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
             }
         }
         Some(())
+    }
+}
+
+impl Operator {
+    /// Visits dependencies in declaration order without a per-node allocation.
+    pub fn visit_inputs<'a>(&'a self, mut visit: impl FnMut(&'a QueryEdge)) {
+        match self {
+            Operator::Project { from, sources, .. } => {
+                visit(from);
+                sources.iter().for_each(visit);
+            }
+            Operator::FirstRows { from, .. }
+            | Operator::Sort { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Map { from, .. }
+            | Operator::Group { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Distinct { from, .. }
+            | Operator::PerRow { from, .. }
+            | Operator::PerRowRef { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => visit(from),
+            Operator::Join { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Operator::Union { sources }
+            | Operator::Apply { sources, .. }
+            | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
+            Operator::IndexedSearch { sources, .. } => {
+                for source in sources {
+                    visit(&source.from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this operator takes rows directly from `node`.
+    pub fn reads(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.visit_inputs(|edge| found |= edge.node == node);
+        found
     }
 }

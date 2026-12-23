@@ -8,7 +8,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Writer},
-    search::{Document, RowKey},
+    search::{DIRECTORY_BASE, Document, Layout, RowKey},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
 use std::{borrow::Cow, sync::Arc};
@@ -38,20 +38,6 @@ impl Checked {
     }
 }
 
-/// Binds publication to the source lineage so a directory writer can find
-/// its projections without loading unrelated plans. A definition without a
-/// lineage cannot establish that directory writes reached the index. The
-/// store reads the lineage, the hash and the query to find the projections
-/// that a plan or a commit leaves behind.
-fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
-    let mut bytes = lineage.0.to_vec();
-    bytes.extend(hash.0);
-    bytes.extend(id.0.to_le_bytes());
-    bytes.extend(commonfabric_core_store::search::FORMAT.to_le_bytes());
-    bytes.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
-    bytes
-}
-
 /// Checks the cached handles against the publication visible to this read.
 /// A missing query in the returned map uses the evaluator's scan path.
 pub(super) fn ready_sites<'a>(
@@ -62,7 +48,8 @@ pub(super) fn ready_sites<'a>(
 ) -> binding::Result<Cow<'a, BTreeMap<QueryId, Site>>> {
     let mut ready = Cow::Borrowed(sites);
     for (&id, site) in sites {
-        let published = snapshot.text_site(&definition(lineage, hash, id))? == Some(site.index.id);
+        let published =
+            snapshot.text_site(&Layout::Root.definition(lineage, hash, id))? == Some(site.index.id);
         if !published && !snapshot.text_site_retired(site.index.id)? {
             ready.to_mut().remove(&id);
         } else if site.scan_only == published {
@@ -70,13 +57,6 @@ pub(super) fn ready_sites<'a>(
         }
     }
     Ok(ready)
-}
-
-fn directory_definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
-    let mut bytes = definition(lineage, hash, id);
-    // Publication identifies both the owner partition and the class layout.
-    bytes.extend(b"owner:existence+searched-fields");
-    bytes
 }
 
 impl ExecSpaceCore {
@@ -90,7 +70,7 @@ impl ExecSpaceCore {
         let Some(mut site) = Site::new(plan, &plan.queries[&query], 0) else {
             return Ok(None);
         };
-        let bytes = directory_definition(plan.header.lineage, hash, query);
+        let bytes = Layout::Directory.definition(plan.header.lineage, hash, query);
         if let Some(ordinal) = snapshot.text_site(&bytes)? {
             site.index.id = ordinal;
         } else if let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? {
@@ -155,13 +135,13 @@ impl ExecSpaceCore {
             // An exported verb can write through the directory while an
             // installed root reads the unpartitioned index. Maintain both
             // layouts only when their exact executable and format agree.
-            if let Some(ordinal) = published.remove(&definition(lineage, hash, id)) {
+            if let Some(ordinal) = published.remove(&Layout::Root.definition(lineage, hash, id)) {
                 let mut root = site.clone();
                 root.index.id = ordinal;
                 installed.insert(ordinal);
                 batch.roots.entry(lineage).or_default().insert(id, root);
             }
-            let bytes = directory_definition(lineage, hash, id);
+            let bytes = Layout::Directory.definition(lineage, hash, id);
             if let Some(ordinal) = published.remove(&bytes) {
                 site.index.id = ordinal;
             } else if let Some(ordinal) = store.read(|s| s.retired_directory_text_site(&bytes))? {
@@ -224,10 +204,6 @@ impl DirectoryText {
     }
 }
 
-// The installed root set uses consecutive ordinals starting at zero.
-// Directory plans enter independently and qualify every part by owner.
-const DIRECTORY_BASE: u32 = 1 << 31;
-
 fn build_directory_site(
     store: &mut Store,
     relation: RelationKey,
@@ -271,6 +247,17 @@ fn fill(
     store.write(|w| w.publish_text_site(site.index, definition))
 }
 
+/// A search of an installed root, with the number of the index it holds.
+struct RootSearch<'a> {
+    hash: PlanHash,
+    plan: &'a ExecutablePlan,
+    query: QueryId,
+    site: Site,
+    definition: Vec<u8>,
+    number: Option<u32>,
+    known: bool,
+}
+
 pub(super) fn install(
     store: &mut Store,
     assets: &PlanAssets,
@@ -280,66 +267,98 @@ pub(super) fn install(
     if demand.is_none() {
         sites.clear();
     }
-    let mut ordinal = 0_u32;
-    for (hash, asset) in assets.roots() {
-        let verified = asset.installed.verified();
-        let plan = verified.executable();
+    let mut searches = Vec::new();
+    let mut numbers = BTreeSet::new();
+    for (&hash, asset) in assets.roots() {
+        let plan = asset.installed.verified().executable();
         let lineage = plan.header.lineage;
         if let Some(known) = sites.get_mut(&lineage)
-            && let Cow::Owned(ready) = store.read(|s| ready_sites(s, lineage, *hash, known))?
+            && let Cow::Owned(ready) = store.read(|s| ready_sites(s, lineage, hash, known))?
         {
             *known = ready;
         }
-        'queries: for (&id, query) in &plan.queries {
-            let Some(site) = Site::new(plan, query, ordinal) else {
+        for (&id, query) in &plan.queries {
+            let Some(site) = Site::new(plan, query, 0) else {
                 continue;
             };
-            let mut site = site.with_plan(Some(&asset.installed));
-            ordinal = ordinal.checked_add(1).ok_or("Too many search sites")?;
-            if sites
-                .get(&plan.header.lineage)
-                .is_some_and(|known| known.contains_key(&id))
-                || demand.is_some_and(|(h, queries)| *hash != h || !queries.contains(&id))
-            {
-                continue;
-            }
-            if store.read(|s| s.text_site_retired(site.index.id))? {
-                site.scan_only = true;
-                sites.entry(lineage).or_default().insert(id, site);
-                continue;
-            }
-            let definition = definition(lineage, *hash, id);
-            let relation = key(plan, site.relation);
-            // A single oversized projection can exceed even an indivisible
-            // batch. Keep the scan evaluator until the index can be published.
-            let rebuild = match prepare(store, &site, &definition) {
-                Err(Error::TextIndexRetired) => {
-                    site.scan_only = true;
-                    false
-                }
-                Err(Error::WalBudgetExceeded) => continue,
-                result => result?,
+            let site = site.with_plan(Some(&asset.installed));
+            let definition = Layout::Root.definition(lineage, hash, id);
+            let known = sites.get(&lineage).and_then(|known| known.get(&id));
+            let number = match known {
+                Some(known) => Some(known.index.id),
+                None => store.read(|s| s.text_site(&definition))?,
             };
-            if rebuild {
-                // Publish an empty site before the first event so every insert
-                // gets its SEARCH-46 number in the base row transaction.
-                if demand.is_none() && !store.read(|s| s.relation_is_empty(relation))? {
-                    continue;
-                }
-                match backfill(store, relation, &site, &definition) {
-                    Err(Error::WalBudgetExceeded) => continue 'queries,
-                    Err(Error::TextIndexRetired) => site.scan_only = true,
-                    result => result?,
-                }
-            }
-            sites
-                .entry(plan.header.lineage)
-                .or_default()
-                .insert(id, site);
+            numbers.extend(number);
+            searches.push(RootSearch {
+                hash,
+                plan,
+                query: id,
+                site,
+                definition,
+                number,
+                known: known.is_some(),
+            });
         }
     }
+    // An upgrade can keep an index and still change the order of the
+    // searches. A search keeps the number of the index it holds, and the
+    // others take the lowest numbers left, in order.
+    let held = numbers.clone();
+    let mut free = (0..DIRECTORY_BASE).filter(|number| !held.contains(number));
+    for search in searches {
+        let RootSearch {
+            hash,
+            plan,
+            query: id,
+            mut site,
+            definition,
+            number,
+            known,
+        } = search;
+        site.index.id = match number {
+            Some(number) => number,
+            None => free.next().ok_or("Too many search sites")?,
+        };
+        numbers.insert(site.index.id);
+        if known || demand.is_some_and(|(h, queries)| hash != h || !queries.contains(&id)) {
+            continue;
+        }
+        let lineage = plan.header.lineage;
+        if store.read(|s| s.text_site_retired(site.index.id))? {
+            site.scan_only = true;
+            sites.entry(lineage).or_default().insert(id, site);
+            continue;
+        }
+        let relation = key(plan, site.relation);
+        // A single oversized projection can exceed even an indivisible
+        // batch. Keep the scan evaluator until the index can be published.
+        let rebuild = match prepare(store, &site, &definition) {
+            Err(Error::TextIndexRetired) => {
+                site.scan_only = true;
+                false
+            }
+            Err(Error::WalBudgetExceeded) => continue,
+            result => result?,
+        };
+        if rebuild {
+            // Publish an empty site before the first event so every insert
+            // gets its SEARCH-46 number in the base row transaction.
+            if demand.is_none() && !store.read(|s| s.relation_is_empty(relation))? {
+                continue;
+            }
+            match backfill(store, relation, &site, &definition) {
+                Err(Error::WalBudgetExceeded) => continue,
+                Err(Error::TextIndexRetired) => site.scan_only = true,
+                result => result?,
+            }
+        }
+        sites
+            .entry(plan.header.lineage)
+            .or_default()
+            .insert(id, site);
+    }
     if demand.is_none() {
-        store.clear_removed_root_sites(ordinal)?;
+        store.clear_removed_root_sites(&numbers)?;
     }
     Ok(())
 }
@@ -468,10 +487,12 @@ type Change = (Site, Option<Row>, Option<Row>);
 
 /// A root handler and an exported directory verb can edit the same
 /// collection. Maintain the matching directory layout in the same commit.
+/// `roots` can lack a published root site. Its index is maintained as well,
+/// because a commit with this hook does not unpublish what it leaves out.
 pub(super) fn root_writes(
     store: &Store,
     assets: &PlanAssets,
-    roots: Sites,
+    mut roots: Sites,
 ) -> binding::Result<Prepare> {
     let mut directory = Sites::new();
     for (hash, asset) in assets.roots() {
@@ -487,6 +508,15 @@ pub(super) fn root_writes(
         }
         store.read(|snapshot| {
             for id in queries {
+                let root = Layout::Root.definition(lineage, *hash, id);
+                if let Some(ordinal) = snapshot.text_site(&root)? {
+                    let known = roots.entry(lineage).or_default();
+                    if known.get(&id).is_none_or(|site| site.index.id != ordinal)
+                        && let Some(site) = Site::new(plan, &plan.queries[&id], ordinal)
+                    {
+                        known.insert(id, site);
+                    }
+                }
                 if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {
                     let site = site.with_plan(Some(&asset.installed));
                     directory.entry(lineage).or_default().insert(id, site);
@@ -517,8 +547,8 @@ fn published_sites(
         let mut layouts = [Sites::new(), Sites::new()];
         for (&id, query) in &plan.queries {
             let definitions = [
-                definition(lineage, hash, id),
-                directory_definition(lineage, hash, id),
+                Layout::Root.definition(lineage, hash, id),
+                Layout::Directory.definition(lineage, hash, id),
             ];
             for (layout, definition) in layouts.iter_mut().zip(definitions) {
                 if let Some(&ordinal) = published.get(&definition)
@@ -1234,7 +1264,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .scan_only
         );
-        let definition = directory_definition(plan.header.lineage, hash, QUERY);
+        let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
         assert!(matches!(
             store.write(|w| w.prepare_text_site(site.index, &definition)),
             Err(Error::TextIndexRetired)
@@ -1275,6 +1305,333 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(published.index, site.index);
         assert_eq!(numbers(&store), appended);
+    }
+
+    /// A search over the first of two text fields.
+    fn two_field_plan() -> ExecutablePlan {
+        let mut plan = search_plan();
+        let fields = &mut plan.relations.get_mut(&REL).unwrap().fields;
+        fields.insert(COUNT, fields[&KEY].clone());
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(COUNT, fields[&KEY].clone());
+        plan
+    }
+
+    /// Points the search of query `id` at one field, adding the query to the
+    /// plan if it is absent.
+    fn search_field(plan: &mut ExecutablePlan, id: QueryId, field: FieldId, weight: f64) {
+        let index = SearchIndexId(id.0);
+        let mut query = plan.queries[&QUERY].clone();
+        let Operator::TextSearch { index: used, .. } = &mut query.nodes[1].operator else {
+            unreachable!()
+        };
+        *used = index;
+        plan.queries.insert(id, query);
+        let relation = plan.relations.get_mut(&REL).unwrap();
+        relation.indexes.insert(
+            index,
+            IndexDef::Text {
+                site: SiteId([3 + id.0 as u8; 32]),
+                fields: vec![TextSearchField {
+                    column: field,
+                    weight: Number::new(weight),
+                }],
+                filter: None,
+            },
+        );
+    }
+
+    /// A space that saves one revision after another, and serves each from
+    /// both layouts.
+    struct Upgraded {
+        dir: tempfile::TempDir,
+        store: Store,
+        events: u64,
+    }
+
+    impl Upgraded {
+        fn new(plan: &ExecutablePlan) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("db")).unwrap();
+            let mut space = Self {
+                dir,
+                store,
+                events: 0,
+            };
+            space.save(plan);
+            space
+        }
+
+        fn save(&mut self, plan: &ExecutablePlan) {
+            let bytes = b"source".to_vec();
+            let source = binding::SourceBundleRecord {
+                bundle_hash: commonfabric_core_ir::bundle::content_hash(&bytes),
+                entry: "main.tsx".into(),
+                compiler_version: "1".into(),
+                bytes,
+            };
+            self.store
+                .install_plan_with_source(plan, Some(&source))
+                .unwrap();
+        }
+
+        fn assets(&self, plan: &ExecutablePlan) -> PlanAssets {
+            let file = self.dir.path().join("search.plan");
+            std::fs::write(&file, encode_executable(plan).unwrap()).unwrap();
+            PlanAssets::load(&[file]).unwrap()
+        }
+
+        /// Reopens the space and loads the root sites and the directory
+        /// sites of the running plan, building those that are missing.
+        fn open_sites(&mut self, plan: &ExecutablePlan) -> [BTreeMap<QueryId, Site>; 2] {
+            let hash = executable_hash(plan).unwrap();
+            let lineage = plan.header.lineage;
+            let assets = self.assets(plan);
+            let queries = plan.queries.keys().copied().collect();
+            self.store = Store::open_in_memory().unwrap();
+            self.store = Store::open(self.dir.path().join("db")).unwrap();
+            let mut roots = Sites::new();
+            install(&mut self.store, &assets, &mut roots, None).unwrap();
+            let demand = Some((hash, &queries));
+            install(&mut self.store, &assets, &mut roots, demand).unwrap();
+            let mut directory =
+                ExecSpaceCore::ensure_directory_text(&mut self.store, plan, hash).unwrap();
+            [
+                roots.remove(&lineage).unwrap(),
+                directory.sites.remove(&lineage).unwrap(),
+            ]
+        }
+
+        /// Commits rows through the hook of the engine, which has loaded no
+        /// site yet.
+        fn write(&mut self, plan: &ExecutablePlan, rows: &[Row]) {
+            use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
+            let assets = self.assets(plan);
+            let mut prepare = root_writes(&self.store, &assets, Sites::new()).unwrap();
+            self.events += 1;
+            let event = QueuedEvent {
+                ingress: self.events,
+                principal: [1; 32],
+                target: vec![1],
+                retry_key: None,
+                plan_hash: executable_hash(plan).unwrap().0,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 1,
+                random_seed: [1; 32],
+            };
+            let options = BatchOptions {
+                derive: Some(&mut prepare),
+                ..Default::default()
+            };
+            Sequencer::open(&mut self.store, BatchLimits::default())
+                .unwrap()
+                .submit(
+                    vec![event],
+                    &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                        let rows = rows.iter().cloned();
+                        overlay
+                            .upserts
+                            .extend(rows.map(|row| (key(plan, REL), row)));
+                        Ok(overlay)
+                    },
+                    options,
+                )
+                .unwrap();
+        }
+
+        fn row(&self, plan: &ExecutablePlan, id: u8, first: &str, second: &str) -> Row {
+            let indexes = self.store.indexes(key(plan, REL)).unwrap();
+            let mut row = empty([id; 32], [0; 32], 0, &indexes);
+            for (field, text) in [(KEY, first), (COUNT, second)] {
+                row.fields.insert(field.0, Stored::text(&Text::from(text)));
+            }
+            row
+        }
+
+        /// Makes any new posting fail until `allow_postings`.
+        fn refuse_postings(&self) {
+            self.sql(
+                "CREATE TRIGGER no_postings BEFORE INSERT ON search_members
+                 BEGIN SELECT RAISE(ABORT, 'unexpected posting'); END;",
+            );
+        }
+
+        fn allow_postings(&self) {
+            self.sql("DROP TRIGGER no_postings;");
+        }
+
+        fn sql(&self, sql: &str) {
+            let db = rusqlite::Connection::open(self.dir.path().join("db")).unwrap();
+            db.execute_batch(sql).unwrap();
+        }
+
+        /// Counts the rows in each index.
+        fn members(&self) -> Vec<(u32, usize)> {
+            let db = rusqlite::Connection::open(self.dir.path().join("db")).unwrap();
+            db.prepare("SELECT idx, count(*) FROM search_members GROUP BY idx ORDER BY idx")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        fn assert_hits(
+            &self,
+            plan: &ExecutablePlan,
+            sites: &[BTreeMap<QueryId, Site>; 2],
+            count: Option<usize>,
+        ) {
+            let [roots, directory] = sites.clone();
+            let directory = directory
+                .into_iter()
+                .map(|(id, site)| (id, site.for_owners([[0; 32]].into())))
+                .collect();
+            for sites in [roots, directory] {
+                assert!(!sites[&QUERY].scan_only);
+                assert_matches_scan(&self.store, plan, &sites, count);
+            }
+        }
+    }
+
+    fn indexes(sites: &[BTreeMap<QueryId, Site>; 2], id: QueryId) -> [u32; 2] {
+        [0, 1].map(|layout: usize| sites[layout][&id].index.id)
+    }
+
+    // SEARCH-17. Neither a weight nor any other part of the plan is in a
+    // posting.
+    #[test]
+    fn an_upgrade_keeps_the_indexes_of_unchanged_fields_in_both_layouts() {
+        let first = two_field_plan();
+        let mut unrelated = first.clone();
+        unrelated.types.push(TypeDef::Bool);
+        let mut weighted = first.clone();
+        search_field(&mut weighted, QUERY, KEY, 3.0);
+        for next in [unrelated, weighted] {
+            let mut space = Upgraded::new(&first);
+            let rows = [
+                space.row(&first, 1, "alpha", "alpha"),
+                space.row(&first, 2, "beta", "alpha"),
+            ];
+            space.write(&first, &rows);
+            let before = space.open_sites(&first);
+            space.assert_hits(&first, &before, Some(1));
+            space.refuse_postings();
+            space.save(&next);
+            let after = space.open_sites(&next);
+            assert_eq!(indexes(&after, QUERY), indexes(&before, QUERY));
+            space.assert_hits(&next, &after, Some(1));
+            space.allow_postings();
+
+            // The first commits after an upgrade reach the kept indexes.
+            space.save(&first);
+            let row = space.row(&first, 3, "alphabet", "beta");
+            space.write(&first, &[row]);
+            space.refuse_postings();
+            let reopened = space.open_sites(&first);
+            space.assert_hits(&first, &reopened, Some(2));
+            space.allow_postings();
+            // A viewer who may not read one searched value is refused.
+            let mut private = space.row(&first, 2, "gamma", "alpha");
+            private.field_labels.insert(KEY.0, 1);
+            space.write(&first, &[private]);
+            space.refuse_postings();
+            space.save(&next);
+            let after = space.open_sites(&next);
+            space.assert_hits(&next, &after, None);
+        }
+    }
+
+    #[test]
+    fn an_upgrade_that_reorders_the_searches_keeps_each_index() {
+        let other = QueryId(QUERY.0 + 1);
+        let mut first = two_field_plan();
+        search_field(&mut first, other, COUNT, 1.0);
+        let mut swapped = first.clone();
+        search_field(&mut swapped, QUERY, COUNT, 1.0);
+        search_field(&mut swapped, other, KEY, 1.0);
+        let mut removed = two_field_plan();
+        search_field(&mut removed, QUERY, COUNT, 1.0);
+        let mut space = Upgraded::new(&first);
+        let rows = [
+            space.row(&first, 1, "alpha", "alpha"),
+            space.row(&first, 2, "beta", "alpha"),
+        ];
+        space.write(&first, &rows);
+        let before = space.open_sites(&first);
+        space.assert_hits(&first, &before, Some(1));
+        space.refuse_postings();
+
+        space.save(&swapped);
+        let after = space.open_sites(&swapped);
+        assert_eq!(indexes(&after, QUERY), indexes(&before, other));
+        assert_eq!(indexes(&after, other), indexes(&before, QUERY));
+        space.assert_hits(&swapped, &after, Some(2));
+
+        // The kept root index has a higher number than the removed one.
+        space.save(&removed);
+        let after = space.open_sites(&removed);
+        assert_eq!(indexes(&after, QUERY), indexes(&before, other));
+        space.assert_hits(&removed, &after, Some(2));
+        let members = space.members();
+        assert_eq!(members, indexes(&after, QUERY).map(|index| (index, 2)));
+
+        // A new search takes the free number.
+        space.allow_postings();
+        space.save(&first);
+        let after = space.open_sites(&first);
+        assert_eq!(indexes(&after, other), indexes(&before, other));
+        assert_eq!(indexes(&after, QUERY)[0], indexes(&before, QUERY)[0]);
+        space.assert_hits(&first, &after, Some(1));
+    }
+
+    #[test]
+    fn an_upgrade_to_another_searched_field_rebuilds_the_indexes() {
+        let first = two_field_plan();
+        let mut second = first.clone();
+        search_field(&mut second, QUERY, COUNT, 1.0);
+        let mut space = Upgraded::new(&first);
+        let rows = [
+            space.row(&first, 1, "alpha", "beta"),
+            space.row(&first, 2, "alpha", "alpha"),
+        ];
+        space.write(&first, &rows);
+        let sites = space.open_sites(&first);
+        space.assert_hits(&first, &sites, Some(2));
+        space.save(&second);
+        let sites = space.open_sites(&second);
+        space.assert_hits(&second, &sites, Some(1));
+    }
+
+    #[test]
+    fn a_plan_that_missed_writes_of_another_rebuilds_the_indexes() {
+        let first = two_field_plan();
+        let mut without = first.clone();
+        without.queries.clear();
+        without.views.clear();
+        without.relations.get_mut(&REL).unwrap().indexes.clear();
+        let mut space = Upgraded::new(&first);
+        let rows = [
+            space.row(&first, 1, "alpha", "alpha"),
+            space.row(&first, 2, "beta", "alpha"),
+        ];
+        space.write(&first, &rows);
+        let sites = space.open_sites(&first);
+        space.assert_hits(&first, &sites, Some(1));
+        space.save(&without);
+        let rows = [
+            space.row(&without, 1, "gamma", "alpha"),
+            space.row(&without, 2, "alpha", "alpha"),
+            space.row(&without, 3, "alpha", "alpha"),
+        ];
+        space.write(&without, &rows);
+        space.save(&first);
+        let sites = space.open_sites(&first);
+        space.assert_hits(&first, &sites, Some(2));
     }
 
     #[test]
@@ -1484,7 +1841,7 @@ pub(crate) mod tests {
                         number
                     );
                     assert_eq!(
-                        s.text_site(&definition(lineage, hash, QUERY))?,
+                        s.text_site(&Layout::Root.definition(lineage, hash, QUERY))?,
                         Some(index.id)
                     );
                     Ok(())
@@ -1585,7 +1942,7 @@ pub(crate) mod tests {
             Some((hash, &[QUERY].into())),
         )
         .unwrap();
-        let replacement = definition(plan.header.lineage, hash, QUERY);
+        let replacement = Layout::Root.definition(plan.header.lineage, hash, QUERY);
         assert_eq!(
             store.read(|s| s.text_site(&replacement)).unwrap(),
             Some(site.index.id)
@@ -1633,7 +1990,7 @@ pub(crate) mod tests {
         }
         assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
         install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
-        let replacement = definition(plan.header.lineage, hash, QUERY);
+        let replacement = Layout::Root.definition(plan.header.lineage, hash, QUERY);
         assert_eq!(
             store.read(|s| s.text_site(&replacement)).unwrap(),
             Some(site.index.id)
@@ -1666,7 +2023,7 @@ pub(crate) mod tests {
         let assets = PlanAssets::load(&[file]).unwrap();
         let mut store = Store::open(&path).unwrap();
         let site = large_backfill(&mut store, &plan, 1024);
-        let full = definition(plan.header.lineage, hash, QUERY);
+        let full = Layout::Root.definition(plan.header.lineage, hash, QUERY);
         let previous = if let Some((format, sqlite)) = stale {
             let mut bytes = plan.header.lineage.0.to_vec();
             bytes.extend(hash.0);
@@ -2122,7 +2479,7 @@ pub(crate) mod tests {
         let indexes = store.indexes(relation).unwrap();
         let site = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
         let hash = executable_hash(&plan).unwrap();
-        let bytes = definition(plan.header.lineage, hash, QUERY);
+        let bytes = Layout::Root.definition(plan.header.lineage, hash, QUERY);
         store
             .write(|w| {
                 w.prepare_text_site(site.index, &bytes)?;

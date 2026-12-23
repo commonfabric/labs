@@ -147,6 +147,8 @@ mod json;
 mod map;
 mod policy;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod template;
 
 pub use exchange::*;
@@ -155,6 +157,8 @@ pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
 
 identifiers!(u32;
@@ -256,7 +260,7 @@ tagged! {
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
-        25 => FunctionLocal { ty: FunctionType },
+        25 => Null,
         26 => Blob,
     }
 }
@@ -560,7 +564,7 @@ tagged! {
     /// that the type table omits. Another shape is named by its constant,
     /// which precedes this one.
     JsonShape {
-        // Every value of a scalar or enum type.
+        // Every value of a scalar or enum type, or of the type of `null`.
         0 => Scalar,
         // Only the listed values of a scalar type.
         1 => Literals { values: Vec<Literal> },
@@ -574,6 +578,8 @@ tagged! {
         6 => Union { cases: Vec<ConstantId> },
         // Records that a required string field tells apart.
         7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+        // Case 0 of the type is `null`, and case 1 has this shape.
+        8 => Nullable { value: ConstantId },
     }
 }
 
@@ -650,6 +656,7 @@ tagged! {
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
         // Tag 18 is reserved.
+        19 => Null,
     } validate validate_record_fields
 }
 
@@ -830,6 +837,8 @@ pub struct InterfaceDef {
     pub text_exports: PlanMap<ViewId, InputId>,
     /// Instance arguments that bind a verb to the captured occurrence.
     pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// The export that supplies each member input of a mounted child.
+    pub member_inputs: PlanMap<InputId, MemberInput>,
     /// Integrity checks on referenced event data, before dispatch.
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
@@ -891,7 +900,99 @@ impl InterfaceDef {
     }
 }
 
+/// Whether the rows that a collection starts with can hold this type. It is a
+/// plain scalar, or one that can also be `null`.
+pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            types.get(ty.0 as usize),
+            Some(TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. })
+        )
+    };
+    let null = |ty: TypeId| matches!(types.get(ty.0 as usize), Some(TypeDef::Null));
+    match types.get(ty.0 as usize) {
+        Some(TypeDef::Union { cases }) => {
+            cases.len() == 2
+                && cases.values().any(|&case| null(case))
+                && cases.values().any(|&case| scalar(case))
+        }
+        _ => scalar(ty),
+    }
+}
+
 impl ExecutablePlan {
+    /// Whether every value of the type is self-contained data, with no
+    /// reference, file, vector or function inside it.
+    pub fn is_data(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(
+                    TypeDef::Bool
+                    | TypeDef::Number
+                    | TypeDef::Int
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Principal
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::Null
+                    | TypeDef::Enum { .. },
+                ) => {}
+                Some(TypeDef::Record { fields }) => {
+                    pending.extend(fields.values().map(|field| field.ty));
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                Some(
+                    TypeDef::Array { element: inner }
+                    | TypeDef::Set { element: inner }
+                    | TypeDef::Optional { value: inner },
+                ) => pending.push(*inner),
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns the row type of a type that stands for the rows of a list.
+    pub fn row_list(&self, ty: TypeId) -> Option<TypeId> {
+        let def = |ty: TypeId| self.types.get(ty.0 as usize);
+        let kind = match def(ty)? {
+            TypeDef::Array { element } => def(*element)?,
+            collection => collection,
+        };
+        match (def(ty)?, kind) {
+            (
+                TypeDef::Array { .. },
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+            )
+            | (
+                TypeDef::Reference { .. },
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                },
+            ) => Some(*row_type),
+            _ => None,
+        }
+    }
+
+    /// Returns the row type of an input that stands for a stored list. A list
+    /// that the instance keeps itself has a default.
+    pub fn list_input(&self, input: InputId) -> Option<TypeId> {
+        let input = self.inputs.get(&input)?;
+        let array = matches!(self.types.get(input.ty.0 as usize)?, TypeDef::Array { .. });
+        self.row_list(input.ty)
+            .filter(|_| !array || input.default.is_some())
+    }
+
     /// A linked provider uses its local contract ID for the member's empty
     /// row. Only this private list can embed the named web root directly.
     pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {
@@ -1019,6 +1120,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf2)?;
             self.record_names.write(writer)?;
             self.sequences.write(writer)?;
+        }
+        if !self.member_inputs.is_empty() {
+            writer.tag(0xf1)?;
+            self.member_inputs.write(writer)?;
         }
         Ok(())
     }
@@ -1161,6 +1266,13 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf1) {
+            reader.tag()?;
+            interface.member_inputs = Wire::read(reader)?;
+            if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -1169,6 +1281,13 @@ record! {
     MemberSetter {
         field: ExportFieldId,
         verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberInput {
+        instance: InputId,
+        export: ExportFieldId,
     }
 }
 

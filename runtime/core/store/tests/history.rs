@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
@@ -916,6 +916,76 @@ fn outbox(s: Store) -> Outbox {
         .unwrap()
 }
 
+/// Lets a dispatcher send the effect that the second batch enqueued.
+fn bind_effect(s: &mut Store) {
+    let key = effect().idempotency_key;
+    s.write(|writer| {
+        outbox::bind(
+            writer,
+            2,
+            key,
+            10,
+            false,
+            &outbox::Binding {
+                grant: grant(2).id,
+                idempotent: true,
+                response_label: Default::default(),
+                instance: [1; 32],
+                handler: 1,
+                owning_row: None,
+            },
+        )
+    })
+    .unwrap();
+}
+
+/// The restore journal copies each attempt and compares how many there are.
+#[test]
+fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut effects = writes(vec![row(1, 10)], &[]);
+    effects.outbox.push(effect());
+    submit(&mut s, 2, effects);
+    // No dispatcher has installed its tables yet.
+    assert!(outbox::attempts(&s).unwrap().is_empty());
+    assert_eq!(outbox::count_attempts(&s).unwrap(), [0, 0]);
+
+    let key = effect().idempotency_key;
+    bind_effect(&mut s);
+    let mut queue = outbox(s);
+    assert_eq!(outbox::count_attempts(queue.store()).unwrap(), [0, 0]);
+    let sent = |response, retry| Egress {
+        response,
+        recorded_at_ms: 12,
+        retry,
+    };
+    let unknown = sent(OutboxResponse::Unknown, true);
+    let answered = sent(OutboxResponse::Ok(vec![22]), false);
+    for (number, end) in [(1, unknown), (2, answered)] {
+        let ended = u64::from(number - 1);
+        queue
+            .reserve(&queue.request(key).unwrap().unwrap(), 11)
+            .unwrap();
+        let started = queue.attempt(key, number).unwrap().unwrap();
+        assert_eq!((started.number, started.egress), (number, None));
+        let counts = outbox::count_attempts(queue.store()).unwrap();
+        assert_eq!(counts, [u64::from(number), ended]);
+
+        queue
+            .record(&queue.request(key).unwrap().unwrap(), end.clone())
+            .unwrap();
+        let attempt = queue.attempt(key, number).unwrap().unwrap();
+        assert_eq!(attempt.egress, Some(end));
+        let counts = outbox::count_attempts(queue.store()).unwrap();
+        assert_eq!(counts, [u64::from(number), ended + 1]);
+    }
+    let named = outbox::attempts(queue.store()).unwrap();
+    assert_eq!(named, [(key, 1), (key, 2)]);
+    assert_eq!(queue.attempt(key, 3).unwrap(), None);
+}
+
 #[test]
 fn authority_and_egress_survive_both_restores() {
     let dir = tempfile::tempdir().unwrap();
@@ -939,24 +1009,7 @@ fn authority_and_egress_survive_both_restores() {
     s.set_member(Subject::Principal(WRITER), Some(Role::Reader))
         .unwrap();
     let key = effect().idempotency_key;
-    s.write(|writer| {
-        outbox::bind(
-            writer,
-            2,
-            key,
-            10,
-            false,
-            &outbox::Binding {
-                grant: grant(2).id,
-                idempotent: true,
-                response_label: Default::default(),
-                instance: [1; 32],
-                handler: 1,
-                owning_row: None,
-            },
-        )
-    })
-    .unwrap();
+    bind_effect(&mut s);
     let mut queue = outbox(s);
     let pending = queue.request(key).unwrap().unwrap();
     queue.reserve(&pending, 11).unwrap();
@@ -1421,6 +1474,34 @@ fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() 
         );
         operation(&mut s);
         assert_eq!(ids(&s), [1]);
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
+/// SEARCH-17. The creation of an instance writes its starting rows this way.
+#[test]
+fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() {
+    let changes: [fn(&Writer) -> binding::Result<()>; 2] = [
+        |w| w.upsert(R, &row(3, 3)),
+        |w| w.delete(R, &[1; 32]).map(|_| ()),
+    ];
+    for change in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| change(w))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
         assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
         assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
     }

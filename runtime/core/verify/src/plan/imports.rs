@@ -25,6 +25,62 @@ impl<'a> Schema<'a> {
         compatible(self.budget, self.plan, local, imported, remote)
     }
 
+    /// Checks the first rows that a creation writes into a list of the new
+    /// instance (DATA-32). The argument is a record whose only key is the
+    /// list's relation, and each row names its columns by permanent ID.
+    /// The writer check of a restricted list belongs to its own handlers.
+    pub fn first_rows(
+        &self,
+        argument: &PlanTable<u32, FieldType>,
+        imported: &ExecutablePlan,
+        row_type: TypeId,
+    ) -> Check<RelationId> {
+        let mut lists = argument.iter();
+        let (Some((&id, list)), None) = (lists.next(), lists.next()) else {
+            return Err(InvalidBinding);
+        };
+        let id = RelationId(id);
+        let relation = imported.relations.get(&id).ok_or(UnknownRelation(id))?;
+        let TypeDef::Array { element } = self.ty(list.ty)? else {
+            return Err(InvalidBinding);
+        };
+        let TypeDef::Record { fields } = self.ty(*element)? else {
+            return Err(InvalidBinding);
+        };
+        self.charge(relation.fields.len())?;
+        require(
+            !list.optional
+                && relation.row_type == row_type
+                && relation.kind == RowKind::Record
+                && relation.scope == Scope::PerSpace
+                && relation.source == RelationSource::Stored
+                && relation.owner_column.is_none()
+                && relation.policies == RelationPolicies::default()
+                && fields.len() == relation.fields.len(),
+            InvalidBinding,
+        )?;
+        for ((&slot, field), (&column, def)) in fields.iter().zip(&relation.fields) {
+            require(
+                slot == column.0
+                    && field.optional == def.ty.optional
+                    && field.requires_integrity.is_none()
+                    && def.ty.requires_integrity.is_none()
+                    && def.storage == StorageClass::Column
+                    && def.nested_path.is_none()
+                    && def.floor.is_none()
+                    && def.write_ceiling.is_none()
+                    && imported.is_data(def.ty.ty)
+                    && !imported.interface.field_scopes.contains_key(&FieldUse {
+                        relation: id,
+                        field: column,
+                    }),
+                InvalidBinding,
+            )?;
+            self.import_type(field.ty, imported, def.ty.ty)?;
+        }
+        Ok(id)
+    }
+
     pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {
         let expected = self.interface(id)?;
         match *target {
@@ -535,16 +591,21 @@ impl VerifiedPlan<'_> {
                     m.outputs.values().any(|p| {
                         p.name.accepts(&f.name)
                             && !p.ty.optional
-                            && self.accepts_export(f.ty.ty, provider, p.ty.ty)
+                            && self.forwarded_field(f, provider, p)
                     })
                 })
-                || provider.interface.outputs.values().any(|out| {
-                    out.name.accepts(&f.name)
-                        && out.fields.values().any(|field| {
-                            field.name.accepts(&f.name)
-                                && self.accepts_export(f.ty.ty, provider, field.ty.ty)
-                        })
-                })
+                || if self.array_type(f).is_some() {
+                    self.array_result(f, provider).is_some()
+                } else {
+                    provider.interface.outputs.iter().any(|(view, out)| {
+                        !provider.interface.sequences.contains(view)
+                            && out.name.accepts(&f.name)
+                            && out.fields.values().any(|field| {
+                                field.name.accepts(&f.name)
+                                    && self.accepts_export(f.ty.ty, provider, field.ty.ty)
+                            })
+                    })
+                }
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.

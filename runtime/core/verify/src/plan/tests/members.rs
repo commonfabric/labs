@@ -1,0 +1,698 @@
+//! The rules between a plan that reads an instance and the plan that provides
+//! it.
+
+use super::*;
+
+const PAGE: InterfaceId = InterfaceId(2);
+const ITEMS: ExportFieldId = ExportFieldId(0);
+const INSTANCE: InputId = InputId(2);
+const MEMBER: InputId = InputId(3);
+
+type Change = fn(&mut ExecutablePlan);
+
+fn add(plan: &mut ExecutablePlan, ty: TypeDef) -> TypeId {
+    plan.types.push(ty);
+    TypeId(plan.types.len() as u32 - 1)
+}
+
+fn array(plan: &mut ExecutablePlan, element: TypeId) -> TypeId {
+    add(plan, TypeDef::Array { element })
+}
+
+fn optional(plan: &mut ExecutablePlan, value: TypeId) -> TypeId {
+    add(plan, TypeDef::Optional { value })
+}
+
+/// Adds an array of records. The plan stores the names of the fields.
+fn named(plan: &mut ExecutablePlan, fields: &[(&str, TypeId)]) -> TypeId {
+    let rows = unnamed(plan, fields);
+    let names = fields.iter().map(|(name, _)| (*name).into()).collect();
+    let record = TypeId(rows.0 - 1);
+    plan.interface.record_names.insert(record, names);
+    rows
+}
+
+/// Adds an array of records, as [`named`] does, without the names.
+fn unnamed(plan: &mut ExecutablePlan, fields: &[(&str, TypeId)]) -> TypeId {
+    let fields = fields.iter().map(|(_, ty)| field(*ty));
+    let fields = (0..).zip(fields).collect();
+    let record = add(plan, TypeDef::Record { fields });
+    array(plan, record)
+}
+
+fn name(current: &str) -> ExportName {
+    ExportName {
+        current: current.into(),
+        former: PlanKeys::new(),
+    }
+}
+
+fn missing(ty: TypeId) -> FieldType {
+    FieldType {
+        optional: true,
+        ..field(ty)
+    }
+}
+
+/// Adds an output with these columns. A stored relation supplies its rows.
+fn provide(plan: &mut ExecutablePlan, output: &str, columns: &[(&str, FieldType)]) -> ViewId {
+    let n = plan.views.len() as u32;
+    let relation = RelationId(n + 1);
+    let columns: Vec<_> = (0..).map(FieldId).zip(columns).collect();
+    let fields = columns
+        .iter()
+        .map(|(id, (_, ty))| (*id, ty.clone()))
+        .collect();
+    let row_type = add(plan, TypeDef::Row { fields });
+    let mut stored = plan.relations[&RELATION].clone();
+    let column = stored.fields[&FIELD].clone();
+    stored.row_type = row_type;
+    stored.fields = columns
+        .iter()
+        .map(|(id, (_, ty))| {
+            let definition = FieldDef {
+                ty: ty.clone(),
+                default: None,
+                ..column.clone()
+            };
+            (*id, definition)
+        })
+        .collect();
+    plan.relations.insert(relation, stored);
+    let inputs = PlanKeys::from([ViewInput::Relation { relation }]);
+    plan.queries.insert(
+        QueryId(n),
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![QueryNode {
+                row_type,
+                operator: Operator::Scan { relation },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type,
+            },
+            viewer_dependent: false,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![],
+        },
+    );
+    plan.views.insert(
+        ViewId(n),
+        ViewDef {
+            query: QueryId(n),
+            row_type,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: None,
+            label: LabelExpr::Declared { policy: POLICY },
+        },
+    );
+    plan.interface.outputs.insert(
+        ViewId(n),
+        ExportOutput {
+            name: name(output),
+            row_type,
+            fields: columns
+                .iter()
+                .map(|(id, (column, ty))| {
+                    let export = ExportField {
+                        name: name(column),
+                        field: *id,
+                        ty: ty.clone(),
+                    };
+                    (ExportFieldId(id.0), export)
+                })
+                .collect(),
+            label: LabelExpr::Dynamic,
+        },
+    );
+    ViewId(n)
+}
+
+fn contract(field: ContractField) -> MinimumInterface {
+    MinimumInterface {
+        inputs: PlanTable::new(),
+        outputs: PlanTable::from([(ITEMS, field)]),
+        queries: PlanTable::new(),
+        verbs: PlanTable::new(),
+        allow_skip: false,
+    }
+}
+
+fn wants(export: &str, ty: FieldType) -> ContractField {
+    ContractField {
+        name: name(export),
+        ty,
+    }
+}
+
+fn input(ty: TypeId, kind: InputKind) -> InputDef {
+    InputDef {
+        ty,
+        kind,
+        default: None,
+        requires_integrity: None,
+        wish: None,
+        scope: None,
+    }
+}
+
+fn reference() -> InputKind {
+    InputKind::Reference {
+        reads: PlanKeys::new(),
+        writes: PlanKeys::new(),
+    }
+}
+
+/// How a reader's list matches a provider: whether each row is an element,
+/// whether the reader adds the optional wrapper, and the change to the value.
+fn resolve(
+    reader: &ExecutablePlan,
+    ty: TypeId,
+    provider: &ExecutablePlan,
+) -> Option<(bool, bool, String)> {
+    let mut reader = reader.clone();
+    let items = wants("items", field(ty));
+    reader
+        .interface
+        .requires
+        .insert(PAGE, contract(items.clone()));
+    let reader = verify_plan(&reader).unwrap();
+    let provider = verify_plan(provider).unwrap();
+    let result = reader.array_result(&items, &provider);
+    // An optional member never prevents a mount.
+    let mounts =
+        result.is_some() || matches!(reader.types[ty.0 as usize], TypeDef::Optional { .. });
+    assert_eq!(reader.accepts_slot(PAGE, &provider), mounts);
+    result.map(|r| (r.sequence, r.wrap, format!("{:?}", r.value)))
+}
+
+#[test]
+fn a_list_matches_a_column_that_holds_the_array() {
+    let mut reader = fixture();
+    let list = array(&mut reader, STRING);
+    let maybe = optional(&mut reader, list);
+
+    let mut provider = fixture();
+    let supplied = array(&mut provider, STRING);
+    let wrapped = optional(&mut provider, supplied);
+    let numbers = array(&mut provider, NUMBER);
+
+    let found = |wrap, value: &str| Some((false, wrap, value.to_owned()));
+    for (column, required, optional) in [
+        (
+            field(supplied),
+            found(false, "Array(Copy)"),
+            found(true, "Array(Copy)"),
+        ),
+        (
+            missing(supplied),
+            None,
+            found(false, "OptionalColumn(Array(Copy))"),
+        ),
+        (field(wrapped), None, found(false, "Optional(Array(Copy))")),
+        (field(numbers), None, None),
+        (missing(numbers), None, None),
+        (field(STRING), None, None),
+    ] {
+        let mut provider = provider.clone();
+        provide(&mut provider, "items", &[("items", column.clone())]);
+        assert_eq!(resolve(&reader, list, &provider), required, "{column:?}");
+        assert_eq!(resolve(&reader, maybe, &provider), optional, "{column:?}");
+    }
+}
+
+#[test]
+fn a_case_matches_the_case_with_the_same_tag() {
+    fn union(plan: &mut ExecutablePlan, cases: &[TypeId]) -> TypeId {
+        add(
+            plan,
+            TypeDef::Union {
+                cases: (0..).zip(cases.iter().copied()).collect(),
+            },
+        )
+    }
+    fn items(plan: &mut ExecutablePlan, cases: &[TypeId]) -> TypeId {
+        let element = union(plan, cases);
+        array(plan, element)
+    }
+    let mut reader = fixture();
+    let nothing = add(&mut reader, TypeDef::Null);
+    let title = named(&mut reader, &[("title", STRING)]);
+    let count = named(&mut reader, &[("count", NUMBER)]);
+    let texts = items(&mut reader, &[nothing, STRING]);
+    let records = items(&mut reader, &[nothing, title]);
+    let several = items(&mut reader, &[title, count]);
+
+    let mut provider = fixture();
+    let nothing = add(&mut provider, TypeDef::Null);
+    let title = named(&mut provider, &[("count", NUMBER), ("title", STRING)]);
+    let count = named(&mut provider, &[("count", NUMBER)]);
+    for (cases, [text, record]) in [
+        (vec![nothing, STRING], [true, false]),
+        (vec![nothing, title], [false, true]),
+        (vec![STRING, nothing], [false, false]),
+        (vec![nothing, STRING, NUMBER], [false, false]),
+        (vec![title, count], [false, false]),
+    ] {
+        let mut provider = provider.clone();
+        let supplied = items(&mut provider, &cases);
+        provide(&mut provider, "items", &[("items", field(supplied))]);
+        let found = [texts, records].map(|ty| resolve(&reader, ty, &provider).is_some());
+        assert_eq!(found, [text, record], "{cases:?}");
+        // Both cases fit, but nothing says which record belongs to which.
+        assert_eq!(resolve(&reader, several, &provider), None, "{cases:?}");
+    }
+}
+
+#[test]
+fn a_list_matches_the_rows_of_a_sequence() {
+    let mut reader = fixture();
+    let titles = named(&mut reader, &[("title", STRING)]);
+    let maybe = optional(&mut reader, titles);
+    let other = named(&mut reader, &[("name", STRING)]);
+    let flat = array(&mut reader, STRING);
+
+    let mut provider = fixture();
+    let columns = [("count", field(NUMBER)), ("title", field(STRING))];
+    let view = provide(&mut provider, "items", &columns);
+    assert_eq!(resolve(&reader, titles, &provider), None);
+    provider.interface.sequences.insert(view);
+
+    let (sequence, wrap, value) = resolve(&reader, titles, &provider).unwrap();
+    assert!(sequence && !wrap, "{value}");
+    assert!(value.contains("source: 1, target: 0"), "{value}");
+    let (sequence, wrap, _) = resolve(&reader, maybe, &provider).unwrap();
+    assert!(sequence && wrap);
+    assert_eq!(resolve(&reader, other, &provider), None);
+    assert_eq!(resolve(&reader, flat, &provider), None);
+}
+
+#[test]
+fn records_match_by_name_unless_a_plan_has_no_names() {
+    let mut named_reader = fixture();
+    let title = named(&mut named_reader, &[("title", STRING)]);
+    let mut old_reader = fixture();
+    let positional = unnamed(&mut old_reader, &[("title", STRING)]);
+    let maybe = optional(&mut old_reader, positional);
+    assert_eq!(title, positional);
+
+    let provider = |add: fn(&mut ExecutablePlan, &[(&str, TypeId)]) -> TypeId,
+                    column: &str,
+                    ty: fn(TypeId) -> FieldType| {
+        let mut plan = fixture();
+        let rows = add(&mut plan, &[(column, STRING)]);
+        provide(&mut plan, "items", &[("items", ty(rows))]);
+        plan
+    };
+    let copied = Some((false, false, "Copy".to_owned()));
+    let other_name = provider(named, "name", field);
+    assert!(resolve(&named_reader, title, &provider(named, "title", field)).is_some());
+    assert_eq!(resolve(&named_reader, title, &other_name), None);
+
+    assert_eq!(resolve(&old_reader, title, &other_name), copied);
+    let old = provider(unnamed, "name", field);
+    assert_eq!(resolve(&named_reader, title, &old), copied);
+    let old = provider(unnamed, "name", missing);
+    assert_eq!(resolve(&old_reader, title, &old), None);
+    assert_eq!(
+        resolve(&old_reader, maybe, &old),
+        Some((false, false, "OptionalColumn(Copy)".to_owned()))
+    );
+}
+
+#[test]
+fn a_list_needs_a_single_output_without_a_caller() {
+    let mut reader = fixture();
+    let list = array(&mut reader, STRING);
+    let mut provider = fixture();
+    let supplied = array(&mut provider, STRING);
+    let items = [("items", field(supplied))];
+    let view = provide(&mut provider, "items", &items);
+    assert!(resolve(&reader, list, &provider).is_some());
+
+    let mut method = provider.clone();
+    let query = method.queries.get_mut(&QueryId(view.0)).unwrap();
+    query.parameters.push(Parameter {
+        id: ParameterId(0),
+        ty: STRING,
+        source: ParameterSource::Caller,
+    });
+    assert_eq!(resolve(&reader, list, &method), None);
+
+    let renamed = provide(&mut provider, "rows", &items);
+    let output = provider.interface.outputs.get_mut(&renamed).unwrap();
+    output.name.former.insert("items".into());
+    assert_eq!(resolve(&reader, list, &provider), None);
+}
+
+#[test]
+fn only_an_unchanged_value_is_a_direct_copy() {
+    let copy = || Box::new(Translation::Copy);
+    assert!(Translation::Array(copy()).direct());
+    let union = |case| Translation::Union([(0, Translation::Copy), (1, case)].into());
+    assert!(union(Translation::Copy).direct());
+    assert!(!union(Translation::Record(vec![])).direct());
+    for changed in [
+        Translation::Optional(copy()),
+        Translation::OptionalColumn(copy()),
+        Translation::Record(vec![]),
+    ] {
+        assert!(!changed.direct());
+        assert!(!Translation::Array(Box::new(changed)).direct());
+    }
+}
+
+#[test]
+fn a_scalar_is_not_read_from_a_sequence() {
+    let mut reader = fixture();
+    let title = wants("title", field(STRING));
+    reader.interface.requires.insert(PAGE, contract(title));
+    let mut provider = fixture();
+    let view = provide(&mut provider, "title", &[("title", field(STRING))]);
+    let accepts = |provider: &ExecutablePlan| {
+        let reader = verify_plan(&reader).unwrap();
+        reader.accepts_slot(PAGE, &verify_plan(provider).unwrap())
+    };
+    assert!(accepts(&provider));
+    provider.interface.sequences.insert(view);
+    assert!(!accepts(&provider));
+}
+
+/// A plan that passes on the exports of the instance in its input.
+fn wrapper(field: ContractField, plan: &mut ExecutablePlan) {
+    plan.interface.requires.insert(PAGE, contract(field));
+    let kind = RefKind::Instance { interface: PAGE };
+    let ty = add(plan, TypeDef::Reference { kind });
+    plan.inputs.insert(INSTANCE, input(ty, reference()));
+    plan.interface.delegate = Some(INSTANCE);
+}
+
+#[test]
+fn a_wrapper_passes_on_the_lists_that_its_own_input_requires() {
+    type Rows = fn(&mut ExecutablePlan, &[(&str, TypeId)]) -> TypeId;
+    let accepts = |reads: Rows, passes: Rows, name: &str, ty: fn(TypeId) -> FieldType| {
+        let mut reader = fixture();
+        let rows = reads(&mut reader, &[("title", STRING)]);
+        let items = wants("items", field(rows));
+        reader.interface.requires.insert(PAGE, contract(items));
+        let mut plan = fixture();
+        let rows = passes(&mut plan, &[(name, STRING)]);
+        wrapper(wants("items", ty(rows)), &mut plan);
+        let reader = verify_plan(&reader).unwrap();
+        reader.accepts_mount(PAGE, &verify_plan(&plan).unwrap())
+    };
+    assert!(accepts(named, named, "title", field));
+    assert!(!accepts(named, named, "name", field));
+    assert!(!accepts(named, named, "title", missing));
+    assert!(accepts(named, unnamed, "name", field));
+    assert!(accepts(unnamed, named, "name", field));
+}
+
+/// A plan with a function that reads a window of `items`. Its constants 3 to 5
+/// are the count, the column to search and an unused number.
+fn window(searches: bool) -> (ExecutablePlan, FunctionId) {
+    let mut plan = fixture();
+    let rows = unnamed(&mut plan, &[("title", STRING), ("count", INT)]);
+    let items = wants("items", field(rows));
+    plan.interface.requires.insert(PAGE, contract(items));
+    let kind = RefKind::Instance { interface: PAGE };
+    let instance = add(&mut plan, TypeDef::Reference { kind });
+    let int = |value| Constant::Value {
+        ty: INT,
+        value: Literal::Int { value },
+    };
+    plan.constants.extend([int(4096), int(0)]);
+    let parameters = vec![instance, STRING, INT];
+    let signature = add(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: rows,
+        },
+    );
+    let constant = |n| {
+        let constant = ConstantId(n);
+        instruction(Some(INT), Operation::Constant { constant })
+    };
+    let mut read = function(signature, parameters, FunctionKind::Pure);
+    let mut arguments = vec![ValueId(0), ValueId(3)];
+    if searches {
+        arguments.extend([ValueId(4), ValueId(1)]);
+    }
+    let op = LibraryOpId::member(LibraryOpId::MEMBER_WINDOW, instance, ITEMS).unwrap();
+    read.body.instructions = vec![
+        constant(3),
+        constant(4),
+        instruction(
+            Some(rows),
+            Operation::Library {
+                op,
+                arguments,
+                regex: None,
+            },
+        ),
+    ];
+    read.body.exit = Exit::Return {
+        value: Some(ValueId(5)),
+    };
+    plan.functions.push(read);
+    let id = FunctionId(plan.functions.len() as u32 - 1);
+    (plan, id)
+}
+
+fn arguments(plan: &mut ExecutablePlan) -> &mut Vec<ValueId> {
+    let read = plan.functions.last_mut().unwrap();
+    let Operation::Library { arguments, .. } = &mut read.body.instructions[2].operation else {
+        unreachable!()
+    };
+    arguments
+}
+
+fn items(plan: &mut ExecutablePlan) -> &mut FieldType {
+    let page = plan.interface.requires.get_mut(&PAGE).unwrap();
+    &mut page.outputs.get_mut(&ITEMS).unwrap().ty
+}
+
+fn record(plan: &mut ExecutablePlan) -> &mut PlanTable<u32, FieldType> {
+    let fields = plan.types.iter_mut().find_map(|ty| match ty {
+        TypeDef::Record { fields } => Some(fields),
+        _ => None,
+    });
+    fields.unwrap()
+}
+
+#[test]
+fn a_window_reads_a_bounded_part_of_a_required_list() {
+    let refused: [(PlanRejection, Change); 13] = [
+        (InvalidBinding, |plan| {
+            let page = plan.interface.requires.remove(&PAGE).unwrap();
+            plan.interface.provides.insert(PAGE, page);
+        }),
+        (InvalidBinding, |plan| {
+            let page = plan.interface.requires.get_mut(&PAGE).unwrap();
+            page.outputs = PlanTable::new();
+        }),
+        (InvalidBinding, |plan| items(plan).ty = STRING),
+        (InvalidBinding, |plan| items(plan).optional = true),
+        (InvalidBinding, |plan| {
+            items(plan).requires_integrity = Some(POLICY);
+        }),
+        (OperandType, |plan| arguments(plan).truncate(1)),
+        // Only a constant can bound the window.
+        (OperandType, |plan| arguments(plan)[1] = ValueId(2)),
+        (OperandType, |plan| arguments(plan)[1] = ValueId(1)),
+        (OperandType, |plan| {
+            plan.constants[3] = Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 4097 },
+            };
+        }),
+        (OperandType, |plan| {
+            plan.constants[3] = Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: -1 },
+            };
+        }),
+        (OperandType, |plan| arguments(plan).push(ValueId(4))),
+        (OperandType, |plan| {
+            arguments(plan).extend([ValueId(4); 2]);
+            arguments(plan).push(ValueId(1));
+        }),
+        (ResultType, |plan| {
+            let read = plan.functions.last_mut().unwrap();
+            read.body.instructions[2].result = Some(STRING);
+        }),
+    ];
+    for searches in [false, true] {
+        let (plan, _) = window(searches);
+        for (reason, change) in &refused {
+            mutation(&plan, *reason, change);
+        }
+    }
+
+    let (mut plan, id) = window(false);
+    plan.functions[id.0 as usize].kind = FunctionKind::Handler;
+    assert_eq!(verify_plan(&plan).unwrap_err(), InvalidBinding);
+}
+
+#[test]
+fn a_window_searches_one_text_column() {
+    let (plan, _) = window(true);
+    let refused: [Change; 9] = [
+        // Only a constant can select the column.
+        |plan| arguments(plan)[2] = ValueId(2),
+        |plan| arguments(plan)[2] = ValueId(1),
+        |plan| arguments(plan)[3] = ValueId(2),
+        |plan| record(plan).get_mut(&0).unwrap().optional = true,
+        |plan| record(plan).get_mut(&0).unwrap().ty = INT,
+        |plan| {
+            record(plan).get_mut(&0).unwrap().requires_integrity = Some(POLICY);
+        },
+        // The list has a column 1, which holds a number, and no column 2.
+        |plan| {
+            plan.constants[4] = Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 1 },
+            };
+        },
+        |plan| {
+            plan.constants[4] = Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 2 },
+            };
+        },
+        |plan| {
+            let rows = items(plan).ty;
+            plan.types[rows.0 as usize] = TypeDef::Array { element: STRING };
+        },
+    ];
+    for change in refused {
+        mutation(&plan, OperandType, change);
+    }
+}
+
+/// A plan in which an export of one input supplies another input.
+fn member_input(is_optional: bool) -> ExecutablePlan {
+    let mut plan = fixture();
+    let rows = array(&mut plan, STRING);
+    let export = if is_optional {
+        missing(rows)
+    } else {
+        field(rows)
+    };
+    let ty = if is_optional {
+        optional(&mut plan, rows)
+    } else {
+        rows
+    };
+    let page = contract(wants("items", export));
+    plan.interface.requires.insert(PAGE, page);
+    let kind = RefKind::Instance { interface: PAGE };
+    let instance = add(&mut plan, TypeDef::Reference { kind });
+    plan.inputs.insert(INSTANCE, input(instance, reference()));
+    plan.inputs.insert(MEMBER, input(ty, InputKind::Value));
+    let member = MemberInput {
+        instance: INSTANCE,
+        export: ITEMS,
+    };
+    plan.interface.member_inputs.insert(MEMBER, member);
+    plan
+}
+
+#[test]
+fn a_member_input_has_the_type_of_its_export() {
+    let refused: [(PlanRejection, Change); 9] = [
+        (UnknownInput(InputId(9)), |plan| {
+            let inputs = &mut plan.interface.member_inputs;
+            inputs.get_mut(&MEMBER).unwrap().instance = InputId(9);
+        }),
+        (InvalidReferenceKind, |plan| {
+            let inputs = &mut plan.interface.member_inputs;
+            inputs.get_mut(&MEMBER).unwrap().instance = InputId(0);
+        }),
+        (UnknownInterface(PAGE), |plan| {
+            let page = plan.interface.requires.remove(&PAGE).unwrap();
+            plan.interface.provides.insert(PAGE, page);
+        }),
+        (InvalidBinding, |plan| {
+            let inputs = &mut plan.interface.member_inputs;
+            inputs.get_mut(&MEMBER).unwrap().export = ExportFieldId(9);
+        }),
+        (InvalidBinding, |plan| {
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = STRING;
+        }),
+        (InvalidBinding, |plan| {
+            let export = items(plan);
+            export.optional = !export.optional;
+        }),
+        (InvalidBinding, |plan| {
+            items(plan).requires_integrity = Some(POLICY);
+        }),
+        (InvalidBinding, |plan| {
+            plan.inputs.get_mut(&MEMBER).unwrap().requires_integrity = Some(POLICY);
+        }),
+        (InvalidBinding, |plan| {
+            plan.inputs.get_mut(&MEMBER).unwrap().wish = Some(WishSpec {
+                source: WishSource::Space,
+                name: "page".into(),
+            });
+        }),
+    ];
+    for is_optional in [false, true] {
+        let plan = member_input(is_optional);
+        for (reason, change) in &refused {
+            mutation(&plan, *reason, change);
+        }
+    }
+}
+
+/// A plan with a query over the rows of an optional array input.
+fn optional_rows() -> ExecutablePlan {
+    let mut plan = query_fixture();
+    let rows = array(&mut plan, ROW);
+    let ty = optional(&mut plan, rows);
+    plan.inputs.insert(MEMBER, input(ty, InputKind::Value));
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes[0].operator = Operator::Input {
+        input: MEMBER,
+        arguments: PlanTable::new(),
+    };
+    query.evaluation = Evaluation::Recompute;
+    query.inputs.insert(ViewInput::Binding { input: MEMBER });
+    plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    plan
+}
+
+#[test]
+fn a_query_reads_the_rows_of_an_optional_array() {
+    let refused: [(PlanRejection, Change); 3] = [
+        (QueryOperatorType, |plan| {
+            let ty = optional(plan, STRING);
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = ty;
+        }),
+        (QueryOperatorType, |plan| {
+            let strings = array(plan, STRING);
+            let ty = optional(plan, strings);
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = ty;
+        }),
+        (InvalidParameter, |plan| {
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.nodes[0].operator = Operator::Input {
+                input: MEMBER,
+                arguments: PlanTable::from([(
+                    ParameterId(0),
+                    QueryArgument::Constant { id: ConstantId(0) },
+                )]),
+            };
+        }),
+    ];
+    for (reason, change) in refused {
+        mutation(&optional_rows(), reason, change);
+    }
+}

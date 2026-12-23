@@ -57,6 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    page_policy,
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -648,12 +649,18 @@ struct Asset {
     media: &'static str,
     bytes: Bytes,
     gzip: Bytes,
+    /// Content security policy of an HTML file.
+    policy: Option<HeaderValue>,
 }
 
 impl Asset {
     // Compress the verified snapshot once during registration. No request
     // opens a file or asks a compressor to read a mutable asset path.
     fn new(media: &'static str, bytes: Bytes) -> HostResult<Self> {
+        let policy = media
+            .starts_with("text/html")
+            .then(|| page_policy::shell(&bytes))
+            .transpose()?;
         let mut child = Command::new("gzip")
             .env_clear()
             .args(["-n", "-9", "-c"])
@@ -675,6 +682,7 @@ impl Asset {
             media,
             bytes,
             gzip: output.stdout.into(),
+            policy,
         })
     }
 }
@@ -895,6 +903,16 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 impl HttpState {
+    /// The authority at which clients open the deployment's sessions.
+    pub(crate) fn authority(&self) -> String {
+        self.auth
+            .deployment
+            .config
+            .authority
+            .clone()
+            .unwrap_or_else(|| self.address.to_string())
+    }
+
     /// Serializes development publications. A failed validation keeps the
     /// previous signed inventory and its files available as a unit.
     async fn inventory(self: &Arc<Self>) -> Arc<Builds> {
@@ -991,13 +1009,10 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
-    // The embedding document controls where a guest can navigate its own
-    // frame. Inline srcdoc guests need no URL on the frame source list.
-    if asset.media.starts_with("text/html") {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            "frame-src 'none'".parse().unwrap(),
-        );
+    if let Some(policy) = &asset.policy {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
     }
     if gzip {
         response
@@ -1113,15 +1128,15 @@ pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     pub(crate) routed_sessions: crate::resolve::RoutedSessions,
-    lookups: LookupPool,
+    lookups: Arc<LookupPool>,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
     address: SocketAddr,
     static_dir: PathBuf,
-    auth: Auth,
-    connections: TaskTracker,
+    pub(crate) auth: Auth,
+    pub(crate) connections: TaskTracker,
     pub(crate) stopping: CancellationToken,
 }
 
@@ -1179,6 +1194,10 @@ pub async fn serve(
         }
         interconnect.spaces.attach(&directory.shared);
     }
+    let peer_source = auth.peer_source.take();
+    if peer_source.is_some() && directory.shared.gate().is_none() {
+        return Err("Peer streams need a directory with a gate".into());
+    }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -1195,7 +1214,7 @@ pub async fn serve(
         compiler,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
-        lookups: lookup_pool()?,
+        lookups: Arc::new(lookup_pool()?),
         address: listener.local_addr()?,
         static_dir,
         auth,
@@ -1234,6 +1253,7 @@ pub async fn serve(
             }),
         )
         .route("/api/compile", get(compile_socket))
+        .route(page_policy::GUEST_FRAME, get(page_policy::guest_frame))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
@@ -1246,6 +1266,9 @@ pub async fn serve(
             interconnect.endpoint.local_addr()?
         );
         connections.spawn(accept_routers(state.clone(), interconnect));
+    }
+    if let Some(source) = peer_source {
+        connections.spawn(crate::peer_protocol::serve(state.clone(), source));
     }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
@@ -1414,8 +1437,8 @@ async fn linger_close(mut stream: TcpStream, stopping: &CancellationToken) {
 }
 
 /// Bound on reading a routed stream's opening header so an authenticated
-/// router cannot park tasks indefinitely on silent streams.
-const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// router or peer server cannot park tasks indefinitely on silent streams.
+pub(crate) const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Accepts routers on the interconnect until shutdown, which closes every
 /// connection and so ends their streams.

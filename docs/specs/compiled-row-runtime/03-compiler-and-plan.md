@@ -121,11 +121,17 @@ modules declare, and a list of diagnostics.
   and a defect in the verifier are two defects.
 - **PLAN-96.** Each plan a compile emits has a _source record_: the
   identity of the bundle, the specifier of the module and the name of the
-  export that declare the plan's pattern, and the compiler's version. A
-  bundle that is stored holds the lock the compile returned. Compiling a
-  stored bundle again with the version its record names therefore changes
-  no lock and gives the plan the record belongs to, byte for byte, and
-  anyone who holds the bundle can check that.
+  export that declare the plan's pattern, and the compiler's version. The
+  version is a number. Every change after which the compiler can give
+  another plan for the same source adds a line to a list in the compiler,
+  and the version is the length of that list. No line is ever removed, and
+  a revert adds one. A bundle that is stored holds the lock the compile
+  returned. Compiling a stored bundle again with the version its record
+  names therefore changes no lock and gives the plan the record belongs
+  to, byte for byte, and anyone who holds the bundle can check that. Two
+  records name no single compiler and allow no such check: `0.0.0`, which
+  counts as 0 and as older than every other version, and the record of a
+  plan that came with a release, which has no version.
 
 ### The lock
 
@@ -211,9 +217,8 @@ struct Plan {
 
 - **PLAN-13.** The header states a format version and the _execution
   profile_ the plan was compiled for, by its hash. The profile is what
-  [Core execution](04-core-execution.md) defines: the fuel cost table, the
-  limits of a run, the Unicode data version, the time-zone data version,
-  the source of mathematical functions, and the regular-expression dialect.
+  [Core execution](04-core-execution.md) defines (CORE-63). It holds no
+  Unicode, time zone, or other data version (CORE-113).
   The core refuses to install a plan whose format or profile it does not
   implement.
 - **PLAN-14.** Every edge between operators, every exported output, every
@@ -405,13 +410,23 @@ an `Apply`.
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and
   compare them.
+- **PLAN-106.** Where a callback over rows does work that does not depend
+  on the row, and that work reads or walks a collection, the plan
+  calculates it once for each use of the operator, when the first row
+  arrives. An operator that receives no row does none of it. Each row
+  gets the same values as if it did the work itself, and every value
+  keeps the evidence it would have there. A row's label joins the label
+  of everything the shared work read. If that work fails, so does the
+  operator, and it reports this failure before one in a row. In a view, only
+  the values that use the failed work are unavailable (VIEW-79). Work under a
+  condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
   | What reads it | The index's key, after its visibility class |
   | --- | --- |
   | A window | The fields its filters compare for equality, then its order keys |
-  | A filter or a `find` by equality that no order follows, in a view or in a handler | The fields compared |
+  | A filter, a `find` or a `some` by equality that no order follows, in a view or in a handler | The fields compared |
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
@@ -521,7 +536,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed, decoded or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
@@ -853,7 +868,8 @@ know about a plan without reading its body.
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
   signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, and it is evaluated by the kernel.
+  principal over the plan's hash, which can name the bundle's hash beside it
+  (LABEL-126), and it is evaluated by the kernel.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.
@@ -861,7 +877,8 @@ know about a plan without reading its body.
 ### Diagnostics
 
 A diagnostic is an error or a notice. An error stops the build. A notice
-reports a cost or a possible flow refusal and allows the build to proceed.
+reports a cost, a possible flow refusal, or an event that waits for the server,
+and allows the build to proceed.
 
 | Class | Reported when | Kind |
 | --- | --- | --- |
@@ -884,10 +901,12 @@ reports a cost or a possible flow refusal and allows the build to proceed.
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
+| Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
+| Event without a prediction | The client cannot predict the handler of an event binding ([CLIENT-50](09-client-and-rendering.md)) | Notice |
 
 - **PLAN-61.** Every path through the compiler's lowering ends in an emitted
   node or in an error with a location. No path returns a placeholder: not
@@ -902,10 +921,11 @@ reports a cost or a possible flow refusal and allows the build to proceed.
   column, and where one exists gives the typed rewrite that is in the
   language.
 - **PLAN-64.** The plan's interface records cost notices as counts of
-  work. Flow notices appear in the compiler response and the corresponding
-  plan's debug section (PLAN-60). The compiler manifest records their
-  bundle count in `flowNotices` when nonzero. A replayed installation
-  receipt need not reproduce compiler notices.
+  work. Every notice of a build appears once in the compiler response and in
+  the corresponding plan's debug section (PLAN-60), in the order of their
+  places in the source. The compiler manifest records the bundle's count of
+  flow notices in `flowNotices` when nonzero. A replayed installation receipt
+  need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than
   a click, and a handler with a block body are each lowered completely or

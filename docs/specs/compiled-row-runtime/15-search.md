@@ -263,10 +263,22 @@ CREATE TABLE search_stats (
   plan upgrade (VIEW-22). A call site that a plan upgrade adds to a
   populated space has its index filled in bounded transactions off the
   commit path, and until it is complete its searches run on the recomputing
-  evaluator (VIEW-23). A batch that changes rows and does not write their
-  entries unpublishes, in its own transaction, every text index over the
-  collections it changed. A recovery (LIFE-24) and a rewind (LIFE-87) are
-  such batches, because they write every row of the space. An unpublished
+  evaluator (VIEW-23). An upgrade keeps the index of each call site that
+  searches the same stored fields of the same relation in the same order,
+  and fills no index for it, because an index's entries depend on nothing
+  else in the plan. A weight, an option of the search, and the site's place
+  in the plan are read at the search and may change. It keeps no index over a
+  derived relation, whose rows also depend on the query that derives them.
+  The store keeps only the indexes of the plan the instance ran until the
+  upgrade, because that plan's commits wrote their entries. It fills an index again after a
+  release that writes the rows into another schema, after a change of the
+  index's format, and where the index lacks a row. A search that runs
+  without an index, because the store gave up maintaining it, still does so
+  after an upgrade that keeps its fields. A batch that changes rows and does
+  not write their entries unpublishes, in its own transaction, every text
+  index over the collections it changed. A recovery (LIFE-24) and a rewind
+  (LIFE-87) are such batches, because they write every row of the space. The
+  creation of an instance that has starting rows is one too. An unpublished
   index is filled again like a new one.
 - **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
   the `delete` command of SEARCH-16 removes a row's entries from the
@@ -567,14 +579,16 @@ export default pattern((state: PatternState<Input>) => {
   compiled from its pinned source into the same binary, and the store
   registers it, the tokenizer, and the auxiliary function on each
   connection it opens. Loading an extension from a file is compiled out.
-  The versions of SQLite and of sqlite-vec are part of the execution
-  profile (CORE-3, CORE-63).
+  The versions of SQLite and of sqlite-vec are data versions of the build
+  (CORE-113).
 - **SEARCH-35.** Both extensions are in the server build only (STORE-69).
   The browser build has neither, and a search reaches a client as the rows
   of a window. A pending event does not change a search result: the hole
   keeps its confirmed value until the frame arrives (CLIENT-49).
 - **SEARCH-36.** An index whose format version differs from the pinned
   extension's is rebuilt from the rows, as SEARCH-17 rebuilds a new one. A
+  change to the tokenizer or to its Unicode tables raises the format version
+  of the text index. A
   change of either pinned version runs the extension's own tests and this
   module's tests before it merges.
 
@@ -669,8 +683,8 @@ design is known to risk, and the evidence column is empty.
   row leaves the search's hole at its confirmed value, and the row appears
   where the server placed it when the frame arrives.
 - **T-SEARCH-12. The build.** In the server binary, `load_extension` is not
-  a function, and the execution profile names the versions of SQLite and
-  of sqlite-vec.
+  a function, and the build states the versions of SQLite and of
+  sqlite-vec.
 - **T-SEARCH-13. Labels of a search.** A text search's scores carry the
   join of the counted classes, a strict search with a withheld searched
   field is refused, and a `skip` search writes its audit record.

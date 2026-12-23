@@ -258,7 +258,10 @@ impl Peer {
     }
 
     fn http(&self) -> HttpConnector {
-        HttpConnector::new(self.config("/"), vec![Method::GET, Method::POST]).unwrap()
+        listing(HttpConnector::new(
+            self.config("/"),
+            vec![Method::GET, Method::POST],
+        ))
     }
 
     fn model(&self) -> ModelConnector {
@@ -305,11 +308,20 @@ impl Peer {
     }
 }
 
+/// A binding that returns the headers of `fetch`.
+fn listing(connector: Result<HttpConnector, Failure>) -> HttpConnector {
+    let names = ["Content-Type", "Link", "Retry-After"].map(String::from);
+    connector.unwrap().with_response_headers(names).unwrap()
+}
+
 fn fetch() -> Vec<u8> {
     HttpRequest {
         method: "POST".into(),
         path: "/items?q=one".into(),
         headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+        response_headers: ["content-type", "link", "retry-after"]
+            .map(String::from)
+            .into(),
     }
     .encode(b"{}")
 }
@@ -333,11 +345,10 @@ async fn chunk(socket: &mut TcpStream, bytes: &[u8]) {
 async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
     if let Some(dir) = std::env::var_os("CONNECTOR_CRASH_DIR") {
         let mut dispatcher = open(Path::new(&dir));
-        let mut http = HttpConnector::new(
+        let mut http = listing(HttpConnector::new(
             config(&std::env::var("CONNECTOR_URL").unwrap()),
             vec![Method::POST],
-        )
-        .unwrap();
+        ));
         let id = dispatcher.outbox().ready().unwrap()[0];
         dispatcher.dispatch(&mut http, NOW).unwrap();
         loop {
@@ -378,7 +389,7 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
     effect.dispatch(&mut connector);
     let (mut socket, key) = peer.receive(id, "/items?q=one", b"{}").await;
     assert!(!executed.insert(key));
-    socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nSet-Cookie: host-only-token\r\nAuthorization: Bearer host-only-token\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nX-Author: Jos\xc3\xa9\r\nRetry-After: \xe9\r\nLink: </2>; rel=\"next\"\r\nETag: \"unlisted\"\r\nlink: </9>; rel=\"last\"\r\nSet-Cookie: host-only-token\r\nAuthorization: Bearer host-only-token\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
     for bytes in [b"abc".as_slice(), b"\xff\0"] {
         chunk(&mut socket, bytes).await;
         assert_eq!(
@@ -392,7 +403,14 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
     assert_eq!(head.status, 201);
     assert_eq!(
         head.headers,
-        BTreeMap::from([("content-type".into(), "application/octet-stream".into())])
+        BTreeMap::from([
+            ("content-type".into(), "application/octet-stream".into()),
+            (
+                "link".into(),
+                r#"</2>; rel="next", </9>; rel="last""#.into()
+            ),
+            ("retry-after".into(), "é".into()),
+        ])
     );
     assert_eq!(body, b"abc\xff\0");
     assert_eq!(effect.restart().outcome(), OutboxResponse::Ok(bytes));
@@ -502,6 +520,7 @@ async fn destination_changes_and_a_tightened_ceiling_stop_both_connectors_before
         method: "GET".into(),
         path: "/".into(),
         headers: BTreeMap::new(),
+        response_headers: BTreeSet::new(),
     };
     for path in [
         "http://other/",
@@ -537,6 +556,12 @@ async fn destination_changes_and_a_tightened_ceiling_stop_both_connectors_before
     request.headers = BTreeMap::from([("accept".into(), "text/plain\r\nHost: other".into())]);
     assert!(!http.accepts(&request.encode(&[])));
     request.headers.clear();
+    for name in ["etag", "Link", "set-cookie", "www-authenticate"] {
+        request.response_headers = [name.into()].into();
+        assert!(!http.accepts(&request.encode(&[])), "{name}");
+    }
+    request.response_headers.clear();
+    assert!(http.accepts(&request.encode(&[])));
     request.method = "DELETE".into();
     assert!(!http.accepts(&request.encode(&[])));
     for payload in [
@@ -587,7 +612,7 @@ async fn both_the_host_timeout_and_remaining_delivery_lifetime_bound_an_unrespon
         if host_timeout {
             config.timeout = Duration::from_millis(25);
         }
-        let mut connector = HttpConnector::new(config, vec![Method::POST]).unwrap();
+        let mut connector = listing(HttpConnector::new(config, vec![Method::POST]));
         let mut effect = Effect::commit(fetch());
         effect
             .d
@@ -599,15 +624,70 @@ async fn both_the_host_timeout_and_remaining_delivery_lifetime_bound_an_unrespon
 }
 
 #[tokio::test]
+async fn an_http_response_can_be_as_large_as_the_limit() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.http();
+    let head = br#"{"headers":{},"status":200}"#.len() + 1;
+    for (size, whole) in [(3072, true), (4096 - head, true), (4097 - head, false)] {
+        let mut effect = Effect::commit(fetch());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/items?q=one", b"{}").await;
+        let body = "a".repeat(size);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{body}");
+        socket.write_all(response.as_bytes()).await.unwrap();
+        while let Progress::Chunk(..) = effect.next(&connector).await {}
+        match effect.outcome() {
+            OutboxResponse::Ok(bytes) if whole => {
+                assert_eq!(HttpResponse::decode(&bytes).unwrap().1, body.as_bytes());
+            }
+            outcome => assert_eq!(
+                (outcome, whole),
+                (OutboxResponse::Error(Failure::Decode), false),
+                "{size}"
+            ),
+        }
+    }
+}
+
+/// The limit holds for the bytes that the model's server sends.
+#[tokio::test]
+async fn a_streamed_model_response_can_be_as_large_as_the_limit() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    let event = |text: &str| format!("{{\"token\":\"{text}\"}}\n");
+    let around = 2 * event("").len();
+    for (size, whole) in [(3072, true), (4096 - around, true), (4097 - around, false)] {
+        let mut effect = Effect::commit(generate());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+        let text = "a".repeat(size);
+        let (first, second) = text.split_at(size / 2);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close";
+        let response = format!("{head}\r\n\r\n{}{}", event(first), event(second));
+        socket.write_all(response.as_bytes()).await.unwrap();
+        drop(socket);
+        while let Progress::Chunk(..) = effect.next(&connector).await {}
+        let expected = if whole {
+            OutboxResponse::Ok(serde_json::to_vec(&json!({ "text": text })).unwrap())
+        } else {
+            OutboxResponse::Error(Failure::Decode)
+        };
+        assert_eq!(effect.outcome(), expected, "{size}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_http_responses_and_split_credential_echoes_fail_closed() {
     let peer = Peer::bind().await;
     let mut config = peer.config("/");
     config.max_response_bytes = 80;
-    let mut connector = HttpConnector::new(config, vec![Method::POST]).unwrap();
+    let mut connector = listing(HttpConnector::new(config, vec![Method::POST]));
     assert!(!connector.decodes(b"garbage"));
     assert!(!connector.decodes(b"{\"headers\":{\"set-cookie\":\"a=b\"},\"status\":200}\n"));
     for reply in [
         "Content-Length: 81\r\n\r\n",
+        "Content-Length: 1\x0c\r\n\r\n1",
+        "X-Empty: \t \r\nContent-Length: \x0c1\r\n\r\n1",
         "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
         "Transfer-Encoding: chunked\r\n\r\nZZ\r\n",
         "Transfer-Encoding: chunked\r\n\r\n5\r\nhost-\r\na\r\nonly-token\r\n0\r\n\r\n",
@@ -678,6 +758,21 @@ fn invalid_bindings_fail_before_connecting() {
     for method in [Method::CONNECT, Method::TRACE] {
         assert!(HttpConnector::new(config(url), vec![method]).is_err());
     }
+    for name in [
+        "Set-Cookie",
+        "WWW-Authenticate",
+        "Proxy-Authorization",
+        "a b",
+    ] {
+        let connector = HttpConnector::new(config(url), vec![Method::GET]).unwrap();
+        let listed = connector.with_response_headers([name.into()]);
+        assert!(listed.err().unwrap().contains(name), "{name}");
+    }
+    // JSON writes this token in another way, so an echo would not be found.
+    let mut bound = config(url);
+    let token = HeaderValue::from_static(r#"Bearer a"b"#);
+    bound.headers.insert(AUTHORIZATION, token);
+    assert!(HttpConnector::new(bound, vec![Method::GET]).is_err());
     let mut bound = config(url);
     bound.idempotency_header = AUTHORIZATION;
     assert!(HttpConnector::new(bound, vec![Method::GET]).is_err());

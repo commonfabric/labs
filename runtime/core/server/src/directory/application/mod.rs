@@ -4,6 +4,7 @@
 mod compose;
 pub use compose::Child;
 pub(crate) use compose::{Program, unavailable_instance};
+pub use inputs::attach;
 mod context;
 mod demand;
 pub(crate) use demand::Responses;
@@ -11,6 +12,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod subscription;
@@ -81,6 +83,8 @@ pub(super) struct Worker {
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The rules that have no event left to send, and what can change that.
+    pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
@@ -101,7 +105,10 @@ pub(super) struct Worker {
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
-    /// The edges the current read could not follow because of `held`.
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The number of edges on the longest path the current read followed.
     pub height: std::cell::Cell<usize>,
@@ -137,6 +144,16 @@ impl Sequencing {
         let position = *self.positions.get(&(relation, owner))?;
         let held = self.state.as_ref()?.holds(store).unwrap_or(false);
         held.then_some(position)
+    }
+
+    /// The time of an event that is admitted now. It counts whole seconds, and
+    /// is never earlier than that of the last commit (SERVER-16).
+    fn event_time(&self, store: &Store) -> commonfabric_core_store::binding::Result<i64> {
+        let last = match &self.state {
+            Some(state) if state.holds(store)? => state.coarse_time_ms(),
+            _ => store.read(commonfabric_core_store::log::last_time)?,
+        };
+        Ok(last.max((now() / 1000 * 1000) as i64))
     }
 }
 
@@ -393,6 +410,7 @@ impl Worker {
             writer: Default::default(),
             issue_deadlines: Default::default(),
             failed_triggers: Default::default(),
+            settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
             changed: None,
@@ -412,6 +430,7 @@ impl Worker {
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
             held: Default::default(),
+            remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
             homes: Default::default(),
@@ -997,8 +1016,11 @@ impl Execution<'_> {
                 },
             )
         } else {
-            loaded = named.and_then(|named| {
-                let peer = peer?;
+            let granted = peer.is_some_and(|p| p.verified.has_read_grant());
+            loaded = named.and_then(|mut named| {
+                if peer.is_none() {
+                    named = named.scanning();
+                }
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1013,13 +1035,11 @@ impl Execution<'_> {
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
-                    && peer.verified.has_read_grant()
+                    && granted
                 {
                     return None;
                 }
-                if !cursor::bounded(peer.verified.has_read_grant(), || {
-                    cursor::admits_every_class(&store, peer)
-                }) {
+                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
@@ -1208,8 +1228,13 @@ impl Execution<'_> {
                 },
             )
         };
+        let mut viewer_role = self.core.and_then(|c| c.role(actor));
+        // A reference shows the role its session may use in the other space.
+        if let (Some(Capture::Provider), Some(peer)) = (&self.capture, peer) {
+            viewer_role = viewer_role.map(|role| role.min(peer.verified.cap()));
+        }
         let mut policy = BrowserPolicy {
-            viewer_role: self.core.and_then(|c| c.role(actor)),
+            viewer_role,
             instance,
             partition,
             time,
@@ -1241,8 +1266,10 @@ impl Execution<'_> {
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
-        // Skip queries operate on the visible set before windowing. Keep
-        // exact queries and invocation inputs intact for their release check.
+        // Skip queries operate on the visible set before windowing. The rows
+        // left out here still refuse a query that needs the whole collection.
+        // Keep exact queries and invocation inputs intact for their release check.
+        let mut withheld = Vec::new();
         if skip {
             let mut visible = Vec::new();
             for row in rows {
@@ -1257,6 +1284,12 @@ impl Execution<'_> {
                     })
                 {
                     visible.push(row);
+                } else if !row.expired(time) {
+                    let key = commonfabric_core_exec::RowKey {
+                        relation: row.relation,
+                        id: Id::from_bytes(row.row.id),
+                    };
+                    withheld.push((key, ()));
                 }
             }
             rows = visible;
@@ -1288,8 +1321,26 @@ impl Execution<'_> {
                 inputs::readable(binding, &store, &clearance)?;
             }
         }
-        if !configured && inputs::uses_roles(plan) {
-            let roles = inputs::roles_with_references(plan, &bindings, &references)?;
+        let uses_roles = !configured && inputs::uses_roles(plan);
+        let roles = if uses_roles {
+            inputs::roles_with_references(plan, &bindings, &references)?
+        } else {
+            BTreeMap::new()
+        };
+        if matches!(self.capture, Some(Capture::Provider))
+            && installed.branch.is_none()
+            && historical.is_none()
+        {
+            // A remote read can precede the actor's first direct subscription.
+            // Resolve the same policy classes on this read snapshot alone.
+            // The provider cache takes portable labels before the snapshot drops.
+            let principal = did(&actor.0);
+            for definition in plan.policies.values() {
+                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
+                store.stage_class(&shape.try_into().ok()?).ok()?;
+            }
+        }
+        if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
@@ -1646,6 +1697,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none())
@@ -1680,6 +1732,7 @@ impl Execution<'_> {
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
+            && withheld.is_empty()
             && pending_search.is_none()
             && mounted.sites.is_empty()
             && plan.interface.requires.is_empty()
@@ -1724,6 +1777,7 @@ impl Execution<'_> {
                     .ok()?;
                 world.existence.insert(relation, label);
             }
+            *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
@@ -2033,22 +2087,8 @@ fn bind_columns(
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
                 policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic

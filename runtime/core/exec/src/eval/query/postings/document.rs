@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::{World, client};
-use commonfabric_core_ir::identity::key_bytes;
+use commonfabric_core_ir::{identity::key_bytes, plan::ComputedTextSearch};
 use commonfabric_core_store::image;
 
 /// A row's functions share the budget that one handler has. The scan
@@ -79,14 +79,15 @@ pub struct Document {
 }
 
 impl Functions {
-    pub fn new(
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        key: FunctionId,
-        filter: Option<FunctionId>,
-        parts: Vec<(FunctionId, QueryArgument)>,
-        project: Option<FunctionId>,
-    ) -> Option<Self> {
+    pub fn new(plan: &ExecutablePlan, search: ComputedTextSearch<'_>) -> Option<Self> {
+        let ComputedTextSearch {
+            relation,
+            key,
+            filter,
+            parts,
+            project,
+            ..
+        } = search;
         // A key holds the number of comparisons in one byte.
         if u8::try_from(parts.len()).is_err() {
             return None;
@@ -114,7 +115,7 @@ impl Functions {
         Some(Self {
             key,
             filter,
-            parts,
+            parts: parts.into_iter().map(|(f, p)| (f, p.clone())).collect(),
             project,
             reads,
         })

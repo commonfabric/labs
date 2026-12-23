@@ -1,7 +1,5 @@
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	handler	fixture.tsx	1	Unresolved type	write a parameter type
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	view	fixture.tsx	1	Unresolved type	write a parameter type
-NullKeyword LiteralType UnionType ConditionalExpression	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-NullKeyword LiteralType UnionType ConditionalExpression	view	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
 VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	handler	fixture.tsx	1	PLAN-61	use named record fields
 VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	view	fixture.tsx	1	PLAN-61	use named record fields
 ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	handler	fixture.tsx	1	PLAN-61	use at() for a possibly absent array element
@@ -48,8 +46,8 @@ ImportDeclaration ImportClause NamespaceImport NamedImports ImportSpecifier Qual
 ImportDeclaration ImportClause NamespaceImport NamedImports ImportSpecifier QualifiedName ImportType	view	fixture.tsx	3	Unresolved type	write a scalar, record or array type
 ConstructorType ConstructSignature	handler	fixture.tsx	2	Unresolved type	write a scalar, record or array type
 ConstructorType ConstructSignature	view	fixture.tsx	2	Unresolved type	write a scalar, record or array type
-NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	handler	fixture.tsx	3	Unresolved type	object is outside LANG-100, write a record type or JSX.Element
-NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	view	fixture.tsx	3	Unresolved type	object is outside LANG-100, write a record type or JSX.Element
+NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	handler	fixture.tsx	2	Type error	Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.
+NumberKeyword BigIntKeyword BooleanKeyword StringKeyword UndefinedKeyword VoidKeyword UnknownKeyword ObjectKeyword NeverKeyword	view	fixture.tsx	2	Type error	Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.
 ReadonlyKeyword SymbolKeyword UniqueKeyword	handler	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 ReadonlyKeyword SymbolKeyword UniqueKeyword	view	fixture.tsx	4	Unresolved type	write a scalar, record or array type
 AssertsKeyword	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type

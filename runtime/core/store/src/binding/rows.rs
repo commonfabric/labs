@@ -176,6 +176,14 @@ impl super::Reader {
 }
 
 impl Snapshot<'_> {
+    /// The generation and the number of the last batch in the log.
+    pub fn log_head(&self) -> Result<(u64, u64)> {
+        Ok((
+            crate::log::meta(self.db, "generation")?,
+            crate::log::meta(self.db, "batch")?,
+        ))
+    }
+
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
@@ -1013,6 +1021,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
+            self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1038,6 +1047,15 @@ impl Writer<'_> {
         })
     }
 
+    fn note_change(&self, relation: RelationKey) {
+        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
+            changed.insert(relation);
+        }
+        if self.committing_batch.get().is_none() {
+            self.unlogged.set(true);
+        }
+    }
+
     /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         self.row_operation(|| {
@@ -1046,6 +1064,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
+            self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();

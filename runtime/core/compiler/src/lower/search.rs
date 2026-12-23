@@ -1,6 +1,9 @@
-//! Projects search keys, invokes the profile ranker and joins positions to
-//! their original rows. Query operators also need the position for identity.
+//! Lowers the functions of the authoring module that the operation library
+//! computes. For a search it projects the keys, invokes the profile ranker and
+//! joins positions to their original rows. Query operators also need the
+//! position for identity.
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
 /// Where a ranker gets its rows and their searched fields.
 pub(super) enum Ranker {
@@ -555,6 +558,21 @@ impl<'a> Lower<'a, '_> {
                         Ok(Ty::Instance(_))
                     )
                 {
+                    if let Some((_, field)) = m.static_property_info()
+                        && let Some(Binding::Field(input)) = self.binding(f, m.object())
+                        && let Some(wrapper) = f.slots.get(&format!("?{input}.{field}"))
+                    {
+                        let wrapper = wrapper.id;
+                        let mut missing = self.wish_guard(f, wrapper, name)?;
+                        missing.trace.insert(self.influence(
+                            f,
+                            "availability",
+                            source.span(),
+                            None,
+                            true,
+                        ));
+                        return Ok(missing);
+                    }
                     let instance = self.expr(f, m.object())?;
                     let (member, interface) = self.instance(f, instance)?;
                     let (kind, field) = if let Some((_, name)) = m.static_property_info() {
@@ -638,6 +656,13 @@ impl<'a> Lower<'a, '_> {
                 },
                 value.trace,
             ));
+        }
+        if name == "htmlToMarkdown" {
+            let html = self.expr(f, args[0])?;
+            return Ok(self.library(f, Op::HtmlToMarkdown, TypeDef::String, vec![html]));
+        }
+        if name == "decode" {
+            return self.decode(f, c, args[0]);
         }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;

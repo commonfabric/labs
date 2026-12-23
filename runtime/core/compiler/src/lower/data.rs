@@ -155,7 +155,8 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Principal => "Principal".into(),
             TypeDef::Time => "Time".into(),
             TypeDef::Date => "Date".into(),
-            TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
+            TypeDef::Null => "null".into(),
+            TypeDef::Opaque => "unknown".into(),
             TypeDef::Blob => "BlobRef".into(),
             TypeDef::Vector { .. } => "Vector".into(),
             TypeDef::UnavailableReason => "UnavailableReason".into(),
@@ -278,15 +279,23 @@ impl<'a> Lower<'a, '_> {
         if ty == v.ty {
             return Ok(v);
         }
+        if let Some(value) = self.convert_null(f, &v, ty, checked)? {
+            return Ok(value);
+        }
         if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize]
             && !self.variants.contains_key(&ty)
         {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
                 return Ok(f.union(ty, tag, v));
             }
-            // A guard can narrow an optional field to one scalar case.
+            // A guard can show that an optional field has one of the cases.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
-                && cases.values().any(|&payload| payload == value)
+                && (cases.values().any(|&payload| payload == value)
+                    || match self.plan.types[value.0 as usize] {
+                        TypeDef::Enum { .. } => true,
+                        TypeDef::Union { .. } => !self.variants.contains_key(&value),
+                        _ => false,
+                    })
             {
                 let present = self.present(f, v)?;
                 return self.convert_value(f, present, ty);
@@ -340,6 +349,18 @@ impl<'a> Lower<'a, '_> {
             })?;
             return self.convert_value(f, converted, ty);
         }
+        // One scalar case, or a union of fewer cases, becomes the union first and
+        // then the optional value.
+        if payload != ty
+            && source != payload
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Union { .. })
+            && !self.variants.contains_key(&payload)
+        {
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_value(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
@@ -357,6 +378,15 @@ impl<'a> Lower<'a, '_> {
             self.type_name(ty),
             self.type_name(v.ty)
         )))
+    }
+
+    /// Whether `ty` is a stored file, which can be absent.
+    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Blob => true,
+            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            _ => false,
+        }
     }
 
     /// Converts a tagged union to the cases that a guard left. `checked` is the
@@ -435,8 +465,10 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The verifier needs a local proof even when an earlier guard returned.
+    /// The value is neither absent nor `null`.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
-        self.present_or(f, v, None)
+        let v = self.present_or(f, v, None)?;
+        self.not_null(f, v)
     }
 
     pub(super) fn present_or(
@@ -685,7 +717,27 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+    /// The name in a call `headers.get(name)`, which reads that field.
+    pub(super) fn header_name(&self, f: &Frame, call: &CallExpression) -> Option<String> {
+        let Ok(Ty::Method(owner, _)) = self.graph.operation(&f.file, call) else {
+            return None;
+        };
+        let name = call.arguments.first()?.as_expression()?;
+        match self.graph.checked(&f.file, name.span()) {
+            Ok(Ty::Literal(name)) if matches!(**owner, Ty::Headers(_)) && !call.optional => {
+                Some(String::from_utf16_lossy(&name.to_utf16()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the fields of an optional chain. `last` replaces the last name.
+    pub(super) fn chain(
+        &mut self,
+        f: &mut Frame,
+        m: &'a MemberExpression<'a>,
+        last: Option<&str>,
+    ) -> Result<Value> {
         let links = crate::frontend::chain_links(m);
         let mut value = self.expr(f, links[0].object())?;
         if self.is_row(&value) {
@@ -695,6 +747,11 @@ impl<'a> Lower<'a, '_> {
             let (_, name) = link
                 .static_property_info()
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
+            // `?.` on a null gives undefined, as in JavaScript.
+            if link.optional() && self.admits_null(value.ty) {
+                value = self.absent_if_null(f, value)?;
+            }
             value = self.map_optional(f, value, |lower, frame, row| {
                 lower.member(frame, row, name, link.span())
             })?;
@@ -863,6 +920,9 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         ty: TypeId,
     ) -> Result<Value> {
+        if self.first_rows.contains_key(&ty) {
+            return self.first_row(f, e, ty);
+        }
         let e = e.get_inner_expression();
         if let Expression::CallExpression(call) = e
             && matches!(self.graph.operation(&f.file,call)?, Ty::Method(t,n) if n=="bind" && matches!(**t,Ty::Pattern(..)))
@@ -884,6 +944,22 @@ impl<'a> Lower<'a, '_> {
         } else {
             ty
         };
+        if let Expression::ConditionalExpression(c) = e {
+            let condition = self.expr(f, &c.test)?;
+            let branches = [&c.consequent, &c.alternate];
+            return self.choose(f, &c.test, condition, branches, c.span, Some(ty));
+        }
+        if let Some(value) = self.nullable_payload(ty)
+            && matches!(
+                e,
+                Expression::ObjectExpression(_)
+                    | Expression::ArrayExpression(_)
+                    | Expression::StringLiteral(_)
+            )
+        {
+            let v = self.expected(f, e, value)?;
+            return self.cast_value(f, v, ty, e.span());
+        }
         if let Expression::StringLiteral(l) = e
             && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {
@@ -1019,6 +1095,11 @@ impl<'a> Lower<'a, '_> {
                             .item();
                         if v.ty == ty {
                             v
+                        } else if self.first_rows.contains_key(&element) {
+                            let span = spread.argument.span();
+                            self.map_values(f, v, element, |this, inner, value| {
+                                this.copied_row(inner, value, element, item.as_ref(), span)
+                            })?
                         } else {
                             self.map_values(f, v, element, |this, inner, value| {
                                 this.convert_checked_value(inner, value, element, item.as_ref())
@@ -1179,6 +1260,24 @@ impl<'a> Lower<'a, '_> {
         use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
         let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
+        if self.is_null(v.ty) {
+            return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: false }));
+        }
+        if self.nullable_payload(v.ty).is_some() {
+            return self.match_null(
+                f,
+                v,
+                boolean,
+                |this, arm| {
+                    Ok(Some(this.literal(
+                        arm,
+                        TypeDef::Bool,
+                        Literal::Bool { value: false },
+                    )))
+                },
+                |this, arm, value| this.truthy(arm, value),
+            );
+        }
         match self.plan.types[v.ty.0 as usize] {
             TypeDef::Optional { value } => {
                 let some = f.push(
@@ -1248,6 +1347,7 @@ impl<'a> Lower<'a, '_> {
                 yes.trace = v.trace;
                 Ok(yes)
             }
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("unsupported truth value")),
         }
     }
@@ -1271,6 +1371,9 @@ impl<'a> Lower<'a, '_> {
                 Ok(left)
             };
         }
+        if op == "||" && self.only_null(left.ty) {
+            return self.expr(f, right);
+        }
         let condition = if op == "??" {
             if !matches!(
                 self.plan.types[left.ty.0 as usize],
@@ -1293,9 +1396,13 @@ impl<'a> Lower<'a, '_> {
         }
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
+        let null = self.admits_null(left.ty);
         let other = if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
+        } else if null && op == "??" {
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
         };
@@ -1303,7 +1410,9 @@ impl<'a> Lower<'a, '_> {
         let absent_ref = and
             && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
             if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
-        let ty = if absent_ref {
+        let ty = if (null && op != "||") || self.admits_null(other.ty) {
+            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+        } else if absent_ref {
             self.optional(other.ty)
         } else if and
             && matches!(
@@ -1322,7 +1431,9 @@ impl<'a> Lower<'a, '_> {
             (self.forwarding_arm(f, Some(ty), exit)?, left.allocations)
         } else {
             let mut keep = self.branch_frame(f, u32::from(and))?;
-            let first = if absent_ref {
+            let first = if and && null {
+                self.falsy(&mut keep, left, ty)?
+            } else if absent_ref {
                 keep.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 let value = if op == "??"

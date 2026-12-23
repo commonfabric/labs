@@ -557,7 +557,7 @@ impl OutboxDispatcher {
             ))
         })?;
         let (entry, notice) = self.admit_harness(request.principal, target.instance, id, now)?;
-        let event = entry.queue(
+        let mut event = entry.queue(
             pattern.hash().0,
             vec![LoggedArgument {
                 value: id.to_vec(),
@@ -674,6 +674,7 @@ impl OutboxDispatcher {
         };
         let mut seq = Sequencer::open(self.outbox.store_mut(), Default::default())?;
         let time = now.max(seq.coarse_time_ms());
+        event.admitted_at_ms = time;
         let report = seq.submit(
             vec![event],
             &mut |_: &_, _: &mut OverlayView<'_>| {

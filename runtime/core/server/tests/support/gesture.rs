@@ -686,6 +686,50 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
+    /// Returns whether the page sends `text` to a new session of `signer`.
+    pub async fn receives(&self, signer: u8, text: &str) -> bool {
+        let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
+        let bytes = ServerMessage::First(first).encode().unwrap();
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.windows(text.len()).any(|part| part == text)
+    }
+
+    /// Closes the last viewer's connection.
+    pub async fn leave(&mut self) {
+        let mut viewer = self.viewers.pop().unwrap();
+        viewer.socket.close(None).await.unwrap();
+    }
+
+    /// Why the server refuses the page to a new session of this signer, if it does.
+    pub async fn refusal(&self, signer: u8) -> Option<Refusal> {
+        let mut socket = authenticate(self.addr, SPACE, signer).await;
+        let instance = self.viewers[0].socket.instance.to_vec();
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: installed::id(SPACE).to_vec(),
+            instance,
+            view: self.root,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        socket
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+        match receive(&mut socket).await {
+            ServerMessage::First(_) => None,
+            ServerMessage::Refusal(reply) => Some(reply.reason),
+            reply => panic!("Expected a page or a refusal, got {reply:?}"),
+        }
+    }
+
     pub async fn shutdown(self) {
         self.stop().await;
     }

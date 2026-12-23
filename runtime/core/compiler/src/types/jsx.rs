@@ -10,10 +10,29 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression()
-                        && matches!(self.expr(x, None)?.present(), T::Principal)
-                    {
+                    let Some(x) = e.expression.as_expression() else {
+                        continue;
+                    };
+                    let value = self.expr(x, None)?.present();
+                    let mut inner = &value;
+                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+                        inner = item;
+                    }
+                    if *inner == T::Opaque {
+                        return Err(self.error(x.span(), UNKNOWN));
+                    }
+                    if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
+                    }
+                    if let T::Array(item, _) = &value
+                        && item.admits_null()
+                        && item.present().printable()
+                    {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a list that holds `null`. Write what to show \
+                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
+                        ));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -101,10 +120,10 @@ impl<'a> Checker<'a, '_> {
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
-                let facts = std::mem::replace(&mut c.flow.facts, saved);
+                let yes_facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
                 let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
-                c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
+                meet(&mut c.flow.facts, &yes_facts);
                 return Ok(yes + no);
             }
             let ty = if let Expression::CallExpression(call) = expr {
@@ -156,6 +175,14 @@ impl<'a> Checker<'a, '_> {
                     &event.present(),
                     expr.span(),
                 )?;
+            }
+            // The view computes what such a function sends with the event.
+            if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
+                return Err(c.error(
+                    expr.span(),
+                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
+                     the server. Send the HTML, and convert it in the handler.",
+                ));
             }
             if !matches!(
                 ty.present(),

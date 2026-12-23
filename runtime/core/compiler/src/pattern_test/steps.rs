@@ -186,6 +186,67 @@ impl Context<'_> {
         Ok(self.test.principals.len() - 1)
     }
 
+    /// What a mocked sink answers.
+    fn reply(&self, o: &ObjectExpression) -> Result<std::result::Result<Reply, String>> {
+        let m = self.module;
+        let bad = |span| {
+            m.error(
+                span,
+                "expected `ok` with an optional `status` and `headers`, or `error`",
+            )
+        };
+        let mut fields = Map::new();
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                return Err(bad(p.span()));
+            };
+            let name = p.key.static_name().ok_or_else(|| bad(p.span))?;
+            if fields.insert(name.into_owned(), &p.value).is_some() {
+                return Err(bad(p.span));
+            }
+        }
+        if let (Some(error), 1) = (fields.get("error"), fields.len()) {
+            return Ok(Err(m.string(error)?));
+        }
+        let body = m.string(fields.remove("ok").ok_or_else(|| bad(o.span))?)?;
+        let status = match fields.remove("status") {
+            None => 200,
+            Some(Expression::NumericLiteral(n))
+                if n.value.fract() == 0. && (200. ..600.).contains(&n.value) =>
+            {
+                n.value as u16
+            }
+            Some(e) => return Err(m.error(e.span(), "expected a status from 200 to 599")),
+        };
+        let mut headers = Map::new();
+        if let Some(e) = fields.remove("headers") {
+            let Expression::ObjectExpression(o) = e else {
+                return Err(m.error(e.span(), "expected the headers by name"));
+            };
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return Err(bad(p.span()));
+                };
+                let name = p.key.static_name().ok_or_else(|| bad(p.span))?;
+                let value = m.string(&p.value)?;
+                if value.contains(['\r', '\n']) {
+                    return Err(m.error(p.value.span(), "a header is one line"));
+                }
+                if headers.insert(name.to_ascii_lowercase(), value).is_some() {
+                    return Err(m.error(p.span, "case does not matter in the name of a header"));
+                }
+            }
+        }
+        if !fields.is_empty() {
+            return Err(bad(o.span));
+        }
+        Ok(Ok(Reply {
+            body,
+            status,
+            headers,
+        }))
+    }
+
     fn step(&mut self, e: &Expression, t: &str) -> Result<Action> {
         let m = self.module;
         let mut c = m.call(e)?;
@@ -195,16 +256,7 @@ impl Context<'_> {
             let Expression::ObjectExpression(o) = args[1] else {
                 return Err(bad());
             };
-            let [ObjectPropertyKind::ObjectProperty(p)] = o.properties.as_slice() else {
-                return Err(bad());
-            };
-            let value = m.string(&p.value)?;
-            let reply = match p.key.static_name().as_deref() {
-                Some("ok") => Ok(value),
-                Some("error") => Err(value),
-                _ => return Err(bad()),
-            };
-            return Ok(Action::Mock(m.string(args[0])?, reply));
+            return Ok(Action::Mock(m.string(args[0])?, self.reply(o)?));
         }
         if m.function(&c.callee) == Some("wait") {
             let arg = m.args(c, 1)?[0];
@@ -378,6 +430,10 @@ impl Context<'_> {
                         let Some(value) = values.get(field) else {
                             continue;
                         };
+                        let mut value = value;
+                        while let Expr::Field(parent, _) = value {
+                            value = parent;
+                        }
                         if !matches!(value,Expr::Index(list,_) if matches!(&**list,Expr::Read(source,_) if source.instance==target.instance))
                         {
                             return Err(m.error(

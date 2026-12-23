@@ -9,7 +9,7 @@ use std::{
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock, Severity,
-    collect_modules, compile_in_process, compile_test_file,
+    VERSION, collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
 
@@ -257,6 +257,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     )?;
     let mut manifest = json!({
         "entry": name,
+        "compilerVersion": VERSION,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
         "rootViewId": plan.updated_lock.web_view_id(&plan.root),
@@ -264,11 +265,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "links": links,
         "lock": "root.lock",
     });
-    if !notices.is_empty() {
-        manifest["flowNotices"] = json!(notices.len());
-        for notice in notices {
-            eprintln!("{}", diagnostic(&notice));
-        }
+    let flows = notices.iter().filter(|notice| notice.rule == "D18").count();
+    if flows > 0 {
+        manifest["flowNotices"] = json!(flows);
+    }
+    for notice in &notices {
+        eprintln!("{}", diagnostic(notice));
     }
     publish(
         &out.join("manifest.json"),
