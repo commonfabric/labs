@@ -248,7 +248,7 @@ impl Material {
     /// plan that only a space already holding it may keep is refused unless
     /// the release changes nothing about it.
     fn plan_after(&self, running: Option<PlanHash>) -> HostResult<&InstalledPlan> {
-        if !self.admitted && running != Some(self.plan.hash()) {
+        if !self.admitted && running != Some(self.plan.verified().hash()) {
             return Err("The release sets an attribute that a new plan may not set".into());
         }
         Ok(&self.plan)
