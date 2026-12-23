@@ -61,7 +61,10 @@ dedicated worker.
   rows_, which are the rows the server sent for its subscriptions with the
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
-  installed, by hash. A client that keeps a replica holds the confirmed
+  installed, by hash. A mounted view keeps all of this when its connection
+  ends, and continues with it on the next session (CONN-15), so a draft in
+  a session-scope field survives a lost connection for as long as the page
+  stays open. A client that keeps a replica holds the confirmed
   rows, the plans, the pending events, and the session-scope partitions in
   it as well, across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function

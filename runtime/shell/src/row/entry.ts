@@ -48,6 +48,7 @@ import {
   directoryFor,
   displayPanels,
   localSpace,
+  type Panels,
   registrationStatus,
 } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
@@ -196,12 +197,12 @@ async function browserRuntime(
     guestHolder: "/.guest",
   });
   let activeSettled: (() => Promise<void>) | undefined;
-  let unmount: (() => Promise<void>) | undefined;
+  let panels: Panels | undefined;
   function release() {
     // An untouched preview needs its discard sent before the socket closes.
-    const panel = unmount;
-    unmount = undefined;
-    panel?.().catch(report);
+    const drawn = panels;
+    panels = undefined;
+    drawn?.close().catch(report);
     inlinePatterns.clear();
     closePattern()?.catch(report);
   }
@@ -351,10 +352,10 @@ async function browserRuntime(
     }
     if (
       current && pattern && message.kind === "closing" &&
-      message.reason === "restart"
+      (message.reason === "restart" || message.reason === "expired")
     ) {
-      // A directory rebind retires the browser engine. Reopen the whole
-      // subscription through the tab journal, as for a transport loss.
+      // A directory rebind retires the server's engine. Recover as after a
+      // lost connection.
       restartDelay = message.retryAfterMs ?? 0;
       primary.socket.close();
       return;
@@ -400,7 +401,7 @@ async function browserRuntime(
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
       try {
-        await session.boot();
+        if (!await moveViews()) await session.boot();
         return;
       } catch (error) {
         // After welcome the new primary has its own close listener.
@@ -416,12 +417,79 @@ async function browserRuntime(
   }
 
   const { connect, retire } = identityConnections(
-    (did) =>
-      device === rootDevice
-        ? connectRoot(did, firstView(device))
-        : connectDevice(server, device, did, end, firstView(device)),
+    (did) => {
+      // Views that move ask for their own rows from the positions they hold.
+      const address = movable() ? undefined : firstView(device);
+      return device === rootDevice
+        ? connectRoot(did, address)
+        : connectDevice(server, device, did, end, address);
+    },
     () => stopped || ending,
   );
+
+  /** Opens the connection the page follows, and recovers when it closes. */
+  async function openPrimary() {
+    primary = await connect(
+      current ? localSpace(current.address) : principal,
+    );
+    const { socket } = primary;
+    socket.addEventListener("close", () => {
+      if (ending || stopped || !current || primary.socket !== socket) return;
+      const kept = movable();
+      if (kept) kept.interrupted!();
+      else {
+        release();
+        document.body.replaceChildren(
+          element("p", "Connection interrupted. Reconnecting…"),
+        );
+      }
+      reconnect().catch(report);
+    }, { once: true });
+  }
+
+  /**
+   * Returns the panels when their views can move to another connection. A
+   * preview of an earlier version ends with the connection that opened it.
+   */
+  function movable() {
+    return pattern && pattern.branch === undefined && panels?.reconnected
+      ? panels
+      : undefined;
+  }
+
+  /**
+   * Moves every view of the page to a new connection. The page keeps what it
+   * shows and the values that belong to this tab. Returns false when there is
+   * no view to move.
+   */
+  async function moveViews() {
+    if (!movable()) return false;
+    await openPrimary();
+    const next = primary;
+    const drawn = movable();
+    if (!drawn) {
+      next.socket.close();
+      return true;
+    }
+    try {
+      // A connection restores its subscriptions in the order of their IDs.
+      const views = [pattern!, ...inlinePatterns].sort((a, b) =>
+        a.subId - b.subId
+      );
+      await Promise.all(views.map((view) => view.reconnect(next)));
+    } catch (error) {
+      // The next attempt has begun when the connection closed again.
+      // Otherwise draw the page from the start.
+      if (next.socket.readyState === WebSocket.OPEN) {
+        report(error);
+        release();
+        next.socket.close();
+      }
+      return true;
+    }
+    drawn.reconnected!(next, registerPending()).catch(report);
+    return true;
+  }
 
   async function recordFor(
     target: typeof rootDevice,
@@ -518,18 +586,7 @@ async function browserRuntime(
           if (!status.ready) throw new Error(status.notice);
           if (status.notice) report(new Error(status.notice));
         }
-        primary = await connect(
-          current ? localSpace(current.address) : principal,
-        );
-        primary.socket.addEventListener("close", () => {
-          if (!ending && !stopped && current) {
-            release();
-            document.body.replaceChildren(
-              element("p", "Connection interrupted. Reconnecting…"),
-            );
-            reconnect().catch(report);
-          }
-        }, { once: true });
+        await openPrimary();
       },
       async subscribeFresh() {
         if (!current) return;
@@ -573,7 +630,7 @@ async function browserRuntime(
           },
         });
 
-        unmount = await displayPanels(
+        panels = await displayPanels(
           current,
           device,
           session,

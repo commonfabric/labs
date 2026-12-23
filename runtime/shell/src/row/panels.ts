@@ -1,6 +1,7 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
@@ -151,19 +152,23 @@ export type MountInline = (
   address: string,
 ) => Promise<(() => Promise<void>) | undefined>;
 
-/** Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces. */
+/**
+ * Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces.
+ * `retry` opens those again that failed, and `stop` closes all of them.
+ */
 function watchInlineSpaces(
   app: HTMLElement,
   hostSpace: string,
   connect: Connect,
   mountInline: MountInline,
-): () => Promise<void> {
+) {
   const active = new Map<
     Element,
     {
       address: string;
       container: HTMLElement;
       close?: () => Promise<void>;
+      failed?: boolean;
       token: number;
     }
   >();
@@ -182,11 +187,12 @@ function watchInlineSpaces(
 
   const showFailure = (
     host: Element,
-    entry: { container: HTMLElement; token: number },
+    entry: { container: HTMLElement; failed?: boolean; token: number },
     token: number,
     message: string,
   ) => {
     if (disposed || active.get(host)?.token !== token) return;
+    entry.failed = true;
     const retry = element("button", "Retry");
     retry.type = "button";
     retry.addEventListener("click", () => {
@@ -228,6 +234,7 @@ function watchInlineSpaces(
         address: string;
         container: HTMLElement;
         close?: () => Promise<void>;
+        failed?: boolean;
         token: number;
       };
       active.set(host, entry);
@@ -278,11 +285,41 @@ function watchInlineSpaces(
     attributeFilter: ["aria-label", "class"],
   });
   sync();
-  return async () => {
-    disposed = true;
-    observer.disconnect();
-    await Promise.all([...active.keys()].map((host) => teardown(host)));
+  return {
+    retry() {
+      for (const [host, entry] of active) {
+        if (entry.failed) void teardown(host);
+      }
+      sync();
+    },
+    async stop() {
+      disposed = true;
+      observer.disconnect();
+      await Promise.all([...active.keys()].map((host) => teardown(host)));
+    },
   };
+}
+
+/**
+ * What `displayPanels` drew, for as long as it is on the page. A page that
+ * holds no pattern has no `interrupted` and `reconnected`. It is drawn again
+ * on the next connection.
+ */
+export interface Panels {
+  /** Says on the page that the connection is gone, and keeps the rest. */
+  interrupted?(): void;
+
+  /**
+   * Reads everything around the pattern again after its views have moved to
+   * `connection`.
+   */
+  reconnected?(
+    connection: DeviceConnection,
+    recording: ReturnType<typeof registrationStatus>,
+  ): Promise<void>;
+
+  /** Releases the views while the connection can still carry their requests. */
+  close(): Promise<void>;
 }
 
 /**
@@ -316,7 +353,7 @@ export async function displayPanels(
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
   recording?: ReturnType<typeof registrationStatus>,
-) {
+): Promise<Panels | undefined> {
   const principal = device.principal;
   const did = localSpace(state.address);
   const root = (space: string) => `cf://${location.host}/${space}/~root`;
@@ -401,7 +438,8 @@ export async function displayPanels(
   document.body.replaceChildren(page);
 
   const connection = await connecting;
-  const { driver } = connection;
+  // The page outlives its connection. `reconnected` replaces the driver.
+  let { driver } = connection;
   let liveRootTitle: string | undefined;
   let currentLink: HTMLAnchorElement | undefined;
 
@@ -429,7 +467,7 @@ export async function displayPanels(
   }, { root: menu });
 
   async function create() {
-    const creator = await connecting;
+    const creator = await connect(did);
     const genesis = newSpace(principal);
     const reply = await creator.exchange({
       kind: "create",
@@ -448,9 +486,12 @@ export async function displayPanels(
     );
     location.assign(href);
   }
-  if (!state.embed && did === principal) {
-    await proposalsPanel(notices, device, connection);
-  }
+  const showProposals = async (connection: DeviceConnection) => {
+    if (!state.embed && did === principal) {
+      await proposalsPanel(notices, device, connection);
+    }
+  };
+  await showProposals(connection);
 
   /** Returns whether recovery could have changed access to this address. */
   async function populateSidebar(recordVisit: boolean) {
@@ -621,7 +662,7 @@ export async function displayPanels(
       };
       const unmountHistory = await mountWithHistory(
         app,
-        driver,
+        () => driver,
         address,
         ui,
         mount,
@@ -629,19 +670,35 @@ export async function displayPanels(
         historyLink,
         state,
       );
-      if (!history && mountInline) {
-        const stopInline = watchInlineSpaces(
-          app,
-          did,
-          connect,
-          mountInline,
-        );
-        return async () => {
+      const inline = !history && mountInline
+        ? watchInlineSpaces(app, did, connect, mountInline)
+        : undefined;
+      const interruption = element(
+        "p",
+        "Connection interrupted. Reconnecting…",
+      );
+      interruption.setAttribute("role", "status");
+      return {
+        interrupted() {
+          page.append(interruption);
+        },
+        async reconnected(connection, registration) {
+          interruption.remove();
+          ({ driver } = connection);
+          recording = registration;
+          inline?.retry();
+          titles.disconnect();
+          currentLink = undefined;
+          list.replaceChildren();
+          notices.replaceChildren();
+          await showProposals(connection);
+          if (await registrationReady()) await populateSidebar(true);
+        },
+        async close() {
           // Start both teardowns during pagehide, while the socket is open.
-          await Promise.all([unmountHistory?.(), stopInline()]);
-        };
-      }
-      return unmountHistory;
+          await Promise.all([unmountHistory?.(), inline?.stop()]);
+        },
+      };
     }
     const requested = designation.kind === "export"
       ? description.exports.find((e) =>
@@ -679,11 +736,16 @@ export async function displayPanels(
     if (history) {
       const toolbar = element("header");
       app.before(toolbar);
-      const controller = new HistoryScrubberController(driver, projection);
-      return await mountHistoryScrubber(toolbar, controller, () => {
-        location.assign(url(state.address));
-        return Promise.resolve();
-      });
+      const controller = new HistoryScrubberController(
+        () => driver,
+        projection,
+      );
+      return {
+        close: await mountHistoryScrubber(toolbar, controller, () => {
+          location.assign(url(state.address));
+          return Promise.resolve();
+        }),
+      };
     }
     await projection.show(undefined, async (handler, args, binding) => {
       const event = driver.event(handler, args, undefined, binding);

@@ -36,7 +36,12 @@ import type { UnconfirmedAction } from "../../../client/src/host/pending-events.
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
-import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
+import {
+  type Deployment,
+  type Recovered,
+  RowSession,
+  type VerifiedBuild,
+} from "./reload.ts";
 
 export type { HostTheme };
 
@@ -94,9 +99,9 @@ export function holderLocation({ guestHolder }: PatternAssets) {
  * replacement. Returns nothing when `root` left the document or the session
  * asked for a fresh subscription before the first screen.
  *
- * An embedded host can move the view to a renewed connection with
- * `reconnect`. It subscribes from the positions it holds, retaining the
- * current drawing across the change of session.
+ * The page moves the view to another connection with `reconnect`, after a
+ * renewal or a lost connection. The view subscribes from the positions it
+ * holds, and keeps its drawing and the values that belong to this tab.
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -193,6 +198,9 @@ export async function mountPattern(
     };
     setTheme(callbacks.theme);
     let recovery: Promise<void> | undefined;
+    let settleRecovered: Recovered | undefined;
+    const forwardRecovered: Recovered = (outcome, problem) =>
+      settleRecovered?.(outcome, problem);
     const host = new RowClientHost({
       document,
       root: provider,
@@ -273,7 +281,8 @@ export async function mountPattern(
         },
       },
       recoverEvents(recovered) {
-        recovery = session.reconnected(recovered);
+        settleRecovered = recovered;
+        recovery = session.reconnected(forwardRecovered);
         return recovery;
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
@@ -303,12 +312,17 @@ export async function mountPattern(
       get socket() {
         return current.socket;
       },
+      /** A connection restores its views in the order of these identifiers. */
+      subId: sub.subId,
+      /** The history branch the view shows, or nothing for the space itself. */
+      branch: sub.branch,
       setTheme,
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
+        session.releaseRecovered(forwardRecovered);
         alert.remove();
         provider.remove();
         return host.close();
@@ -454,10 +468,11 @@ export interface Mount {
  * draw with, unless the page has, and shows a pattern's review in a dialog
  * on the page. Several mounts can share a page.
  *
- * A renewed delegation moves the view onto a session under the new statement
- * and keeps what it has drawn, focus and text not yet committed included. A
- * lost connection, a session the server did not renew, and a server restart
- * each open the address again on new sessions and draw it again. Either way
+ * A renewed delegation, a lost connection, a session the server did not
+ * renew, and a server restart each move the view onto a new session. The view
+ * keeps what it has drawn, focus, text not yet committed, and the values that
+ * belong to this tab. When the view cannot move, the mount opens the address
+ * again and draws it from the start. Either way
  * the journal checks unconfirmed actions and retries eligible ordinary
  * writes under their original identifiers. Reviewed actions require a fresh
  * gesture after a conclusive miss. Any other end of a session ends the
@@ -491,7 +506,7 @@ export async function mountAddress(
   // The number of renewals the current pattern's session opened after.
   let chain = 0;
   let renewals = 0;
-  let renewing = false;
+  let moving = false;
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
@@ -518,9 +533,9 @@ export async function mountAddress(
 
   function end(message: EndSession) {
     if (done || ending) return Promise.resolve();
-    // The engine closes its socket after each of these, and the mount opens
-    // the address again: after the interval a restart asks for, at once for
-    // a lease the server did not renew, and at once for a chain a renewal
+    // The engine closes its socket after each of these, and the view moves to
+    // a new session: after the interval a restart asks for, at once for a
+    // lease the server did not renew, and at once for a chain a renewal
     // already replaced.
     if (message.kind === "closing") {
       if (message.reason === "restart") {
@@ -568,9 +583,7 @@ export async function mountAddress(
   /** Boots the session, again after each restart the server announces. */
   async function open() {
     while (!done && !ending) {
-      const delay = restartDelay;
-      restartDelay = undefined;
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      await restarted();
       if (done || ending) return;
       try {
         await session.boot();
@@ -586,42 +599,56 @@ export async function mountAddress(
     open().catch((error) => finish({ kind: "failed", error }));
   }
 
-  /** Opens the address again when the socket the view is on closes. */
+  /** Moves the view to a new session when the socket it is on closes. */
   function watch(active: Mounted, renewal: number) {
     const { socket } = active;
     // Recovery can outlast the socket whose receipts it was checking.
     if (socket.readyState === WebSocket.CLOSED) {
-      reopen();
+      move(active);
       return;
     }
     chain = renewal;
     socket.addEventListener("close", () => {
-      // A renewal in progress decides: it moves the view or opens it again.
+      // A move in progress decides: it ends on a new session or opens the
+      // address again.
       if (
-        pattern === active && active.socket === socket && !renewing &&
+        pattern === active && active.socket === socket && !moving &&
         !done && !ending
-      ) reopen();
+      ) move(active);
     }, { once: true });
-    if (renewal !== renewals) renew(active);
+    if (renewal !== renewals) move(active);
+  }
+
+  /** Waits as long as the server asked before a restart, if it did. */
+  async function restarted() {
+    const delay = restartDelay;
+    restartDelay = undefined;
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
   }
 
   /**
    * Moves the view onto a session under the device's newest statement and
-   * keeps what it has drawn. When that session cannot open, the view opens
-   * the address again from the start.
+   * keeps what it has drawn and the values of this tab. When that session
+   * cannot open, the view opens the address again from the start.
    */
-  function renew(active: Mounted) {
+  function move(active: Mounted) {
     const renewal = renewals;
-    renewing = true;
-    connect().then((next) => active.reconnect(next)).then(
+    const { socket } = active;
+    moving = true;
+    restarted().then(connect).then((next) => active.reconnect(next)).then(
       () => {
-        renewing = false;
+        moving = false;
         if (pattern !== active || done || ending) return;
         watch(active, renewal);
       },
       (error) => {
-        renewing = false;
+        moving = false;
         if (pattern !== active || done || ending) return;
+        // The new connection can drop while the journal checks its actions.
+        if (
+          active.socket !== socket &&
+          active.socket.readyState === WebSocket.CLOSED
+        ) return move(active);
         report(error);
         reopen();
       },
@@ -717,7 +744,7 @@ export async function mountAddress(
   // a renewal moves the view to a session under the new statement.
   const stopRenewals = device.onRenewed(() => {
     renewals++;
-    if (pattern && !renewing && !done && !ending) renew(pattern);
+    if (pattern && !moving && !done && !ending) move(pattern);
   });
   try {
     await open();

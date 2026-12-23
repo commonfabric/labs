@@ -379,16 +379,19 @@ async function drive(page: Page) {
           Promise.all(
             ["first", "second"].map((id) => counter(id, count).waitFor()),
           );
-        // Waits for both views drawn again, then marks what they drew.
-        const redrawn = async (count: number) => {
-          await Promise.all(
+        // Waits for the count in both views, on the elements marked before.
+        const kept = (count: number) =>
+          Promise.all(
             ["first", "second"].map((id) =>
-              counter(id, count).and(page.locator(":not([data-stale])"))
+              counter(id, count).and(page.locator("[data-stale=true]"))
                 .waitFor()
             ),
           );
-          await stale(count);
-        };
+        const focusKept = () =>
+          page.evaluate(() =>
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement.dataset.stale === "true"
+          );
         const stale = async (count: number) => {
           for (const id of ["first", "second"]) {
             await counter(id, count).evaluate((button) => {
@@ -474,27 +477,23 @@ async function drive(page: Page) {
           )
             .toEqual(["engine", "engine"]);
           expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
-          expect(
-            await page.evaluate(() =>
-              document.activeElement instanceof HTMLElement
-                ? document.activeElement.dataset.stale
-                : undefined
-            ),
-          ).toBe("true");
+          expect(await focusKept()).toBe(true);
           previous = newer;
         }
         await counter("second", 2).click();
         await both(3);
 
-        // A lost connection opens the address again and draws it again.
+        // A lost connection moves each view to a new session and keeps what
+        // it has drawn. A click before that is sent once the view is there.
         await stale(3);
+        await counter("first", 3).focus();
         const lost = sessions.filter((s) => s.open);
         expect(lost.map((s) => s.kind)).toEqual(["engine", "engine"]);
         for (const session of lost) session.page.close();
-        await redrawn(3);
-        await counter("first", 3).click();
-        await both(4);
-        await stale(4);
+        await counter("second", 3).click();
+        await kept(4);
+        expect(sessions.filter((s) => s.open).length).toBe(2);
+        expect(await focusKept()).toBe(true);
 
         // So does the server's notice of a restart, after the interval it
         // states.
@@ -506,9 +505,8 @@ async function drive(page: Page) {
           })));
           session.page.close();
         }
-        await redrawn(4);
-        await counter("second", 4).click();
-        await both(5);
+        await counter("first", 4).click();
+        await kept(5);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
