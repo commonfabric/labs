@@ -1,7 +1,7 @@
 //! The options of the conversions between bytes and text. A call writes them
 //! out, and the plan holds each one as a constant.
 
-use oxc_ast::ast::*;
+use crate::ast_lib::ast::*;
 
 /// An option of a conversion, and what it does if the call leaves it out.
 struct Switch {

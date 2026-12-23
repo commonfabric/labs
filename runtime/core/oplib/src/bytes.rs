@@ -190,6 +190,8 @@ fn flag(value: &Data) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{cases, text};
+    use serde_json::Value;
 
     type Operation = fn(Vec<Data>, &mut Fuel) -> Result<Data>;
 
@@ -213,108 +215,42 @@ mod tests {
 
     // The expected values of the four tables come from V8 14.
     #[test]
-    fn base64_text_gives_the_bytes_that_javascript_gives() {
-        for (text, standard, url) in [
-            ("", Some(&[][..]), Some(&[][..])),
-            ("AA==", Some(&[0]), Some(&[0])),
-            ("AA", Some(&[0]), Some(&[0])),
-            ("AA=", None, None),
-            ("A", None, None),
-            ("AB==", Some(&[0]), Some(&[0])),
-            ("AAA=", Some(&[0, 0]), Some(&[0, 0])),
-            ("AAAA", Some(&[0, 0, 0]), Some(&[0, 0, 0])),
-            ("AAAA=", None, None),
-            ("A A\n=\t=", Some(&[0]), Some(&[0])),
-            ("AA== ", Some(&[0]), Some(&[0])),
-            ("AA==A", None, None),
-            ("AA=A", None, None),
-            ("=", None, None),
-            ("====", None, None),
-            ("-_8=", None, Some(&[251, 255])),
-            ("+/8=", Some(&[251, 255]), None),
-            ("AAA==", None, None),
-            ("AAB", Some(&[0, 0]), Some(&[0, 0])),
-            ("\u{a0}AA=", None, None),
-            ("\u{141}A==", None, None),
-            ("AAAA\r\n\x0cAA", Some(&[0; 4]), Some(&[0; 4])),
-            ("AAAAA", None, None),
-            ("Zm9vYmFy", Some(b"foobar"), Some(b"foobar")),
-        ] {
-            for (expected, url) in [(standard, false), (url, true)] {
-                let result = run(from_base64, Data::text(text), &[url]);
-                match expected {
-                    Some(bytes) => assert_eq!(result, Ok(Data::Bytes(bytes.into())), "{text:?}"),
-                    None => assert!(refused(result).contains("expects base64"), "{text:?}"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn hexadecimal_text_gives_the_bytes_that_javascript_gives() {
-        for (text, expected) in [
-            ("", Some(&[][..])),
-            ("00fF", Some(&[0, 255])),
-            ("0", None),
-            ("0g", None),
-            ("00 ff", None),
-            ("\u{ff10}0", None),
-        ] {
-            let result = run(from_hex, Data::text(text), &[]);
-            match expected {
-                Some(bytes) => assert_eq!(result, Ok(Data::Bytes(bytes.into())), "{text:?}"),
-                None => assert!(refused(result).contains("two hexadecimal"), "{text:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn bytes_give_the_text_that_javascript_gives() {
-        let bytes = Data::Bytes(vec![251, 255, 0, 16]);
-        for (operation, options, expected) in [
-            (to_base64 as Operation, &[false, false][..], "+/8AEA=="),
-            (to_base64, &[true, false], "-_8AEA=="),
-            (to_base64, &[false, true], "+/8AEA"),
-            (to_hex, &[], "fbff0010"),
-        ] {
-            let result = run(operation, bytes.clone(), options);
-            assert_eq!(result, Ok(Data::text(expected)));
-        }
-    }
-
-    #[test]
-    fn utf8_replaces_what_is_not_text_unless_it_is_fatal() {
-        let units = Data::Scalar(ScalarValue::String(vec![97, 0xd800, 233, 0xd83d, 0xde00]));
-        assert_eq!(
-            run(encode, units, &[]),
-            Ok(Data::Bytes("a\u{fffd}é😀".into()))
-        );
-        for (bytes, expected, valid) in [
-            (&b"\xef\xbb\xbfA"[..], "A", true),
-            (b"\xe2\x82A", "\u{fffd}A", false),
-            (b"\xf0\x9f\x98", "\u{fffd}", false),
-            (b"\xed\xa0\x80", "\u{fffd}\u{fffd}\u{fffd}", false),
-            (b"\xc0\x80", "\u{fffd}\u{fffd}", false),
-            (b"A\xff", "A\u{fffd}", false),
-        ] {
-            let bytes = Data::Bytes(bytes.into());
-            let expected = Data::text(expected);
-            assert_eq!(
-                run(decode, bytes.clone(), &[false; 2]),
-                Ok(expected.clone())
-            );
-            let fatal = run(decode, bytes, &[true, false]);
-            if valid {
-                assert_eq!(fatal, Ok(expected));
+    fn conversions_match_the_vectors_from_javascript() {
+        let bytes = |value: &Value| {
+            let hex = value["bytes"].as_str().unwrap();
+            let pairs = hex.as_bytes().chunks(2).map(str::from_utf8);
+            let byte =
+                |pair: std::result::Result<&str, _>| u8::from_str_radix(pair.unwrap(), 16).unwrap();
+            Data::Bytes(pairs.map(byte).collect())
+        };
+        let data = |value: &Value| match value {
+            Value::Bool(value) => Data::Scalar(ScalarValue::Bool(*value)),
+            Value::Object(_) if value.get("bytes").is_some() => bytes(value),
+            value => Data::Scalar(ScalarValue::String(text(value).to_utf16())),
+        };
+        let vectors = cases(include_str!("../vectors/bytes.json"));
+        let mut refusals = 0;
+        for case in &vectors {
+            let operation = match case["operation"].as_str().unwrap() {
+                "fromBase64" => from_base64,
+                "fromHex" => from_hex,
+                "toBase64" => to_base64,
+                "toHex" => to_hex,
+                "encode" => encode,
+                "decode" => decode as Operation,
+                other => panic!("{other}"),
+            };
+            let args = case["inputs"].as_array().unwrap().iter().map(data);
+            let result = operation(args.collect(), &mut Fuel::new(1_000));
+            let expected = &case["output"];
+            if expected.get("fault").is_some() {
+                assert!(refused(result).contains("expects"), "{case}");
+                refusals += 1;
             } else {
-                assert!(refused(fatal).contains("fatal: true"));
+                assert_eq!(result, Ok(data(expected)), "{case}");
             }
         }
-        let marked = Data::Bytes(b"\xef\xbb\xbfA".into());
-        assert_eq!(
-            run(decode, marked, &[false, true]),
-            Ok(Data::text("\u{feff}A"))
-        );
+        assert_eq!((vectors.len(), refusals), (490, 194));
     }
 
     #[test]

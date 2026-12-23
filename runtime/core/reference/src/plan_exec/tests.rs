@@ -10,7 +10,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
 };
-use commonfabric_core_oplib::{Fuel, collections::Family};
+use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
 use super::*;
 

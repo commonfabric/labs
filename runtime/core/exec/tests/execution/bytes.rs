@@ -1,6 +1,6 @@
 //! Converts between bytes and text in compiled handlers, and stores bytes.
 
-use super::json::App;
+use super::json::{App, text};
 use super::*;
 use commonfabric_core_exec::runtime::Run;
 
@@ -113,7 +113,7 @@ fn a_field_stores_bytes() {
     let (app, run) = handled(body, "00ff");
     assert!(run.result.is_ok(), "{:?}", run.result);
     assert_eq!(app.written(&run, "file"), Value::Bytes(Bytes(vec![0, 255])));
-    assert_eq!(app.written(&run, "size"), num(2.));
+    assert_eq!(app.written(&run, "size"), Value::Number(Number::new(2.)));
 }
 
 #[test]

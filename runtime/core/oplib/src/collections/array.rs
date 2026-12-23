@@ -423,6 +423,7 @@ fn join(values: Vec<Data>, separator: &[u16], fuel: &mut Fuel) -> Result<Vec<u16
             Data::Null | UNDEFINED => continue,
             Data::Array(items) => join(items, &[u16::from(b',')], fuel)?,
             Data::Record(_) => "[object Object]".encode_utf16().collect(),
+            Data::Bytes(_) => return Err(Error::InvalidOperands),
         };
         append(&mut out, &units, fuel)?;
     }

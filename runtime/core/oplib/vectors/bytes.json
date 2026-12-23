@@ -1,0 +1,5229 @@
+{
+  "format": 1,
+  "family": "bytes",
+  "cases": [
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "Zm9vYmFy",
+        false
+      ],
+      "output": {
+        "bytes": "666f6f626172"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "Zm9vYmFy",
+        true
+      ],
+      "output": {
+        "bytes": "666f6f626172"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "-_8=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "-_8=",
+        true
+      ],
+      "output": {
+        "bytes": "fbff"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+/8=",
+        false
+      ],
+      "output": {
+        "bytes": "fbff"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+/8=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " AA=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " AA=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "ŁA==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "ŁA==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AAAA\r\n\fAA",
+        false
+      ],
+      "output": {
+        "bytes": "00000000"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "AAAA\r\n\fAA",
+        true
+      ],
+      "output": {
+        "bytes": "00000000"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9_",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9_",
+        true
+      ],
+      "output": {
+        "bytes": "f7"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "a0aAaaazz90",
+        false
+      ],
+      "output": {
+        "bytes": "6b468069a6b3cfdd"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "a0aAaaazz90",
+        true
+      ],
+      "output": {
+        "bytes": "6b468069a6b3cfdd"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\n=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\n=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aazAzzzzz0a0=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aazAzzzzz0a0=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9=B  +\n!\t",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9=B  +\n!\t",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aaaA==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aaaA==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "_A////",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "_A////",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9A090AAAa===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9A090AAAa===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        false
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        true
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0z99z0A",
+        false
+      ],
+      "output": {
+        "bytes": "d33f7dcf40"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0z99z0A",
+        true
+      ],
+      "output": {
+        "bytes": "d33f7dcf40"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+++B=\n+==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+++B=\n+==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zAAz9zzaAazA=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zAAz9zzaAazA=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9/+B!\t=B/",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9/+B!\t=B/",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "00z9A09zA==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "00z9A09zA==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9-_B\t+=+",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9-_B\t+=+",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zAA0AzA===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zAA0AzA===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=-A-!-/\n\n=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=-A-!-/\n\n=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "azAzaz",
+        false
+      ],
+      "output": {
+        "bytes": "6b30336b"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "azAzaz",
+        true
+      ],
+      "output": {
+        "bytes": "6b30336b"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=++\t-=!",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=++\t-=!",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!A+-- /==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!A+-- /==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA900az0==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA900az0==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=-!A=A\t== \n",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=-!A=A\t== \n",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0999===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0999===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        false
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        true
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "A0z9zz0aAAz",
+        false
+      ],
+      "output": {
+        "bytes": "034cfdcf3d1a000c"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "A0z9zz0aAAz",
+        true
+      ],
+      "output": {
+        "bytes": "034cfdcf3d1a000c"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " A=9==+\t",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " A=9==+\t",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9!===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9!===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " /9A=\t==\n/",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " /9A=\t==\n/",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9_ = ",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9_ = ",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z0A0zAz",
+        false
+      ],
+      "output": {
+        "bytes": "cf4034cc0c"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z0A0zAz",
+        true
+      ],
+      "output": {
+        "bytes": "cf4034cc0c"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+\nA=/=/=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "+\nA=/=/=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9a=",
+        false
+      ],
+      "output": {
+        "bytes": "cfd6"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9a=",
+        true
+      ],
+      "output": {
+        "bytes": "cfd6"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=B -\t ",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=B -\t ",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aazA99AA==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aazA99AA==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " --= B- ",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        " --= B- ",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9zzz00zzAa9===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9zzz00zzAa9===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "_=-\tA=-A=\n",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "_=-\tA=-A=\n",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0z09A",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0z09A",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        false
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        true
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9a9z=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9a9z=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\n===9=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\n===9=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9azzA9==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z9azzA9==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===B_=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===B_=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=A=9",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=A=9",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9A90z99azA",
+        false
+      ],
+      "output": {
+        "bytes": "f40f74cfdf5acc"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9A90z99azA",
+        true
+      ],
+      "output": {
+        "bytes": "f40f74cfdf5acc"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!==_\t",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!==_\t",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA9az009=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "zA9az009=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "-_\nB/\t-B= !",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "-_\nB/\t-B= !",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "99a9==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "99a9==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "99=/+=+",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "99=/+=+",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0a099azA===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "0a099azA===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "\t9A_=A=!",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "\t9A_=A=!",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9azAAaAa9",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9azAAaAa9",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!==+",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "!==+",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z0z9=",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "z0z9=",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\t",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "=\t",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9Aza9za==",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "9Aza9za==",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        false
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "",
+        true
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aA0za0a===",
+        false
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromBase64",
+      "inputs": [
+        "aA0za0a===",
+        true
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "00fF"
+      ],
+      "output": {
+        "bytes": "00ff"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "0g"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "00 ff"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "０0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        " a9fa90f A"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "Afg F0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "afAgA9Fg"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "AgFFgF9FFf9"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "9 fffAa9"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "aa"
+      ],
+      "output": {
+        "bytes": "aa"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "f9Affa0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "9"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "aF"
+      ],
+      "output": {
+        "bytes": "af"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "Aa9g9F0fa"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "AfAF Ff0 0  "
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "afa a"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "F00aA Fa0f"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "aF9F9aF"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        " AFa0F"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "00a9fF"
+      ],
+      "output": {
+        "bytes": "00a9ff"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "Af"
+      ],
+      "output": {
+        "bytes": "af"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "fF09A0"
+      ],
+      "output": {
+        "bytes": "ff09a0"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "fa00"
+      ],
+      "output": {
+        "bytes": "fa00"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "A"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "aAAfAfAa"
+      ],
+      "output": {
+        "bytes": "aaafafaa"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "f9FF0ff99f0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "FFF"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "a9gf 0"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "0f9"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        " "
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "fromHex",
+      "inputs": [
+        "99a99 0F Fa"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        }
+      ],
+      "output": "efbbbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        false,
+        false
+      ],
+      "output": "77u/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        false,
+        true
+      ],
+      "output": "77u/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        true,
+        false
+      ],
+      "output": "77u_"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        true,
+        true
+      ],
+      "output": "77u_"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        false,
+        true
+      ],
+      "output": "﻿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbf"
+        },
+        true,
+        true
+      ],
+      "output": "﻿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        }
+      ],
+      "output": "efbbbfefbbbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        false,
+        false
+      ],
+      "output": "77u/77u/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        false,
+        true
+      ],
+      "output": "77u/77u/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        true,
+        false
+      ],
+      "output": "77u_77u_"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        true,
+        true
+      ],
+      "output": "77u_77u_"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        false,
+        false
+      ],
+      "output": "﻿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        false,
+        true
+      ],
+      "output": "﻿﻿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        true,
+        false
+      ],
+      "output": "﻿"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "efbbbfefbbbf"
+        },
+        true,
+        true
+      ],
+      "output": "﻿﻿"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        }
+      ],
+      "output": "bfe07f7f"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        false,
+        false
+      ],
+      "output": "v+B/fw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        false,
+        true
+      ],
+      "output": "v+B/fw"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        true,
+        false
+      ],
+      "output": "v-B_fw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        true,
+        true
+      ],
+      "output": "v-B_fw"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        false,
+        false
+      ],
+      "output": "��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        false,
+        true
+      ],
+      "output": "��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe07f7f"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        }
+      ],
+      "output": "bf9ff08f90bbe08fef"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        false,
+        false
+      ],
+      "output": "v5/wj5C74I/v"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        false,
+        true
+      ],
+      "output": "v5/wj5C74I/v"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        true,
+        false
+      ],
+      "output": "v5_wj5C74I_v"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        true,
+        true
+      ],
+      "output": "v5_wj5C74I_v"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        false,
+        false
+      ],
+      "output": "���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        false,
+        true
+      ],
+      "output": "���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bf9ff08f90bbe08fef"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        }
+      ],
+      "output": "c2dfc041f18f"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        false,
+        false
+      ],
+      "output": "wt/AQfGP"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        false,
+        true
+      ],
+      "output": "wt/AQfGP"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        true,
+        false
+      ],
+      "output": "wt_AQfGP"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        true,
+        true
+      ],
+      "output": "wt_AQfGP"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        false,
+        false
+      ],
+      "output": "���A�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        false,
+        true
+      ],
+      "output": "���A�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c2dfc041f18f"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": ""
+        }
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": ""
+        }
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        false,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        false
+      ],
+      "output": ""
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": ""
+        },
+        true,
+        true
+      ],
+      "output": ""
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        }
+      ],
+      "output": "a0bfe090f0bfbfff"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        false,
+        false
+      ],
+      "output": "oL/gkPC/v/8="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        false,
+        true
+      ],
+      "output": "oL/gkPC/v/8"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        true,
+        false
+      ],
+      "output": "oL_gkPC_v_8="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        true,
+        true
+      ],
+      "output": "oL_gkPC_v_8"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        false,
+        false
+      ],
+      "output": "������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        false,
+        true
+      ],
+      "output": "������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "a0bfe090f0bfbfff"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "41"
+        }
+      ],
+      "output": "41"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        false,
+        false
+      ],
+      "output": "QQ=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        false,
+        true
+      ],
+      "output": "QQ"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        true,
+        false
+      ],
+      "output": "QQ=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        true,
+        true
+      ],
+      "output": "QQ"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        false,
+        false
+      ],
+      "output": "A"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        false,
+        true
+      ],
+      "output": "A"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        true,
+        false
+      ],
+      "output": "A"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41"
+        },
+        true,
+        true
+      ],
+      "output": "A"
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        }
+      ],
+      "output": "edfff5f0ffa0ef7fe0f0ffa0"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        false,
+        false
+      ],
+      "output": "7f/18P+g73/g8P+g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        false,
+        true
+      ],
+      "output": "7f/18P+g73/g8P+g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        true,
+        false
+      ],
+      "output": "7f_18P-g73_g8P-g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        true,
+        true
+      ],
+      "output": "7f_18P-g73_g8P-g"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        false,
+        false
+      ],
+      "output": "�����������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        false,
+        true
+      ],
+      "output": "�����������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edfff5f0ffa0ef7fe0f0ffa0"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        }
+      ],
+      "output": "8ff080bbf4ffff7fa0"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        false,
+        false
+      ],
+      "output": "j/CAu/T//3+g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        false,
+        true
+      ],
+      "output": "j/CAu/T//3+g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        true,
+        false
+      ],
+      "output": "j_CAu_T__3-g"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        true,
+        true
+      ],
+      "output": "j_CAu_T__3-g"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        false,
+        false
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        false,
+        true
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8ff080bbf4ffff7fa0"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        }
+      ],
+      "output": "8f9fbbf1f5efa0807ff4bb"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        false,
+        false
+      ],
+      "output": "j5+78fXvoIB/9Ls="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        false,
+        true
+      ],
+      "output": "j5+78fXvoIB/9Ls"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        true,
+        false
+      ],
+      "output": "j5-78fXvoIB_9Ls="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        true,
+        true
+      ],
+      "output": "j5-78fXvoIB_9Ls"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        false,
+        false
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        false,
+        true
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8f9fbbf1f5efa0807ff4bb"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "9080"
+        }
+      ],
+      "output": "9080"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        false,
+        false
+      ],
+      "output": "kIA="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        false,
+        true
+      ],
+      "output": "kIA"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        true,
+        false
+      ],
+      "output": "kIA="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        true,
+        true
+      ],
+      "output": "kIA"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        false,
+        false
+      ],
+      "output": "��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        false,
+        true
+      ],
+      "output": "��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9080"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        }
+      ],
+      "output": "c27fdfdff4f0c0f5ff"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        false,
+        false
+      ],
+      "output": "wn/f3/TwwPX/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        false,
+        true
+      ],
+      "output": "wn/f3/TwwPX/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        true,
+        false
+      ],
+      "output": "wn_f3_TwwPX_"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        true,
+        true
+      ],
+      "output": "wn_f3_TwwPX_"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        false,
+        false
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        false,
+        true
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c27fdfdff4f0c0f5ff"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        }
+      ],
+      "output": "c290efe2c2f0df8fc0f5"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        false,
+        false
+      ],
+      "output": "wpDv4sLw34/A9Q=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        false,
+        true
+      ],
+      "output": "wpDv4sLw34/A9Q"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        true,
+        false
+      ],
+      "output": "wpDv4sLw34_A9Q=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        true,
+        true
+      ],
+      "output": "wpDv4sLw34_A9Q"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        false,
+        false
+      ],
+      "output": "����ߏ��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        false,
+        true
+      ],
+      "output": "����ߏ��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c290efe2c2f0df8fc0f5"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        }
+      ],
+      "output": "41c0e2edbb"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        false,
+        false
+      ],
+      "output": "QcDi7bs="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        false,
+        true
+      ],
+      "output": "QcDi7bs"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        true,
+        false
+      ],
+      "output": "QcDi7bs="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        true,
+        true
+      ],
+      "output": "QcDi7bs"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        false,
+        false
+      ],
+      "output": "A����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        false,
+        true
+      ],
+      "output": "A����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41c0e2edbb"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        }
+      ],
+      "output": "dff5a090e2a07f"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        false,
+        false
+      ],
+      "output": "3/WgkOKgfw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        false,
+        true
+      ],
+      "output": "3/WgkOKgfw"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        true,
+        false
+      ],
+      "output": "3_WgkOKgfw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        true,
+        true
+      ],
+      "output": "3_WgkOKgfw"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        false,
+        false
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        false,
+        true
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "dff5a090e2a07f"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        }
+      ],
+      "output": "bbdfa0c280f5df"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        false,
+        false
+      ],
+      "output": "u9+gwoD13w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        false,
+        true
+      ],
+      "output": "u9+gwoD13w"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        true,
+        false
+      ],
+      "output": "u9-gwoD13w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        true,
+        true
+      ],
+      "output": "u9-gwoD13w"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        false,
+        false
+      ],
+      "output": "�ߠ��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        false,
+        true
+      ],
+      "output": "�ߠ��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbdfa0c280f5df"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        }
+      ],
+      "output": "e2e2a0efa07fffbb"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        false,
+        false
+      ],
+      "output": "4uKg76B//7s="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        false,
+        true
+      ],
+      "output": "4uKg76B//7s"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        true,
+        false
+      ],
+      "output": "4uKg76B__7s="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        true,
+        true
+      ],
+      "output": "4uKg76B__7s"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        false,
+        false
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        false,
+        true
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e2e2a0efa07fffbb"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        }
+      ],
+      "output": "bfedc2c2f5bfe0"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        false,
+        false
+      ],
+      "output": "v+3CwvW/4A=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        false,
+        true
+      ],
+      "output": "v+3CwvW/4A"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        true,
+        false
+      ],
+      "output": "v-3CwvW_4A=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        true,
+        true
+      ],
+      "output": "v-3CwvW_4A"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        false,
+        false
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        false,
+        true
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfedc2c2f5bfe0"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        }
+      ],
+      "output": "90f1f1df"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        false,
+        false
+      ],
+      "output": "kPHx3w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        false,
+        true
+      ],
+      "output": "kPHx3w"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        true,
+        false
+      ],
+      "output": "kPHx3w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        true,
+        true
+      ],
+      "output": "kPHx3w"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        false,
+        false
+      ],
+      "output": "����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        false,
+        true
+      ],
+      "output": "����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "90f1f1df"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        }
+      ],
+      "output": "ffbfdfc090ffbf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        false,
+        false
+      ],
+      "output": "/7/fwJD/vw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        false,
+        true
+      ],
+      "output": "/7/fwJD/vw"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        true,
+        false
+      ],
+      "output": "_7_fwJD_vw=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        true,
+        true
+      ],
+      "output": "_7_fwJD_vw"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        false,
+        false
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        false,
+        true
+      ],
+      "output": "�������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "ffbfdfc090ffbf"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        }
+      ],
+      "output": "bfe2f07f80bf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        false,
+        false
+      ],
+      "output": "v+Lwf4C/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        false,
+        true
+      ],
+      "output": "v+Lwf4C/"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        true,
+        false
+      ],
+      "output": "v-Lwf4C_"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        true,
+        true
+      ],
+      "output": "v-Lwf4C_"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        false,
+        false
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        false,
+        true
+      ],
+      "output": "�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bfe2f07f80bf"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        }
+      ],
+      "output": "f1df41c0419f"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        false,
+        false
+      ],
+      "output": "8d9BwEGf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        false,
+        true
+      ],
+      "output": "8d9BwEGf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        true,
+        false
+      ],
+      "output": "8d9BwEGf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        true,
+        true
+      ],
+      "output": "8d9BwEGf"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        false,
+        false
+      ],
+      "output": "��A�A�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        false,
+        true
+      ],
+      "output": "��A�A�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "f1df41c0419f"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        }
+      ],
+      "output": "419fffdf"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        false,
+        false
+      ],
+      "output": "QZ//3w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        false,
+        true
+      ],
+      "output": "QZ//3w"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        true,
+        false
+      ],
+      "output": "QZ__3w=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        true,
+        true
+      ],
+      "output": "QZ__3w"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        false,
+        false
+      ],
+      "output": "A���"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        false,
+        true
+      ],
+      "output": "A���"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "419fffdf"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        }
+      ],
+      "output": "bbc2ffbff0bfefbfe2efbb"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        false,
+        false
+      ],
+      "output": "u8L/v/C/77/i77s="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        false,
+        true
+      ],
+      "output": "u8L/v/C/77/i77s"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        true,
+        false
+      ],
+      "output": "u8L_v_C_77_i77s="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        true,
+        true
+      ],
+      "output": "u8L_v_C_77_i77s"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        false,
+        false
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        false,
+        true
+      ],
+      "output": "��������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "bbc2ffbff0bfefbfe2efbb"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        }
+      ],
+      "output": "edbbbb41e2e241f4f1f0c0ed"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        false,
+        false
+      ],
+      "output": "7bu7QeLiQfTx8MDt"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        false,
+        true
+      ],
+      "output": "7bu7QeLiQfTx8MDt"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        true,
+        false
+      ],
+      "output": "7bu7QeLiQfTx8MDt"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        true,
+        true
+      ],
+      "output": "7bu7QeLiQfTx8MDt"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        false,
+        false
+      ],
+      "output": "���A��A�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        false,
+        true
+      ],
+      "output": "���A��A�����"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "edbbbb41e2e241f4f1f0c0ed"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        }
+      ],
+      "output": "e08090f0df7fffbfedf5"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        false,
+        false
+      ],
+      "output": "4ICQ8N9//7/t9Q=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        false,
+        true
+      ],
+      "output": "4ICQ8N9//7/t9Q"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        true,
+        false
+      ],
+      "output": "4ICQ8N9__7_t9Q=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        true,
+        true
+      ],
+      "output": "4ICQ8N9__7_t9Q"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        false,
+        false
+      ],
+      "output": "���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        false,
+        true
+      ],
+      "output": "���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "e08090f0df7fffbfedf5"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        }
+      ],
+      "output": "9fedc2"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        false,
+        false
+      ],
+      "output": "n+3C"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        false,
+        true
+      ],
+      "output": "n+3C"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        true,
+        false
+      ],
+      "output": "n-3C"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        true,
+        true
+      ],
+      "output": "n-3C"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        false,
+        false
+      ],
+      "output": "���"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        false,
+        true
+      ],
+      "output": "���"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "9fedc2"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        }
+      ],
+      "output": "41efe0bff18ff4e2e09fbfff"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        false,
+        false
+      ],
+      "output": "Qe/gv/GP9OLgn7//"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        false,
+        true
+      ],
+      "output": "Qe/gv/GP9OLgn7//"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        true,
+        false
+      ],
+      "output": "Qe_gv_GP9OLgn7__"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        true,
+        true
+      ],
+      "output": "Qe_gv_GP9OLgn7__"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        false,
+        false
+      ],
+      "output": "A���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        false,
+        true
+      ],
+      "output": "A���������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "41efe0bff18ff4e2e09fbfff"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        }
+      ],
+      "output": "7f90"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        false,
+        false
+      ],
+      "output": "f5A="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        false,
+        true
+      ],
+      "output": "f5A"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        true,
+        false
+      ],
+      "output": "f5A="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        true,
+        true
+      ],
+      "output": "f5A"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        false,
+        false
+      ],
+      "output": "�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        false,
+        true
+      ],
+      "output": "�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "7f90"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        }
+      ],
+      "output": "8fa0a0f0e08fc0f0ed80c2c2"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        false,
+        false
+      ],
+      "output": "j6Cg8OCPwPDtgMLC"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        false,
+        true
+      ],
+      "output": "j6Cg8OCPwPDtgMLC"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        true,
+        false
+      ],
+      "output": "j6Cg8OCPwPDtgMLC"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        true,
+        true
+      ],
+      "output": "j6Cg8OCPwPDtgMLC"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        false,
+        false
+      ],
+      "output": "�����������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        false,
+        true
+      ],
+      "output": "�����������"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "8fa0a0f0e08fc0f0ed80c2c2"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "c0"
+        }
+      ],
+      "output": "c0"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        false,
+        false
+      ],
+      "output": "wA=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        false,
+        true
+      ],
+      "output": "wA"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        true,
+        false
+      ],
+      "output": "wA=="
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        true,
+        true
+      ],
+      "output": "wA"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        false,
+        false
+      ],
+      "output": "�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        false,
+        true
+      ],
+      "output": "�"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "c0"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "toHex",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        }
+      ],
+      "output": "80c2bfffbfdff1efbf90dff5"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        false,
+        false
+      ],
+      "output": "gMK//7/f8e+/kN/1"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        false,
+        true
+      ],
+      "output": "gMK//7/f8e+/kN/1"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        true,
+        false
+      ],
+      "output": "gMK__7_f8e-_kN_1"
+    },
+    {
+      "operation": "toBase64",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        true,
+        true
+      ],
+      "output": "gMK__7_f8e-_kN_1"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        false,
+        false
+      ],
+      "output": "�¿����￐��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        false,
+        true
+      ],
+      "output": "�¿����￐��"
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        true,
+        false
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "decode",
+      "inputs": [
+        {
+          "bytes": "80c2bfffbfdff1efbf90dff5"
+        },
+        true,
+        true
+      ],
+      "output": {
+        "fault": "TypeError"
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        ""
+      ],
+      "output": {
+        "bytes": ""
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        {
+          "utf16": [
+            65,
+            55348,
+            56606,
+            55296,
+            90
+          ]
+        }
+      ],
+      "output": {
+        "bytes": "41f09d849eefbfbd5a"
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        "  Café́  "
+      ],
+      "output": {
+        "bytes": "c2a020436166c3a9cc812020"
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        "ßΣσK"
+      ],
+      "output": {
+        "bytes": "c39fcea3cf83e284aa"
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        {
+          "utf16": [
+            56320,
+            55357
+          ]
+        }
+      ],
+      "output": {
+        "bytes": "efbfbdefbfbd"
+      }
+    },
+    {
+      "operation": "encode",
+      "inputs": [
+        "﻿A"
+      ],
+      "output": {
+        "bytes": "efbbbf41"
+      }
+    }
+  ]
+}

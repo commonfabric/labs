@@ -1,5 +1,7 @@
 //! Lowers the conversions between bytes and text.
 
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+
 use super::*;
 use crate::bytes::options;
 
