@@ -141,7 +141,9 @@ export function bindTextField(
         element.dispatchEvent(
           new CustomEvent(eventType, { detail: { value } }),
         );
-        element.dispatchEvent(new Event("input"));
+        element.dispatchEvent(
+          new Event("input", { bubbles: true, composed: true }),
+        );
       }
     }
     composed = undefined;
