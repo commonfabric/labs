@@ -191,7 +191,7 @@ pub(crate) fn collect<'a>(
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let mut context = None;
-            let (hash, instance, view, world, assets) = match node {
+            let (hash, instance, view, world, captured, assets) = match node {
                 TemplateNode::MemberView {
                     member,
                     interface,
@@ -217,7 +217,7 @@ pub(crate) fn collect<'a>(
                         return None;
                     }
                     let view = web_view(&provider).or(provider.interface.delegate_mount)?;
-                    (hash, id, view, member.world, assets)
+                    (hash, id, view, member.world, None, assets)
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
@@ -303,7 +303,7 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
-                    let Some(world) =
+                    let Some((world, values)) =
                         application(eval, &child, &row, &captures, &configured, labels)
                     else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -327,6 +327,7 @@ pub(crate) fn collect<'a>(
                         Id::from_bytes(request.instance.as_slice().try_into().ok()?),
                         view,
                         world,
+                        Some(values),
                         assets,
                     )
                 }
@@ -366,18 +367,24 @@ pub(crate) fn collect<'a>(
             };
             let member = matches!(node, TemplateNode::MemberView { .. });
             let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
-            let arrays;
-            if member {
-                arrays = crate::exec_core::Provider::arrays(
+            let arrays = if let Some(values) = &captured {
+                // The items of one array need different identifiers in each mount.
+                let mount = || {
+                    let slot = (template, row.id, slot as u32);
+                    occurrence(eval.identity, source.mounts(), parent, slot)
+                };
+                crate::exec_core::Provider::captured(&child, &assets, mount, labels, values)
+            } else {
+                crate::exec_core::Provider::arrays(
                     &child,
                     &assets,
                     instance,
                     labels,
                     child.plan().views.values(),
                 )
-                .ok()?;
-                child.query_bindings = Some(&arrays);
-            }
+                .ok()?
+            };
+            child.query_bindings = Some(&arrays);
             let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
                 if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
                     && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
@@ -507,6 +514,37 @@ fn window(
     Ok(image)
 }
 
+/// Identifies a slot by its template, row and position, and by the slots that
+/// contain its parent.
+fn occurrence(
+    identity: &commonfabric_core_ir::identity::SpaceIdentity,
+    mounts: &[views::Mount],
+    mut parent: u32,
+    slot: (TemplateId, Id, u32),
+) -> Id {
+    use commonfabric_core_ir::identity::{Cause, Derivation, mint};
+    let mut path = vec![slot];
+    while let Some(index) = parent.checked_sub(1) {
+        let mount = &mounts[index as usize];
+        path.push((mount.template, mount.row, mount.slot));
+        parent = mount.parent;
+    }
+    let mut above = None;
+    for (template, row, slot) in path.into_iter().rev() {
+        let mut site = *b"commonfabric/mount/slot/........";
+        site[24..28].copy_from_slice(&template.0.to_be_bytes());
+        site[28..].copy_from_slice(&slot.to_be_bytes());
+        let from = Derivation::Join {
+            left: row,
+            right: above,
+        };
+        let site = SiteId(site);
+        above = Some(mint(identity, &Cause::Derived { site, from }));
+    }
+    above.expect("a path holds its slot")
+}
+
+/// Returns the rows a child can read, and the value of each input it is given.
 fn application(
     eval: &Evaluator,
     child: &VerifiedPlan,
@@ -514,7 +552,7 @@ fn application(
     captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
     configured: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
-) -> Option<World> {
+) -> Option<(World, BTreeMap<InputId, Datum>)> {
     use commonfabric_core_ir::plan::Binding as Capture;
     let mut relations = std::collections::BTreeSet::new();
     let mut values = configured.clone();
@@ -562,9 +600,13 @@ fn application(
         }
     }
     let mut parameters = BTreeMap::new();
-    for (id, value) in values {
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
-            relations.insert(key.relation);
+    for (&id, value) in &values {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if let Value::Reference(Reference::Row(key)) = &*value.value {
+                relations.insert(key.relation);
+            }
+            pending.extend(value.children());
         }
         for (&q, query) in &child.queries {
             for param in &query.parameters {
@@ -575,9 +617,10 @@ fn application(
         }
     }
     relations.retain(|id| child.relations.contains_key(id));
+    crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
-    Some(world)
+    Some((world, values))
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and

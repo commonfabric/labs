@@ -98,17 +98,7 @@ impl<'a> Provider<'a> {
         views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::empty(evaluator, assets, labels);
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
@@ -126,6 +116,46 @@ impl<'a> Provider<'a> {
             }
         }
         Ok(provider)
+    }
+
+    /// Builds array inputs from the values that a parent passes to a child.
+    pub(crate) fn captured(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        collection: impl FnOnce() -> Id,
+        labels: &LabelDictionary,
+        values: &BTreeMap<InputId, Datum>,
+    ) -> Self {
+        let mut provider = Self::empty(evaluator, assets, labels);
+        let mut arrays = values
+            .iter()
+            .filter(|(_, value)| matches!(&*value.value, Value::Array(_)))
+            .peekable();
+        if arrays.peek().is_some() {
+            let collection = collection();
+            provider.inputs = arrays
+                .filter_map(|(&input, value)| {
+                    let value = value.clone();
+                    QueryOutput::array_input(evaluator.identity, collection, input, value)
+                        .map(|rows| (input, rows))
+                })
+                .collect();
+        }
+        provider
+    }
+
+    fn empty(evaluator: &Evaluator<'a>, assets: &'a PlanAssets, labels: &LabelDictionary) -> Self {
+        Self {
+            plan: evaluator.plan(),
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: BTreeMap::new(),
+            members: BTreeMap::new(),
+            handles: BTreeSet::new(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+        }
     }
 
     fn array(

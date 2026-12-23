@@ -686,6 +686,14 @@ impl Harness {
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
     }
 
+    /// Returns whether the page sends `text` to a new session of `signer`.
+    pub async fn receives(&self, signer: u8, text: &str) -> bool {
+        let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
+        let bytes = ServerMessage::First(first).encode().unwrap();
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.windows(text.len()).any(|part| part == text)
+    }
+
     pub async fn shutdown(self) {
         self.stop().await;
     }

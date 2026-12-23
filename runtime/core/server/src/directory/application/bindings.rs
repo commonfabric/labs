@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::install,
+    exec_core::{demand::passes_collection, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -251,6 +251,7 @@ fn project_windows(
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
+        || passes_collection(&installed.plan)
         || installed.plan.templates.values().any(|template| {
             template
                 .holes
@@ -268,7 +269,7 @@ fn project_windows(
             continue;
         }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if needs_mounted_window(&child) {
+        if needs_mounted_window(&child) || passes_collection(&child) {
             return Some(true);
         }
     }

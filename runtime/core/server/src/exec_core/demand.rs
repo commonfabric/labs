@@ -78,6 +78,25 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// Returns whether a page of `plan` passes a stored collection to a child. The
+/// browser composes a child from values in its parent's rows, so the collection
+/// reaches the child only through a server projection.
+pub(crate) fn passes_collection(plan: &ExecutablePlan) -> bool {
+    plan.templates
+        .values()
+        .flat_map(|template| client::projected::sites(&template.root))
+        .any(|node| {
+            let TemplateNode::Application { sub_plan, bindings } = node else {
+                return false;
+            };
+            plan.sub_plans[sub_plan]
+                .bindings
+                .values()
+                .chain(bindings.values())
+                .any(|binding| matches!(binding, Binding::Collection { .. }))
+        })
+}
+
 impl Demand {
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
@@ -449,7 +468,10 @@ impl Demand {
                 child.reads_membership()
                     || !child.interface.opened_handlers.is_empty()
                     || checked_destinations(&child)
-            });
+                    || passes_collection(&child)
+            })
+            // The browser has no source for a collection that a child receives.
+            || !captures.is_empty();
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
