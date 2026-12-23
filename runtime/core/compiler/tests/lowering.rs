@@ -1818,44 +1818,62 @@ fn context_inputs_are_separate_for_each_output() {
 }
 
 #[test]
-fn each_output_reads_the_periods_that_it_names() {
+fn each_output_reads_the_context_that_it_uses() {
     use commonfabric_core_ir::plan::ViewInput;
+    use std::collections::{BTreeMap, BTreeSet};
     let src = r#"
-    import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
-    type State={count:number; slots:{start:number; label:string}[]};
+    import {pattern,UI,type PatternState,type Principal} from '@commonfabric/pattern-language';
+    type State={count:number; owner:Principal; slots:{start:number; label:string}[]};
     const late=(now:number)=>now%86400>=64800;
     export const App=pattern((s:PatternState<State>,context)=>{
         const now=context.time({minutes:15});
+        const mine=(person:Principal)=>person===context.viewer;
+        const later=(seconds:number)=>context.time({hours:1})+seconds;
+        const today=()=>context.utcDay;
+        const both=(seconds:number)=>later(seconds)-now;
         return {
             quarter:now, hour:context.time({hours:1}), same:context.time({minutes:60}),
-            both:now-context.time({hours:1}), evening:late(now), count:s.count,
+            difference:now-context.time({hours:1}), evening:late(now), count:s.count,
+            mine:mine(s.owner), later:later(60), today:today(), both:both(s.count),
             next:s.slots.find((slot)=>slot.start>context.time({minutes:15}))?.label,
             [UI]:<ul>{s.slots.filter((slot)=>slot.start>now).map((slot)=><li>{slot.label}</li>)}</ul>
         };
     });
     "#;
     let (_, p) = accepted(&request(src));
-    for (id, output) in &p.interface.outputs {
-        let name = std::str::from_utf8(output.name.current.index_key()).unwrap();
-        let expected: &[u64] = match name {
-            "quarter" | "evening" | "next" | "[UI]" => &[900],
-            "hour" | "same" => &[3600],
-            "both" => &[900, 3600],
-            "count" => &[],
-            other => panic!("{other}"),
-        };
-        let query = &p.queries[&p.views[id].query];
-        let read: Vec<_> = query
-            .inputs
-            .iter()
-            .filter_map(|input| match input {
-                ViewInput::TimeBucket { seconds } => Some(*seconds),
-                _ => None,
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    let mut expected = BTreeMap::from([
+        ("quarter", vec![bucket(900)]),
+        ("hour", vec![bucket(3600)]),
+        ("same", vec![bucket(3600)]),
+        ("difference", vec![bucket(900), bucket(3600)]),
+        ("evening", vec![bucket(900)]),
+        ("count", vec![]),
+        ("mine", vec![ViewInput::Viewer]),
+        ("later", vec![bucket(3600)]),
+        ("today", vec![ViewInput::CurrentDate]),
+        ("both", vec![bucket(900), bucket(3600)]),
+        ("next", vec![bucket(900)]),
+        ("[UI]", vec![bucket(900)]),
+    ]);
+    let outputs = p.interface.outputs.iter().map(|(id, o)| (id, &o.name));
+    let views = p.interface.queries.iter().map(|(id, q)| (id, &q.name));
+    for (id, name) in outputs.chain(views) {
+        let name = std::str::from_utf8(name.current.index_key()).unwrap();
+        let context = p.queries[&p.views[id].query].inputs.iter();
+        let context: BTreeSet<_> = context
+            .filter(|input| {
+                matches!(
+                    input,
+                    ViewInput::Viewer | ViewInput::CurrentDate | ViewInput::TimeBucket { .. }
+                )
             })
+            .cloned()
             .collect();
-        assert_eq!(read, expected, "{name}");
-        assert!(!query.inputs.contains(&ViewInput::CurrentDate), "{name}");
+        let inputs = expected.remove(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(context, inputs.into_iter().collect(), "{name}");
     }
+    assert!(expected.is_empty(), "{expected:?}");
 }
 
 #[test]
@@ -1896,8 +1914,9 @@ export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>({{
 fn time_is_called_where_a_pattern_needs_it() {
     let source = |body: &str| {
         request(&format!(
-            "import {{pattern,type PatternContext,type PatternState}} from '@commonfabric/pattern-language';
+            "import {{pattern,UI,type PatternContext,type PatternState}} from '@commonfabric/pattern-language';
 const soon=(clock:PatternContext['time'])=>clock({{minutes:15}});
+const Part=pattern((s:PatternState<{{now:number}}>)=>({{[UI]:<b>{{s.now}}</b>}}));
 export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
         ))
     };
@@ -1905,6 +1924,8 @@ export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
         "({now:time({minutes:15})})",
         "{const later=(n:number)=>time({minutes:15})+n; return {now:later(60)};}",
         "({now:time({minutes:15})>s.count?time({hours:1}):0})",
+        "({[UI]:<Part now={time({minutes:15})}/>})",
+        "{const later=(time:number)=>time+1; return {now:later(s.count)};}",
     ] {
         accepted(&source(body));
     }
@@ -1919,8 +1940,20 @@ export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
             error.message.starts_with("Call `time`"),
             "{body}: {error:?}"
         );
-        assert_eq!(error.line, 3, "{body}");
+        assert_eq!(error.line, 4, "{body}");
     }
+    for body in [
+        "({now:s.count>time})",
+        "({now:time-60})",
+        "({now:time===s.count})",
+        "({now:`${time}`})",
+    ] {
+        refused_with(&source(body), "Call `time`", body);
+    }
+    accepted(&request(
+        "import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{count:number}>,{time:clock})=>({now:clock({hours:1})}));",
+    ));
 }
 
 #[test]

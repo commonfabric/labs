@@ -243,11 +243,14 @@ export interface PatternContext {
 
   /**
    * Returns the start of the current period, in seconds since 1970. The period
-   * is a literal, and it divides a day evenly. Periods are counted from midnight
-   * UTC. An open page is evaluated again at the end of each period.
+   * is a literal of at least one minute, and it divides a day evenly. Periods
+   * are counted from midnight UTC. An open page is evaluated again at the end of
+   * each period.
    */
   readonly time: (
-    period: { readonly minutes: number } | { readonly hours: number },
+    period:
+      | { readonly minutes: number; readonly hours?: never }
+      | { readonly hours: number; readonly minutes?: never },
   ) => number;
 }
 

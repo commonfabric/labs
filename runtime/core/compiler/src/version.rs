@@ -15,6 +15,7 @@ const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A freshness interval of less than one minute is refused.",
     "A derived value can read the start of a period with `time`.",
+    "A function in a pattern body takes only the context values that it uses.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

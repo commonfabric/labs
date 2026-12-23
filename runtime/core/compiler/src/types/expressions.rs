@@ -920,6 +920,9 @@ impl<'a> Checker<'a, '_> {
         };
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
+            if l.is_time() || r.is_time() {
+                return c.error(s, TIME);
+            }
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
@@ -1030,6 +1033,8 @@ impl<'a> Checker<'a, '_> {
                     if !ty.printable() {
                         let message = if ty.present() == T::Opaque {
                             UNKNOWN
+                        } else if ty.is_time() {
+                            TIME
                         } else {
                             "expected printable scalar. Use cf-principal to display a principal"
                         };

@@ -44,7 +44,7 @@ impl<'a> Lower<'a, '_> {
                 file,
                 call.span,
                 "LANG-47",
-                "State the period as { minutes: n } or { hours: n }, with a number that divides a day evenly",
+                "State the period as { minutes: n } or { hours: n }. Write the number in the call. It divides a day evenly, and one minute is the shortest period",
             )
         })
     }
@@ -57,7 +57,7 @@ impl<'a> Lower<'a, '_> {
             .facts
             .calls
             .iter()
-            .filter(|(_, (_, target, _))| matches!(target, Ty::Author(name) if name == "time"))
+            .filter(|(_, (_, target, _))| target.is_time())
             .map(|((file, ..), (call, ..))| self.period(file, call))
             .collect()
     }

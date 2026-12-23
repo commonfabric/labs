@@ -52,21 +52,22 @@ the same pull request.
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
-   `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
-   LANG-136 passes as the third argument of `once` moves into the same options.
-   A wake works in a space with nothing in memory (STORE-60). It does not need
-   the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   no rule sets the due time, and the wake fires nothing. An event of `once` can
+   depend on `time` (LANG-47), but the end of a period does not wake the space
+   either. Add one time per row, written `once(remind, { task }, { at: task.due
+   })`, and a period, written `every({ hours: 1 }, check, {})`, of one minute at
+   the least. The key that LANG-136 passes as the third argument of `once` moves
+   into the same options. A wake works in a space with nothing in memory
+   (STORE-60). It does not need the session of the person whose authority the
+   run has, and neither does an event that waits for its allowance (VIEW-69). A
+   wake that was missed while the server was down fires once. A firing by the
+   clock is an event of the rule's principal (VIEW-63). The time and the event
+   stay live, so a run sends what the data says at its time. It has the
+   authority of the person who last changed the time or the event, checked again
+   when it fires. A change behind a reference in the event is not a change of
+   the event, so the documentation for authors says how to limit who can change
+   such a field. A repeating run has the authority of the person who created the
+   instance. Write these rules into the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the last person who changed the time or the event, a

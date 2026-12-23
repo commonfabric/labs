@@ -1318,7 +1318,7 @@ impl<'a> Lower<'a, '_> {
                     &f.file,
                     s,
                     "LANG-47",
-                    "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on",
+                    TIME,
                 )),
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
@@ -2782,9 +2782,10 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A state capture supplies every slot. Keep only the slots used
-        // by the helper so callers inherit its actual input scopes.
-        if inner.pure && !inner.slots.is_empty() {
+        // A capture supplies every slot of the state, or every value of the
+        // context. Keep only what the helper uses, so that a caller depends on
+        // its actual inputs.
+        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         } else if !inner.pure
             && let Some(ids) = self.compact_state(&mut inner)?

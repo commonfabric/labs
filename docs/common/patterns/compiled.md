@@ -635,10 +635,11 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
-## Show what comes next
+## Show what depends on the time of day
 
-A page that depends on the time of day gets it from the second argument of the
-pattern body. This page lists the slots that have not started yet:
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that have not started yet. They all start on a quarter of an
+hour:
 
 ```tsx
 // Shown as a compiled pattern.
@@ -666,11 +667,16 @@ compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
 that divides a day evenly. One minute is the shortest. For the date alone, use
 `utcDay`.
 
-At the end of each period, the server evaluates every open page that reads it,
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
 even if nobody writes. A request to a model whose prompt contains the time is
-then sent again. Choose the longest period that is good enough. Periods are
-counted from midnight UTC. In `cf test`, `wait(900000)` moves the clock on by 15
-minutes.
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
 
 ## Show each reader the rows they may read
 

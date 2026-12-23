@@ -343,8 +343,9 @@ pub fn language() -> Table {
             "time",
             Member {
                 signature: concat!(
-                    "readonly time: ( period: { readonly minutes: number } ",
-                    "| { readonly hours: number }, ) => number;"
+                    "readonly time: ( period: ",
+                    "| { readonly minutes: number; readonly hours?: never } ",
+                    "| { readonly hours: number; readonly minutes?: never }, ) => number;"
                 ),
                 writes: false,
             },
