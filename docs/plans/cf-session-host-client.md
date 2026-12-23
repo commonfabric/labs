@@ -194,14 +194,11 @@ merge without a change in CFS.
 
 ## Key file permissions
 
-`cf` creates key files that only their owner can read, but it does not check a
-file that it is given. `cfs-row-client` does. Apply its check to every `cf`
-command in a separate change that lands before stage 5. Otherwise moving CFS to
-`cf session` would remove a protection it has. An existing file with wider
-permissions will be refused, and the message must name the `chmod` command that
-fixes it.
+Every `cf` command refuses a key file that other users can read, change or
+replace, and says what to change. `cfs-row-client` has a similar check, which CFS
+keeps when it moves to `cf session` in stage 5.
 
-- [x] Check the opened file and its directory in
+- [x] Check the opened file and every directory on the way to it in
       [`keys.rs`](../../runtime/core/cf/src/keys.rs).
 - [x] Confirm that deployments which mount a key as a secret still start. The
       server reads its own seed in `launch.rs`, which this check does not cover.

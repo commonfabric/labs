@@ -117,7 +117,7 @@ fn a_key_another_user_can_replace_is_refused() {
         for path in [key.as_str(), link.to_str().unwrap()] {
             let message = refusal(Some(path), None);
             assert!(
-                message.starts_with(&format!("Other users can replace the key file {path}.")),
+                message.starts_with(&format!("Other users can replace the key file {path},")),
                 "{mode:o}: {message}"
             );
         }
@@ -129,6 +129,43 @@ fn a_key_another_user_can_replace_is_refused() {
             identity(Some(&key), None).0.status.success(),
             "{mode:o} was refused"
         );
+    }
+}
+
+#[test]
+fn a_key_is_refused_when_another_user_can_change_the_way_to_it() {
+    let dir = TempDir::new().unwrap();
+    let shared = dir.path().join("shared");
+    fs::create_dir_all(shared.join("private")).unwrap();
+    chmod(&shared.join("private"), 0o700);
+    let nested = write(&dir, "shared/private/owner.key", &[7; 32]);
+    // A link that another user can point at a key of their own.
+    let safe = write(&dir, "owner.key", &[7; 32]);
+    let link = shared.join("link.key");
+    symlink(&safe, &link).unwrap();
+    // A link to the shared directory, followed by a way back out of it.
+    let indirect = dir.path().join("indirect");
+    symlink("shared/private", &indirect).unwrap();
+    let paths = [
+        nested,
+        link.to_str().unwrap().to_owned(),
+        indirect.join("owner.key").to_str().unwrap().to_owned(),
+        indirect
+            .join("../../owner.key")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    for (mode, accepted) in [(0o777, false), (0o1777, true), (0o755, true)] {
+        chmod(&shared, mode);
+        for path in &paths {
+            assert_eq!(
+                identity(Some(path), None).0.status.success(),
+                accepted,
+                "{mode:o}: {path}"
+            );
+        }
+        assert!(identity(Some(&safe), None).0.status.success());
     }
 }
 
