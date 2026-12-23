@@ -226,8 +226,8 @@ loop_classes!(
     Limit = "limit",
     /// A run ended while it owed something (AGENT-15).
     Owed = "owed",
-    /// Every attempt of a model request returned a response with no text
-    /// and no tool call (AGENT-17).
+    /// The model returned a response with no text and no tool call, after
+    /// it was told of one or in every attempt of a request (AGENT-17).
     EmptyResponse = "empty-response",
     /// Prompt parts or a request to cancel arrived for a session with no
     /// run in flight: the run's terminal state is stored (AGENT-11,
