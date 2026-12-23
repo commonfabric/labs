@@ -97,6 +97,11 @@ fn what_follows_a_file_put_the_harness_cannot_read_is_never_a_request() {
         ),
         // A line that is no request at all, since its identifier is a number.
         put(json!(1), json!(70)),
+        // A line that does not parse, and whose method is escaped.
+        format!(
+            r#"{{"id":"esc","method":"\u0066ile.put","params":{{"session":"{}","media_type":"image/png","bytes":70}}}}}}"#,
+            session.as_str()
+        ),
         // A line that names its method twice.
         format!(
             r#"{{"id":"dup","method":"file.put","method":"session.list","params":{{"session":"{}","media_type":"image/png","bytes":70}}}}"#,
@@ -143,4 +148,20 @@ fn what_follows_a_file_put_the_harness_cannot_read_is_never_a_request() {
         owner.get(&session).unwrap().status,
         harness_records::SessionStatus::Open
     );
+}
+
+#[test]
+fn a_closed_session_takes_no_file() {
+    let world = World::new(
+        vec![],
+        json!({"attachments":{"media_types":["image/png"],"max_bytes":32}}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving
+        .client
+        .raw("close", "session.close", json!({ "session": session }));
+    let refused = serving.client.put(&session, "image/png", PNG).unwrap_err();
+    assert_eq!(refused.class.as_str(), "closed");
+    assert!(serving.end().success());
 }

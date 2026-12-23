@@ -469,7 +469,7 @@ impl Records {
                             require(
                                 raw.evidence.as_ref().is_some_and(|binding| {
                                     binding.capture() == Some(masked.capture.as_str())
-                                }) && masked.value_digest == part.content.digest().as_str()
+                                }) && masked.value_digest == part.content.digest()
                                     && masked.numbers >= 1
                                     && replaced >= masked.numbers as usize,
                                 "AUD-22: masked binding",

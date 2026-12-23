@@ -46,6 +46,13 @@ fn name() -> Value {
     json!({"type":"string","minLength":1,"maxLength":64})
 }
 
+/// Words an agent writes for another to judge or act on, which say
+/// something. Text a page receives may be empty, as a fill that clears a
+/// field is.
+fn words(max: u64) -> Value {
+    json!({"type":"string","minLength":1,"maxLength":max})
+}
+
 /// The descriptor of `tool` as `role` offers it. A reading run's main agent
 /// holds its one session by reference, and asks logged-in agents alone.
 pub fn descriptor_of(role: Role, tool: &ToolName) -> Option<ToolDescriptor> {
@@ -68,7 +75,7 @@ pub fn descriptor_of(role: Role, tool: &ToolName) -> Option<ToolDescriptor> {
                              "required":["session","question","schema"],
                              "properties":{"session":{"type":"string"},
                                            "need":{"type":"string"},
-                                           "question":{"type":"string","maxLength":2000},
+                                           "question":words(2000),
                                            "schema":{"type":"object"}}});
             descriptor.references.push(ReferencePosition {
                 pointer: "/need".into(),
@@ -107,14 +114,14 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
             ToolEffect::External,
             json!({"type":"object","additionalProperties":false,
                    "properties":{
-                       "task":text(4000),
+                       "task":words(4000),
                        "request":{"const":true},
                        "needs":{"type":"array","maxItems":8,"items":{
                            "type":"object","additionalProperties":false,
                            "required":["what","level","schema","why","to"],
                            "properties":{
-                               "what":text(500),"level":text(200),"schema":{"type":"object"},
-                               "why":text(500),"value":{},
+                               "what":words(500),"level":words(200),"schema":{"type":"object"},
+                               "why":words(500),"value":{},
                                "at":{"type":"object","additionalProperties":false,"required":["site"],
                                      "properties":{"site":text(256)}},
                                "to":{"anyOf":[{"const":"task"},
@@ -134,7 +141,7 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
                        "from":{"enum":["own-profile","owner"]},
                        "reason":{"enum":["one-time-code","challenge","choice"]},
                        "load_state":{"enum":["domcontentloaded","load","networkidle"]},
-                       "purpose":text(500)}}),
+                       "purpose":words(500)}}),
         ),
         "browser_act" => (
             "Act, blind, on an element of a locked-down session toward a stated goal",
@@ -153,7 +160,7 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
                        "url_ref":{"type":"string"},
                        "value":{"type":"string"},
                        "card":{"type":"string","minLength":4,"maxLength":4},
-                       "goal":text(500)}}),
+                       "goal":words(500)}}),
         ),
         "state_need" => (
             "State what the task needs of the person's: what, at what precision, in what form, for what, and to where",
@@ -161,7 +168,7 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
             json!({"type":"object","additionalProperties":false,
                    "required":["what","level","schema","why","to"],
                    "properties":{
-                       "what":text(500),"level":text(200),"schema":{"type":"object"},"why":text(500),
+                       "what":words(500),"level":words(200),"schema":{"type":"object"},"why":words(500),
                        "to":{"anyOf":[{"const":"task"},
                                       {"type":"object","additionalProperties":false,"required":["site"],
                                        "properties":{"site":text(256)}}]},
@@ -172,7 +179,7 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
             "Search the person's data for what may go to a locked-down session's site, as values to enter by reference",
             ToolEffect::External,
             json!({"type":"object","additionalProperties":false,"required":["session","query"],
-                   "properties":{"session":name(),"query":text(500)}}),
+                   "properties":{"session":name(),"query":words(500)}}),
         ),
         "ask_agent" => (
             "Ask a subagent a question about sessions and receive a typed answer",
@@ -182,7 +189,7 @@ pub fn descriptor(tool: &ToolName) -> Option<ToolDescriptor> {
                    "properties":{
                        "role":{"enum":["research","logged-in"]},
                        "sessions":{"type":"array","items":name(),"minItems":1,"maxItems":8},
-                       "question":text(2000),
+                       "question":words(2000),
                        "schema":{"type":"object"},
                        "values":{"type":"array","items":{"type":"string"},"maxItems":8}}}),
         ),
@@ -355,6 +362,36 @@ mod tests {
             descriptor(&ToolName::new("browser_act").unwrap())
                 .unwrap()
                 .title
+        );
+    }
+
+    #[test]
+    fn the_words_an_agent_writes_for_another_say_something() {
+        let at = |role, tool, pointer: &str| {
+            let descriptor = descriptor_of(role, &ToolName::new(tool).unwrap()).unwrap();
+            descriptor.input_schema.pointer(pointer).unwrap()["minLength"].clone()
+        };
+        let need = "/properties/needs/items/properties";
+        for (role, tool, pointer) in [
+            (Role::Job, "start_browsing", "/properties/task".to_owned()),
+            (Role::Job, "start_browsing", format!("{need}/what")),
+            (Role::Job, "start_browsing", format!("{need}/level")),
+            (Role::Job, "start_browsing", format!("{need}/why")),
+            (Role::Run, "state_need", "/properties/what".into()),
+            (Role::Run, "state_need", "/properties/level".into()),
+            (Role::Run, "state_need", "/properties/why".into()),
+            (Role::Run, "browser_act", "/properties/goal".into()),
+            (Role::Run, "ask_agent", "/properties/question".into()),
+            (Role::Reading, "ask_agent", "/properties/question".into()),
+            (Role::Run, "release_search", "/properties/query".into()),
+            (Role::Run, "browser_sessions", "/properties/purpose".into()),
+        ] {
+            assert_eq!(at(role, tool, &pointer), json!(1), "{tool} {pointer}");
+        }
+        // A fill that clears a field enters no text.
+        assert_eq!(
+            at(Role::Run, "browser_act", "/properties/text"),
+            Value::Null
         );
     }
 

@@ -1922,7 +1922,7 @@ One pull request, in this order of dependency:
    tests, that speaks the browser protocol over a real channel through a real
    server, with stand-in pages, so that every rule of the harness's side has a
    test that runs end to end without the Weaver. The conformance kit links no
-   harness crate (HTEST-8), so the host is not the kit's.
+   harness crate but the records crate (HTEST-8), so the host is not the kit's.
 7. **The specifications.** Modules 22, 26 and 27 state what items 2 to 5
    change, and the conformance statement lists the new tests.
 

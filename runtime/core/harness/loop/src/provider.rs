@@ -249,7 +249,8 @@ pub trait Provider: Send + Sync {
     /// The address a call of `tool` with `input` requests, where the call is
     /// an anonymous fetch (CFC §5.6.1): it sends its address alone, with no
     /// cookie, credential, client certificate or body, to public addresses
-    /// alone.
+    /// alone. Whether the answer is `Some` depends on `tool` alone: the loop
+    /// asks with a null input to learn whether a run can fetch.
     fn anonymous_fetch(&self, _tool: &ToolName, _input: &Value) -> Option<String> {
         None
     }
@@ -319,8 +320,9 @@ pub trait Provider: Send + Sync {
         false
     }
 
-    /// The session closed and will not open again: what the provider holds
-    /// for it beyond this process ends (TOOL-1). The loop then closes it.
+    /// The session is closing and will not open again: what the provider
+    /// holds for it beyond this process ends (TOOL-1). The loop calls this
+    /// before it records the close, and then closes the provider.
     fn end(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }

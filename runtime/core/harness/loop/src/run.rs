@@ -834,10 +834,9 @@ impl Run {
         }
     }
 
-    /// The words of the turn's direct commands, or of the parent's in a
-    /// child (AGENT-57).
-    /// The turn's direct commands, each with the digits of its card numbers
-    /// where the turn holds them (AGENT-59).
+    /// The turn's direct commands, or the parent's in a child (AGENT-57),
+    /// each with the digits of its card numbers where the turn holds them
+    /// (AGENT-59).
     pub(crate) fn commands(&self) -> Vec<Command> {
         let commands = match &self.grant {
             Some(grant) => &grant.commands,

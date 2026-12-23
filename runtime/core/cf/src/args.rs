@@ -25,7 +25,7 @@ pub struct Cli {
     /// Signed binary link, in issuer-to-signer order
     #[arg(long, global = true)]
     pub delegation: Vec<PathBuf>,
-    /// JSON scope with optional role, spaces, verbs, reads and further
+    /// JSON scope with optional role, spaces, verbs, reads, further and browse
     #[arg(long, global = true)]
     #[arg(value_parser=parse_json)]
     pub scope: Option<Value>,

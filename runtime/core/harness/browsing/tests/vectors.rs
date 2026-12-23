@@ -274,20 +274,41 @@ fn an_unknown_kind_is_skipped_and_an_unreadable_request_keeps_its_number() {
 }
 
 #[test]
-fn a_page_whose_sites_are_out_of_order_or_an_away_page_with_an_address_is_refused() {
-    let mut answer = Answer::of(1, Status::Ok);
-    let mut p = page();
-    p.sites.reverse();
-    answer.page = Some(p);
-    assert_eq!(
-        ToHarness::decode(&ToHarness::Result(Box::new(answer.clone())).encode()),
-        Received::Unreadable(None)
-    );
-    let mut p = page();
-    p.away = true;
-    answer.page = Some(p);
-    assert_eq!(
-        ToHarness::decode(&ToHarness::Result(Box::new(answer)).encode()),
-        Received::Unreadable(None)
-    );
+fn a_page_that_breaks_the_page_rules_is_refused() {
+    let decoded = |p: Page| {
+        let mut answer = Answer::of(1, Status::Ok);
+        answer.page = Some(p);
+        ToHarness::decode(&ToHarness::Result(Box::new(answer)).encode())
+    };
+    let changed = |change: fn(&mut Page)| {
+        let mut p = page();
+        change(&mut p);
+        p
+    };
+    for (what, p) in [
+        ("sites out of order", changed(|p| p.sites.reverse())),
+        ("an away page with an address", changed(|p| p.away = true)),
+        (
+            "a main frame's site missing from its sites",
+            changed(|p| p.sites.retain(|s| s != &p.site)),
+        ),
+        (
+            "a main frame with no site and no frame without one",
+            changed(|p| {
+                p.site = None;
+                p.sites.retain(Option::is_some);
+            }),
+        ),
+        (
+            "TLS on a page not loaded over https",
+            changed(|p| p.url = "http://shop.example/cart".into()),
+        ),
+    ] {
+        assert_eq!(decoded(p), Received::Unreadable(None), "{what}");
+    }
+    let plain = changed(|p| {
+        p.url = "http://shop.example/cart".into();
+        p.tls = false;
+    });
+    assert!(matches!(decoded(plain), Received::Known(_)));
 }

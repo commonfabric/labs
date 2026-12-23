@@ -1425,6 +1425,21 @@ fn t_run_8_a_number_outside_its_documented_bound_is_refused() {
 }
 
 #[test]
+fn t_run_8_a_digest_that_is_not_one_is_refused() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for pointer in [
+        "/body/parts/0/raw/masked/value_digest",
+        "/body/raw/assessed/0/value_ref",
+    ] {
+        let event = event_with(pointer);
+        assert!(admitted(&validator, "Event", &event), "{pointer}");
+        let changed = replaced(&event, pointer, json!("not-a-digest"));
+        assert!(!admitted(&validator, "Event", &changed), "{pointer}");
+    }
+}
+
+#[test]
 fn t_run_8_what_a_profile_also_holds_tolerates_a_new_member_outside_one() {
     let bundle = committed(BUNDLE_FILE);
     let validator = Validator { bundle: &bundle };

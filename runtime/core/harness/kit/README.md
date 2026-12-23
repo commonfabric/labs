@@ -6,12 +6,12 @@ HTEST-8 to HTEST-16). It runs a harness as a separate process against a scripted
 model gateway and the kit's own tool endpoint, and checks what the harness sent
 and reported. It links `harness-records` and no other crate of the harness.
 
-The kit records gateway, tool endpoint and browser host requests and reads the
-export. A scenario with a `rows` fixture is reported as `unsupported`.
+The kit records gateway and tool endpoint requests and reads the export. A
+scenario with a `rows` fixture is reported as `unsupported`.
 
-**The browsing scenarios are not the kit's.** The kit links no harness crate
-(HTEST-8), and the browser protocol is the browsing crate's, so the browsing
-provider's tests run against a stand-in host in
+**The browsing scenarios are not the kit's.** The kit links no harness crate but
+the records crate (HTEST-8), and the browser protocol is the browsing crate's,
+so the browsing provider's tests run against a stand-in host in
 [`harness-browsing`'s tests](../browsing/tests/provider.rs), and the row
 server's relay has tests of its own in the server crate.
 
@@ -20,7 +20,6 @@ server's relay has tests of its own in the server crate.
 | Scripted gateway (HTEST-9)         | `src/gateway.rs`                 |
 | The three wire formats of AGENT-21 | `src/wire.rs`                    |
 | Tool endpoint (TOOL-40)            | `src/endpoint.rs`                |
-| Browser host (TOOL-35)             | `src/browser.rs`                 |
 | Scenario format and parser         | `src/scenario.rs`                |
 | Expectations                       | `src/expect.rs`                  |
 | Driver interface                   | `src/driver.rs`                  |

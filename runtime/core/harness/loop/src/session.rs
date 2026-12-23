@@ -14,10 +14,10 @@ use harness_records::{
     DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, Listed, LoopClass, LoopTool, MaskedWords, MessageSource,
     ModelSnapshot, NetworkPosture, ParentRef, PartContent, Profile, ProfileChoice, ProfileName,
-    ProfileOwed, PromptEvidence, PromptPart, ProviderName, ProviderSnapshot, ProviderState,
-    RecordedPart, RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue,
-    SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp,
-    Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
+    ProfileOwed, PromptEvidence, PromptPart, PromptRole, ProviderName, ProviderSnapshot,
+    ProviderState, RecordedPart, RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest,
+    SecretValue, SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile,
+    Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
     TurnStarted, Verdict, cards, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
@@ -723,12 +723,16 @@ impl Harness {
         if let Ok(live) = self.live(session) {
             let mut flight = lock(&live.flight);
             if let Some(held) = flight.as_ref() {
-                *flight = Some(Flight::new(
+                let next = Flight::new(
                     held.turn.clone(),
                     held.run.clone(),
                     canceled,
                     held.active_deadline,
-                ));
+                );
+                // The digits stay until the turn ends (AGENT-59). The inbox
+                // need not: its events are in the log the run is read from.
+                *lock(&next.cards) = std::mem::take(&mut *lock(&held.cards));
+                *flight = Some(next);
             }
         }
     }
@@ -1436,9 +1440,11 @@ impl Harness {
                             )
                         })
                 });
+            // Only a direct command's evidence lets its words go further.
+            let commands = part.role == PromptRole::DirectCommand;
             // The words of a direct command may go to the sites of a
             // browsing task the session starts (AGENT-58).
-            if let (Some(evidence), Some(class)) = (&evidence, &live.profile().task) {
+            if commands && let (Some(evidence), Some(class)) = (&evidence, &live.profile().task) {
                 label = labels::with_task(
                     &label,
                     class,
@@ -1452,8 +1458,8 @@ impl Harness {
             // the evidence minted for the masked words (R-fetch-prompt, CFC
             // §18.3.4).
             if fetches
+                && commands
                 && let Some(evidence) = &evidence
-                && evidence.influence.0.role == harness_records::PromptRole::DirectCommand.into()
                 && let Some(capture) = evidence.capture()
             {
                 label = labels::with_fetch_task(
@@ -1854,7 +1860,9 @@ impl Harness {
             ))
     }
 
-    /// Closes a terminal request from its verified log without restoring providers.
+    /// Closes a terminal request from its verified log without restoring
+    /// the session. Its providers are opened again only to end what they
+    /// hold for it (TOOL-1).
     pub async fn close_stored(&self, session: &SessionId) -> Result<(), Failure> {
         let store = &self.setup().store;
         let stored = store
@@ -1869,10 +1877,57 @@ impl Harness {
         }
         store.verify(session).map_err(failure::store)?;
         let labels = self.stored_labels(&stored).map_err(failure::store)?;
+        self.end_stored(&stored).await;
         self.record_close(session, labels).await
     }
 
+    /// Opens each provider of the stored session `stored` from its snapshot
+    /// and ends it. An entry that holds a secret, of which the snapshot holds
+    /// only the digest, is the configuration's, where the profile the session
+    /// was opened from still has the same entries. A provider that does not
+    /// open is passed over, and the session closes anyway.
+    async fn end_stored(&self, stored: &StoredSession) {
+        let setup = self.setup();
+        let snapshot = &stored.snapshot;
+        let configured = snapshot
+            .profile_name
+            .as_ref()
+            .and_then(|name| setup.profiles.profile(name))
+            .filter(|profile| digests(profile).providers == snapshot.profile.providers);
+        for (index, held) in snapshot.profile.providers.iter().enumerate() {
+            let entry = match &configured {
+                Some(profile) => Ok(profile.providers[index].clone()),
+                None => held.clone().try_map_secret(|_| Err(())),
+            };
+            let Some(provider) = entry
+                .ok()
+                .and_then(|entry| setup.providers.provider(&entry).ok())
+            else {
+                continue;
+            };
+            let opening = Opening {
+                session: &stored.id,
+                profile: &snapshot.profile,
+                entry: held,
+                workspace: &snapshot.workspace,
+                parent: snapshot.parent.as_ref(),
+            };
+            if provider.open(opening).await.is_ok() {
+                provider.end().await;
+            }
+            provider.close().await;
+        }
+    }
+
+    /// Records the close of `session`, once its providers in this process
+    /// have ended what they hold for it, and drops it from this process.
     async fn record_close(&self, session: &SessionId, labels: EventLabels) -> Result<(), Failure> {
+        let live = lock(&self.shared.sessions).get(session).cloned();
+        if let Some(live) = live {
+            for opened in &live.providers {
+                opened.provider.end().await;
+            }
+        }
         let store = &self.setup().store;
         store
             .record(
@@ -1887,12 +1942,6 @@ impl Harness {
             )
             .map_err(failure::store)?;
         store.sync().await.map_err(failure::store)?;
-        let live = lock(&self.shared.sessions).get(session).cloned();
-        if let Some(live) = live {
-            for opened in &live.providers {
-                opened.provider.end().await;
-            }
-        }
         self.forget(session).await;
         Ok(())
     }
@@ -2308,7 +2357,7 @@ fn mask(
     let binding = MaskedWords {
         numbers: cards.last().map_or(0, |(_, d)| d.len() as u32),
         capture,
-        value_digest: digest.as_str().to_owned(),
+        value_digest: digest,
     };
     (masked, Some(evidence), Some(binding))
 }
@@ -2326,6 +2375,9 @@ fn captures_of(parts: &[RecordedPart]) -> Vec<String> {
 /// evidence's subject and its capture (AGENT-57).
 pub(crate) fn commands_of(parts: &[RecordedPart]) -> impl Iterator<Item = Command> + '_ {
     parts.iter().filter_map(|part| {
+        if part.role != PromptRole::DirectCommand {
+            return None;
+        }
         let raw = part.raw.as_ref()?;
         let evidence = raw.evidence.as_ref()?;
         Some(Command {

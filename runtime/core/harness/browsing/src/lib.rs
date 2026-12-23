@@ -661,7 +661,8 @@ impl Browsing {
     /// is any but one a run of its own turn opened in this harness: from then
     /// on a locked-down one holds the person's account data at its site, and
     /// what is read in it may be the earlier run's own text (rule 9, BD34). A
-    /// session whose label the host does not keep is not taken over.
+    /// session whose label the host does not keep, or keeps in a record that
+    /// does not decode, is not taken over.
     pub(crate) async fn recall(&self, scope: &str) -> Result<(), Fault> {
         let Ok(channel) = self.channel(scope).await else {
             return Ok(());
@@ -678,6 +679,9 @@ impl Browsing {
         }
         let turn = self.turn.get().cloned();
         for listed in answer.sessions {
+            if labels::kept(&listed.labels).is_none() {
+                continue;
+            }
             let bound = listed
                 .site
                 .clone()
@@ -1032,6 +1036,12 @@ impl Browsing {
             Err(_) => return Ok(run::failed()),
         };
         let action = operation.action();
+        // What a `get` read, which a passage may be selected from only where
+        // it is the page's text or title.
+        let get = match &operation {
+            Operation::Get { get, .. } => Some(get.word()),
+            _ => None,
+        };
         let shown_session = self
             .on_session(
                 &channel,
@@ -1149,8 +1159,8 @@ impl Browsing {
             value_digest: Digest::of(answer.text.as_deref().unwrap_or_default().as_bytes()),
         });
         outcome.raw = Some(Content::Inline(json!({
-            "action": action, "session": identity, "site": page.site, "sites": page.sites,
-            "url": page.url, "tls": page.tls, "credentialed": locked,
+            "action": action, "get": get, "session": identity, "site": page.site,
+            "sites": page.sites, "url": page.url, "tls": page.tls, "credentialed": locked,
             "text_bytes": text_bytes,
             "written": self.readings.marks(&identity).is_some_and(|marks| marks.written),
         })));

@@ -200,6 +200,11 @@ impl Sessions {
             eprintln!("Presence requires configured bounds at startup");
             return;
         }
+        let browsing = commonfabric_core_protocol::browser::FEATURE;
+        if self.2.is_none() && features.offers.iter().any(|f| f == browsing) {
+            eprintln!("Browsing requires a configured relay at startup");
+            return;
+        }
         registry.sessions.retain(|_, s| {
             if s.requirements.check(&features).is_err() {
                 close(&s.end, Closing::Features);

@@ -34,30 +34,6 @@ fn shown<'a>(text: &'a str, wanted: &'a str) -> Option<&'a str> {
     })
 }
 
-/// The address a passage keeps of the page at `url` (BD24, BD34): without
-/// its fragment, which never reached the network, or a user name or
-/// password, which a display must not show. None where the host reported
-/// the page's origin alone, as for a document opened from a handle's value,
-/// or the address does not parse, since what it holds cannot then be told
-/// apart.
-fn address(url: &str) -> Option<String> {
-    let uri = fluent_uri::Uri::parse(url).ok()?;
-    let authority = uri.authority()?;
-    let path = uri.path().as_str();
-    let query = uri.query().map(|q| format!("?{}", q.as_str()));
-    if path.is_empty() && query.is_none() {
-        return None;
-    }
-    let port = authority.port().map(|p| format!(":{}", p.as_str()));
-    Some(format!(
-        "{}://{}{}{path}{}",
-        uri.scheme().as_str(),
-        authority.host(),
-        port.unwrap_or_default(),
-        query.unwrap_or_default()
-    ))
-}
-
 pub(super) fn names_passage(text: &str) -> bool {
     let compact: String = text
         .chars()
@@ -78,9 +54,7 @@ fn mint(
     read: Observation<'_>,
     wanted: &str,
 ) -> Option<ToolOutcome> {
-    if !matches!(read.tool, "browse" | "page")
-        || !matches!(read.raw["action"].as_str(), Some("snapshot" | "get"))
-    {
+    if !matches!(read.tool, "browse" | "page") || !harness_records::address::shows_page(read.raw) {
         return None;
     }
     let content = match &read.shown.cut {
@@ -120,7 +94,10 @@ fn mint(
         }
         passage["observed"] = atom;
     }
-    if let Some(url) = read.raw["url"].as_str().and_then(address) {
+    if let Some(url) = read.raw["url"]
+        .as_str()
+        .and_then(harness_records::address::passage_address)
+    {
         let mut confidentiality = passage["confidentiality"].as_array()?.clone();
         confidentiality.push(json!({"type":"https://commonfabric.org/cfc/atom/Resource",
             "class":"url-address","subject":person,"scope":{"site":site}}));
@@ -173,21 +150,6 @@ pub(super) fn select(b: &Browsing, call: Call<'_>) -> Result<ToolOutcome, Fault>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_address_keeps_no_fragment_or_user_and_an_origin_alone_is_none() {
-        assert_eq!(
-            address("https://ada:pw@shop.example:8443/a?b=1#c").as_deref(),
-            Some("https://shop.example:8443/a?b=1")
-        );
-        assert_eq!(
-            address("https://shop.example/").as_deref(),
-            Some("https://shop.example/")
-        );
-        assert_eq!(address("https://www.shop.example"), None);
-        assert_eq!(address("https://www.shop.example#top"), None);
-        assert_eq!(address("not an address"), None);
-    }
 
     #[test]
     fn the_matched_range_keeps_white_space_within_the_character_limit() {

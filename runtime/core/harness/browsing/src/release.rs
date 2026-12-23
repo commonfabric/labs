@@ -499,7 +499,14 @@ fn code_of(text: &str) -> Option<String> {
         }
     }
     match numbers.as_slice() {
-        [(at, code)] if lower[..*at].contains("code") => Some((*code).to_owned()),
+        // "code" as a word, and not within "postcode" or "barcode".
+        [(at, code)]
+            if lower[..*at]
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == "code") =>
+        {
+            Some((*code).to_owned())
+        }
         _ => None,
     }
 }
@@ -753,6 +760,16 @@ mod tests {
             matches!(released(&plain, ""), Some((_, Released::Mail { .. }))),
             "two numbers: the mail"
         );
+        for text in [
+            "Your postcode 90210 is on file.",
+            "Scan barcode 48213 at the till.",
+        ] {
+            let named = mail("shop.example", "Your account", text);
+            assert!(
+                matches!(released(&named, ""), Some((_, Released::Mail { .. }))),
+                "{text}"
+            );
+        }
         let mut sent = coded.clone();
         sent.facts.sent_by_person = true;
         let mut unaligned = coded.clone();

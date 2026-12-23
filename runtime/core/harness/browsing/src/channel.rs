@@ -19,7 +19,10 @@ use commonfabric_core_protocol::browser::Message;
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::message::{Answer, Operation, Received, Request, Status, ToHarness, ToHost};
+use crate::{
+    message::{Answer, Operation, Received, Request, Status, ToHarness, ToHost},
+    wire::MAX_MESSAGE,
+};
 
 /// The features this end of the browser protocol implements.
 pub const FEATURES: [&str; 5] = ["sessions", "scopes", "display", "keep", "audience"];
@@ -68,6 +71,8 @@ pub enum Unusable {
     Unreachable(String),
     /// The host does not implement what the harness needs.
     Unsupported,
+    /// The message is larger than a channel carries.
+    TooLarge,
 }
 
 type Pending = BTreeMap<u64, oneshot::Sender<Answer>>;
@@ -300,9 +305,22 @@ impl Channel {
     /// Sends a request, and returns its result. A channel that ended, and a
     /// request the host never answers before the channel ends, settle as
     /// `session-ended`. A request whose result the caller stops waiting for
-    /// is withdrawn.
+    /// is withdrawn. A request larger than a channel carries fails unsent,
+    /// since the row server would refuse it and so end the link.
     pub async fn perform(&self, session: Option<&str>, operation: Operation, sent: Sent) -> Answer {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let request = ToHost::Request(Request {
+            id,
+            session: session.map(str::to_owned),
+            holds_account: sent.holds_account,
+            audience: sent.audience,
+            operation,
+            keep: sent.keep,
+        })
+        .encode();
+        if request.len() > MAX_MESSAGE {
+            return Answer::of(id, Status::Failed);
+        }
         let (send, receive) = oneshot::channel();
         let ended = || Answer::of(id, Status::SessionEnded);
         match self.pending.lock().unwrap().as_mut() {
@@ -316,15 +334,7 @@ impl Channel {
             channel: self,
             id: Some(id),
         };
-        let request = ToHost::Request(Request {
-            id,
-            session: session.map(str::to_owned),
-            holds_account: sent.holds_account,
-            audience: sent.audience,
-            operation,
-            keep: sent.keep,
-        });
-        if self.outgoing.send((request.encode(), None)).is_err() {
+        if self.outgoing.send((request, None)).is_err() {
             return ended();
         }
         let answer = receive.await.unwrap_or_else(|_| ended());
@@ -333,12 +343,17 @@ impl Channel {
     }
 
     /// Sends a message that has no result: a receipt, a passage, or the end
-    /// of the scope, after every message made before it.
+    /// of the scope, after every message made before it. One larger than a
+    /// channel carries is refused unsent, as a request is.
     pub async fn send(&self, message: ToHost) -> Result<(), Unusable> {
+        let message = message.encode();
+        if message.len() > MAX_MESSAGE {
+            return Err(Unusable::TooLarge);
+        }
         let (went, sent) = oneshot::channel();
         let gone = || Unusable::Unreachable("the channel".into());
         self.outgoing
-            .send((message.encode(), Some(went)))
+            .send((message, Some(went)))
             .map_err(|_| gone())?;
         sent.await.map_err(|_| gone())?
     }

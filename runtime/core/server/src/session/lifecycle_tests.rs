@@ -383,3 +383,14 @@ fn concurrent_remote_checks_do_not_stall_the_runtime() {
     runtime.shutdown_background();
     assert!(!stalled, "the timer stopped with {finished} sessions done");
 }
+
+#[test]
+fn a_reload_offers_browsing_only_on_a_deployment_that_relays_it() {
+    let host = deployment(Arc::new(Parked::default()));
+    let browsing = commonfabric_core_protocol::browser::FEATURE;
+    host.sessions.set_features(Features {
+        offers: vec!["base".into(), browsing.into()],
+        requires: vec!["base".into()],
+    });
+    assert!(!host.features().offers.iter().any(|f| f == browsing));
+}

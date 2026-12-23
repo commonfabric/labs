@@ -575,7 +575,12 @@ impl Page {
             away: read.flag(5)?,
             tls: read.flag(6)?,
         };
-        if page.away && (!page.url.is_empty() || !page.title.is_empty() || page.tls) {
+        // `sites` holds the main frame's too, and only an https page's
+        // document can have loaded over TLS.
+        if page.away && (!page.url.is_empty() || !page.title.is_empty() || page.tls)
+            || !page.sites.contains(&page.site)
+            || page.tls && !page.url.starts_with("https://")
+        {
             return Err(Malformed);
         }
         Ok(page)

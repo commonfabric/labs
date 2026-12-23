@@ -619,15 +619,27 @@ impl Following {
     }
 }
 
-/// Whether `line` names the method `file.put` anywhere, whatever else it
-/// holds. The bytes that follow such a line are a file's, so a line the
-/// harness cannot use ends the connection rather than have them read as
-/// requests.
+/// Whether a string of `line` may be `file.put`, whatever else it holds and
+/// however the string is escaped; a string that does not decode, or that
+/// the line cuts off, may be. The bytes that follow such a line are a
+/// file's, so a line the harness cannot use ends the connection rather than
+/// have them read as requests.
 fn names_file_put(line: &[u8]) -> bool {
-    line.windows(10).any(|window| window == b"\"file.put\"")
-        || serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|value| {
-            value.get("method").and_then(|method| method.as_str()) == Some("file.put")
-        })
+    let mut rest = line;
+    while let Some(start) = rest.iter().position(|&b| b == b'"') {
+        let mut end = start + 1;
+        while end < rest.len() && rest[end] != b'"' {
+            end += if rest[end] == b'\\' { 2 } else { 1 };
+        }
+        let Some(string) = rest.get(start..=end) else {
+            return true;
+        };
+        if serde_json::from_slice::<String>(string).map_or(true, |s| s == "file.put") {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
 }
 
 /// The session a request acts on, by which requests are ordered.

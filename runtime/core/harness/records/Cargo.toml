@@ -8,6 +8,7 @@ publish = false
 # build, so the crate is empty on WebAssembly and needs nothing there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
+fluent-uri = "0.4"
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

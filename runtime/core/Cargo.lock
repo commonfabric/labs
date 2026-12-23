@@ -1198,6 +1198,7 @@ version = "0.0.0"
 dependencies = [
  "commonfabric-core-address",
  "commonfabric-core-kernel",
+ "fluent-uri",
  "schemars",
  "serde",
  "serde_json",

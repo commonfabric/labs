@@ -274,7 +274,7 @@ pub struct MaskedWords {
     pub capture: String,
     /// How many card numbers the loop replaced.
     pub numbers: u32,
-    /// The SHA-256 digest, as hex, of the masked words, which the minted
-    /// evidence binds.
-    pub value_digest: String,
+    /// The SHA-256 digest of the masked words, which the minted evidence
+    /// binds.
+    pub value_digest: Digest,
 }

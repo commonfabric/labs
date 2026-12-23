@@ -831,8 +831,8 @@
           "type": "string"
         },
         "value_ref": {
-          "description": "The SHA-256 digest, as hex, of the request's address.",
-          "type": "string"
+          "$ref": "#/$defs/Digest",
+          "description": "The SHA-256 digest of the request's address."
         }
       },
       "required": [
@@ -4150,8 +4150,8 @@
           "type": "integer"
         },
         "value_digest": {
-          "description": "The SHA-256 digest, as hex, of the masked words, which the minted evidence binds.",
-          "type": "string"
+          "$ref": "#/$defs/Digest",
+          "description": "The SHA-256 digest of the masked words, which the minted evidence binds."
         }
       },
       "required": [

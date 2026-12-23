@@ -143,7 +143,6 @@ impl Config {
         override_json!("FEATURES", config.features);
         override_json!("OFFERS", config.features.offers);
         override_json!("REQUIRES", config.features.requires);
-        config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
         override_json!("HOST_ORIGINS", config.host_origins);
         if env::var_os("CF_CREATION_FILE").is_some() {
@@ -152,6 +151,12 @@ impl Config {
         override_json!("CREATION", config.creation);
         override_json!("PRESENCE", config.presence);
         override_json!("BROWSER_HOST", config.browser_host);
+        // A deployment that relays browsing offers it, on a reload as well.
+        let browsing = commonfabric_core_protocol::browser::FEATURE;
+        if config.browser_host.is_some() && !config.features.offers.iter().any(|f| f == browsing) {
+            config.features.offers.push(browsing.into());
+        }
+        config.features.validate()?;
         override_json!("DISPLAY_CAVEATS", config.display_caveats);
         override_json!("MAX_SESSIONS", config.max_sessions);
         override_json!("LIFETIME_MS", config.lifetime_ms);
@@ -238,14 +243,9 @@ pub async fn serve(
     };
     let seed = location(base, "SIGNING_SEED_FILE", config.signing_seed_file)
         .ok_or("CF_SIGNING_SEED_FILE is required")?;
-    let mut features = config.features;
-    let browser_feature = commonfabric_core_protocol::browser::FEATURE;
-    if config.browser_host.is_some() && !features.offers.iter().any(|f| f == browser_feature) {
-        features.offers.push(browser_feature.into());
-    }
     let mut settings = SessionConfig {
         authority: config.authority,
-        features,
+        features: config.features,
         presence: config.presence,
         browser_host: config.browser_host,
         ..Default::default()
@@ -401,4 +401,30 @@ fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
     for count in [0, 129, usize::MAX] {
         assert!(worker_count(Some(16), Some(count)).is_err());
     }
+}
+
+#[test]
+fn a_deployment_that_relays_browsing_offers_it_each_time_its_configuration_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let browsing = commonfabric_core_protocol::browser::FEATURE;
+    fs::write(
+        &path,
+        format!(
+            r#"{{"browser_host":{{"max_unsent_bytes":1024,"max_channels":2}},
+               "features":{{"offers":["base"],"requires":["base","{browsing}"]}}}}"#
+        ),
+    )
+    .unwrap();
+    // A reload reads it again in the same way.
+    for _ in 0..2 {
+        let config = Config::read(&path).unwrap();
+        assert_eq!(config.features.offers, ["base", browsing]);
+    }
+    fs::write(
+        &path,
+        r#"{"features":{"offers":["base"],"requires":["base"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(Config::read(&path).unwrap().features.offers, ["base"]);
 }
