@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use commonfabric_core_abi::peer::ForwardedSession;
 use commonfabric_core_exec::{
     Datum, VerifiedPlan, World,
     cfc::Session,
@@ -18,7 +19,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{FieldType, InterfaceId, PlanHash},
+    plan::{FieldType, InterfaceId},
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -55,36 +56,51 @@ pub struct ImageKey {
     /// Digest of the delegations, limits and grants the viewer reads under.
     /// Two sessions of a principal share an image only if these agree.
     pub authority: [u8; 32],
-    /// The plan that reads the instance.
-    pub reader: PlanHash,
-    /// The interface of `reader` that the instance must satisfy.
-    pub interface: InterfaceId,
+    /// The exports that the reading interface requires, by the names the
+    /// reader knows them under.
+    pub exports: Arc<BTreeSet<String>>,
+    /// The spaces the derivation crossed on its way to `space`, from its first
+    /// consumer to the space that reads (XSPACE-59).
+    pub path: Arc<[SpaceId]>,
 }
 
 impl ImageKey {
-    /// Names `peer`'s image of `target` through one interface of `reader`.
+    /// Names `peer`'s image of `target` through one interface of `reader`,
+    /// at the end of `path`.
     pub(super) fn new(
         peer: &Peer,
         target: ExternalInstance,
-        reader: PlanHash,
+        reader: &VerifiedPlan,
         interface: InterfaceId,
+        path: Vec<SpaceId>,
     ) -> Option<Self> {
+        let required = &reader.interface.requires.get(&interface)?.outputs;
+        let exports = required
+            .values()
+            .map(|output| String::from_utf16(&output.name.current.to_utf16()))
+            .collect::<Result<_, _>>()
+            .ok()?;
         Some(Self {
             space: target.space,
             instance: target.instance,
             viewer: peer.session.principal,
             authority: peer.verified.read_authority().ok()?,
-            reader,
-            interface,
+            exports: Arc::new(exports),
+            path: path.into(),
         })
+    }
+
+    fn read_by(&self) -> Viewer {
+        (self.viewer, self.authority)
     }
 }
 
 /// What one viewer can read of an instance at one cut of its space.
+#[derive(Clone)]
 pub struct ExportImage {
     pub cut: Cut,
     /// The verified plan that declares the exports.
-    pub plan: InstalledPlan,
+    pub plan: Arc<InstalledPlan>,
     /// The viewer's role in the space. A consumer grants at most
     /// [`Role::Reader`] through an image.
     pub role: Role,
@@ -93,7 +109,7 @@ pub struct ExportImage {
     /// The label on the instance's existence.
     pub existence: Label,
     /// Readable exports by their current name.
-    pub fields: BTreeMap<String, Field>,
+    pub fields: Arc<BTreeMap<String, Field>>,
     /// Exports whose value the provider still awaits.
     pub pending: BTreeSet<String>,
     /// The space's members, if the reading plan lists them.
@@ -240,6 +256,12 @@ pub trait RemoteView: Send + Sync + 'static {
     /// this once, before its first lookup.
     fn attach(&self, _arrivals: Arrivals) {}
 
+    /// Lends the evidence behind the images of one viewer under one
+    /// [`ImageKey::authority`]. The session that brought it owns it, so a view
+    /// keeps a [`Weak`] and stops using it when the session ends.
+    fn admit(&self, _viewer: PrincipalId, _authority: [u8; 32], _evidence: &Arc<ForwardedSession>) {
+    }
+
     /// Whether any remote space can be read. A directory whose view returns
     /// `false` treats every space it does not host as busy.
     fn connected(&self) -> bool {
@@ -263,7 +285,8 @@ impl RemoteView for NoRemoteView {
     }
 }
 
-/// Tells a directory that a [`RemoteView`] has a new answer.
+/// Lets a [`RemoteView`] tell its directory about new answers, and learn
+/// which answers the directory still uses.
 #[derive(Clone)]
 pub struct Arrivals(Weak<Shared>);
 
@@ -279,6 +302,28 @@ impl Arrivals {
         if let Some(directory) = self.0.upgrade() {
             directory.remote_changed(space);
         }
+    }
+
+    /// Whether a live view of this viewer reads `space`. A view counts only
+    /// once the turn that first evaluated it has ended.
+    pub fn watched(&self, space: SpaceId, viewer: PrincipalId, authority: [u8; 32]) -> bool {
+        let Some(directory) = self.0.upgrade() else {
+            return false;
+        };
+        // The last reference to a peer must not drop under the lock.
+        let peers: Vec<_> = directory
+            .watchers
+            .lock()
+            .unwrap()
+            .get(&space)
+            .into_iter()
+            .flat_map(|watchers| watchers.values().filter_map(Weak::upgrade))
+            .collect();
+        peers.iter().any(|peer| {
+            peer.session.principal == viewer
+                && peer.active()
+                && peer.verified.read_authority().ok() == Some(authority)
+        })
     }
 }
 
@@ -340,14 +385,29 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whose evaluation this is. One turn can evaluate for several viewers,
+    /// whose images arrive separately and can show different cuts.
+    viewer: Option<Viewer>,
     reads: BTreeMap<ImageKey, RemoteLookup>,
-    cuts: BTreeMap<SpaceId, (ImageKey, Cut)>,
+    cuts: BTreeMap<(Viewer, SpaceId), (ImageKey, Cut)>,
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
 }
 
+/// The principal and authority of an [`ImageKey`].
+type Viewer = (PrincipalId, [u8; 32]);
+
 impl Pass {
+    /// Starts an evaluation for `peer`. Returns whether the turn evaluated
+    /// for another viewer until now.
+    pub fn begin(&mut self, peer: &Peer, display: bool) -> bool {
+        self.display = display;
+        let authority = peer.verified.read_authority().ok();
+        let viewer = authority.map(|authority| (peer.session.principal, authority));
+        std::mem::replace(&mut self.viewer, viewer) != viewer
+    }
+
     /// Returns the image for `key`, or requests the image that is lacking.
     pub fn read(&mut self, view: &dyn RemoteView, key: &ImageKey) -> RemoteLookup {
         use std::collections::btree_map::Entry;
@@ -359,7 +419,7 @@ impl Pass {
             .clone();
         match &found {
             RemoteLookup::Pending => self.lack(view, key.clone(), None),
-            RemoteLookup::Ready(image) => match self.cuts.entry(key.space) {
+            RemoteLookup::Ready(image) => match self.cuts.entry((key.read_by(), key.space)) {
                 Entry::Vacant(slot) => {
                     slot.insert((key.clone(), image.cut));
                 }
@@ -410,12 +470,13 @@ impl Pass {
         }
     }
 
-    /// Whether an image was computed from another cut of a space this
-    /// evaluation read at `basis`. Requests a newer image if so.
+    /// Whether one of the viewer's images was computed from another cut of a
+    /// space this evaluation read at `basis`. Requests a newer image if so.
     pub fn contradicts(&mut self, view: &dyn RemoteView, basis: &RemoteBasisEntry) -> bool {
         let stale: Vec<_> = self
             .reads
             .iter()
+            .filter(|(key, _)| Some(key.read_by()) == self.viewer)
             .filter_map(|(key, seen)| match seen {
                 RemoteLookup::Ready(image) => Some((key.space, image)),
                 _ => None,
@@ -547,4 +608,4 @@ mod turn {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

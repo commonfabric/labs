@@ -406,6 +406,15 @@ source therefore accepts it only from servers of its own deployment. The
 statement that XSPACE-17 describes has a place in the messages, and a source
 refuses it until the last ruling [below](#rulings-needed) is made.
 
+A consumer server keeps the images it watches in memory, as a mirror does. A
+confirmation takes the place of a signed lease. An image is shown for at most
+15 seconds after the consumer sent the renewal that the source confirmed, and
+the consumer renews every 5 seconds. Counting from the request needs no
+agreement between the two clocks, and a slow answer only shortens the time. All
+images on one stream take the cut of its latest confirmation. A lapsed or
+refused image is removed, and the views that used it are computed again. Only
+display uses an image. No commit depends on one, so these reads need no fence.
+
 ### Mirrors and leases
 
 A _mirror_ is a copy, on the reading server, of a projection that a remote
@@ -858,8 +867,9 @@ milestone on two servers and the work on changes of access.
 
 ## Open questions
 
-- **The lease length.** It bounds exposure after a revocation and sets the
-  heartbeat rate. No value is chosen.
+- **The length of a signed lease.** It bounds exposure after a revocation and
+  sets the heartbeat rate. The consumer of `cf-peer/1` uses 15 seconds and 5
+  seconds. No value is chosen for the lease of XSPACE-21.
 - **The validity of a fence confirmation,** and the allowance for clock
   skew between servers.
 - **Mirrors and restarts.** XSPACE-25 keeps mirrors in memory. Whether a

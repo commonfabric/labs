@@ -275,6 +275,25 @@ function cargoChecks(built: Built): Check[] {
       ],
       ".",
     ),
+    // The client's browser tests build a package outside the workspace, whose
+    // own lockfile has to follow the dependencies of the crates it uses.
+    inCore(
+      "review-lockfile",
+      "gate",
+      [
+        "cargo",
+        "tree",
+        "--locked",
+        "--depth=0",
+        "--manifest-path=../client/integration/native/Cargo.toml",
+      ],
+      [
+        `${CORE}/**/Cargo.toml`,
+        "runtime/client/integration/native/Cargo.lock",
+        "runtime/client/integration/native/Cargo.toml",
+        "runtime/client/src/trusted/native/Cargo.toml",
+      ],
+    ),
     inCore(
       "check-row-patterns",
       "gate",
@@ -316,7 +335,7 @@ function cargoChecks(built: Built): Check[] {
  * Where a change reaches a build of some of the runtime's packages, given
  * its crates, or of every crate where it names none.
  */
-function builtFrom(crates: readonly CargoCrate[]): Built {
+export function builtFrom(crates: readonly CargoCrate[]): Built {
   const byPackage = new Map(crates.map((crate) => [crate.package, crate]));
   const byDirectory = new Map(crates.map((crate) => [crate.directory, crate]));
   return (...packages) => {

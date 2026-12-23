@@ -567,6 +567,7 @@ fn a_fault_has_the_label_of_every_row_read() {
         let library = oracle_library();
         let environment = Environment {
             origin: Default::default(),
+            delegate: None,
             world: &world,
             clearance: alice.clearance(),
             reader: None,

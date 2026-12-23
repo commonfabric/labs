@@ -721,6 +721,7 @@ fn implies(proposed: &IntegrityExpr, required: &IntegrityExpr) -> bool {
     }
     match (proposed, required) {
         (_, None) => true,
+        (Atom { atom: proposed }, Atom { atom: required }) => proposed.implies(required),
         (_, All { terms }) => terms.iter().all(|term| implies(proposed, term)),
         (Any { terms }, _) => terms.iter().all(|term| implies(term, required)),
         // Descend one side at a time. Trying both decompositions at
