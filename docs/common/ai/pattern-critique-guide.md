@@ -8,6 +8,11 @@ subscribed views. Check each observation with the identity that makes it.
   and verify the stored value stays unchanged.
 - Does a second session see only the intended changes? Exercise empty,
   reordered and filtered results. Counts and membership can reveal data.
+- Can a member read only some rows of a shared list? An ordinary list refuses
+  the page to that member. If the pattern uses
+  [`listWithSkip`](../patterns/compiled.md#show-each-reader-the-rows-they-may-read),
+  open the page as that member. Check that the list leaves out the other rows
+  and that no count or total on the page reads them.
 - Does a reload preserve durable fields and clear session state? Check
   the lineage lock and how an existing instance takes the update.
 - Can a keyboard user reach the action, identify it and tell whether it
