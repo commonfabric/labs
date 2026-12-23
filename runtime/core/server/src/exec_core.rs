@@ -58,12 +58,15 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // reference without its values.
         _display: bool,
     ) -> HostResult<
-        Option<(
-            commonfabric_core_store::instances::ExternalInstance,
-            ProviderExpiry,
-        )>,
+        Result<
+            (
+                commonfabric_core_store::instances::ExternalInstance,
+                ProviderExpiry,
+            ),
+            UnavailableReason,
+        >,
     > {
-        Ok(None)
+        Ok(Err(UnavailableReason::Refused))
     }
 }
 pub use links::{LinkResolver, LinkWindow};
