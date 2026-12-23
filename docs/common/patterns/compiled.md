@@ -263,11 +263,11 @@ Use this technique for text the user intends and is allowed to publish.
 Passing an argument grants no permission to disclose confidential text.
 
 **Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
-`Private` value only when its edit handler writes that field and nothing else.
-If the handler also writes another field, the runtime withholds the value and
-the control goes blank while the person types. Derive the other values in the
-view. For example, a search box writes `s.query`, and the view passes
-`s.query` to `searchText`.
+`Private` value only if it is a `PerUser` or `PerSession` text field, and the
+control's one edit handler writes that field and nothing else. The compiler
+refuses a control that would stay blank. Derive the other values in the view.
+For example, a search box writes `s.query`, and the view passes `s.query` to
+`searchText`.
 
 When an edit must also change state that the view cannot derive, bind a second
 handler to `onInput`. It runs after the edit handler, receives no text, and

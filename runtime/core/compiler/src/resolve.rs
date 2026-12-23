@@ -398,6 +398,30 @@ impl<'a> Graph<'a, '_> {
         self.free(&key.0, span, BTreeSet::from([key.clone()]))
     }
 
+    /// Whether each use of a parameter in `body` reads one of its fields. The
+    /// tests other than `isUnavailable` need the row that holds the field.
+    pub fn reads_only_fields(&self, file: &str, body: &Body) -> bool {
+        let source = &self.sources[file];
+        let span = body.body.span;
+        let calls = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+        if self.facts.calls.range(calls).any(|(_, (_, callee, _))| {
+            matches!(callee, Ty::Author(name)
+                if matches!(name.as_str(), "isReady" | "isRefused" | "isSyncing"))
+        }) {
+            return false;
+        }
+        let parameters = body.params.items.iter().filter_map(|p| {
+            let name = p.pattern.get_binding_identifier()?;
+            name.symbol_id.get()
+        });
+        let parameters = BTreeSet::from_iter(parameters);
+        source
+            .refs
+            .range(span.start..span.end)
+            .filter(|(_, symbol)| parameters.contains(symbol))
+            .all(|(at, _)| source.accesses.contains_key(at))
+    }
+
     /// Finds each symbol that a callback, or a helper it calls, refers to.
     pub fn callback_symbols(&mut self, file: &str, span: Span) -> Result<BTreeSet<Key>> {
         self.free(file, span, BTreeSet::new())

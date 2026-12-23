@@ -11,6 +11,7 @@ mod presence;
 mod selection;
 mod shared;
 mod style;
+pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =
     "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
@@ -62,6 +63,7 @@ struct Projection {
     disclosures: Vec<Vec<ValueId>>,
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
+    private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
 }
 
@@ -90,6 +92,7 @@ impl Projection {
             disclosures: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
+            private_texts: vec![],
             deferred: Map::new(),
         }
     }
@@ -184,7 +187,11 @@ impl<'a> Lower<'a, '_> {
                 let trace = [self.influence(&inner, "event", m.span, None, true)].into();
                 values.insert(
                     field,
-                    inner.push(def.ty, Operation::RowGet { row: row.id, field }, trace),
+                    inner.push(
+                        self.read_type(&def),
+                        Operation::RowGet { row: row.id, field },
+                        trace,
+                    ),
                 );
             }
             let target = values.remove(&receiver).unwrap();
@@ -564,7 +571,8 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown event field"))?
                             as u32,
                     );
-                    let value = self.expected(f, &prop.value, fields[&id].ty)?;
+                    let want = self.read_type(&fields[&id]);
+                    let value = self.expected(f, &prop.value, want)?;
                     arguments.insert(
                         id,
                         EventArgument::Column {
@@ -807,6 +815,11 @@ impl<'a> Lower<'a, '_> {
             }
         }
         self.prediction_holes(&mut root, &p.affected);
+        self.private_texts.extend(
+            std::mem::take(&mut p.private_texts)
+                .into_iter()
+                .map(|(hole, text)| (id, hole, text)),
+        );
         if !p.editors.is_empty() {
             self.plan
                 .interface
@@ -1374,6 +1387,65 @@ impl<'a> Lower<'a, '_> {
         Ok(node)
     }
 
+    /// The private field that a text control shows, directly or with a literal
+    /// for an empty one. Other values can hold public text, so they pass.
+    fn private_text(
+        &self,
+        f: &Frame,
+        tag: &str,
+        e: &Expression,
+        value: &Value,
+    ) -> Option<PrivateText> {
+        if !matches!(tag, "cf-input" | "cf-textarea") {
+            return None;
+        }
+        let mut shown = e.get_inner_expression();
+        while let Expression::LogicalExpression(choice) = shown
+            && matches!(choice.operator.as_str(), "??" | "||")
+            && match choice.right.get_inner_expression() {
+                Expression::StringLiteral(_) => true,
+                Expression::TemplateLiteral(text) => text.expressions.is_empty(),
+                _ => false,
+            }
+        {
+            shown = choice.left.get_inner_expression();
+        }
+        let Binding::Field(name) = self.binding(f, shown)? else {
+            return None;
+        };
+        let slot = self.state.get(&name)?;
+        let relation = &self.plan.relations[&slot.relation];
+        value.trace.iter().find(|read| {
+            let policy = read
+                .policy
+                .and_then(|id| self.plan.policies.get(&PolicyId(id)));
+            read.read == name && policy.is_some_and(flow::restricts_readers)
+        })?;
+        let personal = matches!(relation.scope, Scope::PerUser | Scope::PerSession);
+        let mut ty = &self.plan.types[value.ty.0 as usize];
+        while let TypeDef::Optional { value } = ty {
+            ty = &self.plan.types[value.0 as usize];
+        }
+        let advice = if personal && *ty == TypeDef::String {
+            format!(
+                "Give the control one edit handler that writes its text to `{name}` and does \
+                 nothing else, and derive other values in the view"
+            )
+        } else {
+            format!(
+                "Edit a private text in a `PerUser` or `PerSession` field, and write `{name}` \
+                 in another handler"
+            )
+        };
+        let message = format!("`{tag}` would stay blank, because `{name}` is private. {advice}");
+        Some(PrivateText {
+            row_type: relation.row_type,
+            field: slot.field?,
+            personal,
+            error: self.graph.error(&f.file, e.span(), "CLIENT-62", message),
+        })
+    }
+
     fn event_tree(
         &mut self,
         f: &mut Frame,
@@ -1406,6 +1478,7 @@ impl<'a> Lower<'a, '_> {
         p.affected.clone_from(&shared.affected);
         // Shared children keep their editor and disclosure bindings in each arm.
         p.editors.clone_from(&shared.editors);
+        p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
@@ -1593,9 +1666,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1636,7 +1707,12 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        let private = match key {
+                            "value" => self.private_text(f, tag, e, &value),
+                            _ => None,
+                        };
                         let hole = p.hole(value, sink);
+                        p.private_texts.extend(private.map(|text| (hole, text)));
                         if tag == "cf-code-editor" && id.name == "$value" {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
@@ -2109,10 +2185,8 @@ impl<'a> Lower<'a, '_> {
             self.statement(&mut f, st)?
         }
         let mut captures = false;
-        if f.block.instructions.is_empty() {
-            for e in outputs.values() {
-                captures = captures || self.output_captures(&f, e)?;
-            }
+        for e in outputs.values() {
+            captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
         }
         if captures
             || !self.lists.is_empty()
@@ -2316,6 +2390,7 @@ impl<'a> Lower<'a, '_> {
             let window = pipeline.as_ref().and_then(|p| p.window.clone());
             let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
+            let piped = pipeline.is_some();
             if !presentation
                 && pipeline.is_none()
                 && collection_output
@@ -2327,20 +2402,14 @@ impl<'a> Lower<'a, '_> {
                     .any(|(module, start)| {
                         module == file && (e.span().start..e.span().end).contains(start)
                     })
-                && base.block.instructions.is_empty()
+                // The query leaves out the work of the pattern body.
+                && ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
             {
-                if declared
+                // Only the function evaluator gives an output a declared label.
+                let labeled = declared
                     .get(&name)
-                    .is_some_and(|d| !d.attributes.is_empty())
-                {
-                    return Err(self.graph.error(
-                        file,
-                        e.span(),
-                        "PLAN-50",
-                        "unsupported collection output policy",
-                    ));
-                }
-                if self.collection_output(&f, e, &name, view, id)? {
+                    .is_some_and(|field| !field.attributes.is_empty());
+                if !labeled && self.collection_output(&f, e, &name, view, id)? {
                     continue;
                 }
             }
@@ -2813,18 +2882,29 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
-            if self.plan.queries[&query]
-                .nodes
+            let nodes = &self.plan.queries[&query].nodes;
+            let filters = nodes
                 .iter()
-                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }));
+            let scans = piped
+                && nodes.iter().all(|node| {
+                    matches!(
+                        node.operator,
+                        Operator::Scan { .. }
+                            | Operator::Project { .. }
+                            | Operator::Map { .. }
+                            | Operator::Sort { .. }
+                    )
+                });
+            if (filters || scans)
                 && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
             {
-                self.notice(
-                    file,
-                    e.span(),
-                    "VIEW-11",
-                    "The filter scans the collection.",
-                );
+                let message = if filters {
+                    "The filter scans the collection."
+                } else {
+                    "The query scans the collection."
+                };
+                self.notice(file, e.span(), "VIEW-11", message);
             }
             self.plan.views.insert(
                 view,
