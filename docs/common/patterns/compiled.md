@@ -459,24 +459,25 @@ the callback so that this does not stop the other rows:
   computed, sends no event, and every other order does. Once the order can be
   read and its text computed, the next change in the space sends the event, as
   the person who made that change.
-- **Keep other lists out of the callback.** `s.orders.length`, the row's index,
-  or a list such as `s.cakes` inside the callback joins all rows. One row that
-  the person may not read then stops every event, and each event has the
-  readers of the whole list. Where each row needs a text made from another
-  list, let the handler that changes that list also store the text in a single
-  field, and read the field.
+- **Keep other lists out of the callback.** A row that the order refers to, such
+  as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
+  list such as `s.cakes` inside the callback joins all rows. One row that the
+  person may not read then stops every event, and each event has the readers of
+  the whole list. Where each row needs a text made from another list, let the
+  handler that changes that list also store the text in a single field, and read
+  the field.
 - **Map the stored list itself, or a `filter` of it.** A sort, a `slice` or a
   `flatMap` before the call also joins all rows.
 - **Compute texts inside the callback.** In a list that the pattern returns, as
   `waiting` above, a constant that is computed before the `map` and used in the
   callback joins all rows too. A list on the page does not have this limit.
-
-- **Keep the work for one row small in a long list.** With up to 64 orders,
-  each has as much work as a call without a list has. The orders of a longer
-  list divide the work of 64 equally. With 10,000 orders, each can put together
-  a text of about 2,000 characters. An order that needs more sends nothing, and
-  the server's log names the call. Pass a long stored text unchanged instead of
-  building a new one around it.
+- **Keep the work for one row small in a long list.** Each of up to eight
+  orders may do as much work as a call without a list. The orders of a longer
+  list divide the work of eight equally. With 1,000 orders, each can put
+  together a text of about 2,600 characters, and with 10,000 orders one of about
+  250. Orders that the readers of an order may not see do not count for it. An
+  order that needs more sends nothing, and the server's log names the call. Pass
+  a long stored text unchanged instead of building a new one around it.
 
 ## Review a saved copy
 

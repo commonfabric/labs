@@ -124,23 +124,21 @@ fn a_row_that_fails_after_its_call_sends_no_event() {
     assert_eq!((owners.len(), sent.failed.len()), (3, 1));
 }
 
+/// The rows of a list with more than eight rows share the fuel of eight.
 #[test]
 fn each_row_has_the_fuel_of_the_whole_rule() {
-    let mut tasks = Tasks::new(EACH);
-    for id in 1..=100 {
-        tasks.insert(id, PUBLIC, "a", None);
-    }
-    tasks.insert(101, private(), &"long ".repeat(200), None);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
-    // The rows of a list with more rows than the rule can send events in one
-    // interval share the fuel of that many rows.
-    for (effects, fuel) in [(101, 300), (1000, 300), (64, 64 * 300 / 101)] {
-        let budget = &mut tasks.plan.rules.get_mut(&rule).unwrap().budget;
-        (budget.fuel, budget.effects) = (300, effects);
+    for (last, fuel) in [(8, 400), (101, 8 * 400 / 101)] {
+        let mut tasks = Tasks::new(EACH);
+        for id in 1..last {
+            tasks.insert(id, PUBLIC, "a", None);
+        }
+        tasks.insert(last, private(), &"long ".repeat(200), None);
+        let rule = tasks.plan.rules.values_mut().next().unwrap();
+        rule.budget.fuel = 400;
         let sent = send(&mut tasks).unwrap();
-        assert_eq!(public_events(&mut tasks, &sent).0.len(), 100);
+        assert_eq!(public_events(&mut tasks, &sent).0.len(), last as usize - 1);
         let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, fuel);
-        assert_eq!(failures(&sent), [(101, bound)]);
+        assert_eq!(failures(&sent), [(last as u8, bound)]);
     }
 }
 
@@ -164,7 +162,7 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     let long = "a".repeat(40);
     tasks.insert(101, PUBLIC, &long, None);
     let budget = &mut tasks.plan.rules.values_mut().next().unwrap().budget;
-    (budget.fuel, budget.effects) = (300, 64);
+    budget.fuel = 2400;
     let sent = send(&mut tasks).unwrap();
     let alone = public_events(&mut tasks, &sent).0;
     assert_eq!(alone.len(), 101);
@@ -188,7 +186,7 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     let mut rows = tasks.world.rows.iter_mut();
     let (_, row) = rows.find(|(key, _)| key.id == row_id(202)).unwrap();
     row.existence = private;
-    let share = 64 * 300 / (101 + 51);
+    let share = 8 * 2400 / (101 + 51);
     let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, share);
     assert!(failures(&send(&mut tasks).unwrap()).contains(&(202, bound)));
 }

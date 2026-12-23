@@ -253,7 +253,10 @@ result on every target
     again for each row costs the product of both lists. The part that does not
     depend on the row can be computed once, before the rows, with a label of its
     own. An event then has the label of its row and of that part. A failure of
-    that part stops all events, because all of them depend on it.
+    that part stops all events, because all of them depend on it. VIEW-110 lists
+    the other rules that take all rows together: after a sort, a `slice` or a
+    `flatMap`, and where a callback reads the index, the array or another
+    instance. They stay as they are.
     _Done when_ each row's event is sent on a first run, after a change of a
     single value, and on a retry, also for a callback that reads another list.
     _Needs_ steps 1 and 2.
@@ -340,9 +343,9 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   sees "Rule did not run for a writer" in the log, and the store's
   `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
   lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed. Release the event in both
-  cases, as VIEW-110 does for one row of a list, and count the events that stay
-  held.
+  does not find it, also when only its row failed (VIEW-110). Release the event
+  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
+  second case, and count the events that stay held.
 
 ## Not in this plan
 

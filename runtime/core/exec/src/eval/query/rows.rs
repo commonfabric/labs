@@ -1,6 +1,7 @@
 //! Runs the steps of a query for one row of its list at a time.
 use super::*;
 use crate::issues::RowSteps;
+use commonfabric_core_kernel::LabelId;
 
 /// A step with its arguments, which are the same for every row.
 struct Step<'q> {

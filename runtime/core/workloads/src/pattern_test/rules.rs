@@ -395,7 +395,8 @@ impl Runner<'_> {
             }
             Err(failure) => return Err(format!("{name} could not run because {failure}")),
         };
-        for (_, failure) in &failed {
+        let failures = failed.iter().map(|(_, failure)| failure);
+        for failure in failures.filter(|failure| **failure != Failure::Waiting) {
             match failure {
                 Failure::Clearance => self.rules.note(format!(
                     "{name} sent no event for a row of its list because {failure}"

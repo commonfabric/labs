@@ -398,8 +398,8 @@ impl Live {
     }
 
     /// Tells the operator that a rule, or some rows of its list, did not run for
-    /// this writer (VIEW-95). Later commits evaluate the same query, so only a
-    /// new cause is logged.
+    /// this writer (VIEW-95). A later commit can evaluate the same query with
+    /// the same result, so only a new cause is logged.
     fn report_trigger(
         &mut self,
         instance: [u8; 32],
@@ -575,16 +575,18 @@ impl Live {
                 // A row that failed says nothing about the events of the others.
                 // The bound of a row changes with the length of the list, which
                 // is no new cause.
-                let causes = rows.iter().map(|(_, failure)| match failure {
+                let failures = rows.iter().map(|(_, failure)| failure);
+                let failures = failures.filter(|failure| **failure != Failure::Waiting);
+                let causes = failures.map(|failure| match failure {
                     Failure::Bound(limit, _) => format!("it passed the {} bound", limit.name()),
                     failure => failure.to_string(),
                 });
                 let causes = BTreeSet::from_iter(causes);
-                if causes.is_empty() {
+                if rows.is_empty() {
                     self.application
                         .failed_triggers
                         .remove(&(instance, id, actor, full));
-                } else {
+                } else if !causes.is_empty() {
                     let causes = Vec::from_iter(causes).join(", and for others ");
                     let cause = format!("for some rows, {causes}");
                     self.report_trigger(instance, installed, id, (actor, full), cause, true);

@@ -14,6 +14,11 @@ use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::Limit;
 use commonfabric_core_verify::VerifiedPlan;
 
+/// The rows of a list that is longer than this divide the fuel of this many. A
+/// rule whose events are held evaluates its list again every second, so one
+/// evaluation has to take less than that.
+const LONG_LIST: u64 = 8;
+
 /// An event that a trigger query sends under a key that has no marker.
 pub struct Event {
     pub marker: Id,
@@ -120,7 +125,7 @@ pub fn trigger(
             _ => failure,
         }
     };
-    let (query, budget) = (definition.query, &definition.budget);
+    let (query, fuel) = (definition.query, definition.budget.fuel);
     let mut sent = Sent {
         events: Vec::new(),
         failed: Vec::new(),
@@ -155,18 +160,11 @@ pub fn trigger(
             }
         };
         evaluator
-            .each_row(
-                query,
-                &steps,
-                labels,
-                (budget.fuel, budget.effects.into()),
-                &mut counts,
-                done,
-            )
+            .each_row(query, &steps, labels, (fuel, LONG_LIST), &mut counts, done)
             .map_err(|refusal| failure(refusal, &counts, labels))
     } else {
         evaluator
-            .query(query, &[], labels, budget.fuel, &mut counts)
+            .query(query, &[], labels, fuel, &mut counts)
             .map_err(|refusal| failure(refusal, &counts, labels))
             .and_then(|output| take(&mut sent, &output.existence, labels))
     };
