@@ -2167,6 +2167,16 @@ fn svg_geometry_requires_static_attributes() {
         assert!(plan.constants.iter().any(written), "{text}");
     }
     refused(&line("strokeWidth={true}"), "Type error");
+    let clicked = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+type State = { n: number };
+const add = handler<void, State>((_, s) => { s.n = s.n + 1; });
+export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add(s)}/></svg>}));"#;
+    let diagnostic = refused(&request(clicked), "PLAN-7");
+    assert_eq!(
+        diagnostic.message,
+        "A drawing handles no events. Put `onClick` on an element around it."
+    );
+    assert_eq!(diagnostic.line, 4);
     for (attributes, message) in [
         ("class={\"a\"}", "A drawing has no attribute `class`"),
         ("className=\"a\"", "A drawing has no attribute `class`"),
