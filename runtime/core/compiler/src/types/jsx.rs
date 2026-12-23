@@ -10,10 +10,20 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression()
-                        && matches!(self.expr(x, None)?.present(), T::Principal)
-                    {
+                    let Some(x) = e.expression.as_expression() else {
+                        continue;
+                    };
+                    let shown = self.expr(x, None)?;
+                    let value = shown.present();
+                    if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
+                    }
+                    if shown.admits_null() && !matches!(value, T::Null) && value.printable() {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a value that can be null yet. Write what to show \
+                             for null, as in x === null ? \"\" : x",
+                        ));
                     }
                 }
                 JSXChild::Spread(x) => {
