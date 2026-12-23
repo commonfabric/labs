@@ -6511,10 +6511,50 @@ fn a_field_with_two_writers_requires_the_authorship_claim_it_declares() {
 }
 
 #[test]
+fn a_nullable_field_can_default_to_null_or_to_its_other_type() {
+    use commonfabric_core_ir::plan::*;
+    let (_, plan) = accepted(&request(
+        r#"
+    import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={chosen:Default<string|null,null>;list:Default<string|null,"inbox">;only:Default<null,null>};
+    export const App=pattern((s:PatternState<State>)=>({chosen:s.chosen,list:s.list,only:s.only}));
+    "#,
+    ));
+    let defaults: Vec<_> = plan
+        .relations
+        .values()
+        .flat_map(|r| r.fields.values())
+        .filter_map(|f| f.default)
+        .map(|id| match &plan.constants[id.0 as usize] {
+            Constant::Value { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let union = |tag, payload| Literal::Union {
+        tag,
+        payload: Box::new(payload),
+    };
+    let expected = [
+        union(0, Literal::Null),
+        union(
+            1,
+            Literal::String {
+                value: "inbox".into(),
+            },
+        ),
+        Literal::Null,
+    ];
+    assert_eq!(defaults.len(), expected.len(), "{defaults:?}");
+    for value in expected {
+        assert!(defaults.contains(&value), "{value:?}: {defaults:?}");
+    }
+}
+
+#[test]
 fn a_write_policy_names_one_owner_and_only_handlers() {
     use commonfabric_core_ir::plan::*;
     let src = r#"
-    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,type WritePolicyAnyOf} from '@commonfabric/pattern-language';
+    import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,type WritePolicyAnyOf,type TrustedActionWrite} from '@commonfabric/pattern-language';
     const other="set";
     const set=handler<{text:string},{text:string}>(({text},s)=>{s.text=text;});
     type State={text:POLICY};
@@ -6554,6 +6594,14 @@ fn a_write_policy_names_one_owner_and_only_handlers() {
         (
             "WritePolicyAnyOf<string,[WriteAuthorizedBy<string,typeof set>]>",
             "expected a single writer policy over unknown",
+        ),
+        (
+            "Cfc<string,{}>",
+            "Cfc requires a nonempty record of policy declarations",
+        ),
+        (
+            r#"TrustedActionWrite<{text:string}[],typeof set,string,"Surface">"#,
+            "expected literal action and surface names",
         ),
     ] {
         let CompileResponse::Rejected(ds) = parity(&request(&src.replace("POLICY", policy))) else {
