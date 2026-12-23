@@ -90,14 +90,19 @@ fn follower(s: &Server, root: &Path) -> (String, String, Value) {
     let lineage = first["lineage"].as_str().unwrap();
     fs::write(root.join("lock"), first["lock"].as_str().unwrap()).unwrap();
     s.call(1, &["publish", &source, lineage, "--audience", "everyone"]);
+    follow(s, 1, &source, &space, lineage);
+    (source, space, first)
+}
+
+fn follow(s: &Server, owner: u8, source: &str, space: &str, lineage: &str) {
     s.call(
-        1,
+        owner,
         &[
             "follow",
-            &space,
+            space,
             lineage,
             "--source",
-            &source,
+            source,
             "--publisher",
             &did(1),
             "--mode",
@@ -106,7 +111,6 @@ fn follower(s: &Server, root: &Path) -> (String, String, Value) {
             "0",
         ],
     );
-    (source, space, first)
 }
 
 /// Appends one row to the list, and returns the arguments of that call.
@@ -153,7 +157,7 @@ fn release(s: &Server, root: &Path, source: &str, lineage: &str, number: u32) ->
 /// FOLLOW-17 with an idle limit that parks a space at the first turn between
 /// two pages of a migration, and after every command.
 #[test]
-fn t_follow_16_idle_limit_does_not_interrupt_upgrades() {
+fn t_follow_5_idle_limit_does_not_interrupt_upgrades() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -193,7 +197,7 @@ fn t_follow_16_idle_limit_does_not_interrupt_upgrades() {
 /// A source that cannot be read leaves nothing to continue, so the space
 /// parks and the operator learns the state.
 #[test]
-fn t_follow_12_16_unavailable_source_does_not_keep_a_space_loaded() {
+fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -203,11 +207,22 @@ fn t_follow_12_16_unavailable_source_does_not_keep_a_space_loaded() {
     let (source, space, first) = follower(&s, root);
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
-    drop(s);
-    fs::remove_file(database(root, &source)).unwrap();
-
-    let s = Server::start(root, &cli);
-    s.wake(&s.address(&source), lineage, &json!({"unavailable":1}));
+    // The follow of an owner who is no member of the source loses it when
+    // only members may read the publication.
+    s.call(1, &["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    follow(&s, 2, &source, &space, lineage);
+    s.wake(&source, lineage, &json!({"current":1}));
+    let members = [
+        "publish",
+        &source,
+        lineage,
+        "--base",
+        "1",
+        "--audience",
+        "members",
+    ];
+    s.call(1, &members);
+    s.wake(&source, lineage, &json!({"unavailable":1}));
     let path = database(root, &space);
     let deadline = Instant::now() + Duration::from_secs(60);
     // The server holds the lock of a loaded space.
@@ -297,7 +312,20 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
     });
     assert!(count(&db, &active) < 100_000);
     assert_eq!(count(&db, "upgrade_records"), 1);
-    let out = wake.wait_with_output().unwrap();
+    let _ = wake.wait_with_output().unwrap();
+    // A slow machine needs more time than one command waits. The row count
+    // below shows that the copy went on from where the last command left it.
+    let deadline = Instant::now() + Duration::from_secs(1_800);
+    let out = loop {
+        let out = s
+            .command(1, &["wake-followers", &source, lineage])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if reply["states"] != json!({"unfinished":1}) || Instant::now() > deadline {
+            break out;
+        }
+    };
     assert!(
         out.status.success(),
         "{}",

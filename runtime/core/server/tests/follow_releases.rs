@@ -632,7 +632,7 @@ fn merge_release(delegated: bool) {
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
     let source = s.address(source);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"staged":1}));
     let fields = |server: &Server<'_>, space: &str| {
         let view = server.call(1, &["follows", space]);
         view["edits"]
@@ -697,7 +697,7 @@ fn merge_release(delegated: bool) {
     );
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    s.wake(&s.address(&source), lineage, &json!({"staged":1}));
     assert_eq!(fields(&s, &space)["16"], live["16"]);
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
     drop(s);

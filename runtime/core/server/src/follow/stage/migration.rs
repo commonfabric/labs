@@ -208,6 +208,11 @@ async fn a_space_does_not_park_between_two_pages_of_a_migration() {
         ..Default::default()
     };
     let directory = crate::directory::Directory::open(root.path(), policy).unwrap();
+    let shared = directory.shared.clone();
+    shared
+        .following
+        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .unwrap();
     let mut genesis = Genesis {
         space_id: id,
         first_owner: owner,
@@ -220,15 +225,14 @@ async fn a_space_does_not_park_between_two_pages_of_a_migration() {
     let created = directory.create(PrincipalId(owner), &genesis).unwrap();
     assert!(matches!(created, CreateResult::Created { .. }));
     let directory = tokio::task::spawn_blocking(move || {
-        let shared = &directory.shared;
         let sweep = || directory.park_idle(Duration::ZERO).unwrap();
         let mut turn = shared.blocking_turn(id);
-        turn.slot.wake(shared, id).unwrap();
+        turn.slot.wake(&shared, id).unwrap();
         let mut dest = Destination::Automatic {
             turn: Some(turn),
             lease: shared.lease(id),
         };
-        assert_eq!(dest.interleave(shared, sweep).unwrap(), 0);
+        assert_eq!(dest.interleave(&shared, sweep).unwrap(), 0);
         assert!(dest.live().is_ok());
         drop(dest);
         assert_eq!(sweep(), 1);
