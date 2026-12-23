@@ -2488,13 +2488,13 @@ impl<'a> Lower<'a, '_> {
                 "use `{name}` on a local array or assign a new array to state"
             )));
         }
+        let position = |i| name == "splice" && i < 2 || name == "fill" && i > 0;
         let mut values = vec![];
         let sorted = if name == "sort" {
             Some(self.sorted(f, receiver, array.clone(), args.first().copied())?)
         } else {
             for (i, arg) in args.iter().enumerate() {
-                let position = name == "splice" && i < 2 || name == "fill" && i > 0;
-                values.push(if position {
+                values.push(if position(i) {
                     self.expr(f, arg)?
                 } else {
                     self.expected(f, arg, element)?
@@ -2543,8 +2543,10 @@ impl<'a> Lower<'a, '_> {
             },
         };
         let elements = f.project(&array.allocations, Element);
-        for value in &values {
-            f.store(&array.allocations, Element, &value.allocations);
+        for (i, value) in values.iter().enumerate() {
+            if !position(i) {
+                f.store(&array.allocations, Element, &value.allocations);
+            }
         }
         f.collection_write(&mut array, self.graph.budget)?;
         if matches!(name, "pop" | "shift") {
