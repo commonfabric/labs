@@ -64,10 +64,10 @@ pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::Provider;
 mod text;
+pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
 #[cfg(test)]
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
-pub(crate) use text::{Checked, runs_functions};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;

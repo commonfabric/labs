@@ -17,39 +17,102 @@ use commonfabric_core_store::schema::Value as Stored;
 
 const PATTERN: &str = r#"
 import {pattern,searchText,type PatternState,type Default,type PerSession} from '@commonfabric/pattern-language';
-type Note = {title:string; body:string; room:string; done:boolean; rank:number; topic?:string};
+type Kind = "plan"|"log";
+type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string};
 type State = {
     notes:Default<Note[],[]>;
     query:PerSession<Default<string,"">>;
     room:PerSession<Default<string,"">>;
     least:PerSession<Default<number,0>>;
+    done:PerSession<Default<boolean,false>>;
+    kind:PerSession<Default<Kind,"plan">>;
 };
 const named = (title:string):string => {
     if (title==="") throw new Error("a note needs a title");
     return title;
 };
+const topicOf = (n:Note):string|undefined => named(n.title)==="beta"?undefined:n.topic;
 export default pattern((s:PatternState<State>)=>({
-    named:searchText(s.notes.filter(n=>n.room===s.room).map(n=>({text:named(n.title)})),s.query,{fields:r=>[r.text]})
-        .map(h=>({score:h.score,text:h.row.text})),
-    joined:searchText(s.notes.map(n=>({name:n.title,text:`${n.title} ${n.body}`})),s.query,{fields:r=>[r.text],match:"any"})
-        .map(h=>({score:h.score,spans:h.spans,name:h.row.name})),
-    open:searchText(s.notes.filter(n=>!n.done),s.query,{fields:n=>[n.title,n.body],weights:[2,1]})
-        .map(h=>({score:h.score,spans:h.spans,title:h.row.title})),
-    here:searchText(s.notes.filter(n=>n.room===s.room),s.query,{fields:n=>[n.body]})
-        .map(h=>({score:h.score,title:h.row.title})),
-    page:searchText(s.notes.filter(n=>!n.done&&n.room===s.room&&n.rank===s.least),s.query,{fields:n=>[n.title.toUpperCase(),n.body]})
-        .slice(0,3).map(h=>({score:h.score,title:h.row.title})),
-    topics:searchText(s.notes.filter(n=>n.topic===s.room).map(n=>({note:n,text:n.topic??""})),s.query,{fields:r=>[r.text,r.note.body]})
-        .map(h=>({score:h.score,title:h.row.note.title}))
+SEARCHES
 }));
 "#;
 
-/// The plan, the number of each field of the notes by its name, and the search
-/// whose function can fail.
-fn compiled() -> (ExecutablePlan, BTreeMap<String, u32>, QueryId) {
+/// Each search by its name: the rows, the options and what it does with the
+/// hits. The compiler gives a slice of the rows no index, so the pattern has
+/// each search a second time as the search that the index has to match.
+const SEARCHES: [[&str; 4]; 9] = [
+    [
+        "named",
+        "s.notes.filter(n=>n.room===s.room).map(n=>({text:named(n.title)}))",
+        "{fields:r=>[r.text]}",
+        ".map(h=>({score:h.score,text:h.row.text}))",
+    ],
+    [
+        "joined",
+        "s.notes.map(n=>({name:n.title,text:`${n.title} ${n.body}`}))",
+        "{fields:r=>[r.text],match:'any'}",
+        ".map(h=>({score:h.score,spans:h.spans,name:h.row.name}))",
+    ],
+    [
+        "open",
+        "s.notes.filter(n=>!n.done)",
+        "{fields:n=>[n.title,n.body],weights:[2,1]}",
+        ".map(h=>({score:h.score,spans:h.spans,title:h.row.title}))",
+    ],
+    [
+        "here",
+        "s.notes.filter(n=>n.room===s.room)",
+        "{fields:n=>[n.body]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "all",
+        "s.notes.filter(n=>!n.done&&n.room===s.room&&n.rank===s.least)",
+        "{fields:n=>[n.title.toUpperCase(),n.body]}",
+        ".slice(0,3).map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "topics",
+        "s.notes.filter(n=>n.topic===s.room).map(n=>({note:n,text:n.topic??''}))",
+        "{fields:r=>[r.text,r.note.body]}",
+        ".map(h=>({score:h.score,title:h.row.note.title}))",
+    ],
+    [
+        "later",
+        "s.notes.filter(n=>n.room===s.room&&!n.done).filter(n=>n.rank===s.least&&named(n.title)!=='')",
+        "{fields:n=>[n.body]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "optional",
+        "s.notes.filter(n=>n.rank===s.least&&topicOf(n)===s.room)",
+        "{fields:n=>[n.body]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "typed",
+        "s.notes.filter(n=>s.kind===n.kind&&n.done===s.done)",
+        "{fields:n=>[n.body]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+];
+
+/// The searches of which a function can fail.
+const FAILING: [&str; 3] = ["named", "later", "optional"];
+
+/// The plan, the number of each field of the notes by its name, and the two
+/// queries of each search.
+fn compiled() -> (ExecutablePlan, BTreeMap<String, u32>, Vec<[QueryId; 2]>) {
+    let searches = SEARCHES.map(|[name, rows, options, then]| {
+        format!(
+            "{name}:searchText({rows},s.query,{options}){then},
+            {name}Again:searchText({rows}.slice(0),s.query,{options}){then}"
+        )
+    });
+    let source = PATTERN.replace("SEARCHES", &searches.join(","));
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), PATTERN.into())].into(),
+        modules: [("main.tsx".into(), source)].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -66,10 +129,14 @@ fn compiled() -> (ExecutablePlan, BTreeMap<String, u32>, QueryId) {
     let lock = compiled.updated_lock;
     let mut fields = lock.fields.into_values();
     let fields = fields.find(|fields| fields.active.contains_key("title"));
-    let mut views = lock.views.active.iter();
-    let (_, &named) = views.find(|(name, _)| name.ends_with(".named")).unwrap();
-    let named = plan.views[&ViewId(named)].query;
-    (plan, fields.unwrap().active, named)
+    let query = |name: String| {
+        let mut views = lock.views.active.iter();
+        let (_, &view) = views.find(|(path, _)| path.ends_with(&name)).unwrap();
+        plan.views[&ViewId(view)].query
+    };
+    let queries = SEARCHES.map(|[name, ..]| [format!(".{name}"), format!(".{name}Again")]);
+    let queries = queries.map(|names| names.map(query)).to_vec();
+    (plan, fields.unwrap().active, queries)
 }
 
 /// A generator with a fixed sequence for each seed.
@@ -99,9 +166,20 @@ const RANKS: [f64; 4] = [0.0, -0.0, 1.0, f64::NAN];
 const MINE: u32 = 1;
 const OTHER: u32 = 2;
 
+/// The values that a search is given.
+struct Asked<'a> {
+    text: &'a str,
+    room: &'a str,
+    least: f64,
+    done: bool,
+    kind: u32,
+    /// Whether the room is confidential to Ada.
+    private: bool,
+}
+
 struct Fixture {
     fields: BTreeMap<String, u32>,
-    named: QueryId,
+    queries: Vec<[QueryId; 2]>,
     plan: Arc<InstalledPlan>,
     sites: BTreeMap<QueryId, Site>,
     relation: RelationId,
@@ -110,11 +188,11 @@ struct Fixture {
     rows: usize,
 }
 
-type Hits = Vec<(commonfabric_core_ir::identity::Id, Datum)>;
+type Hits = Vec<(commonfabric_core_ir::identity::Id, Option<Datum>)>;
 
 impl Fixture {
     fn new() -> Self {
-        let (plan, fields, named) = compiled();
+        let (plan, fields, queries) = compiled();
         let hash = executable_hash(&plan).unwrap();
         let mut store = Store::open_in_memory().unwrap();
         store.install_plan(&plan).unwrap();
@@ -126,7 +204,8 @@ impl Fixture {
                 sites.insert(id, site.with_plan(Some(&plan)));
             }
         }
-        assert_eq!(sites.len(), 6);
+        let indexed: BTreeSet<_> = queries.iter().map(|[id, _]| *id).collect();
+        assert!(sites.keys().eq(&indexed));
         let relation = sites.values().next().unwrap().relation;
         for site in sites.values() {
             assert_eq!(site.relation, relation);
@@ -139,7 +218,7 @@ impl Fixture {
         }
         Self {
             fields,
-            named,
+            queries,
             plan,
             sites,
             relation,
@@ -158,6 +237,7 @@ impl Fixture {
         set("room", Stored::text(&ROOMS[draw.below(4)].into()));
         set("done", Stored::Bool(draw.below(3) == 0));
         set("rank", Stored::Number(RANKS[draw.below(4)].to_bits()));
+        set("kind", Stored::Enum(draw.below(2) as u32));
         if draw.below(2) == 0 {
             set("topic", Stored::text(&ROOMS[draw.below(4)].into()));
         }
@@ -165,14 +245,17 @@ impl Fixture {
         if draw.below(4) == 0 {
             row.labels.existence = MINE;
         }
-        let names = ["title", "body", "room", "done", "rank", "topic"];
+        if draw.below(4) == 0 {
+            row.labels.derived = MINE;
+        }
+        let names = ["title", "body", "room", "done", "rank", "kind", "topic"];
         if draw.below(3) == 0 {
             row.field_labels
-                .insert(self.fields[names[draw.below(6)]], MINE);
+                .insert(self.fields[names[draw.below(7)]], MINE);
         }
         if hidden {
             row.field_labels
-                .insert(self.fields[names[draw.below(6)]], OTHER);
+                .insert(self.fields[names[draw.below(7)]], OTHER);
         }
         row
     }
@@ -202,11 +285,11 @@ impl Fixture {
             .unwrap();
     }
 
-    /// Gives each search's hits with their labels, from the index, from the
-    /// scan of a retired index and from the graph. Returns how many of the
-    /// searches were refused, how many gave a hit, and how many scanned the
-    /// rows because the function of a row failed.
-    fn compare(&self, room: &str, least: f64, text: &str) -> [usize; 3] {
+    /// Compares each search's hits and their labels from the index with those
+    /// from the scan of a retired index and from the search that has no index.
+    /// Returns how many of the searches were refused, how many gave a hit,
+    /// and how many scanned the rows because the function of a row failed.
+    fn compare(&self, asked: Asked) -> [usize; 3] {
         let verified = self.plan.verified();
         let plan = verified.executable();
         let stored = key(plan, self.relation);
@@ -244,21 +327,31 @@ impl Fixture {
                     vec![],
                     0,
                 );
-                for id in self.sites.keys() {
+                for id in self.queries.as_flattened() {
                     let query = &plan.queries[id];
-                    let Operator::IndexedSearch { target, .. } = &query.nodes[1].operator else {
-                        panic!("{query:?}")
+                    let targets = query.nodes.iter().filter_map(|node| match &node.operator {
+                        Operator::IndexedSearch { target, .. }
+                        | Operator::RecomputedSearch { target, .. } => Some(target),
+                        _ => None,
+                    });
+                    let targets: Vec<_> = targets.collect();
+                    let room = if asked.private {
+                        &classes[&MINE]
+                    } else {
+                        &public
                     };
                     for parameter in &query.parameters {
-                        let searched = *target == QueryArgument::Parameter { id: parameter.id };
-                        let value = match plan.types[parameter.ty.0 as usize] {
-                            TypeDef::Number => Value::Number(Number::new(least)),
-                            _ if searched => Value::Text(text.into()),
-                            _ => Value::Text(room.into()),
+                        let searched = [&QueryArgument::Parameter { id: parameter.id }];
+                        let (value, label) = match &plan.types[parameter.ty.0 as usize] {
+                            TypeDef::Number => (Value::Number(Number::new(asked.least)), &public),
+                            TypeDef::Bool => (Value::Bool(asked.done), &public),
+                            TypeDef::Enum { .. } => (Value::Enum(asked.kind), &public),
+                            _ if targets == searched => (Value::Text(asked.text.into()), &public),
+                            _ => (Value::Text(asked.room.into()), room),
                         };
                         world
                             .query_parameters
-                            .insert((*id, parameter.id), Datum::new(value, public.clone()));
+                            .insert((*id, parameter.id), Datum::new(value, label.clone()));
                     }
                 }
                 let retired = self.sites.iter().map(|(&id, site)| {
@@ -280,8 +373,8 @@ impl Fixture {
                     sites: &retired,
                     ..indexed
                 };
-                for &id in self.sites.keys() {
-                    let mut read = |source: Option<&Postings>| -> Option<(Hits, TimedLabel)> {
+                for (&[id, again], [name, ..]) in self.queries.iter().zip(SEARCHES) {
+                    let mut read = |id, source: Option<&Postings>| -> Option<(Hits, TimedLabel)> {
                         let mut evaluator = Evaluator::new(
                             &verified, &world, &session, &identity, &bindings, &authority,
                         );
@@ -291,19 +384,22 @@ impl Fixture {
                         if source.is_some_and(|source| !source.sites[&id].scan_only)
                             && counters.rows_scanned > 0
                         {
-                            assert_eq!((id, output.is_err()), (self.named, true));
+                            assert!(output.is_err() && FAILING.contains(&name), "{name}");
                             totals[2] += 1;
                         }
                         let output = output.ok()?;
-                        let hit = |row: OutputRow| (row.id, row.record);
+                        // The record of an exported row names the export.
+                        let hit = |row: OutputRow| match &*row.record.value {
+                            Value::Record(fields) => (row.id, fields.values().next().cloned()),
+                            value => panic!("{value:?}"),
+                        };
                         Some((output.rows.into_iter().map(hit).collect(), output.existence))
                     };
-                    let expected = read(Some(&scanned));
-                    let graph = read(None);
-                    if graph.is_some() || self.rows <= GRAPH_ROWS {
-                        assert_eq!(graph, expected, "scan of {id:?}");
+                    let expected = read(id, Some(&scanned));
+                    if self.rows <= GRAPH_ROWS {
+                        assert_eq!(read(again, None), expected, "scan of {name}");
                     }
-                    assert_eq!(read(Some(&indexed)), expected, "index of {id:?}");
+                    assert_eq!(read(id, Some(&indexed)), expected, "index of {name}");
                     totals[0] += usize::from(expected.is_none());
                     totals[1] += usize::from(expected.is_some_and(|(hits, _)| !hits.is_empty()));
                 }
@@ -345,8 +441,15 @@ fn t_search_15_a_filtered_search_of_100_000_rows_matches_the_scan() {
         ("", 1.0, "beta gamma"),
         ("é", -0.0, "alphabet é"),
     ] {
-        let found = fixture.compare(room, least, text);
-        assert_eq!(found, [0, 6, 0], "{text}");
+        let found = fixture.compare(Asked {
+            text,
+            room,
+            least,
+            done: false,
+            kind: 0,
+            private: false,
+        });
+        assert_eq!(found, [0, SEARCHES.len(), 0], "{text}");
     }
 }
 
@@ -362,10 +465,14 @@ fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
         let hidden = step % 4 == 0;
         let row = (draw.below(5) != 0).then(|| fixture.note(&mut draw, id, hidden));
         fixture.put(&[(id, row)]);
-        let room = ROOMS[draw.below(4)];
-        let least = RANKS[draw.below(4)];
-        let text = draw.text(2);
-        let totals = fixture.compare(room, least, &text);
+        let totals = fixture.compare(Asked {
+            text: &draw.text(2),
+            room: ROOMS[draw.below(4)],
+            least: RANKS[draw.below(4)],
+            done: draw.below(2) == 0,
+            kind: draw.below(2) as u32,
+            private: draw.below(4) == 0,
+        });
         refused += totals[0];
         found += totals[1];
         scanned += totals[2];

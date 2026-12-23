@@ -2800,7 +2800,7 @@ impl Snapshot<'_> {
             .db
             .query(
                 "SELECT r.id,r.n FROM search_members m JOIN search_rows r ON m.n=r.n
-             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND p.vals=?",
+             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND substr(p.vals,1,32)=?",
                 params![index.id, owner],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?

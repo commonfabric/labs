@@ -14,13 +14,18 @@ use commonfabric_core_exec::{
         release::{Recipient, Release},
         views,
     },
-    eval::Evaluator,
+    eval::{Evaluator, postings::Classes},
 };
 use commonfabric_core_ir::{
     identity::Id,
     plan::{PlanHash, PlanTable, RuleId, ViewId},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::labels::LabelStore;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(in crate::directory) enum Released {
     Ready(Vec<u8>),
@@ -1001,6 +1006,26 @@ pub(super) fn visible_pins(
     pins
 }
 
+/// The classes of the rows that a page of hits comes from, which are not
+/// loaded. It keeps each label that the search asked for.
+struct StoredClasses<'a> {
+    store: &'a LabelStore,
+    found: RefCell<BTreeMap<u32, TimedLabel>>,
+}
+
+impl Classes for StoredClasses<'_> {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        let mut found = self.found.borrow_mut();
+        if let Some(label) = found.get(&class) {
+            return Some(label.clone());
+        }
+        let shape = super::cursor::resolved_class(self.store, class)?;
+        let label = labels.intern(super::bindings::portable(shape)?).ok()?;
+        found.insert(class, label.clone());
+        Some(label)
+    }
+}
+
 impl Projection {
     /// Loads winning rows before the evaluator walks the mounted templates.
     /// Nested lists use their own authored bounds and no client cursor.
@@ -1058,11 +1083,7 @@ impl Projection {
                     super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
                 })
                 .ok()?
-                .map(|site| super::TextRead {
-                    query,
-                    site,
-                    classes: Default::default(),
-                })
+                .map(|site| super::TextRead { query, site })
         } else {
             search
         };
@@ -1096,6 +1117,10 @@ impl Projection {
             &query_bindings,
             &authority,
         );
+        let classes = StoredClasses {
+            store: &self.classes,
+            found: Default::default(),
+        };
         let result = live
             .reader
             .borrow_mut()
@@ -1104,7 +1129,7 @@ impl Projection {
                     snapshot,
                     sites: &sites,
                     expired: &Default::default(),
-                    classes: &search.classes,
+                    classes: &classes,
                 };
                 Ok(eval.prepare_search(
                     &source,
@@ -1127,14 +1152,10 @@ impl Projection {
         let Some(mut result) = result else {
             let mut site = sites[&query].clone();
             site.scan_only = true;
-            *scan = Some(super::TextRead {
-                query,
-                site,
-                classes: Default::default(),
-            });
+            *scan = Some(super::TextRead { query, site });
             return None;
         };
-        let mut resolved = search.classes;
+        let mut resolved = classes.found.into_inner();
         let mut selected = Vec::new();
         for row in result.rows.drain(..) {
             for &id in row

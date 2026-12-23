@@ -186,14 +186,19 @@ impl Functions {
                 return Ok(false);
             }
         }
-        for (level, (function, _)) in self.parts.iter().enumerate() {
-            let value = run.call(*function)?;
+        for (level, (function, argument)) in self.parts.iter().enumerate() {
+            let value = part_value(&run.call(*function)?.value)?;
             let key = Part::Tested(level as u8).key(owner, values);
             tested.push((key, run.classes()));
-            match part_value(&value.value)? {
-                Some(value) => values.push(value),
-                None => return Ok(false),
+            let Some(value) = value else {
+                return Ok(false);
+            };
+            if let QueryArgument::Constant { id } = argument
+                && Some(&value) != part_value(&run.constant(*id)?)?.as_ref()
+            {
+                return Ok(false);
             }
+            values.push(value);
         }
         Ok(true)
     }
@@ -233,6 +238,7 @@ impl<'a> RowRun<'a> {
         let public = labels.public();
         let definition = &plan.relations[&relation];
         let mut references = PlanTable::new();
+        references.insert(row.id, relation);
         let mut fields = BTreeMap::new();
         for id in &functions.reads {
             if let Some(value) = row.fields.get(&id.0) {
@@ -304,6 +310,13 @@ impl<'a> RowRun<'a> {
         run.result.map_err(|_| Refusal::Refused)
     }
 
+    fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {
+        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+            return Err(Refusal::InvalidInput);
+        };
+        Ok(Value::literal(value, &self.labels.public()))
+    }
+
     /// The classes of the row's existence and of the columns read so far,
     /// each column after its number.
     fn classes(&self) -> Vec<u32> {
@@ -332,13 +345,18 @@ fn targets(
                     | RefKind::Writable { row_type, .. },
             },
             Stored::Ref(id),
-        ) => {
+        ) if !references.contains_key(id) => {
             let mut relations = plan.relations.iter();
             if let Some((relation, _)) = relations.find(|(_, def)| def.row_type == *row_type) {
                 references.insert(*id, *relation);
             }
         }
         (TypeDef::Optional { value: inner }, value) => targets(plan, *inner, value, references),
+        (TypeDef::Union { cases }, Stored::Union(tag, Some(value))) => {
+            if let Some(case) = cases.get(tag) {
+                targets(plan, *case, value, references);
+            }
+        }
         (TypeDef::Array { element }, Stored::Array(items)) => {
             for item in items.iter().flatten() {
                 targets(plan, *element, item, references);
@@ -355,9 +373,12 @@ fn targets(
     }
 }
 
+/// The class that a loaded row gives to a column. A column without a value and
+/// without a class of its own has the declared label alone.
 fn field_class(row: &binding::Row, field: FieldId) -> u32 {
     let class = row.field_labels.get(&field.0).copied();
-    class.unwrap_or(row.labels.derived)
+    let stored = row.fields.contains_key(&field.0);
+    class.unwrap_or(if stored { row.labels.derived } else { 0 })
 }
 
 impl Site {

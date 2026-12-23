@@ -16,12 +16,26 @@ use std::{borrow::Cow, sync::Arc};
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
 /// The checked plans whose functions project the rows that a write changes.
-pub(crate) type Checked = BTreeMap<PlanHash, Arc<InstalledPlan>>;
+/// A commit can come from an event, a response, a merge or a rule, so the
+/// index loads a plan that it does not hold.
+#[derive(Default)]
+pub(crate) struct Checked(BTreeMap<PlanHash, Arc<InstalledPlan>>);
 
-/// True if the plan has a search that indexes a row by functions of it.
-pub(crate) fn runs_functions(plan: &ExecutablePlan) -> bool {
-    let mut sites = plan.queries.values().map(|query| Site::new(plan, query, 0));
-    sites.any(|site| site.is_some_and(|site| site.runs_functions()))
+impl Checked {
+    /// Plans whose events alternate keep their place.
+    const HELD: usize = 8;
+
+    fn plan(&mut self, store: &mut Store, hash: PlanHash) -> binding::Result<Arc<InstalledPlan>> {
+        if let Some(plan) = self.0.get(&hash) {
+            return Ok(plan.clone());
+        }
+        let plan = Arc::new(store.read(|s| checked_plan(s, hash))?);
+        if self.0.len() == Self::HELD {
+            self.0.clear();
+        }
+        self.0.insert(hash, plan.clone());
+        Ok(plan)
+    }
 }
 
 /// Binds publication to the source lineage so a directory writer can find
@@ -94,7 +108,7 @@ impl ExecSpaceCore {
         store: &mut Store,
         plan: Option<&ExecutablePlan>,
         hash: PlanHash,
-        checked: &Checked,
+        checked: &mut Checked,
         overlay: &EventOverlay,
     ) -> binding::Result<DirectoryText> {
         if overlay.upserts.is_empty() && overlay.deletes.is_empty() {
@@ -119,15 +133,14 @@ impl ExecSpaceCore {
         store: &mut Store,
         plan: &ExecutablePlan,
         hash: PlanHash,
-        checked: &Checked,
+        checked: &mut Checked,
     ) -> binding::Result<DirectoryText> {
         let lineage = plan.header.lineage;
         let mut batch = DirectoryText::default();
         let sites = plan
             .queries
             .iter()
-            .filter_map(|(&id, query)| Some((id, Site::new(plan, query, 0)?)))
-            .map(|(id, site)| (id, site.with_plan(checked.get(&hash))));
+            .filter_map(|(&id, query)| Some((id, Site::new(plan, query, 0)?)));
         let (mut published, relations) =
             store.read(|s| Ok((s.published_text_sites(&lineage.0)?, s.relations())))?;
         let mut installed = BTreeSet::new();
@@ -135,6 +148,9 @@ impl ExecSpaceCore {
             let relation = key(plan, site.relation);
             if !relations.contains(&relation) {
                 continue;
+            }
+            if site.runs_functions() {
+                site = site.with_plan(Some(&checked.plan(store, hash)?));
             }
             // An exported verb can write through the directory while an
             // installed root reads the unpartitioned index. Maintain both
@@ -192,7 +208,7 @@ impl DirectoryText {
         store: &mut Store,
         plan: Option<&ExecutablePlan>,
         hash: PlanHash,
-        checked: &Checked,
+        checked: &mut Checked,
         edit: &EventOverlay,
     ) -> binding::Result<()> {
         if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
@@ -497,9 +513,7 @@ fn published_sites(
     let mut sites = Vec::new();
     for hash in hashes {
         let (_, plan) = stored_plan(snapshot, hash)?;
-        let checked = runs_functions(&plan)
-            .then(|| checked_plan(snapshot, hash).map(Arc::new))
-            .transpose()?;
+        let mut checked = None;
         let mut layouts = [Sites::new(), Sites::new()];
         for (&id, query) in &plan.queries {
             let definitions = [
@@ -508,9 +522,14 @@ fn published_sites(
             ];
             for (layout, definition) in layouts.iter_mut().zip(definitions) {
                 if let Some(&ordinal) = published.get(&definition)
-                    && let Some(site) = Site::new(&plan, query, ordinal)
+                    && let Some(mut site) = Site::new(&plan, query, ordinal)
                 {
-                    let site = site.with_plan(checked.as_ref());
+                    if site.runs_functions() {
+                        if checked.is_none() {
+                            checked = Some(Arc::new(checked_plan(snapshot, hash)?));
+                        }
+                        site = site.with_plan(checked.as_ref());
+                    }
                     layout.entry(lineage).or_default().insert(id, site);
                 }
             }
@@ -711,7 +730,8 @@ pub(crate) mod tests {
         store.install_plan(&plan)?;
         let relation = key(&plan, REL);
         let indexes = store.indexes(relation)?;
-        let text = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new())?;
+        let text =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())?;
         // Only two accepted outcomes grow the database past the early page
         // check. On retry the send has a refusal and the setter fits.
         let db = rusqlite::Connection::open(store.path())?;
@@ -788,7 +808,8 @@ pub(crate) mod tests {
         let relation = key(&plan, REL);
         let hash = executable_hash(&plan).unwrap();
         let sites =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation).unwrap());
         row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
@@ -845,7 +866,8 @@ pub(crate) mod tests {
         let plan = search_plan();
         let hash = executable_hash(&plan).unwrap();
         let ensure = |store: &mut Store| {
-            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &Checked::new()).unwrap()
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &mut Checked::default())
+                .unwrap()
         };
         assert!(ensure(&mut store).sites.is_empty());
         store.install_plan(&plan).unwrap();
@@ -921,7 +943,8 @@ pub(crate) mod tests {
         large_backfill(&mut store, &plan, 0);
         let hash = executable_hash(&plan).unwrap();
         let sites =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         let index = sites.sites[&plan.header.lineage][&QUERY].index;
         plan.queries.clear();
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -935,7 +958,7 @@ pub(crate) mod tests {
             &mut store,
             Some(&plan),
             PlanHash([7; 32]),
-            &Checked::new(),
+            &mut Checked::default(),
             &overlay,
         )
         .unwrap();
@@ -1009,7 +1032,8 @@ pub(crate) mod tests {
             })
             .unwrap();
         let ensure = |store: &mut Store, hash| {
-            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &Checked::new()).unwrap()
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &mut Checked::default())
+                .unwrap()
         };
         let index = ensure(&mut store, hash).sites[&plan.header.lineage][&QUERY].index;
         let successor = PlanHash([7; 32]);
@@ -1038,7 +1062,7 @@ pub(crate) mod tests {
                     &mut store,
                     Some(&plan),
                     successor,
-                    &Checked::new(),
+                    &mut Checked::default(),
                     &overlay,
                 )
                 .unwrap(),
@@ -1173,7 +1197,8 @@ pub(crate) mod tests {
             })
             .unwrap();
         let sites =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let numbers = |store: &Store| {
             store
@@ -1196,7 +1221,8 @@ pub(crate) mod tests {
         drop(store);
         let mut store = Store::open(dir.path().join("db")).unwrap();
         let installed =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         let retired = &installed.sites[&plan.header.lineage][&QUERY];
         assert!(retired.scan_only);
         assert_eq!(retired.index, site.index);
@@ -1215,9 +1241,14 @@ pub(crate) mod tests {
         ));
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row(5)));
-        let batch =
-            ExecSpaceCore::directory_text(&mut store, Some(&plan), hash, &Checked::new(), &overlay)
-                .unwrap();
+        let batch = ExecSpaceCore::directory_text(
+            &mut store,
+            Some(&plan),
+            hash,
+            &mut Checked::default(),
+            &overlay,
+        )
+        .unwrap();
         let retired = &batch.sites[&plan.header.lineage][&QUERY];
         assert!(retired.scan_only);
         store
@@ -1235,7 +1266,8 @@ pub(crate) mod tests {
         assert!(store.read(|s| s.text_site_retired(site.index.id)).unwrap());
         appended.insert([5; 32], next);
         store.clear_text_site(site.index.id).unwrap();
-        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+            .unwrap();
         store.write(|w| w.retire_text_sites(0)).unwrap();
         let published = store
             .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
@@ -1419,7 +1451,8 @@ pub(crate) mod tests {
         install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
         let index = sites[&plan.header.lineage][&QUERY].index;
         let batch =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         let lineage = plan.header.lineage;
         let directory = &batch.sites[&lineage][&QUERY];
         let root = &batch.roots[&lineage][&QUERY];
@@ -1841,7 +1874,8 @@ pub(crate) mod tests {
             })
             .unwrap();
         let hash = executable_hash(&plan).unwrap();
-        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+            .unwrap();
         let site = store
             .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
             .unwrap()
@@ -2000,7 +2034,8 @@ pub(crate) mod tests {
         row.fields.insert(KEY.0, Stored::text(&word));
         store.write(|w| w.upsert(relation, &row)).unwrap();
         let installed =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &Checked::new()).unwrap();
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
         store
             .read(|snapshot| {
                 let mut dictionary = LabelDictionary::new();

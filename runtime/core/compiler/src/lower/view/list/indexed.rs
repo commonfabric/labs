@@ -4,7 +4,6 @@
 //! row alone, or compare one value of the row with a parameter.
 
 use super::*;
-use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
 /// Why a search reads its whole input instead (SEARCH-40).
 type Reason = &'static str;
@@ -21,8 +20,8 @@ const UNION: Reason = "its input joins several collections";
 const FLAT: Reason = "its input can have several elements for one row";
 const STAGES: Reason = "its input has more than 32 filters and maps";
 const FILTER: Reason = "a filter of its input is not made of tests of the row alone and \
-                        comparisons by `===` of a value of the row with an input, joined by `&&`";
-const ORDER: Reason = "a test that can fail follows a comparison with an input in a filter";
+                        comparisons by `===` of a value of the row with an input of the \
+                        same type, joined by `&&`";
 const MAP: Reason = "a `map` of its input reads more than its own row";
 const FIELDS: Reason = "`fields` does not return an array literal computed from the row alone";
 const TARGET: Reason = "its query is not an input or a literal";
@@ -348,31 +347,38 @@ impl<'a> Lower<'a, '_> {
         let row = (relation, from.row_type);
 
         // Divide the terms of the filters into tests of the row alone and
-        // comparisons of one of its values with a parameter.
+        // comparisons of one of its values with a parameter. The index runs
+        // the comparisons in order after the tests. A test that follows a
+        // comparison is itself compared with `true`, so that it runs only for
+        // the rows for which the filter runs it.
+        let boolean = self.ty(TypeDef::Bool);
         let mut tests = Vec::new();
         let (mut parts, mut values) = (Vec::new(), Vec::new());
         for (at, &stage) in stages.iter().enumerate() {
-            let Stage::Term(callback, test) = stage else {
-                tests.push(stage);
-                continue;
-            };
-            let Some((value, argument, ty)) = self.comparison(pipe, test) else {
-                // The filter tests this term only where the comparisons before
-                // it hold. The index tests it for every row.
-                if !parts.is_empty() {
-                    let alone = [maps(&stages[..at]), vec![stage]].concat();
-                    let function =
-                        self.row_function(pipe, &file, row, FILTER, |this, f, item| {
-                            this.all(f, item, &alone)
-                        })?;
-                    if can_fail(&self.plan, function) {
-                        return Err(ORDER);
-                    }
+            let Stage::Term(callback, term) = stage else {
+                if parts.is_empty() {
+                    tests.push(stage);
                 }
-                tests.push(stage);
                 continue;
             };
             let before = maps(&stages[..at]);
+            let test = |this: &mut Self, pipe: &mut Pipeline, stage| -> Indexed<_> {
+                let alone = [&before[..], &[stage]].concat();
+                let holds = |this: &mut Self, f: &mut Frame, item| this.all(f, item, &alone);
+                let part = this.row_function(pipe, &file, row, FILTER, holds)?;
+                let id = this.constant(boolean, Literal::Bool { value: true });
+                Ok((part, QueryArgument::Constant { id }))
+            };
+            let Some((value, argument, ty)) = self.comparison(pipe, term) else {
+                if parts.is_empty() {
+                    tests.push(stage);
+                } else {
+                    let (part, holds) = test(self, pipe, stage)?;
+                    parts.push(part);
+                    values.push(holds);
+                }
+                continue;
+            };
             let mut optional = false;
             let part = self.row_function(pipe, &file, row, FILTER, |this, f, item| {
                 let item = this.mapped(f, item, &before)?;
@@ -394,7 +400,14 @@ impl<'a> Lower<'a, '_> {
                 return Err(FILTER);
             }
             if optional {
-                tests.push(Stage::Present(callback, value));
+                let present = Stage::Present(callback, value);
+                if parts.is_empty() {
+                    tests.push(present);
+                } else {
+                    let (part, holds) = test(self, pipe, present)?;
+                    parts.push(part);
+                    values.push(holds);
+                }
             }
             parts.push(part);
             values.push(argument);
@@ -668,106 +681,4 @@ impl<'a> Lower<'a, '_> {
             Bool | Int | Number | Decimal { .. } | String | Principal | Enum { .. }
         )
     }
-}
-
-/// Reports whether a function can end without a result. A limit does not
-/// count, since it ends the search in either form.
-fn can_fail(plan: &ExecutablePlan, function: FunctionId) -> bool {
-    let block = &plan.functions[function.0 as usize].body;
-    block_can_fail(plan, block, vec![false; block.parameters.len()])
-}
-
-/// `some` marks the values of the block that are present optionals.
-fn block_can_fail(plan: &ExecutablePlan, block: &Block, mut some: Vec<bool>) -> bool {
-    use Operation::*;
-    if matches!(block.exit, Exit::Fault { .. } | Exit::InvalidValue) {
-        return true;
-    }
-    let mut present = Map::new();
-    for instruction in &block.instructions {
-        let passed = |arm: &Arm, tested: Option<ValueId>| {
-            let known = |v: &ValueId| some[v.0 as usize] || Some(*v) == tested;
-            arm.arguments.iter().map(known).collect()
-        };
-        let fails = match &instruction.operation {
-            Constant { .. }
-            | Not { .. }
-            | BoolEq { .. }
-            | NumberArithmetic { .. }
-            | NumberCompare { .. }
-            | NumberNegate { .. }
-            | IntCompare { .. }
-            | DecimalCompare { .. }
-            | RecordNew { .. }
-            | RecordGet { .. }
-            | RecordWith { .. }
-            | OptionalNone
-            | OptionalSome { .. }
-            | OptionalIsSome { .. }
-            | UnionNew { .. }
-            | UnionTag { .. }
-            | EnumEq { .. }
-            | ArrayNew { .. }
-            | ArrayLen { .. }
-            | MapHas { .. }
-            | SetHas { .. }
-            | RefEq { .. }
-            | LocalGet { .. }
-            | LocalSet { .. }
-            | RowResolve { .. }
-            | RowGet { .. } => false,
-            OptionalGet { value } => !some[value.0 as usize],
-            ArrayGet { out_of_range, .. } => *out_of_range == OutOfRange::Fault,
-            Block { arm } => block_can_fail(plan, &arm.body, passed(arm, None)),
-            If { condition, yes, no } => {
-                block_can_fail(
-                    plan,
-                    &yes.body,
-                    passed(yes, present.get(condition).copied()),
-                ) || block_can_fail(plan, &no.body, passed(no, None))
-            }
-            Call { function, .. } => can_fail(plan, *function),
-            Library { op, .. } => !infallible(*op),
-            _ => true,
-        };
-        if fails {
-            return true;
-        }
-        if instruction.result.is_some() {
-            if let OptionalIsSome { value } = instruction.operation {
-                present.insert(ValueId(some.len() as u32), value);
-            }
-            some.push(matches!(instruction.operation, OptionalSome { .. }));
-        }
-    }
-    false
-}
-
-/// Library operations that give a result for every argument.
-fn infallible(op: LibraryOpId) -> bool {
-    [
-        Op::StringLength,
-        Op::StringConcat,
-        Op::StringCharAt,
-        Op::StringIndex,
-        Op::StringAt,
-        Op::StringSlice,
-        Op::StringSubstring,
-        Op::StringIndexOf,
-        Op::StringLastIndexOf,
-        Op::StringIncludes,
-        Op::StringStartsWith,
-        Op::StringEndsWith,
-        Op::StringTrim,
-        Op::StringTrimStart,
-        Op::StringTrimEnd,
-        Op::StringLowerCase,
-        Op::StringUpperCase,
-        Op::StringLess,
-        Op::StringGreater,
-        Op::NumberConvert,
-        Op::NumberToString,
-    ]
-    .iter()
-    .any(|&known| LibraryOpId(known as u32) == op)
 }

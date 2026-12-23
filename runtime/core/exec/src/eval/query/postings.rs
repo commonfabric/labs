@@ -31,7 +31,18 @@ pub struct Postings<'a> {
     pub expired: &'a BTreeSet<RelationId>,
     pub snapshot: &'a binding::Snapshot<'a>,
     pub sites: &'a BTreeMap<QueryId, Site>,
-    pub classes: &'a BTreeMap<u32, TimedLabel>,
+    pub classes: &'a dyn Classes,
+}
+
+/// Gives the label of a stored label class to a search.
+pub trait Classes {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel>;
+}
+
+impl Classes for BTreeMap<u32, TimedLabel> {
+    fn label(&self, class: u32, _: &mut LabelDictionary) -> Option<TimedLabel> {
+        self.get(&class).cloned()
+    }
 }
 
 impl Site {
@@ -548,17 +559,20 @@ impl Read<'_, '_> {
             known.extend(components.first());
             let mut label = self.labels.public();
             for (field, class) in site.components(&components) {
-                let mut join = |next: &TimedLabel| {
-                    label = self.labels.join_ids(&label, next).ok()?;
-                    Some(())
+                let stored = match class {
+                    0 => None,
+                    class => {
+                        let next = source.classes.label(class, self.labels);
+                        Some(next.ok_or(Refusal::Refused)?)
+                    }
                 };
-                if class != 0 {
-                    let next = source.classes.get(&class).ok_or(Refusal::Refused)?;
-                    join(next).ok_or(Refusal::Refused)?;
-                }
-                if let Some(field) = field {
-                    let declared = &self.evaluator.world.field_labels[&(site.relation, field)];
-                    join(declared).ok_or(Refusal::Refused)?;
+                let declared = field.map(|field| {
+                    let labels = &self.evaluator.world.field_labels;
+                    labels[&(site.relation, field)].clone()
+                });
+                for next in stored.iter().chain(&declared) {
+                    let joined = self.labels.join_ids(&label, next);
+                    label = joined.map_err(|_| Refusal::Refused)?;
                 }
             }
             if self
