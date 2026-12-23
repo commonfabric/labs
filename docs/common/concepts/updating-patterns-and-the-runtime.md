@@ -203,7 +203,7 @@ a browser gets the new build when it reloads.
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
-| Keeping write access and endorsements when a pattern is compiled again | Not built. An endorsement names one plan. Whoever made it has to state that it holds for the next one |
+| Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
 | Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
