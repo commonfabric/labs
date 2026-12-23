@@ -523,6 +523,12 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let v = self.present(f, v)?;
+        if name == "length"
+            && let Some(groups) = self.matches.get(&v.ty)
+        {
+            let value = Number::new(groups.len() as f64 + 1.);
+            return Ok(self.literal(f, TypeDef::Number, Literal::Number { value }));
+        }
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
                 let (ty, operation) = match name {
@@ -556,15 +562,25 @@ impl<'a> Lower<'a, '_> {
                     trace.insert(self.influence(f, name, span, floor, true));
                 }
                 let ty = self.read_type(&fields[&field].clone());
-                Ok(f.push(
-                    ty,
-                    Operation::RecordGet {
-                        record: v.id,
-                        field,
-                    },
-                    trace,
-                )
-                .with_allocations(f.project(&v.allocations, Projection::Field(field))))
+                let certain = self
+                    .named_groups
+                    .get(&v.ty)
+                    .map(|groups| groups[field as usize]);
+                let read = f
+                    .push(
+                        ty,
+                        Operation::RecordGet {
+                            record: v.id,
+                            field,
+                        },
+                        trace,
+                    )
+                    .with_allocations(f.project(&v.allocations, Projection::Field(field)));
+                if certain == Some(true) {
+                    self.certain_text(f, read)
+                } else {
+                    Ok(read)
+                }
             }
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
@@ -744,15 +760,26 @@ impl<'a> Lower<'a, '_> {
             self.use_row(f, links[0].object(), links[0].span())?;
         }
         for link in links {
-            let (_, name) = link
-                .static_property_info()
+            let number = match link {
+                MemberExpression::ComputedMemberExpression(link) => group_number(&link.expression),
+                _ => None,
+            }
+            .map(|number| number.to_string());
+            let name = last
+                .filter(|_| std::ptr::eq(link, m))
+                .or(number.as_deref())
+                .or(link.static_property_info().map(|(_, name)| name))
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
-            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
             // `?.` on a null gives undefined, as in JavaScript.
             if link.optional() && self.admits_null(value.ty) {
                 value = self.absent_if_null(f, value)?;
             }
             value = self.map_optional(f, value, |lower, frame, row| {
+                if lower.matches.contains_key(&row.ty)
+                    && let Ok(index) = name.parse()
+                {
+                    return lower.match_text(frame, &row, index);
+                }
                 lower.member(frame, row, name, link.span())
             })?;
         }
@@ -816,9 +843,12 @@ impl<'a> Lower<'a, '_> {
         {
             for (i, pat) in a.elements.iter().enumerate() {
                 if let Some(pat) = pat {
-                    let value = self
-                        .tuple_field(f, &v, i as u32)
-                        .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    let value = if self.matches.contains_key(&v.ty) {
+                        self.match_text(f, &v, i)
+                    } else {
+                        self.tuple_field(f, &v, i as u32)
+                    }
+                    .map_err(|error| self.locate(&f.file, pat.span(), error))?;
                     self.bind_value(f, pat, value)?;
                 }
             }
@@ -1029,6 +1059,7 @@ impl<'a> Lower<'a, '_> {
                         self.expected(f, &spread.argument, ty)?
                     } else {
                         let v = self.expr(f, &spread.argument)?;
+                        let v = self.iterated(f, v)?;
                         let item = self
                             .graph
                             .checked(&f.file, spread.argument.get_inner_expression().span())?

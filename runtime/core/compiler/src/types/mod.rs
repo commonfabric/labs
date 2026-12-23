@@ -24,6 +24,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) mod matches;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -97,7 +98,9 @@ pub(crate) enum Ty {
     Bytes,
     Blob,
     View,
-    Regex,
+    Regex(Rc<matches::Regex>),
+    /// What a regular expression with these groups found in a text.
+    Match(Rc<[matches::Group]>),
     Record(Rc<Fields>),
     /// The requested headers of a response, under the names of the request.
     Headers(Rc<Fields>),
@@ -439,7 +442,8 @@ impl Ty {
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
-            Self::Regex => "RegExp",
+            Self::Regex(_) => "RegExp",
+            Self::Match(_) => "RegExp match",
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",

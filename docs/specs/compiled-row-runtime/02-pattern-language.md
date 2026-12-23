@@ -1700,6 +1700,31 @@ declarations. Compiling a pattern requires no TypeScript type check.
   of any other type is a compile error, because the test would have one
   result for every value. None of them narrows its argument's type
   (LANG-106).
+- **LANG-152.** The literal of a regular expression gives its matches their
+  type.
+  - `text.match(regexp)` and `regexp.exec(text)` give the first match, or
+    `null` if there is none. With the flag `g`, `match` gives an array of the
+    matched texts or `null`, and `matchAll` gives an array of the matches.
+    `search` gives the index of the first match, or -1.
+  - A match `m` has `m.index`, `m.input` and `m.length`. `m[0]` is the matched
+    text and `m[1]` the text of the first group. `m.at(1)`, `m.groups.name`
+    and `const [whole, first] = m` read the same texts. The number is a
+    constant, and the number of a group that the literal lacks is a compile
+    error, as is the name of one.
+  - The text of a group has the type `string` if the group takes part in every
+    match of the literal. It has the type `string | undefined` if a match can
+    leave it out, as in `/a(b)?/` and `/(a)|(b)/`. The same holds for the texts
+    that `split(regexp)` takes from the groups.
+  - `??` keeps `null` (LANG-96), so a fallback for a missing match is written
+    `text.match(/a/g) || []`. An optional chain gives `undefined`, as in
+    `text.match(/(a)/)?.[1] ?? ""`.
+  - A match is a value of the function that made it. It cannot be a field, an
+    event's argument, or the type of a parameter, and it has no methods of an
+    array. The texts read from it have no such limits.
+  - A `const`, also one of a module, can hold a literal or
+    `new RegExp("a", "g")` with constant texts. In JavaScript such an
+    expression with the flag `g` keeps a position from one call of `test` or
+    `exec` to the next, so these calls are compile errors.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of
@@ -1810,24 +1835,26 @@ declarations. Compiling a pattern requires no TypeScript type check.
 
 The compiler maps each supported method to an operation of the pinned
 operation library ([Core execution](04-core-execution.md)). A method that is
-not in this table is a compile error that names the method.
+not in this table is a compile error that names the method. The last column
+lists the supported entries that the compiler still refuses. A test compares it
+with the fixtures that the compiler refuses.
 
-| On | Supported | Not supported |
-| --- | --- | --- |
-| `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` whose replacement is a function that writes |
-| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
-| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
-| `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit |
-| `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits |
-| `boolean` | `!`, `&&`, `||`, `??`, `Boolean(x)` on a typed value | |
-| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved |
-| Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
-| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
-| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
-| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
-| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect |
-| Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
-| Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+| On | Supported | Not supported | Not yet compiled |
+| --- | --- | --- | --- |
+| `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` or `replaceAll` whose replacement is a function (use `matchAll`) | |
+| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex`, and so `test` and `exec` on a named expression with the flag `g` | |
+| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` | |
+| `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit | |
+| `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits | |
+| `boolean` | `!`, `&&`, `\|\|`, `??`, `Boolean(x)` on a typed value | | |
+| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | |
+| Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk | |
+| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | |
+| `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
+| HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |
+| Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates | |
+| Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale | |
 
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
@@ -2133,6 +2160,13 @@ implementation plan sets out.
   `href` that is a verb reference, an `action` on a form, `open` in a derived
   value, `open` of a string, `open` that is not the operand of a `return`, a
   `[TITLE]` that is a number, and `[TITLE]` in a written type.
+- **T-LANG-32. Matches.** A helper reads a match by number, by name, with `at`
+  and by destructuring, in a handler and in a view, and gives what JavaScript
+  gives for a text with the match, with a group left out, and with no match.
+  Each of these fails to compile: a group that the literal lacks, by number
+  and by name, a computed number, a group that a match can leave out where a
+  `string` is needed, a match in a field, `matchAll` without the flag `g`, and
+  `test` on a named expression with it.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and gives the same values with the type and without it. `Kept`
   on a value that is not a collection, on a stored collection, on a

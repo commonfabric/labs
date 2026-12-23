@@ -375,6 +375,7 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("use a loop binding"));
         };
         let rows = self.expr(f, &st.right)?;
+        let rows = self.iterated(f, rows)?;
         self.walk(
             f,
             rows,
@@ -1054,43 +1055,6 @@ impl<'a> Lower<'a, '_> {
         }))
     }
 
-    pub(super) fn regex(&mut self, f: &Frame, e: &Expression) -> Result<ConstantId> {
-        let Expression::RegExpLiteral(r) = e.get_inner_expression() else {
-            return Err(f.fail("expected a regular expression literal"));
-        };
-        let flags = r.regex.flags;
-        if flags.intersects(RegExpFlags::D | RegExpFlags::Y)
-            || flags.contains(RegExpFlags::U | RegExpFlags::V)
-        {
-            return Err(f.fail("unsupported regex flags"));
-        }
-        let id = ConstantId(self.plan.constants.len() as u32);
-        let source = r.regex.pattern.text.as_str().into();
-        let global = flags.contains(RegExpFlags::G);
-        let ignore_case = flags.contains(RegExpFlags::I);
-        let multiline = flags.contains(RegExpFlags::M);
-        let dot_all = flags.contains(RegExpFlags::S);
-        self.plan.constants.push(if flags.contains(RegExpFlags::V) {
-            Constant::RegexSets {
-                source,
-                global,
-                ignore_case,
-                multiline,
-                dot_all,
-            }
-        } else {
-            Constant::Regex {
-                source,
-                global,
-                ignore_case,
-                multiline,
-                dot_all,
-                unicode: flags.contains(RegExpFlags::U),
-            }
-        });
-        Ok(id)
-    }
-
     /// Omitted and undefined precisions both select zero, including a
     /// projected optional field. The library checks the resulting number.
     fn fixed_digits(
@@ -1363,6 +1327,14 @@ impl<'a> Lower<'a, '_> {
             let value = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));
         }
+        if matches!(&target,Ty::Builtin(n) if n=="BigInt") {
+            let value = self.method_operand(f, args[0])?;
+            return Ok(self.library(f, Op::IntConvert, TypeDef::Int, vec![value]));
+        }
+        if matches!(&target,Ty::Builtin(n) if n=="Boolean") {
+            let value = self.expr(f, args[0])?;
+            return self.truthy(f, value);
+        }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
             let value = self.present(f, value)?;
@@ -1419,9 +1391,39 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("expected a literal header name"))?;
                 return self.member(f, headers, &name, c.span);
             }
-            (Ty::Number | Ty::Numeric(_), "toString") if args.is_empty() => {
+            (Ty::Number | Ty::Numeric(_), "toString") => {
                 let value = self.expr(f, m.object())?;
-                return self.stringify(f, value);
+                let Some(radix) = args.first() else {
+                    return self.stringify(f, value);
+                };
+                let radix = self.method_operand(f, radix)?;
+                let string = self.ty(TypeDef::String);
+                let text = TypeDef::Optional { value: string };
+                let text = self.library(f, Op::NumberToRadix, text, vec![value, radix]);
+                return self.certain_text(f, text);
+            }
+            (Ty::Builtin(owner), "parseFloat" | "parseInt") if owner == "Number" => {
+                let op = if name == "parseInt" {
+                    Op::NumberParseInt
+                } else {
+                    Op::NumberParseFloat
+                };
+                let values = args
+                    .iter()
+                    .map(|e| self.method_operand(f, e))
+                    .collect::<Result<_>>()?;
+                return Ok(self.library(f, op, TypeDef::Number, values));
+            }
+            (Ty::Builtin(owner), "asIntN") if owner == "BigInt" => {
+                if !matches!(args[0].get_inner_expression(),
+                    Expression::NumericLiteral(bits) if bits.value == 64.)
+                {
+                    return Err(
+                        f.fail("BigInt.asIntN takes 64 bits here, as in BigInt.asIntN(64, n)")
+                    );
+                }
+                let value = self.expr(f, args[1])?;
+                return Ok(self.library(f, Op::IntAsInt64, TypeDef::Int, vec![value]));
             }
             (Ty::Builtin(owner), _) if owner == "Math" => {
                 let op = match name.as_str() {
@@ -1430,6 +1432,14 @@ impl<'a> Lower<'a, '_> {
                     "round" => Op::MathRound,
                     "trunc" => Op::MathTrunc,
                     "abs" => Op::MathAbs,
+                    "sign" => Op::MathSign,
+                    "sqrt" => Op::MathSqrt,
+                    "exp" => Op::MathExp,
+                    "log" => Op::MathLog,
+                    "log2" => Op::MathLog2,
+                    "log10" => Op::MathLog10,
+                    "pow" => Op::MathPower,
+                    "hypot" => Op::MathHypot,
                     "min" => Op::MathMin,
                     "max" => Op::MathMax,
                     _ => return Err(f.fail("unsupported math method")),
@@ -1455,8 +1465,20 @@ impl<'a> Lower<'a, '_> {
                 let value = self.expr(f, args[0])?;
                 return Ok(self.library(f, op, TypeDef::Bool, vec![value]));
             }
-            (Ty::Regex, "test") => {
-                let id = self.regex(f, m.object())?;
+            (Ty::Regex(regex), "exec") => {
+                let regex = regex.clone();
+                let literal = self.regex(f, m.object(), true)?;
+                let text = self.method_operand(f, args[0])?;
+                return self.find(f, Op::RegExpExec, vec![text], &regex, literal);
+            }
+            (Ty::Match(_), "at") => {
+                let index = group_number(args[0])
+                    .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                let found = self.expr(f, m.object())?;
+                return self.match_text(f, &found, index);
+            }
+            (Ty::Regex(_), "test") => {
+                let id = self.regex(f, m.object(), true)?;
                 let v = self.method_operand(f, args[0])?;
                 return Ok(f.push(
                     bool_ty,
@@ -1569,6 +1591,7 @@ impl<'a> Lower<'a, '_> {
         let mut snapshot_sources = Set::new();
         if from {
             args = &args[1..];
+            array = self.iterated(f, array)?;
             if matches!(
                 self.plan.types[array.ty.0 as usize],
                 TypeDef::Set { .. } | TypeDef::Map { .. }

@@ -481,7 +481,18 @@ impl<'a> Checker<'a, '_> {
                     }
                     return c.union(ts, s);
                 }
-                T::Optional(_) | T::Nullable(_) | T::Available(_) => {
+                T::Match(groups) => return c.match_member(groups, name, s),
+                T::Nullable(_) => {
+                    return Err(c.error(
+                        s,
+                        &format!(
+                            "the value can be null here, so `{name}` cannot be read. Test the \
+                             value first, use `?.`, or give another value with `||`, since `??` \
+                             replaces `undefined` and keeps `null`"
+                        ),
+                    ));
+                }
+                T::Optional(_) | T::Available(_) => {
                     return Err(c.error(s, "narrow the receiver before reading this field"));
                 }
                 T::Tuple(_) | T::Bytes if name == "length" => return Ok(T::Number),
@@ -534,14 +545,20 @@ impl<'a> Checker<'a, '_> {
                 .map_err(|_| self.bad(s, "expected a Unicode field name"))?;
             return self.member(obj, n, s);
         }
+        if let T::Match(groups) = &obj {
+            return self.match_text(groups, &key, s);
+        }
         self.require(&key, &T::Number, s)?;
+        if matches!(obj, T::String | T::Text | T::Literal(_)) {
+            return Ok(T::String.optional());
+        }
         if let (T::Tuple(ts), T::Numeric(n)) = (&obj, &key)
             && let Ok(i) = n.parse::<usize>()
             && let Some(t) = ts.get(i)
         {
             return Ok(t.clone());
         }
-        if matches!(obj, T::Array(..) | T::String | T::Literal(_))
+        if matches!(obj, T::Array(..))
             && let Some(t) = obj.item()
         {
             return Ok(t);
@@ -1022,7 +1039,10 @@ impl<'a> Checker<'a, '_> {
                     .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?,
             ),
             NullLiteral(_) => T::Null,
-            RegExpLiteral(_) => T::Regex,
+            RegExpLiteral(r) => {
+                let flags = r.regex.flags.to_string();
+                T::Regex(matches::Regex::new(&r.regex.pattern.text, &flags).into())
+            }
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
@@ -1121,6 +1141,14 @@ impl<'a> Checker<'a, '_> {
                 if op != "??" {
                     c.narrow(&l.left, op == "&&")?
                 }
+                // An empty list has the type of the list that it stands for.
+                let empty = matches!(l.right.get_inner_expression(),
+                    ArrayExpression(list) if list.elements.is_empty());
+                let list = matches!(a.present(), T::Array(..)).then(|| a.present());
+                let expected = match (expected, &list) {
+                    (None, Some(list)) if empty && op != "&&" => Some(list),
+                    _ => expected,
+                };
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
@@ -1323,7 +1351,7 @@ impl Ty {
             T::Array(..) => "Array",
             T::Text | T::String | T::Literal(_) => "String",
             T::Number | T::Numeric(_) => "Number",
-            T::Regex => "RegExp",
+            T::Regex(_) => "RegExp",
             T::Set(_) => "Set",
             T::Map(..) => "Map",
             T::Builtin(n) if n == "Array" => "ArrayConstructor",

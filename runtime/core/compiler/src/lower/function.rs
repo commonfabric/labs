@@ -1423,6 +1423,19 @@ impl<'a> Lower<'a, '_> {
                 {
                     return self.chain(f, member, Some(&name));
                 }
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && matches!(self.graph.operation(&f.file, call)?,
+                        Ty::Method(owner, _) if matches!(**owner, Ty::Match(_)))
+                {
+                    let index = call
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .and_then(group_number)
+                        .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                    return self.chain(f, member, Some(&index.to_string()));
+                }
                 let member = c
                     .expression
                     .as_member_expression()
@@ -1620,6 +1633,31 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ComputedMemberExpression(m)
                 if matches!(
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::Match(_)
+                ) =>
+            {
+                let index = group_number(&m.expression)
+                    .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                let found = self.expr(f, &m.object)?;
+                self.match_text(f, &found, index)
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::String | Ty::Text | Ty::Literal(_)
+                ) =>
+            {
+                let text = self.method_operand(f, &m.object)?;
+                let index = self.method_operand(f, &m.expression)?;
+                let string = self.ty(TypeDef::String);
+                let character = TypeDef::Optional { value: string };
+                Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
                     m.expression.get_inner_expression(),
                     Expression::NumericLiteral(_)
                 ) =>
@@ -1778,91 +1816,8 @@ impl<'a> Lower<'a, '_> {
                     && matches!(&**receiver, Ty::String | Ty::Text | Ty::Literal(_))
                     && let Some(m) = c.callee.as_member_expression()
                 {
-                    let (op, ty) = match method.as_str() {
-                        "split" => (
-                            Op::StringSplit,
-                            TypeDef::Array {
-                                element: self.ty(TypeDef::String),
-                            },
-                        ),
-                        "normalize" => (Op::StringNormalize, TypeDef::String),
-                        "codePointAt" => (
-                            Op::StringCodePointAt,
-                            TypeDef::Optional {
-                                value: self.ty(TypeDef::Number),
-                            },
-                        ),
-                        "repeat" => (Op::StringRepeat, TypeDef::String),
-                        "padStart" => (Op::StringPadStart, TypeDef::String),
-                        "padEnd" => (Op::StringPadEnd, TypeDef::String),
-                        "indexOf" => (Op::StringIndexOf, TypeDef::Number),
-                        "lastIndexOf" => (Op::StringLastIndexOf, TypeDef::Number),
-                        "replace" => (Op::StringReplace, TypeDef::String),
-                        "trim" => (Op::StringTrim, TypeDef::String),
-                        "trimStart" => (Op::StringTrimStart, TypeDef::String),
-                        "trimEnd" => (Op::StringTrimEnd, TypeDef::String),
-                        "toLowerCase" => (Op::StringLowerCase, TypeDef::String),
-                        "toUpperCase" => (Op::StringUpperCase, TypeDef::String),
-                        "includes" => (Op::StringIncludes, TypeDef::Bool),
-                        "startsWith" => (Op::StringStartsWith, TypeDef::Bool),
-                        "endsWith" => (Op::StringEndsWith, TypeDef::Bool),
-                        "slice" => (Op::StringSlice, TypeDef::String),
-                        _ => {
-                            return Err(self.graph.error(
-                                &f.file,
-                                s,
-                                "PLAN-61",
-                                format!("unsupported string method {method}"),
-                            ));
-                        }
-                    };
-                    let mut args = vec![self.method_operand(f, m.object())?];
-                    if op == Op::StringNormalize && c.arguments.is_empty() {
-                        args.push(self.literal(
-                            f,
-                            TypeDef::String,
-                            Literal::String {
-                                value: "NFC".into(),
-                            },
-                        ));
-                    }
-                    if op == Op::StringSplit
-                        && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
-                        && matches!(
-                            self.graph
-                                .checked(&f.file, arg.get_inner_expression().span())?,
-                            Ty::Regex
-                        )
-                    {
-                        return Err(self.graph.error(
-                            &f.file,
-                            s,
-                            "PLAN-61",
-                            "use a string separator for split",
-                        ));
-                    }
-                    if op == Op::StringReplace
-                        && let [search, repl] = c.arguments.as_slice()
-                        && let Some(search) = search.as_expression()
-                        && matches!(search.get_inner_expression(), Expression::RegExpLiteral(_))
-                    {
-                        let regex = self.regex(f, search)?;
-                        args.push(
-                            self.method_operand(
-                                f,
-                                repl.as_expression()
-                                    .ok_or_else(|| f.fail("expected replacement"))?,
-                            )?,
-                        );
-                        return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
-                    }
-                    for arg in &c.arguments {
-                        let expr = arg
-                            .as_expression()
-                            .ok_or_else(|| f.fail("use positional arguments"))?;
-                        args.push(self.method_operand(f, expr)?);
-                    }
-                    return Ok(self.library(f, op, ty, args));
+                    let method = method.clone();
+                    return self.text_method(f, c, m, &method);
                 }
                 if !matches!(
                     self.graph.operation(&f.file, c)?,
@@ -2289,7 +2244,7 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    fn library_regex(
+    pub(super) fn library_regex(
         &mut self,
         f: &mut Frame,
         op: Op,
@@ -2547,14 +2502,15 @@ impl<'a> Lower<'a, '_> {
             Ty::Function(parameters, ..) => parameters.get(index),
             _ => None,
         };
-        let mut inner = self.helper_frame(f, &key, c.span)?;
+        // The arguments come first, since one can call the same helper.
+        let mut places = vec![];
         let mut values = vec![];
         for arg in &c.arguments {
             let arg = arg
                 .as_expression()
                 .ok_or_else(|| f.fail("use positional arguments"))?;
             if !f.pure {
-                inner.rows.arguments.push(self.row_place(f, arg));
+                places.push(self.row_place(f, arg));
             }
             match self.binding(f, arg) {
                 Some(Binding::State) => values.push(Binding::State),
@@ -2592,6 +2548,8 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        let mut inner = self.helper_frame(f, &key, c.span)?;
+        inner.rows.arguments = places;
         self.invoke_helper(f, inner, key, body, values, &signature)
     }
 
@@ -2895,7 +2853,10 @@ impl<'a> Lower<'a, '_> {
                         .as_ref()
                         .ok_or_else(|| f.fail("initialize the binding"))?
                         .get_inner_expression();
+                    // A regular expression is a constant of the calls that use it.
                     if matches!(e, Expression::ArrowFunctionExpression(_))
+                        || v.kind == VariableDeclarationKind::Const
+                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::Regex(_)))
                         || f.pure
                             && v.kind == VariableDeclarationKind::Const
                             && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))

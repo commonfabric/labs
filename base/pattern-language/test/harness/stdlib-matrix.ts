@@ -35,9 +35,9 @@ const arrayReads: Readonly<Record<string, MemberExample>> = {
   reduce: ["((sum, n) => sum * 10 + n, 0)", 312],
   reduceRight: ["((sum, n) => sum * 10 + n, 0)", 213],
   forEach: [
-    "((n) => { total.sum += n; }); return total.sum;",
+    "((n) => { total += n; }); return total;",
     6,
-    "const value = [3, 1, 2]; const total = { sum: 0 };",
+    "const value = [3, 1, 2]; let total = 0;",
   ],
   join: ['("-")', "3-1-2"],
   toSorted: ["((a, b) => a - b)", [1, 2, 3]],
@@ -157,9 +157,9 @@ const surfaces: Readonly<Record<string, LibrarySurface>> = {
         "const value: readonly (readonly number[])[] = [[3, 1], [2]];",
       ],
       forEach: [
-        "((n) => { total.sum += n; }); return total.sum;",
+        "((n) => { total += n; }); return total;",
         6,
-        "const value: readonly number[] = [3, 1, 2]; const total = { sum: 0 };",
+        "const value: readonly number[] = [3, 1, 2]; let total = 0;",
       ],
     },
     rejected: "[Symbol.iterator] [Symbol.unscopables] toLocaleString toString",
@@ -248,7 +248,14 @@ const surfaces: Readonly<Record<string, LibrarySurface>> = {
   RegExp: {
     type: "RegExp",
     setup: "const value = /a(b)/u;",
-    accepted: { exec: ['("xab")', ["ab", "b"]], test: ['("xba")', false] },
+    accepted: {
+      exec: [
+        '("xab"); return [found?.[0], found?.[1]];',
+        ["ab", "b"],
+        "const value = /a(b)/u; const found =",
+      ],
+      test: ['("xba")', false],
+    },
     rejected:
       "[Symbol.matchAll] [Symbol.match] [Symbol.replace] [Symbol.search] [Symbol.split] compile dotAll flags global hasIndices ignoreCase lastIndex multiline source sticky unicode",
   },
@@ -260,7 +267,7 @@ const surfaces: Readonly<Record<string, LibrarySurface>> = {
   },
   Map: {
     type: "Map<string, number>",
-    setup: 'const value = new Map<string, number>([["x", 2]]);',
+    setup: 'const value = new Map<string, number>(); value.set("x", 2);',
     accepted: maps,
     rejected: "[Symbol.iterator] [Symbol.toStringTag] clear forEach",
   },
@@ -338,8 +345,9 @@ function admittedMember(
   if (sequenceMembers.has(member) && surface.receiver === undefined) {
     return expression(`[...${read}]`, result, setup);
   }
-  if (member === "exec" || member === "match") {
-    return expression(`[...(${read} ?? [])]`, result, setup);
+  // `??` keeps the `null` of a text without a match (LANG-96).
+  if (member === "match") {
+    return expression(`[...(${read} || [])]`, result, setup);
   }
   if (member === "matchAll") {
     return expression(
@@ -517,10 +525,118 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     '({ greater: "𐀀" > "\ue000", sorted: ["𐀀", "\ue000"].toSorted() })',
     { greater: true, sorted: ["\ue000", "𐀀"] },
   ),
+  "text index and code units": expression(
+    '[value[1], value[9] ?? "none", value.charCodeAt(0), value.at(9) ?? "none"]',
+    ["b", "none", 97, "none"],
+    'const value = "ab";',
+  ),
+  "text characters": expression(
+    "({ spread: [...value], from: Array.from(value), upper, count })",
+    { spread: ["a", "🍎"], from: ["a", "🍎"], upper: ["A", "🍎"], count: 2 },
+    'const value = "a🍎"; let count = 0; for (const c of value) count += c.length > 0 ? 1 : 0;' +
+      " const upper = Array.from(value, (c) => c.toUpperCase());",
+  ),
+  "regular expression groups": admitted(
+    `export function probe() {
+      const date = "on 2026-12-23".match(/(\\d+)-(\\d+)(-(\\d+))?/);
+      if (!date) return null;
+      const [whole, year, month, , day] = date;
+      return { whole, year, month, day: day ?? "", at: date.index, input: date.input, length: date.length };
+    }`,
+    {
+      whole: "2026-12-23",
+      year: "2026",
+      month: "12",
+      day: "23",
+      at: 3,
+      input: "on 2026-12-23",
+      length: 5,
+    },
+  ),
+  "a group that takes no part": expression(
+    '[found?.[1] ?? "none", found?.[2] ?? "none", found?.at(0) ?? "none"]',
+    ["none", "b", "b"],
+    'const found = "b".match(/(a)|(b)/);',
+  ),
+  "named groups": expression(
+    '[found?.groups?.key ?? "", found?.groups?.value ?? ""]',
+    ["size", "4"],
+    'const found = "size=4".match(/(?<key>[a-z]+)=(?<value>.*)/);',
+  ),
+  "a text without a match": expression(
+    '[value.match(/c/) === null, value.match(/c/)?.[0] ?? "none", (value.match(/c/g) || []).length]',
+    [true, "none", 0],
+    'const value = "ab";',
+  ),
+  "every match with its groups": expression(
+    '[...value.matchAll(/([a-z])(\\d)?/g)].map((m) => m[1] + (m[2] ?? "-") + m.index)',
+    ["a10", "b-2"],
+    'const value = "a1b";',
+  ),
+  "split by a regular expression": expression(
+    "[value.split(/, */), value.split(/, */, 2), value.split(/(,) */)]",
+    [["a", "b", "c"], ["a", "b"], ["a", ",", "b", ",", "c"]],
+    'const value = "a, b,c";',
+  ),
+  "a named regular expression": expression(
+    '[word.test("ab"), "ab cd".replaceAll(words, "x"), "ab cd".search(word)]',
+    [true, "x x", 0],
+    "const word = /[a-z]+/; const words = /[a-z]+/g;",
+  ),
+  "a named regular expression with a position": rejected(
+    'function probe() { const words = /a/g; return words.test("a"); }',
+  ),
+  "a computed group number": rejected(
+    'function probe(n: number) { return "a".match(/(a)/)?.[n]; }',
+  ),
+  "power operator": expression("[2 ** 10, 2 ** -1]", [1024, 0.5]),
+  "numbers from text": expression(
+    '[Number.parseInt("12px", 10), Number.parseFloat("2.5em"), (255).toString(16)]',
+    [12, 2.5, "ff"],
+  ),
+  "nested calls of one helper": admitted(
+    `function twice(n: number) { return n * 2; }
+    export function probe() { return twice(twice(twice(1)) + twice(1)); }`,
+    12,
+  ),
+  "array index": expression(
+    "[value[1] ?? 0, value[5] ?? 0]",
+    [4, 0],
+    "const value = [3, 4]; ",
+  ),
+  "array index assignment": admitted(
+    "export function probe() { const value = [3, 4]; value[1] = 5; return value; }",
+    [3, 5],
+  ),
+  "array destructuring": expression(
+    "[first ?? 0, rest.length]",
+    [3, 2],
+    "const value = [3, 4, 5]; const [first, ...rest] = value;",
+  ),
+  "spread arguments": expression(
+    "Math.max(...value)",
+    5,
+    "const value = [3, 5, 4];",
+  ),
+  "record spread": expression(
+    "{ ...value, n: 3 }",
+    { n: 3, text: "a" },
+    'const value = { n: 2, text: "a" };',
+  ),
+  "rest of a record": expression(
+    "[n, rest.text]",
+    [2, "a"],
+    'const value = { n: 2, text: "a" }; const { n, ...rest } = value;',
+  ),
   "map and set iteration": expression(
     "({ entries: [...map], members: [...set] })",
     { entries: [["b", 1], ["a", 2]], members: [4, 3] },
-    'const map = new Map<string, number>([["b", 1], ["a", 2]]); const set = new Set<number>([4, 3]);',
+    'const map = new Map<string, number>(); map.set("b", 1); map.set("a", 2); const set = new Set<number>([4, 3]);',
+  ),
+  "a Map made from entries": expression(
+    'map.get("a") ?? 0',
+    2,
+    'const map = new Map<string, number>([["b", 1], ["a", 2]]);',
   ),
   "constant RegExp construction": expression(
     'new RegExp("a", "i").test("A")',

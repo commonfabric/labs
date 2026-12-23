@@ -51,7 +51,9 @@ pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp:
 pub use callback::run_array_with_callback;
 pub use json::{Forms, canonical_json, parse_json, read_json, read_json_as, steps, stringify_json};
 #[cfg(feature = "text")]
-pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
+pub use regexp::{
+    RegExpGroup, RegExpReplacement, regexp_groups, replace_regexp_with, validate_regexp,
+};
 
 pub const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ELEMENTS: usize = 4096;
