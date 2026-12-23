@@ -355,11 +355,13 @@ following space has none in the publisher's.
   log is, and a server's signature admits nothing by itself.
 - **FOLLOW-30.** The inspector checks each link of a succession that a
   follow admitted: the server's signature, the release statement against
-  the follow's publisher, the plan's hash against the statement, and that
-  the space's log holds the follow, holding, before the link. It reports a
-  link that fails any of these. The session whose message was the occasion
-  is not recorded with the event, is sent no outcome for it, and is sent
-  what every subscriber is sent when a plan changes (LIFE-14).
+  the follow's publisher, the plan's hash against the statement, unless
+  the link records that the server compiled the release's bundle itself
+  (LIFE-90), and that the space's log holds the follow, holding, before
+  the link. It reports a link that fails any of these. The session whose
+  message was the occasion is not recorded with the event, is sent no
+  outcome for it, and is sent what every subscriber is sent when a plan
+  changes (LIFE-14).
 
 The table compares an upgrade under a follow with a session that acts for
 a principal
@@ -429,10 +431,10 @@ rows is computed, recorded, and shown, and none of it is held back.
   installer of each rule that the follow's releases installed. The owner
   ruled this.
 - **FOLLOW-35.** A `save` with `check`, and `publish`, report the
-  difference in reach between the release before and the plan offered. A
-  loosened label, an incompatible type, and a broken consumer are refused
-  for every upgrade that brings new source (LIFE-12), an owner's included,
-  and are not reach.
+  difference in reach between the release before and the plan offered. An
+  incompatible type and a broken consumer are refused for every upgrade
+  (LIFE-12), an owner's included, and so is a loosened label where the
+  upgrade brings new source. None of them is reach.
 
 ### What carries to a successor
 

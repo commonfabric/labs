@@ -161,20 +161,22 @@ source with the plan.
   for it, by a later version of the compiler, or for a later format or
   execution profile (PLAN-13). The result is installed as a plan upgrade
   (LIFE-10), by an event that LIFE-59 admits or by the server under
-  LIFE-90. The upgrade keeps the stored bundle, so the source records of
-  the two plans name one bundle and differ in the compiler's version.
+  LIFE-90. One that an owner asks for may loosen what LIFE-90 lets the
+  server loosen, under the same conditions. The upgrade keeps the stored
+  bundle, so the source records of the two plans name one bundle and
+  differ in the compiler's version.
 - **LIFE-90.** A runtime update needs no act of an owner or a publisher.
   The server compiles the stored bundle again with its stored lock where
   the core cannot run a plan that a space holds, where a later build will
   not (LIFE-92), or where the build brings a compiler fix that installed
   patterns are to have. It installs the result as an upgrade (LIFE-10)
   where the plan verifier accepts it and LIFE-12 does not refuse it. The
-  input names the host, as a rewind's does (LIFE-87). It acts for no
-  principal and is evidence of no gesture. Where the result is refused, or
-  the bundle does not compile, the space keeps the plan it runs. No person
-  is prompted in either case. The succession (LIFE-62) records the host as
-  what admitted the upgrade, with the list of changes, and owners can read
-  it.
+  input names the host, as a rewind's does (LIFE-87). It is evidence of no
+  gesture and acts for no principal, and the succession (LIFE-62) records
+  the host as what admitted it. The point on followed lineages names one
+  exception. Where the result is refused, or the bundle does not compile,
+  the space keeps the plan it runs. No person is prompted in either case.
+  Owners can read the succession, with the list of changes.
 
   - **Same source, later compiler.** Both plans must be known to come from
     the stored bundle, because a server that this one trusts compiled it.
@@ -187,7 +189,8 @@ source with the plan.
   - **Stored rows.** A looser label also applies to rows already stored,
     and no value has to be rewritten for it. A label that a value has from
     the data it was computed from stays (§8.12.7). Where those labels were
-    not recorded, the value keeps its old label until it is written again.
+    not recorded, the clauses that the new plan drops stay in force on the
+    value, beside the new ones, until the whole value is written again.
     Where the new label cannot be worked out for a value, nobody reads
     that value until someone whom the new plan lets write it writes it
     again. The upgrade's report counts the values closed in this way for
@@ -197,8 +200,9 @@ source with the plan.
     in its follow. Where the release's plan is not known to come from its
     bundle, the server may install the result only as an upgrade under the
     follow, with the follow's issuer as its acting principal (FOLLOW-27),
-    and only while the follow would admit that release. Such an upgrade
-    loosens nothing, and LABEL-126 does not apply to it.
+    and only while the follow would admit that release. The succession
+    then records the follow and the release whose bundle was compiled.
+    Such an upgrade loosens nothing, and LABEL-126 does not apply to it.
   - **New source.** LIFE-12 judges what new source loosens for each
     relation, with its fields, against the plan the space runs. Where that
     refuses it, LIFE-12 judges the whole relation against the stored
@@ -210,13 +214,13 @@ source with the plan.
   that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
   and integrity floors, and a writer that the new plan adds. Such an
-  update is then not installed in that space until an owner admits it. The
-  statement in force before the update decides, and an owner's stays until
-  an owner withdraws it. Because all instances of a lineage in a space run
-  one plan (LIFE-15), the statement on one instance holds back all of
-  them. Where the core no longer runs the plan they hold, they stop until
-  an owner decides. The statement is off by default, and no surface offers
-  it unasked.
+  update is then not installed in that space until an owner admits it.
+  What counts is the statement that applied when the update began. A new
+  plan cannot remove it, and only an owner ends one that an owner made.
+  Because all instances of a lineage in a space run one plan (LIFE-15),
+  the statement on one instance holds back all of them. Where the core no
+  longer runs the plan they hold, they stop until an owner decides. The
+  statement is off by default, and no surface offers it unasked.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -229,10 +233,10 @@ source with the plan.
   language construct) and coarse counts of them over the whole deployment.
   It holds no name, literal, source text, identifier, or hash. Whoever
   runs the server turns the report on and names who receives it, and
-  otherwise none is made. Users of the deployment can see that reports are
-  on, what they can say, and who receives them. A build reports once.
-  Apart from zero, no range of a count is a single number, and no exact
-  count, message, or timing reaches the recipients in another way. The
+  otherwise none is made. The deployment tells its users whether it sends
+  such reports, to whom, and what they contain. A build reports once. A
+  count is given as zero or as a range that covers several numbers. The
+  recipients get no exact count, message, or timing in another way. The
   report is a declared release of information about sources that may be
   private, and §9.6.1 gives its rules and what it still discloses.
 
@@ -923,21 +927,25 @@ an outcome, a retry key, and a place in the batch log
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
-  until it is revoked. The update does not install where the pattern or an
-  instance states LIFE-91, where the compiler's version is not higher than
-  the one that made the installed plan, or where the installed plan is not
-  known to come from the bundle. In the last case a followed lineage
-  installs the result under its follow, and nothing in it loosens. A plan
-  that breaks a bound consumer is not installed, and the space keeps
-  serving the old one while the core runs it. A save of new source that
-  loosens a label is refused under that same compiler.
+  until it is revoked, and one that names another bundle does not. A
+  writer list of another pattern that names a handler of the old plan
+  admits the same handler of the new one. A value that a handler of the
+  old plan wrote meets the new plan's own requirement for that handler. A
+  withdrawal of the old plan holds for the new one, unless the publisher
+  released that one itself. The update does not install where the pattern
+  or an instance states LIFE-91, where the compiler's version is not
+  higher than the one that made the installed plan, or where the installed
+  plan is not known to come from the bundle. In the last case a followed
+  lineage installs the result under its follow, and nothing in it loosens.
+  A plan that breaks a bound consumer is not installed, and the space
+  keeps serving the old one while the core runs it. A save of new source
+  that loosens a label is refused under that same compiler.
 - **T-LIFE-27. A blind run.** A run over bundles whose names, literals,
   and identifiers are marked installs nothing, and no mark and no hash of
   a bundle or a plan is in its report. Two bundles that differ only in
   names and literals give the same report. With the setting off no report
   is made. One report covers all spaces of the deployment, and a second
   run of the same build makes none.
-
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

@@ -298,8 +298,8 @@ Checks run in four places:
   its installer for access (VIEW-67), and a follow for whether it holds,
   which does not depend on the role its issuer has now (FOLLOW-12). Such
   an event carries no evidence of a gesture. For an upgrade under a follow
-  the owner ruled this, and it is a row of [Rulings
-  needed](#rulings-needed).
+  the owner ruled this, and it is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of
   that principal for every decision: its role, what it reads, its user
   partition, and the integrity of what its handler writes (LABEL-46). It is
@@ -479,14 +479,18 @@ timing the engine reports, and an audit record.
   every plan it covered. A statement about the new plan does not cover the
   replaced one. Where the new plan's own declarations require one of its
   own handlers, a value that the same handler of a replaced plan wrote is
-  accepted. No other requirement accepts it, because the value's integrity
-  still names the old plan. The chain ends at new source, unless that
-  source compiles to the same plan. No setting governs this. An
-  endorsement by a plan's hash alone also covers what later compilers make
-  of every bundle that gives this plan today. An endorsement therefore
-  records the bundle's hash too, where the endorser had the source, and
-  then covers only plans compiled from that bundle. This requirement is
-  not built.
+  accepted. A requirement stated elsewhere that names the new plan does
+  not accept it, because the value's integrity still names the old plan.
+  New source starts a new chain. Where it compiles to the plan the space
+  runs, that plan keeps the statements it had, and a later recompilation
+  of the new bundle passes on only statements about that plan. No setting
+  governs this. An endorsement by a plan's hash alone also covers what
+  later compilers make of every bundle that gives this plan today. An
+  endorsement can therefore name the bundle's hash too. It then covers
+  only plans that are known to come from that bundle, so it does not hold
+  for a release whose bundle no trusted server has compiled. A surface
+  that makes endorsements offers this where the endorser had the source.
+  This requirement is not built.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
@@ -775,9 +779,10 @@ none (D6).
   state passes the check of LABEL-53 against the current state of the main
   line and is admitted for an authenticated principal. This covers a
   merge, an undo, a recovery, a migration, and a plan upgrade. A runtime
-  update is the exception to both (LIFE-90). A restored value is written
-  as a fresh write. The check on stored labels still applies when an
-  update replaces writers under LABEL-103.
+  update may loosen a declared label and acts for no principal, as far as
+  LIFE-90 says. A restored value is written as a fresh write. The check on
+  stored labels still applies when an update replaces writers under
+  LABEL-103.
 
 ### Timing
 
