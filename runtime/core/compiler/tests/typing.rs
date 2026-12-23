@@ -327,12 +327,17 @@ fn a_loop_ends_the_narrowing_of_what_it_assigns() {
         ),
     ] {
         let source = source(&format!("{start} {body}"));
-        let result = check(&source);
-        assert_eq!(
-            matches!(result, CompileResponse::Analyzed { .. }),
-            accepted,
-            "{body}: {result:?}"
-        );
+        for (missing, source) in [
+            ("null", source.replace("undefined", "null")),
+            ("undefined", source),
+        ] {
+            let result = check(&source);
+            assert_eq!(
+                matches!(result, CompileResponse::Analyzed { .. }),
+                accepted,
+                "{body} with {missing}: {result:?}"
+            );
+        }
     }
     for (body, accepted) in [
         // The first value of a union narrows it, up to a loop that assigns it.
