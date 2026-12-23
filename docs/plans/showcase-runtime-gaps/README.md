@@ -94,7 +94,8 @@ after another. Items 1 to 3 can run beside them.
 Test patterns and steps: [`cases/1-new-visitors`](cases/1-new-visitors).
 
 **Files:** expected before the cause is known: `server/src/exec_core/projection.rs`, `roots.rs`, `world.rs` and a new test in
-`server/tests/`. #10932, #10852 and #10821 change `projection.rs`.
+`server/tests/`. #10932 changes `roots.rs` (`impl WishInputs`) and
+`projection.rs`, #10901 changes other places in `roots.rs`, and #10821 changes `projection.rs`.
 
 **Where to look first,** from reading and not from a run: `attach` in `server/src/exec_core/roots.rs` gives a wish an absent
 value only if the home is recorded as `Unregistered` and the session is unrestricted and has no read grant. In any other case
