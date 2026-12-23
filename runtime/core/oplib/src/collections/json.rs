@@ -20,11 +20,9 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
                 .all(|value| matches!(value, Data::Scalar(ScalarValue::Number(_)))))
         }),
         "stringify" if value == UNDEFINED => Ok(UNDEFINED),
-        "stringify" => {
-            let mut output = Vec::new();
-            write(value, &mut output, fuel)?;
-            Ok(Data::Scalar(ScalarValue::String(output)))
-        }
+        "stringify" => Ok(Data::Scalar(ScalarValue::String(stringify_json(
+            value, fuel,
+        )?))),
         _ => Err(Error::UnknownOperation),
     }
 }
@@ -36,20 +34,32 @@ pub fn parse_json(
     fuel: &mut Fuel,
     validate: impl FnOnce(&Data, &mut Fuel) -> Result<bool>,
 ) -> Result<Data> {
-    if units.len() > crate::text::MAX_STRING_UNITS {
-        return Err(Fault::Range.into());
+    let value = read_json(units, fuel).map_err(|(error, _)| error)?;
+    if !validate(&value, fuel)? {
+        return Err(Fault::Syntax.into());
     }
-    fuel.charge((units.len() as u64 * 2).max(1))?;
+    Ok(value)
+}
+
+/// Parses ECMAScript JSON. A failure carries the number of code units read
+/// before parsing stopped.
+pub fn read_json(units: &[u16], fuel: &mut Fuel) -> std::result::Result<Data, (Error, usize)> {
     let mut parser = Parser {
         rest: units,
         fuel,
         output_bytes: 0,
     };
-    let value = parser.value(0)?;
-    if !parser.next().is_empty() || !validate(&value, parser.fuel)? {
-        return Err(Fault::Syntax.into());
-    }
-    Ok(value)
+    parser
+        .document()
+        .map_err(|error| (error, units.len() - parser.rest.len()))
+}
+
+/// Writes JSON as `JSON.stringify` does. An absent element is written as
+/// `null`, and an absent field is left out.
+pub fn stringify_json(value: Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
+    let mut output = Vec::new();
+    write(value, &mut output, fuel)?;
+    Ok(output)
 }
 
 struct Parser<'a> {
@@ -59,6 +69,18 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    fn document(&mut self) -> Result<Data> {
+        if self.rest.len() > crate::text::MAX_STRING_UNITS {
+            return Err(Fault::Range.into());
+        }
+        self.fuel.charge(self.rest.len().max(1) as u64)?;
+        let value = self.value(0)?;
+        if !self.next().is_empty() {
+            return Err(Fault::Syntax.into());
+        }
+        Ok(value)
+    }
+
     fn next(&mut self) -> &[u16] {
         let whitespace = self
             .rest
@@ -77,16 +99,16 @@ impl Parser<'_> {
         true
     }
 
-    fn reserve(&mut self, bytes: usize) -> Result<()> {
+    fn reserve(&mut self, bytes: usize, work: u64) -> Result<()> {
         self.output_bytes = bytes_add(self.output_bytes, bytes)?;
-        Ok(self.fuel.charge(bytes as u64)?)
+        Ok(self.fuel.charge(work)?)
     }
 
     fn value(&mut self, depth: usize) -> Result<Data> {
         if depth > MAX_DEPTH {
             return Err(Fault::Range.into());
         }
-        self.reserve(VALUE_HEADER)?;
+        self.reserve(VALUE_HEADER, 8)?;
         match self.next().first().copied() {
             Some(91) => self.array(depth),
             Some(123) => self.object(depth),
@@ -146,7 +168,8 @@ impl Parser<'_> {
                 0..=31 => return Err(Fault::Syntax.into()),
                 unit => unit,
             };
-            self.reserve(2)?;
+            // The charge for the document covers one copy of its text.
+            self.reserve(2, 0)?;
             output.push(unit);
         }
     }
@@ -220,8 +243,10 @@ impl Parser<'_> {
                     return Err(Fault::Syntax.into());
                 }
                 let value = self.value(depth + 1)?;
-                self.fuel
-                    .charge((key.len() as u64 * 2 + VALUE_HEADER as u64) * 64)?;
+                // The search compares part of the key at each step, and the
+                // browser's table moves the keys after a new one.
+                let compared = steps(fields.len()) * (1 + key.len() as u64 / 8);
+                self.fuel.charge(compared + fields.len() as u64 / 16)?;
                 if let Some(&index) = positions.get(&key) {
                     let field: &mut (Vec<u16>, Data) = &mut fields[index];
                     field.1 = value;
@@ -238,9 +263,20 @@ impl Parser<'_> {
                 }
             }
         }
-        record::enumerate(&mut fields, self.fuel)?;
+        order(&mut fields, self.fuel)?;
         Ok(Data::Record(fields))
     }
+}
+
+/// The comparisons that a sorted table of this length needs for one key.
+pub fn steps(length: usize) -> u64 {
+    1 + u64::from(usize::BITS - length.leading_zeros())
+}
+
+fn order(fields: &mut Vec<(Vec<u16>, Data)>, fuel: &mut Fuel) -> Result<()> {
+    fuel.charge(fields.len() as u64 * steps(fields.len()))?;
+    record::order(fields);
+    Ok(())
 }
 
 fn append(out: &mut Vec<u16>, part: &[u16], fuel: &mut Fuel) -> Result<()> {
@@ -321,7 +357,7 @@ fn write(value: Data, out: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
             ascii(out, "]", fuel)
         }
         Data::Record(mut fields) => {
-            record::enumerate(&mut fields, fuel)?;
+            order(&mut fields, fuel)?;
             ascii(out, "{", fuel)?;
             for (index, (key, value)) in fields
                 .into_iter()

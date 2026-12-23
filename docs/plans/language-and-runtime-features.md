@@ -4,7 +4,8 @@ This plan finishes parts of the compiled row runtime that are specified and not
 built, and adds a few small features. Importers, pipelines that react to stored
 rows, and agents that use patterns all need them, and so do ordinary patterns.
 Larger systems, such as a host for connectors or a queue for model work, are
-planned separately once these exist.
+planned separately once these exist. The research behind this plan is in the
+[historical record](../history/plans/runtime-extensions/README.md).
 
 Each step is one pull request or a few. A step that changes the language or a
 contract changes its document under
@@ -148,12 +149,12 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** The specification lists `JSON.parse` and `JSON.stringify` as
-    supported, and the compiler refuses both. Make them work on the server and
-    in the browser. Parsing into a declared type faults on the first value that
-    does not match, so one malformed item refuses a whole page. Add a form that
-    returns the items that match, and the position and reason of each that does
-    not.
+11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+    declared type, on the server and in the browser
+    ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
+    faults on the first value that does not match, so one malformed item refuses
+    a whole page. Add a form that checks one item at a time and gives its value,
+    or the reason that it does not match.
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
@@ -279,11 +280,13 @@ waits for a ruling. Pull requests #10798 to #10804 carry out the plan for [live
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module
-(`runtime/core/wasm-size-ceiling.txt`), and CORE-17 does not allow a raise.
-Steps 3, 11 and 18 add code that the browser needs, and steps 12 and 14 may.
-Every step keeps code that only the server runs out of the browser build, and
-measures what it adds.
+Continuous integration enforces a size limit for the browser module, 655,360
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
+these steps together, and CORE-17 does not allow a raise for a single change.
+Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
+Every step keeps code that only the server runs out of the browser build,
+measures what it adds, and states the size before and after in its pull
+request.
 
 ## After the cutover
 
