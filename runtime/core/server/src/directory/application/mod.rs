@@ -2090,22 +2090,8 @@ fn bind_columns(
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let slot = |prefix| {
-                lock.exports
-                    .active
-                    .get(&format!("{prefix}:{root}.{name}"))
-                    .copied()
-                    .map(InputId)
-            };
-            let input = slot("input")?;
-            if let Some(writable) = slot("state") {
-                let state = plan.inputs.get(&writable)?;
-                if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
-                    kind: RefKind::Writable { row_type, field: f }
-                } if row_type == def.row_type && f == field)
-                {
-                    return None;
-                }
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
                 policy.inputs.insert(writable, FieldUse { relation, field });
             }
             // An unbound wish reads the designated root. A synthetic
