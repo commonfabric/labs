@@ -8,7 +8,7 @@ use commonfabric_core_compiler::{
     lock::Edits as LockEdits,
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, VerbId, decode_executable};
 
 use super::Surface;
 use crate::auth::hex;
@@ -169,14 +169,33 @@ pub(crate) fn standalone(hash: PlanHash) -> bool {
     hash == PROPOSALS.hash() || hash == REQUESTS.hash()
 }
 
+/// The verbs of the Proposals pattern that need a person's gesture.
+const DECISIONS: [&str; 3] = ["approve", "reject", "expire"];
+
+/// The view that shows the person what a decision without a template is
+/// about. Only decisions on the deployment's own proposals have one.
+pub(super) fn decision_view(surface: &Surface) -> Option<u32> {
+    if !DECISIONS
+        .iter()
+        .any(|name| surface.matches_export(PROPOSALS.hash(), VerbId(PROPOSALS.verb(name))))
+    {
+        return None;
+    }
+    let mut outputs = PROPOSALS.plan.interface.outputs.iter();
+    outputs
+        .find(|(_, output)| output.name.current.index_key() == b"proposals")
+        .map(|(view, _)| view.0)
+}
+
 pub(super) fn decisions() -> [Surface; 3] {
-    ["approve", "reject", "expire"].map(|name| Surface {
+    DECISIONS.map(|name| Surface {
         plan: hex(&PROPOSALS.hash().0),
         kind: super::SurfaceKind::Verb,
         verb: PROPOSALS.verb(name),
         template: hex(&PROPOSALS.hash().0),
-        action: format!("{name} proposal"),
-        purpose: "Decide a Home proposal".into(),
+        // The shell has no template to number the action, so it signs the verb.
+        action: PROPOSALS.verb(name).to_string(),
+        purpose: format!("{name} a Home proposal"),
         inputs: [(0, "proposalId".into()), (1, "settlement".into())].into(),
     })
 }

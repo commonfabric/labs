@@ -52,6 +52,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
@@ -1112,7 +1113,7 @@ describe("Row shell browser", () => {
       identity.device,
       lease.driver,
       verb,
-      lease.instance,
+      lease,
       proposal,
       settlement,
       { seq: 1n, subId: 2, positions: { space: 3n } },
@@ -1411,6 +1412,59 @@ describe("Row shell browser", () => {
         address: address.replace("server", "SERVER"),
       })
     ).toThrow();
+  });
+
+  it("leaves out the deployment that serves the page and reads links that name it (ADDR-21)", () => {
+    const base = new URL("https://server.invalid/");
+    const path = space + "/~space/a%2Fb";
+    for (const embed of [true, false]) {
+      const state = {
+        address: "cf://server.invalid/" + path,
+        panel: "history" as const,
+        embed,
+        parameters: new Map([["topic", "1"]]),
+      };
+      const prefix = embed ? "/.embed/" : "/";
+      const url = rowLocation(base, state);
+      expect(url.href).toBe(
+        base.origin + prefix + path + "?panel=history#topic=1",
+      );
+      expect(readLocation(url)).toEqual(state);
+      const full = new URL(url);
+      full.pathname = prefix + encodeURIComponent(state.address);
+      expect(readLocation(full)).toEqual(state);
+      url.pathname += "/";
+      expect(() => readLocation(url)).toThrow();
+    }
+  });
+
+  it("replaces a full link in the address bar with the short one", () => {
+    const more = "?panel=history#topic=1";
+    for (const prefix of ["/", "/.embed/"]) {
+      const short = "https://server.invalid" + prefix + space + "/~space" +
+        more;
+      for (const path of [address, address.replace("~", "%7E")]) {
+        using page = browser(
+          "https://server.invalid" + prefix + encodeURIComponent(path)
+            .replace("%257E", "%7E") +
+            more,
+        );
+        const state = readLocation(new URL(page.location.href));
+        showRowPath(state);
+        expect(page.location.href).toBe(short);
+        expect(page.writes).toHaveLength(2);
+        showRowPath(state);
+        expect(page.writes).toHaveLength(2);
+      }
+    }
+  });
+
+  it("leaves a link to another deployment in the address bar", () => {
+    const href = "https://shell.invalid/" + encodeURIComponent(address);
+    using page = browser(href);
+    showRowPath(readLocation(new URL(href)));
+    expect(page.location.href).toBe(href);
+    expect(page.writes).toEqual([]);
   });
 
   it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {

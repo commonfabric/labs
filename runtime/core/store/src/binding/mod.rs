@@ -38,6 +38,7 @@ pub use sender::SenderLimits;
 mod source;
 mod source_event;
 pub(crate) mod steps;
+mod text;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -626,6 +627,16 @@ fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
+    Ok(db
+        .query(
+            "SELECT v FROM meta WHERE k=?",
+            [active_plan_key(lineage)],
+            |r| Ok(PlanHash(r.get(0)?)),
+        )?
+        .pop())
+}
+
 #[cfg(feature = "test-support")]
 static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
     Mutex::new(BTreeMap::new());
@@ -652,14 +663,7 @@ pub fn pause_space_reads_for_test(
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
-        Ok(self
-            .db
-            .query(
-                "SELECT v FROM meta WHERE k=?",
-                [active_plan_key(lineage)],
-                |r| Ok(PlanHash(r.get(0)?)),
-            )?
-            .pop())
+        active_plan(&self.db, lineage)
     }
 
     /// Derives a stable mint from this database's private random instance key.
@@ -1489,6 +1493,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                changed_relations: RefCell::default(),
                 unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
@@ -2071,6 +2076,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Relations whose rows changed during an administrative write.
+    pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
     /// Whether this transaction changed rows without a batch record.
     unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
@@ -2160,7 +2167,7 @@ impl Writer<'_> {
             false,
             None,
         )?;
-        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
+        self.advance_instances(plan, executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -2224,14 +2231,18 @@ impl Writer<'_> {
                         .intern_class_shape(&shape)
                         .map_err(invalid)
                 })?;
+                let lineage = item.plan.header.lineage;
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog)?;
+                if source.is_some() {
+                    self.advance_instances(item.plan, hash)?;
+                }
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
                     "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                    params![active_plan_key(item.plan.header.lineage), hash.0],
+                    params![active_plan_key(lineage), hash.0],
                 )?;
                 if let Some(source) = source {
-                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,
@@ -2715,7 +2726,7 @@ impl Writer<'_> {
             if !stale(&site)? {
                 continue;
             }
-            if id < 1 << 31 {
+            if id < crate::search::DIRECTORY_BASE {
                 self.write_op(|db| register_root_text_site(db, id))?;
             }
             self.start_text_reset(crate::search::Index { id, fields: 1 })?;
@@ -2769,8 +2780,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Reserves a posting index for one installed call site. Its definition
-    /// includes the verified executable, so incompatible keys need a rebuild.
+    /// Reserves a posting index for one installed call site. An index that is
+    /// published under another definition starts again from empty.
     pub fn prepare_text_site(
         &self,
         index: crate::search::Index,
@@ -2782,7 +2793,7 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
-            if index.id < 1 << 31 {
+            if index.id < crate::search::DIRECTORY_BASE {
                 register_root_text_site(db, index.id)?;
             }
             let existing = db.query(
@@ -2860,7 +2871,7 @@ impl Snapshot<'_> {
     }
 
     /// Resolves retirement by the complete directory definition. A changed
-    /// executable or storage format receives its own ordinal.
+    /// search or storage format receives its own ordinal.
     pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
         if !self.has_directory_text_sites()? {
             return Ok(None);

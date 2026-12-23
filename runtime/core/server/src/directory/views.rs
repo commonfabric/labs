@@ -370,6 +370,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         request_id,
         lineage: LINEAGE,
         plan_hash: plan(),
+        system: false,
         indexes: vec![],
         exports,
     }

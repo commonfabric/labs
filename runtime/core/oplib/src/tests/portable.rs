@@ -51,6 +51,7 @@ pub(super) fn scalar(value: &Value) -> ScalarValue {
 fn encode(data: Data) -> Value {
     match data {
         Data::Null => Value::Null,
+        Data::Bytes(_) => panic!("no fixture holds bytes"),
         UNDEFINED => undefined(),
         Data::Scalar(ScalarValue::Bool(value)) => json!(value),
         Data::Scalar(ScalarValue::Number(bits)) => number_out(f64::from_bits(bits)),

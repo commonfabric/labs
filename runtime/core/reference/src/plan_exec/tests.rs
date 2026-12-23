@@ -10,7 +10,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
 };
-use commonfabric_core_oplib::{Fuel, collections::Family};
+use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
 use super::*;
 
@@ -2576,6 +2576,34 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn a_byte_conversion_gives_bytes_text_or_the_reason_of_a_refusal() {
+    let public = LabelDictionary::new().public();
+    let run = |op, value| {
+        let value = Datum::new(value, public.clone());
+        LibraryOp::Bytes(op).run(&[value], None, &public, &mut Fuel::new(1_000))
+    };
+    let (bytes, hex) = (Value::Bytes(Bytes(vec![0, 255])), Value::Text(text("00ff")));
+    for (op, value, expected) in [
+        (Profile::BytesFromHex, hex.clone(), Ok(bytes.clone())),
+        (Profile::BytesToHex, bytes, Ok(hex)),
+        (
+            Profile::BytesFromHex,
+            Value::Text(text("0")),
+            Err(RunFault::FailedAssertion(text(
+                "Uint8Array.fromHex expects two hexadecimal digits for each byte",
+            ))),
+        ),
+        (
+            Profile::BytesToHex,
+            Value::Null,
+            Err(RunFault::InvalidValue),
+        ),
+    ] {
+        assert_eq!(run(op, value), expected);
+    }
 }
 
 #[test]

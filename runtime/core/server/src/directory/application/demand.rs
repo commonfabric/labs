@@ -636,10 +636,7 @@ impl Live {
                     call_site: call.site.call_site,
                     digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
                     label_class: request.request_label,
-                    freshness_bucket: call
-                        .site
-                        .freshness_interval_ms
-                        .map_or(0, |n| time as u64 / n.get()),
+                    freshness_bucket: call.site.freshness_bucket(time as u64),
                 };
                 let row = key.row_id(&self.application.identity);
                 let relation = call.site.relation;
@@ -720,6 +717,9 @@ struct Sponsor {
     installer: Clearance,
     can_write: bool,
     budget: RuleBudget,
+    /// The end of the date or period that the request reads. A view that shows
+    /// the response does not declare that input.
+    clock: ProviderExpiry,
 }
 
 /// Names the responses that one viewer's projection reads, and collects the
@@ -763,6 +763,10 @@ impl Requests {
                         installer: crate::describe::clearance_at(installer, classes, policy.time),
                         can_write: can_write(installer),
                         budget: rule.budget.clone(),
+                        clock: ProviderExpiry::clock(
+                            &plan.queries.get(&rule.query)?.inputs,
+                            policy.time,
+                        ),
                     },
                 ))
             })
@@ -790,8 +794,9 @@ impl Requests {
     pub(crate) fn expiry(&self, world: &World) -> ProviderExpiry {
         let mut expiry = ProviderExpiry::default();
         for sponsor in self.sponsors.values() {
-            if let Some(interval) = sponsor.site.freshness_interval_ms {
-                expiry.include(bucket_expiry(self.time as u64, interval.get()));
+            expiry.include(sponsor.clock);
+            if let Some(period) = sponsor.site.freshness_period_ms() {
+                expiry.include(bucket_expiry(self.time as u64, period));
             }
             let sent = sent(world, &sponsor.site, &sponsor.budget, self.time);
             let limit = sponsor.budget.effects as usize;

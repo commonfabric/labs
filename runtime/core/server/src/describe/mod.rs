@@ -666,6 +666,7 @@ pub(crate) fn describe_plan(
         request_id: request.request_id,
         lineage: plan.header.lineage,
         plan_hash: hash,
+        system: false,
         exports,
     })
 }
