@@ -3582,10 +3582,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
+        // The log is written in frames of a page and its 24-byte header, and
+        // each commit writes the 32-byte record of how far the log is synced.
         // The first commit after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
         (
             count("rows_read"),
             count("pages_read"),
