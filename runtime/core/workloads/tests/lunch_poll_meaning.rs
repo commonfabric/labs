@@ -53,13 +53,20 @@ mod direct {
         else {
             unreachable!()
         };
+        let time = match machine.world.context.get(&ContextValue::Time) {
+            Some(time) => match *time.value {
+                Value::Time(seconds) => seconds,
+                _ => unreachable!(),
+            },
+            None => 0,
+        };
         let session = commonfabric_core_exec::cfc::Session::authenticated(
             principal.clone(),
             machine.labels.public(),
             machine.clearance.clone(),
             vec![],
             vec![],
-            0,
+            time,
         );
         commonfabric_core_exec::eval::Evaluator::new(
             &verified,

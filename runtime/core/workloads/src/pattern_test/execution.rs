@@ -2235,7 +2235,8 @@ export const add = test("create a row", t => {
         ceiling: public.clone(),
         integrity: None,
     };
-    let time = reference::Datum::new(reference::Value::Time(0), public.clone());
+    let time = reference::Value::Time(super::START / 1000);
+    let time = reference::Datum::new(time, public.clone());
     let oracle = reference::World {
         context: [(ContextValue::Time, time)].into(),
         destinations: [
