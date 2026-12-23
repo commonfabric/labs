@@ -143,7 +143,7 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
     let (_, o) = save(&mut s, target, &text, Some(lock.clone()), check).await;
     assert!(o.check);
     assert_eq!(o.report.unwrap().refusal, None);
-    let (result, o) = save(
+    let (mut result, o) = save(
         &mut s,
         target,
         &text,
@@ -176,6 +176,13 @@ async fn conditional_save_check_and_redelivery_survive_restart() {
         options(2, Condition::ExpectedRevision(1)),
     )
     .await;
+    // A replay returns the recorded installation without the notices of its
+    // build.
+    let SaveResult::Accepted { diagnostics, .. } = &mut result else {
+        panic!("{result:?}")
+    };
+    assert!(!diagnostics.is_empty());
+    diagnostics.clear();
     assert_eq!(replay, (result, o));
     let (_, o) = save(
         &mut s,

@@ -188,7 +188,7 @@ type Extend = fn(&mut InterfaceDef);
 
 /// Each optional part of the interface in wire order, with its bytes and the
 /// number of empty tables that spell it out without any entry.
-fn interface_extensions() -> [(Vec<u8>, Extend, usize); 13] {
+fn interface_extensions() -> [(Vec<u8>, Extend, usize); 14] {
     let site = [5; 32];
     [
         (
@@ -306,6 +306,19 @@ fn interface_extensions() -> [(Vec<u8>, Extend, usize); 13] {
                 interface.sequences.insert(VIEW);
             },
             2,
+        ),
+        (
+            vec![0xf1, 1, 3, 4, 5],
+            |interface| {
+                interface.member_inputs.insert(
+                    InputId(3),
+                    MemberInput {
+                        instance: InputId(4),
+                        export: ExportFieldId(5),
+                    },
+                );
+            },
+            1,
         ),
     ]
 }

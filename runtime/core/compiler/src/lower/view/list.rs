@@ -526,7 +526,7 @@ impl<'a> Lower<'a, '_> {
 
     // A row projection supplies a single item to an inline callback.
     // Named callbacks and callbacks that need an index or array run on the snapshot.
-    fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
+    pub(in crate::lower) fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
         let [arg] = call.arguments.as_slice() else {
             return None;
         };
@@ -1909,6 +1909,27 @@ impl<'a> Lower<'a, '_> {
         Ok(edge)
     }
 
+    fn list_wish(
+        &self,
+        pipe: &mut Pipeline,
+        file: &str,
+        site: Span,
+        name: &str,
+        input: InputId,
+    ) -> Result<()> {
+        if self.plan.inputs[&input].wish.is_some() {
+            if !pipe.ready.contains(&input) {
+                return Err(self.plan_error(
+                    file,
+                    site,
+                    "handle refusal before reading a wished collection",
+                ));
+            }
+            pipe.wishes.insert(name.to_owned());
+        }
+        Ok(())
+    }
+
     fn list_stage(
         &mut self,
         pipe: &mut Pipeline,
@@ -1924,18 +1945,40 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
+        // A direct array member already has a named binding. Feed it to
+        // the keyed list so its provider occurrences survive reordering.
+        if let Expression::StaticMemberExpression(member) = e.get_inner_expression()
+            && let Some(Binding::Field(name)) = self.binding(base, &member.object)
+            && let Some(&input) = self
+                .projections
+                .get(&(name.clone(), member.property.name.to_string()))
+        {
+            let ty = self.plan.inputs[&input].ty;
+            let ty = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+                return Err(self.plan_error(&file, site, "expected an array member"));
+            };
+            let slot = &self.state[&name];
+            self.list_wish(pipe, &file, site, &name, slot.input)?;
+            let rel = &self.plan.relations[&slot.relation];
+            pipe.trace
+                .insert(self.influence(base, &name, e.span(), rel.policies.existence, true));
+            pipe.inputs.insert(ViewInput::Binding { input: slot.input });
+            pipe.inputs.insert(ViewInput::Binding { input });
+            return Ok(pipe.add(
+                element,
+                Operator::Input {
+                    input,
+                    arguments: Map::new(),
+                },
+            ));
+        }
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];
-            if self.plan.inputs[&slot.input].wish.is_some() {
-                if !pipe.ready.contains(&slot.input) {
-                    return Err(self.plan_error(
-                        &file,
-                        site,
-                        "handle refusal before reading a wished collection",
-                    ));
-                }
-                pipe.wishes.insert(name.clone());
-            }
+            self.list_wish(pipe, &file, site, &name, slot.input)?;
             if let TypeDef::Reference {
                 kind: RefKind::Members { interface },
             } = self.plan.types[base.slots[&name].ty.0 as usize]
