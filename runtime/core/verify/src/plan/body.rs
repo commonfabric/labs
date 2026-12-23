@@ -673,7 +673,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     /// `{ status, value }` and `{ reason, status }`.
     fn decoded(&self, value: TypeId) -> Check {
         let schema = self.schema();
-        let string = |ty| Ok(*schema.ty(ty)? == TypeDef::String);
+        let string = |ty| -> Check<bool> { Ok(*schema.ty(ty)? == TypeDef::String) };
         let fields = |case| -> Check<[TypeId; 2]> {
             let TypeDef::Record { fields } = schema.ty(case)? else {
                 return Err(ResultType);
