@@ -398,6 +398,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// Arms the durable wake for `at`, in milliseconds since the start of 1970,
+    /// and keeps an earlier one. People choose this time, so one outside the
+    /// range of the timer is moved into it.
+    pub fn wake_by(&self, id: SpaceId, at: i64) -> HostResult<()> {
+        self.db().execute(
+            "INSERT INTO next_due VALUES(?,?) ON CONFLICT(space_id)
+             DO UPDATE SET deadline=min(deadline,excluded.deadline)",
+            params![id, at.max(0).saturating_mul(1_000_000)],
+        )?;
+        Ok(())
+    }
+
     pub fn earliest(&self) -> HostResult<Option<SystemTime>> {
         let time: Option<u64> = self
             .db()
@@ -1115,6 +1127,27 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wake_keeps_an_earlier_one_and_accepts_every_time() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path(), false)?;
+        let millis = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        catalog.wake_by([1; 32], 50)?;
+        assert_eq!(catalog.earliest()?, Some(millis(50)));
+        catalog.wake_by([1; 32], 70)?;
+        assert_eq!(catalog.earliest()?, Some(millis(50)));
+        catalog.wake_by([1; 32], 20)?;
+        assert_eq!(catalog.earliest()?, Some(millis(20)));
+
+        catalog.wake_by([2; 32], i64::MIN)?;
+        assert_eq!(catalog.due(UNIX_EPOCH)?, [[2; 32]]);
+        catalog.schedule([1; 32], None)?;
+        catalog.schedule([2; 32], None)?;
+        catalog.wake_by([1; 32], i64::MAX)?;
+        assert!(catalog.earliest()? > Some(millis(8_000_000_000_000)));
+        Ok(())
+    }
 
     /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a
     /// parked space must not charge that space a second time when it wakes,

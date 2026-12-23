@@ -9268,6 +9268,51 @@ export const Work = pattern((s: PatternState<State>) => {
     }
 
     #[tokio::test]
+    async fn a_restart_arms_the_wake_that_an_event_waits_for() -> HostResult<()> {
+        use commonfabric_core_store::{
+            binding::{DueEvent, Store},
+            events::EventTarget,
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = || super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let (id, _) = create_space(&directory, &peer)?;
+        directory.shutdown().await;
+        drop(directory);
+        let data = super::super::layout::locate(&dir.path().join("data"), id)?;
+        let at = crate::lifecycle::now() as i64 + 86_400_000;
+        let due = DueEvent {
+            target: EventTarget {
+                instance: [1; 32],
+                handler: 0,
+                owning_row: Some([2; 32]),
+            },
+            rule: 0,
+            at,
+            digest: [0; 32],
+            class: 0,
+            writer: vec![],
+            refused: false,
+        };
+        Store::open(data.join("space.sqlite"))?.set_due_events(&[due], &[])?;
+
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let shared = &directory.shared;
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert!(shared.catalog.active(id)?.is_none());
+        let wake = UNIX_EPOCH + Duration::from_millis(at as u64);
+        assert_eq!(shared.catalog.earliest()?, Some(wake));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_gated_directory_recovers_each_space_once_the_gate_admits_it() -> HostResult<()> {
         use crate::interconnect::GateTable;
         use std::time::Duration;

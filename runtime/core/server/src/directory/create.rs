@@ -1357,6 +1357,10 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
+                // The server can stop after a commit and before it armed the wake.
+                if let Some(at) = live.core.store().next_due_event()? {
+                    catalog.wake_by(id, at)?;
+                }
                 let pending = live.application.pending;
                 let dirty = live.park()?;
                 if !pending && !dirty {
