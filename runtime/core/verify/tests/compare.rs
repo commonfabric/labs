@@ -424,6 +424,47 @@ fn a_child_with_a_new_hash_is_no_difference_of_its_parent() {
 }
 
 #[test]
+fn an_embedded_pattern_that_receives_other_data_is_listed() {
+    let with_binding = |binding| {
+        let mut plan = plan();
+        plan.sub_plans.insert(
+            SubPlanUseId(13),
+            SubPlanUse {
+                site: SiteId([0; 32]),
+                target: SubPlanTarget::Reference {
+                    interface: InterfaceId(14),
+                },
+                bindings: [(INPUT, binding)].into(),
+                mode: SubPlanMode::Once,
+            },
+        );
+        plan
+    };
+    let kinds = |old: Binding, new: Binding| {
+        let found = differences(&with_binding(old), &with_binding(new));
+        let found = found.into_iter().map(|d| (d.kind, d.part, d.at));
+        found.collect::<Vec<_>>()
+    };
+    let column = |field| Binding::Column { field };
+    let verb = |parameter| Binding::Verb {
+        handler: HANDLER,
+        state: [(ParameterId(parameter), column(FIELD))]
+            .into_iter()
+            .collect(),
+    };
+    let moved = [(Reads, "embedded pattern", Some(13))];
+    assert_eq!(kinds(column(FIELD), column(FieldId(20))), moved);
+    assert_eq!(kinds(column(FIELD), Binding::Input { input: INPUT }), moved);
+    assert_eq!(kinds(verb(0), verb(1)), [(Code, "plan", None)]);
+    let compute = |id| Binding::Compute {
+        function: FunctionId(id),
+    };
+    assert_eq!(kinds(compute(0), compute(1)), [(Code, "plan", None)]);
+    let found = differences(&with_binding(column(FIELD)), &plan());
+    assert!(found.iter().any(|d| d.part == "embedded pattern"));
+}
+
+#[test]
 fn each_axis_of_a_label_is_listed_in_both_directions() {
     let floor = |policy: PolicyDef| {
         changed(|plan| {
@@ -626,6 +667,40 @@ fn every_kind_of_change_is_listed_at_its_number() {
             });
         }),
         [(Sends, "embedding", None)]
+    );
+
+    // A rule of a policy, and a read that asks to leave out withheld rows.
+    let rules = |plan: &mut ExecutablePlan| {
+        let policy = ModulePolicy {
+            module: [1; 32],
+            symbol: "rules".into(),
+            rules: vec![],
+        };
+        plan.interface.module_policies = [([2; 32], policy)].into_iter().collect();
+    };
+    assert_eq!(
+        changed(rules),
+        [(ConfidentialityRelaxed, "exchange rule", None)]
+    );
+    let transformation = |plan: &mut ExecutablePlan| {
+        let transformation = Transformation {
+            module: [1; 32],
+            symbol: "summary".into(),
+            binding: [2; 32],
+        };
+        let all = [(FunctionId(0), transformation)];
+        plan.interface.transformations = all.into_iter().collect();
+    };
+    assert_eq!(
+        changed(transformation),
+        [(ConfidentialityRelaxed, "exchange rule", None)]
+    );
+    assert_eq!(
+        changed(|plan| {
+            let reads = [(QUERY, NodeId(0))];
+            plan.interface.listing_reads = reads.into_iter().collect();
+        }),
+        [(ConfidentialityRelaxed, "skipped rows", Some(8))]
     );
 
     // Stored data, the interface and reads.

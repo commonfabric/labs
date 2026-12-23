@@ -180,6 +180,25 @@ impl<'a> Pair<'a> {
         }
     }
 
+    // Returns the entries that both tables hold, and notes each other one.
+    fn both<'b, K: Clone + Ord + 'b, V: 'b>(
+        &mut self,
+        kind: Kind,
+        part: &'static str,
+        at: impl Fn(&K) -> u32,
+        old: impl IntoIterator<Item = (&'b K, &'b V)>,
+        new: impl IntoIterator<Item = (&'b K, &'b V)>,
+    ) -> Vec<(u32, &'b V, &'b V)> {
+        let mut found = Vec::new();
+        for (key, pair) in zip(old, new) {
+            match pair {
+                (Some(old), Some(new)) => found.push((at(&key), old, new)),
+                _ => self.note(kind, part, Some(at(&key))),
+            }
+        }
+        found
+    }
+
     // Compares both axes in both directions. Two sets that do not contain each
     // other are relaxed and tightened at once.
     fn policy(
@@ -353,16 +372,10 @@ impl<'a> Pair<'a> {
         };
         match (a, b) {
             (Record { fields: x }, Record { fields: y }) => {
-                x.keys().eq(y.keys())
-                    && x.values().zip(y.values()).fold(true, |same, (x, y)| {
-                        self.field(part, at, x, y, seen) && same
-                    })
+                x.keys().eq(y.keys()) && self.fields(part, at, x.values().zip(y.values()), seen)
             }
             (Row { fields: x }, Row { fields: y }) => {
-                x.keys().eq(y.keys())
-                    && x.values().zip(y.values()).fold(true, |same, (x, y)| {
-                        self.field(part, at, x, y, seen) && same
-                    })
+                x.keys().eq(y.keys()) && self.fields(part, at, x.values().zip(y.values()), seen)
             }
             (Union { cases: x }, Union { cases: y }) => {
                 x.keys().eq(y.keys()) && all(&mut x.values().copied().zip(y.values().copied()))
@@ -400,6 +413,19 @@ impl<'a> Pair<'a> {
             }
             _ => a == b,
         }
+    }
+
+    fn fields<'b>(
+        &mut self,
+        part: &'static str,
+        at: u32,
+        pairs: impl Iterator<Item = (&'b FieldType, &'b FieldType)>,
+        seen: &mut Seen,
+    ) -> bool {
+        // Every pair is visited here too.
+        pairs.fold(true, |same, (x, y)| {
+            self.field(part, at, x, y, seen) && same
+        })
     }
 
     fn field(
@@ -451,13 +477,8 @@ impl<'a> Pair<'a> {
     }
 
     fn stored(&mut self) {
-        for (id, pair) in zip(&self.old.relations, &self.new.relations) {
-            // Another section names a relation that only one plan holds.
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Stored, "relation", Some(id.0));
-                continue;
-            };
-            let at = id.0;
+        let (old, new) = (&self.old.relations, &self.new.relations);
+        for (at, a, b) in self.both(Kind::Stored, "relation", |id| id.0, old, new) {
             self.same(Kind::Stored, "kind", at, &a.kind, &b.kind);
             self.same(Kind::Stored, "scope", at, a.scope, b.scope);
             self.same(Kind::Stored, "owner", at, a.owner_column, b.owner_column);
@@ -482,17 +503,10 @@ impl<'a> Pair<'a> {
             }
             self.write_ceiling(at, (p, None), (q, None));
             self.skipped(at, a.allow_skip, b.allow_skip);
-            for (field, pair) in zip(&a.fields, &b.fields) {
-                // The marker of a request numbers its fields within the relation.
-                let at = if fixed_response(self.old, id) {
-                    id.0
-                } else {
-                    field.0
-                };
-                let (Some(x), Some(y)) = pair else {
-                    self.note(Kind::Stored, "field", Some(at));
-                    continue;
-                };
+            // The marker of a request numbers its fields within the relation.
+            let fixed = fixed_response(self.old, RelationId(at));
+            let number = |id: &FieldId| if fixed { at } else { id.0 };
+            for (at, x, y) in self.both(Kind::Stored, "field", number, &a.fields, &b.fields) {
                 self.typed(Kind::Stored, "field type", at, &x.ty, &y.ty);
                 self.same(
                     Kind::Stored,
@@ -524,12 +538,8 @@ impl<'a> Pair<'a> {
     }
 
     fn inputs(&mut self) {
-        for (id, pair) in zip(&self.old.inputs, &self.new.inputs) {
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Interface, "input", Some(id.0));
-                continue;
-            };
-            let at = id.0;
+        let (old, new) = (&self.old.inputs, &self.new.inputs);
+        for (at, a, b) in self.both(Kind::Interface, "input", |id| id.0, old, new) {
             self.types(Kind::Interface, "input", at, a.ty, b.ty);
             let same = match (&a.kind, &b.kind) {
                 (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) => {
@@ -556,27 +566,13 @@ impl<'a> Pair<'a> {
     }
 
     fn handlers(&mut self) {
-        for (id, pair) in zip(&self.old.handlers, &self.new.handlers) {
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Interface, "handler", Some(id.0));
-                continue;
-            };
-            let at = id.0;
-            self.types(
-                Kind::Interface,
-                "event",
-                at,
-                a.argument_row_type,
-                b.argument_row_type,
-            );
+        let (old, new) = (&self.old.handlers, &self.new.handlers);
+        for (at, a, b) in self.both(Kind::Interface, "handler", |id| id.0, old, new) {
+            let (x, y) = (a.argument_row_type, b.argument_row_type);
+            self.types(Kind::Interface, "event", at, x, y);
             self.types(Kind::Interface, "result", at, a.result, b.result);
-            self.same(
-                Kind::Interface,
-                "verb",
-                at,
-                a.exported_verb,
-                b.exported_verb,
-            );
+            let (x, y) = (a.exported_verb, b.exported_verb);
+            self.same(Kind::Interface, "verb", at, x, y);
             self.same(Kind::Interface, "bound to the page", at, a.bound, b.bound);
             let (x, y) = (effects(a), effects(b));
             if x.reads != y.reads || x.context != y.context {
@@ -608,56 +604,37 @@ impl<'a> Pair<'a> {
         }
         for (id, (x, y)) in zip(a.member_requirements.iter(), b.member_requirements.iter()) {
             let none = PlanMap::new();
-            for (_, (x, y)) in zip(x.unwrap_or(&none).iter(), y.unwrap_or(&none).iter()) {
-                self.policies(
-                    "referenced data",
-                    id.0,
-                    x.map(|r| r.policy),
-                    y.map(|r| r.policy),
-                );
+            for (_, pair) in zip(x.unwrap_or(&none).iter(), y.unwrap_or(&none).iter()) {
+                let (x, y) = (pair.0.map(|r| r.policy), pair.1.map(|r| r.policy));
+                self.policies("referenced data", id.0, x, y);
             }
         }
         let stricter = [Kind::IntegrityTightened, Kind::IntegrityRelaxed];
         let looser = [Kind::IntegrityRelaxed, Kind::IntegrityTightened];
-        let number = |id: HandlerId| id.0;
-        self.members(
-            "gesture",
-            &a.reviewed_writers,
-            &b.reviewed_writers,
-            number,
-            stricter,
-        );
-        self.members(
-            "owner only",
-            &a.owner_handlers,
-            &b.owner_handlers,
-            number,
-            stricter,
-        );
-        self.members(
-            "sender role",
-            &a.sender_handlers,
-            &b.sender_handlers,
-            number,
-            looser,
-        );
         let opened = [Kind::Interface; 2];
-        self.members(
-            "result",
-            &a.opened_handlers,
-            &b.opened_handlers,
-            number,
-            opened,
-        );
+        for (part, x, y, kinds) in [
+            (
+                "gesture",
+                &a.reviewed_writers,
+                &b.reviewed_writers,
+                stricter,
+            ),
+            ("owner only", &a.owner_handlers, &b.owner_handlers, stricter),
+            (
+                "sender role",
+                &a.sender_handlers,
+                &b.sender_handlers,
+                looser,
+            ),
+            ("result", &a.opened_handlers, &b.opened_handlers, opened),
+        ] {
+            self.members(part, x, y, |id| id.0, kinds);
+        }
     }
 
     fn requests(&mut self) {
-        for (id, pair) in zip(&self.old.effects, &self.new.effects) {
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Sends, "request", Some(id.0));
-                continue;
-            };
-            let at = id.0;
+        let (old, new) = (&self.old.effects, &self.new.effects);
+        for (at, a, b) in self.both(Kind::Sends, "request", |id| id.0, old, new) {
             self.same(Kind::Sends, "sink", at, &a.sink, &b.sink);
             self.same(Kind::Sends, "repeatable", at, a.repeatable, b.repeatable);
             self.same(Kind::Sends, "receiver", at, a.receiver, b.receiver);
@@ -674,12 +651,8 @@ impl<'a> Pair<'a> {
                 (x, y) => self.same(Kind::Sends, "request type", at, x, y),
             }
         }
-        for (id, pair) in zip(&self.old.rules, &self.new.rules) {
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Sends, "rule", Some(id.0));
-                continue;
-            };
-            let at = id.0;
+        let (old, new) = (&self.old.rules, &self.new.rules);
+        for (at, a, b) in self.both(Kind::Sends, "rule", |id| id.0, old, new) {
             if a.trigger != b.trigger
                 || a.handler != b.handler
                 || a.mode != b.mode
@@ -729,7 +702,7 @@ impl<'a> Pair<'a> {
         let sinks = |plan: &'a ExecutablePlan| {
             let mut sinks = BTreeSet::new();
             for function in &plan.functions {
-                operations(&function.body, &mut |op| {
+                function.body.operations(&mut |op| {
                     if let Operation::Embedding { sink, .. } = op {
                         sinks.insert(sink.clone());
                     }
@@ -741,36 +714,53 @@ impl<'a> Pair<'a> {
             self.note(Kind::Sends, "embedding", None);
         }
         let (a, b) = (&self.old.interface, &self.new.interface);
-        // A rule of a module policy can only add readers.
-        for (_, pair) in zip(a.module_policies.iter(), b.module_policies.iter()) {
-            if pair.0 != pair.1 {
-                if pair.1.is_some() {
-                    self.note(Kind::ConfidentialityRelaxed, "exchange rule", None);
-                }
-                if pair.0.is_some() {
-                    self.note(Kind::ConfidentialityTightened, "exchange rule", None);
-                }
+        // A rule of a module policy, or a transformation that one names, can
+        // only release more.
+        let policies = zip(a.module_policies.iter(), b.module_policies.iter());
+        let mut pairs: Vec<_> = policies
+            .into_values()
+            .filter(|(x, y)| x != y)
+            .map(|(x, y)| (x.is_some(), y.is_some()))
+            .collect();
+        let transformations = |interface: &InterfaceDef| -> Vec<Transformation> {
+            interface.transformations.values().cloned().collect()
+        };
+        let (x, y) = (transformations(a), transformations(b));
+        pairs.push((
+            x.iter().any(|t| !y.contains(t)),
+            y.iter().any(|t| !x.contains(t)),
+        ));
+        for (gone, added) in pairs {
+            if added {
+                self.note(Kind::ConfidentialityRelaxed, "exchange rule", None);
+            }
+            if gone {
+                self.note(Kind::ConfidentialityTightened, "exchange rule", None);
             }
         }
     }
 
     fn queries(&mut self) {
-        for (id, pair) in zip(&self.old.queries, &self.new.queries) {
-            let (Some(a), Some(b)) = pair else {
-                self.note(Kind::Reads, "query", Some(id.0));
-                continue;
-            };
-            let at = id.0;
+        let (old, new) = (&self.old.queries, &self.new.queries);
+        for (at, a, b) in self.both(Kind::Reads, "query", |id| id.0, old, new) {
             self.same(Kind::Reads, "query", at, &a.inputs, &b.inputs);
-            self.same(
-                Kind::Reads,
-                "viewer",
-                at,
-                a.viewer_dependent,
-                b.viewer_dependent,
-            );
-            let skips = |query: &QueryDef| query.row_set_mode == RowSetMode::Skip;
-            self.skipped(at, skips(a), skips(b));
+            let (x, y) = (a.viewer_dependent, b.viewer_dependent);
+            self.same(Kind::Reads, "viewer", at, x, y);
+            let skips = |plan: &ExecutablePlan, query: &QueryDef| {
+                query.row_set_mode == RowSetMode::Skip
+                    || plan.interface.listing_reads.contains_key(&QueryId(at))
+            };
+            self.skipped(at, skips(self.old, a), skips(self.new, b));
+        }
+        let (old, new) = (&self.old.sub_plans, &self.new.sub_plans);
+        for (at, a, b) in self.both(Kind::Reads, "embedded pattern", |id| id.0, old, new) {
+            let bound = |sub: &SubPlanUse| -> BTreeMap<InputId, Binding> {
+                let bindings = sub.bindings.iter();
+                bindings.map(|(&id, value)| (id, binding(value))).collect()
+            };
+            if a.target != b.target || a.mode != b.mode || bound(a) != bound(b) {
+                self.note(Kind::Reads, "embedded pattern", Some(at));
+            }
         }
         for (id, (a, b)) in zip(&self.old.views, &self.new.views) {
             if let (Some(a), Some(b)) = (a, b) {
@@ -797,88 +787,51 @@ impl<'a> Pair<'a> {
 
     fn interface(&mut self) {
         let (a, b) = (&self.old.interface, &self.new.interface);
-        for (id, pair) in zip(&a.outputs, &b.outputs) {
-            let (Some(x), Some(y)) = pair else {
-                self.note(Kind::Interface, "output", Some(id.0));
-                continue;
-            };
-            let at = id.0;
-            self.same(Kind::Interface, "output", at, &x.name, &y.name);
-            for (_, pair) in zip(&x.fields, &y.fields) {
-                let (Some(x), Some(y)) = pair else {
-                    self.note(Kind::Interface, "output", Some(at));
-                    continue;
-                };
-                self.same(Kind::Interface, "output", at, &x.name, &y.name);
-                self.typed(Kind::Interface, "output", at, &x.ty, &y.ty);
+        let part = "output";
+        for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, &a.outputs, &b.outputs) {
+            self.same(Kind::Interface, part, at, &x.name, &y.name);
+            for (_, x, y) in self.both(Kind::Interface, part, |_| at, &x.fields, &y.fields) {
+                self.same(Kind::Interface, part, at, &x.name, &y.name);
+                self.typed(Kind::Interface, part, at, &x.ty, &y.ty);
             }
             self.floor(at, &x.label, &y.label);
         }
-        for (id, pair) in zip(a.queries.iter(), b.queries.iter()) {
-            let (Some(x), Some(y)) = pair else {
-                self.note(Kind::Interface, "exported query", Some(id.0));
-                continue;
-            };
-            let at = id.0;
-            self.same(Kind::Interface, "exported query", at, &x.name, &y.name);
-            self.types(
-                Kind::Interface,
-                "exported query",
-                at,
-                x.row_type,
-                y.row_type,
-            );
-            if !self.parameters(at, &x.parameters, &y.parameters) {
-                self.note(Kind::Interface, "exported query", Some(at));
-            }
+        let part = "exported query";
+        let (x, y) = (a.queries.iter(), b.queries.iter());
+        for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, x, y) {
+            let x = (&x.name, &*x.parameters, x.row_type);
+            self.query(part, at, x, (&y.name, &y.parameters, y.row_type));
         }
-        for (id, pair) in zip(&a.verbs, &b.verbs) {
-            let (Some(x), Some(y)) = pair else {
-                self.note(Kind::Interface, "verb", Some(id.0));
-                continue;
-            };
-            let at = id.0;
-            self.same(Kind::Interface, "verb", at, &x.name, &y.name);
-            self.types(
-                Kind::Interface,
-                "verb",
-                at,
+        for (at, x, y) in self.both(Kind::Interface, "verb", |id| id.0, &a.verbs, &b.verbs) {
+            let x = (
+                &x.name,
                 x.argument_row_type,
-                y.argument_row_type,
+                x.result,
+                x.caller_requirements,
             );
-            self.types(Kind::Interface, "verb", at, x.result, y.result);
-            self.policies("caller", at, x.caller_requirements, y.caller_requirements);
+            let y = (
+                &y.name,
+                y.argument_row_type,
+                y.result,
+                y.caller_requirements,
+            );
+            self.verb("verb", at, x, y);
         }
         for (part, x, y) in [
             ("provided interface", &a.provides, &b.provides),
             ("required interface", &a.requires, &b.requires),
         ] {
-            for (id, pair) in zip(x, y) {
-                match pair {
-                    (Some(x), Some(y)) => self.contract(part, id.0, x, y),
-                    _ => self.note(Kind::Interface, part, Some(id.0)),
-                }
+            for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, x, y) {
+                self.contract(part, at, x, y);
             }
         }
-        let number = |id: ViewId| id.0;
         let exported = [Kind::Interface; 2];
-        self.members("sequence", &a.sequences, &b.sequences, number, exported);
+        self.members("sequence", &a.sequences, &b.sequences, |id| id.0, exported);
         let skips = [Kind::ConfidentialityRelaxed, Kind::ConfidentialityTightened];
-        self.members(
-            "skipped rows",
-            &a.listing_exports,
-            &b.listing_exports,
-            number,
-            skips,
-        );
-        let rows = |id: RelationId| id.0;
-        self.members(
-            "skipped rows",
-            &a.listing_relations,
-            &b.listing_relations,
-            rows,
-            skips,
-        );
+        let (x, y) = (&a.listing_exports, &b.listing_exports);
+        self.members("skipped rows", x, y, |id| id.0, skips);
+        let (x, y) = (&a.listing_relations, &b.listing_relations);
+        self.members("skipped rows", x, y, |id| id.0, skips);
         if a.delegate != b.delegate
             || a.presentations != b.presentations
             || a.text_exports != b.text_exports
@@ -886,6 +839,33 @@ impl<'a> Pair<'a> {
         {
             self.note(Kind::Interface, "exports", None);
         }
+    }
+
+    fn query(
+        &mut self,
+        part: &'static str,
+        at: u32,
+        old: (&ExportName, &[Parameter], TypeId),
+        new: (&ExportName, &[Parameter], TypeId),
+    ) {
+        self.same(Kind::Interface, part, at, old.0, new.0);
+        if !self.parameters(at, old.1, new.1) {
+            self.note(Kind::Interface, part, Some(at));
+        }
+        self.types(Kind::Interface, part, at, old.2, new.2);
+    }
+
+    fn verb(
+        &mut self,
+        part: &'static str,
+        at: u32,
+        old: (&ExportName, TypeId, TypeId, Option<PolicyId>),
+        new: (&ExportName, TypeId, TypeId, Option<PolicyId>),
+    ) {
+        self.same(Kind::Interface, part, at, old.0, new.0);
+        self.types(Kind::Interface, part, at, old.1, new.1);
+        self.types(Kind::Interface, part, at, old.2, new.2);
+        self.policies("caller", at, old.3, new.3);
     }
 
     fn contract(
@@ -896,41 +876,20 @@ impl<'a> Pair<'a> {
         new: &MinimumInterface,
     ) {
         for (x, y) in [(&old.inputs, &new.inputs), (&old.outputs, &new.outputs)] {
-            for (_, pair) in zip(x, y) {
-                let (Some(x), Some(y)) = pair else {
-                    self.note(Kind::Interface, part, Some(at));
-                    continue;
-                };
+            for (_, x, y) in self.both(Kind::Interface, part, |_| at, x, y) {
                 self.same(Kind::Interface, part, at, &x.name, &y.name);
                 self.typed(Kind::Interface, part, at, &x.ty, &y.ty);
             }
         }
-        for (_, pair) in zip(&old.queries, &new.queries) {
-            let (Some(x), Some(y)) = pair else {
-                self.note(Kind::Interface, part, Some(at));
-                continue;
-            };
-            self.same(Kind::Interface, part, at, &x.name, &y.name);
-            self.types(Kind::Interface, part, at, x.row_type, y.row_type);
-            if !self.parameters(at, &x.parameters, &y.parameters) {
-                self.note(Kind::Interface, part, Some(at));
-            }
+        for (_, x, y) in self.both(Kind::Interface, part, |_| at, &old.queries, &new.queries) {
+            let x = (&x.name, &*x.parameters, x.row_type);
+            self.query(part, at, x, (&y.name, &y.parameters, y.row_type));
         }
-        for (_, pair) in zip(&old.verbs, &new.verbs) {
-            let (Some(x), Some(y)) = pair else {
-                self.note(Kind::Interface, part, Some(at));
-                continue;
-            };
-            self.same(Kind::Interface, part, at, &x.name, &y.name);
-            self.types(
-                Kind::Interface,
-                part,
-                at,
-                x.argument_row_type,
-                y.argument_row_type,
-            );
-            self.types(Kind::Interface, part, at, x.result, y.result);
-            self.policies("caller", at, x.caller_requirements, y.caller_requirements);
+        for (_, x, y) in self.both(Kind::Interface, part, |_| at, &old.verbs, &new.verbs) {
+            let signature = |verb: &ContractVerb| (verb.argument_row_type, verb.result);
+            let ((p, r), (q, s)) = (signature(x), signature(y));
+            let x = (&x.name, p, r, x.caller_requirements);
+            self.verb(part, at, x, (&y.name, q, s, y.caller_requirements));
         }
         self.same(Kind::Interface, part, at, old.allow_skip, new.allow_skip);
     }
@@ -995,6 +954,34 @@ fn index(def: &IndexDef) -> IndexDef {
         IndexDef::Ordered { .. } | IndexDef::Inverse { .. } | IndexDef::Owner => {}
     }
     def
+}
+
+// What a parent hands to a child, without the positions of constants, functions
+// and parameters. A literal and a computed value count as code.
+fn binding(value: &Binding) -> Binding {
+    let ordered = |state: &PlanMap<ParameterId, Binding>| {
+        let mut values: Vec<_> = state.values().map(binding).collect();
+        values.sort_by_cached_key(|value| format!("{value:?}"));
+        let numbers = (0..).map(ParameterId);
+        numbers.zip(values).collect()
+    };
+    match value {
+        Binding::Constant { .. } => Binding::Constant {
+            constant: ConstantId(0),
+        },
+        Binding::Compute { .. } => Binding::Compute {
+            function: FunctionId(0),
+        },
+        Binding::Query { query, captured } => Binding::Query {
+            query: *query,
+            captured: ordered(captured),
+        },
+        Binding::Verb { handler, state } => Binding::Verb {
+            handler: *handler,
+            state: ordered(state),
+        },
+        value => value.clone(),
+    }
 }
 
 /// A handler's summary with each parameter numbered as the input bound to it.
