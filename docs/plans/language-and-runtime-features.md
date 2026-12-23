@@ -148,12 +148,12 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** The specification lists `JSON.parse` and `JSON.stringify` as
-    supported, and the compiler refuses both. Make them work on the server and
-    in the browser. Parsing into a declared type faults on the first value that
-    does not match, so one malformed item refuses a whole page. Add a form that
-    returns the items that match, and the position and reason of each that does
-    not.
+11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+    declared type, on the server and in the browser
+    ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
+    faults on the first value that does not match, so one malformed item refuses
+    a whole page. Add a form that checks one item at a time and gives its value,
+    or the reason that it does not match.
 12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
     make or convert one. Add the standard conversions to and from base64 and
     hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
