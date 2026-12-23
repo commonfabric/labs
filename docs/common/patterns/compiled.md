@@ -76,7 +76,8 @@ read `state.board.activity.slice(0, 3)` for the first three titles. A direct
 JSX map over `state.board.activity` follows the provider's row identities
 when the provider exports keyed rows. The values can repeat. A readable
 board with no activity returns an empty array. An optional field can be
-absent.
+absent. A list of keyed rows is unavailable when its provider is on another
+server. Export a single array value for a reader there.
 
 Match record fields by name. A provider can export more fields than the
 reader uses. To publish records from a stored collection, select their

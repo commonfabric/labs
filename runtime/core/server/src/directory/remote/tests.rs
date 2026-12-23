@@ -110,18 +110,24 @@ fn compile(source: &str) -> (CompileRequest, Box<CompiledPlan>) {
 
 /// Returns the image of a profile with one name, which anyone may read.
 fn profile(name: &str, position: u64) -> ExportImage {
-    image(PROFILE, "name", Value::Text(name.into()), position)
+    image(PROFILE, "name", |_| Value::Text(name.into()), position)
 }
 
-/// Returns the image of an instance of `source` with one public export.
-fn image(source: &str, name: &str, value: Value, position: u64) -> ExportImage {
+/// Returns the image of an instance of `source` with one public export. Nested
+/// values take the label that `value` receives.
+fn image(
+    source: &str,
+    name: &str,
+    value: impl FnOnce(TimedLabel) -> Value,
+    position: u64,
+) -> ExportImage {
     let compiled = compile(source).1;
     let plan = InstalledPlan::install(&compiled.plan_bytes, PlanHash(compiled.plan_hash)).unwrap();
     let verified = plan.verified();
     let output = verified.interface.outputs.values().next().unwrap();
     let column = output.fields.values().next().unwrap();
     let labels = LabelDictionary::new();
-    let value = Datum::new(value, labels.public());
+    let value = Datum::new(value(labels.public()), labels.public());
     let field = Field::pack(&verified, &column.ty, &value, &labels).unwrap();
     ExportImage {
         cut: Cut {
@@ -813,9 +819,11 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
 
 #[tokio::test]
 async fn a_view_reads_one_element_of_a_remote_list_and_a_handler_reads_none() -> HostResult<()> {
-    let labels = LabelDictionary::new();
-    let tags = ["red", "blue"].map(|tag| Datum::new(Value::Text(tag.into()), labels.public()));
-    let tags = image(TAGS, "tags", Value::Array(tags.into()), 1);
+    let list = |public: TimedLabel| {
+        let tag = |tag: &str| Datum::new(Value::Text(tag.into()), public.clone());
+        Value::Array(vec![tag("red"), tag("blue")])
+    };
+    let tags = image(TAGS, "tags", list, 1);
     let host = Host::with(TAGGED, ready(tags)).await?;
     let (mut client, mut viewer) = (host.connect(), host.connect());
     committed(host.settle(&mut client, host.remote("addCard", 1)).await?);

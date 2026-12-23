@@ -524,6 +524,27 @@ mod tests {
     }
 
     #[test]
+    fn a_column_from_another_host_is_converted_and_one_row_is_not_a_list() {
+        let mut labels = LabelDictionary::new();
+        let mut shape = MemberResult {
+            view: ViewId(0),
+            sequence: false,
+            wrap: true,
+            column: Some(FieldId(7)),
+            value: Translation::Copy,
+        };
+        let list = Datum::new(Value::Array(vec![]), labels.public());
+        let value = column(&shape, &list, &mut labels, &mut 1_000).unwrap();
+        assert!(matches!(&*value.value, Value::Some(inner) if *inner == list));
+
+        shape.sequence = true;
+        assert!(matches!(
+            column(&shape, &list, &mut labels, &mut 1_000),
+            Err(Refusal::InvalidInput)
+        ));
+    }
+
+    #[test]
     fn the_provider_seeks_only_the_callers_matching_rows() {
         let source = r#"
 import {pattern,type PatternState,type PerUser,type Default} from "@commonfabric/pattern-language";
