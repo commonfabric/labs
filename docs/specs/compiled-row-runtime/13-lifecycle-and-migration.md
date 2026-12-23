@@ -109,6 +109,15 @@ source with the plan.
   tightened label or a field's new type. Such a change needs a migration
   (LIFE-8). A tightened confidentiality label needs one too, although its author
   writes no function.
+  A new index can still change how a relation is stored. The save then copies
+  each row unchanged. Where the changed relations hold more rows than one commit
+  should rewrite, the save copies them into private tables in earlier commits,
+  each with its replay step, and the event publishes the tables. Its size then
+  does not grow with the number of rows (STORE-83). The save holds the space's
+  queue until the copy is complete. An attempt that stops before the event
+  changes nothing a reader sees, and the lineage's next save deletes its tables.
+  An installation that is still too large for one commit is refused with the
+  bound `commit-pages`, and the space keeps running the plan it had.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.
