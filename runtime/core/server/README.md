@@ -108,19 +108,19 @@ keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 under each tree. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
-The entries keep the response of an external service for at least 30 days after
-its request has expired. This is a minimum. A space with a connector removes old
-responses when it opens or sends requests, so the responses of a space that
-nobody opens stay. So does a response whose request the space does not know,
-such as one that was made after the backup from which the space was restored.
+The entries keep the response of an external service for some time after its
+request has expired: `journal_retention_ms` in `creation.json`, or 30 days if it
+is absent. This is a minimum. A space with a connector removes old responses
+when it opens and when it sends requests, so the responses of a space that does
+neither stay. So does a response whose request the space does not know, such as
+one that was made after the backup from which the space was restored.
 
-Set `journal_retention_ms` in `creation.json` to at least the age of the oldest
-backup that you would restore. With 0, a response goes as soon as its request
-has expired. A restore from a backup that is older than this time can send a
-request a second time: a response that was waiting for its handler in the backup
-is handled again, and the requests that the handler makes are sent. A request
-that the backup shows as not sent ends as expired and is not sent again, but its
-response is lost.
+Set the time to at least the age of the oldest backup that you would restore.
+With 0, a response goes as soon as its request has expired. A restore from a
+backup that is older than this time can send a request a second time: a response
+that was waiting for its handler in the backup is handled again, and the
+requests that the handler makes are sent. A request that the backup shows as not
+sent ends as expired and is not sent again, but its response is lost.
 
 Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
 backup. Copy and restore each space directory whole, so `space.sqlite`, its
