@@ -241,27 +241,27 @@ impl Evaluator<'_> {
     ) -> Option<Vec<Id>> {
         let id = self.plan.views.get(&view)?.query;
         let query = self.plan.queries.get(&id)?;
+        let reads = |id: FunctionId| &self.plan.functions[id.0 as usize].effects.reads;
         // A second scan or a nested query would see only the candidates.
         for node in query.nodes.iter().skip(1) {
-            let (function, shared) = match &node.operator {
+            let function = match &node.operator {
                 Operator::Project {
                     sources,
                     function,
                     arguments,
                     ..
-                } if sources.is_empty() => (*function, QueryArgument::shared_function(arguments)),
-                Operator::Sort { compare, .. } => (*compare, None),
+                } if sources.is_empty()
+                    && QueryArgument::shared_function(arguments).is_none_or(|shared| {
+                        reads(shared).queries.is_empty() && reads(shared).relations.is_empty()
+                    }) =>
+                {
+                    function
+                }
+                Operator::Sort { compare, .. } => compare,
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if [Some(function), shared]
-                .into_iter()
-                .flatten()
-                .any(|function| {
-                    let effects = &self.plan.functions[function.0 as usize].effects;
-                    !effects.reads.queries.is_empty()
-                })
-            {
+            if !reads(*function).queries.is_empty() {
                 return None;
             }
         }

@@ -231,7 +231,12 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 .iter()
                 .all(|n| matches!(n.operator, Operator::Map { .. })) =>
             {
-                if !plan.reads_only(*function, relation) {
+                let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
+                if reads.relations.iter().any(|r| *r != relation)
+                    || reads.fields.iter().any(|r| r.relation != relation)
+                    || !reads.queries.is_empty()
+                    || !reads.inputs.is_empty()
+                {
                     return None;
                 }
                 from

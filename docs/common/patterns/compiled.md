@@ -48,7 +48,7 @@ Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
 `.splice()` or `.push()`.
 
 A loop, search or lookup table above a list runs once for the list, however many
-rows use its result. Work that depends on the row, such as a `.find()` that
+rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
 compares with the row, runs for each row.
 
 To hide a child, use a conditional such as

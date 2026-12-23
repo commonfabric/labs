@@ -305,8 +305,8 @@ fn inspect(
 /// A final JSX projection with no additional sources, inputs or
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
-/// always receives the original verified plan. Values that the rows share
-/// come from a function with the same limits on what it reads.
+/// always receives the original verified plan. The function that supplies
+/// shared values may read nothing stored: it would find only the loaded rows.
 pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
@@ -349,8 +349,10 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             sub_key: None,
         };
         if let Some(window) = sorted_window_for(lookup, id, &[])
-            && QueryArgument::shared_function(arguments)
-                .is_none_or(|shared| plan.reads_only(shared, window.relation))
+            && QueryArgument::shared_function(arguments).is_none_or(|shared| {
+                let shared = &plan.functions[shared.0 as usize];
+                shared.effects.reads == ReadSummary::default()
+            })
         {
             windows.insert(id, window);
         }

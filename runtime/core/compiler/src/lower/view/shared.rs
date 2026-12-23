@@ -287,11 +287,15 @@ impl Lower<'_, '_> {
             .into_iter()
             .map(|id| (id, assigned[id.0 as usize]))
             .collect::<Vec<_>>();
-        let columns = passed
+        let mut columns = passed
             .iter()
             .map(|id| types[id.0 as usize])
             .chain(assigned.iter().map(|(_, ty)| *ty))
             .collect::<Vec<_>>();
+        // Work whose value no row uses can still fail. A placeholder keeps the
+        // function among the arguments, so that the operator calls it.
+        let placeholder = columns.is_empty().then(|| self.ty(TypeDef::Bool));
+        columns.extend(placeholder);
         let count = columns.len() as u32;
         let record = self.ty(TypeDef::Record {
             fields: (0..)
@@ -381,6 +385,15 @@ impl Lower<'_, '_> {
             once.block.instructions.push(Instruction {
                 result: Some(ty),
                 operation: Operation::LocalGet { local },
+            });
+            fields.push(ValueId(once_next));
+            once_next += 1;
+        }
+        if let Some(ty) = placeholder {
+            let constant = self.constant(ty, Literal::Bool { value: false });
+            once.block.instructions.push(Instruction {
+                result: Some(ty),
+                operation: Operation::Constant { constant },
             });
             fields.push(ValueId(once_next));
             once_next += 1;

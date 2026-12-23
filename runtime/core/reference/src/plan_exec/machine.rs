@@ -607,6 +607,7 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(RunFault::CallDepth.into());
         }
         let hands_over = std::mem::take(&mut self.hands_over);
+        let allocated = self.allocated;
         let mut root = self.function_frame(function, args)?;
         root.control_dependent = caller_control_dependent;
         let mut frames = vec![root];
@@ -628,7 +629,7 @@ impl<'p> Machine<'p, '_, '_> {
                     && frame.next == frame.block.instructions.len()
                 {
                     // The copies replace the values this function allocated.
-                    self.allocated = 0;
+                    self.allocated = allocated;
                     let mut values = BTreeMap::new();
                     for entry in fields {
                         let value = self.arg(frame, entry.value)?;

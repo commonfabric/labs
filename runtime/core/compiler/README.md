@@ -105,8 +105,9 @@ callback on filtered rows can look up the first match in the full sorted list.
 For a strict list of scalar records built from stored rows with `map`, `filter`
 and `toSorted`, the compiler can pass the earlier rows to the callback as an
 array. The query builds that stage once and preserves its order and labels. The
-callback still pays for its own lookup on each row. Replaying a list across a
-mutation of its source or captures fails the compiler's replay check.
+callback still pays on each row for a lookup that depends on the row. Replaying
+a list across a mutation of its source or captures fails the compiler's replay
+check.
 
 ## Values shared by the rows of a list
 

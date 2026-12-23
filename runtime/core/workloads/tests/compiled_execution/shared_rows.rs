@@ -370,15 +370,18 @@ fn shared_values_and_their_labels_match_a_calculation_per_row() {
 #[test]
 fn a_shared_value_that_throws_fails_the_list_only_if_it_has_rows() {
     let body = format!("{NAMED} const lost = need(s.parts, 99);");
-    let rows = format!("<ul>{{s.items.map(r => <li>{{{USE}}}</li>)}}</ul>");
-    for (items, fails) in [(0, false), (1, true), (6, true)] {
-        let mut list = board(&body, &rows, "/list/0");
-        list.fill(items, 5);
-        let result =
-            list.app
-                .query_with_budget(list.query, &mut EvalCounters::default(), 1_000_000);
-        assert_eq!(result.is_err(), fails, "{items}");
-        assert_eq!(list.reference().result.is_err(), fails, "{items}");
+    // The rows use another shared value, or none.
+    for shown in [USE, "r.n"] {
+        let rows = format!("<ul>{{s.items.map(r => <li>{{{shown}}}</li>)}}</ul>");
+        for (items, fails) in [(0, false), (1, true), (6, true)] {
+            let mut list = board(&body, &rows, "/list/0");
+            list.fill(items, 5);
+            let result =
+                list.app
+                    .query_with_budget(list.query, &mut EvalCounters::default(), 1_000_000);
+            assert_eq!(result.is_err(), fails, "{shown} {items}");
+            assert_eq!(list.reference().result.is_err(), fails, "{shown} {items}");
+        }
     }
 }
 

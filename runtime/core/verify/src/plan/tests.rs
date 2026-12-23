@@ -4449,7 +4449,20 @@ fn rows_share_only_whole_fields_of_one_function_over_their_fixed_arguments() {
     // The evaluator takes the values from the function's last instruction.
     mutation(&plan, FunctionSignature, |plan| {
         let body = &mut plan.functions[shared.0 as usize].body;
-        body.instructions.push(body.instructions[0].clone());
+        let Exit::Return {
+            value: Some(record),
+        } = body.exit
+        else {
+            unreachable!()
+        };
+        let result = body.instructions.last().unwrap().result;
+        body.instructions.push(Instruction {
+            result,
+            operation: Operation::Copy { value: record },
+        });
+        body.exit = Exit::Return {
+            value: Some(ValueId(record.0 + 1)),
+        };
     });
     // A function without inputs or results has no last value at all.
     mutation(&plan, FunctionSignature, |plan| {
