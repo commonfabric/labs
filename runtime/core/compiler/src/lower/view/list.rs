@@ -1393,7 +1393,9 @@ impl<'a> Lower<'a, '_> {
         // A supplied collection can require the provider's record layout.
         // A query reads the bindings its callbacks capture as parameters. A
         // count has no row to export.
-        let captures = !count && self.output_captures(f, e)? == Captures::Inputs;
+        let captures = !count
+            && f.block.instructions.is_empty()
+            && self.output_captures(f, e)? == Captures::Inputs;
         let collection = self
             .collection_rows(f, window, captures && map.is_some())?
             .filter(|source| {

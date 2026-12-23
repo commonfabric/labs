@@ -2185,8 +2185,10 @@ impl<'a> Lower<'a, '_> {
             self.statement(&mut f, st)?
         }
         let mut captures = false;
-        for e in outputs.values() {
-            captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
+        if f.block.instructions.is_empty() {
+            for e in outputs.values() {
+                captures = captures || self.output_captures(&f, e)? == Captures::Inputs;
+            }
         }
         if captures
             || !self.lists.is_empty()
@@ -2364,6 +2366,11 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => false,
             };
+            let reduction = !matches!(
+                e.get_inner_expression(),
+                Expression::CallExpression(c)
+                    if matches!(self.graph.operation(file, c)?, Ty::Method(_, method) if method == "map")
+            );
             let query = QueryId(id);
             let target = UiTarget::from_export(&name);
             let presentation = target.is_some() || name == "[UI]";
@@ -2402,8 +2409,13 @@ impl<'a> Lower<'a, '_> {
                     .any(|(module, start)| {
                         module == file && (e.span().start..e.span().end).contains(start)
                     })
-                // The query leaves out the work of the pattern body.
-                && ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
+                // The query leaves out the work of the pattern body. Beside such
+                // work, a list keeps its delivery as one array value.
+                && if reduction {
+                    ProjectionEffects::new(&self.plan.functions).can_replace_frame(&base)
+                } else {
+                    base.block.instructions.is_empty()
+                }
             {
                 // Only the function evaluator gives an output a declared label.
                 let labeled = declared
