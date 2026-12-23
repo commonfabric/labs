@@ -1,5 +1,6 @@
-//! A view that reads a time period changes at the end of the period with no
-//! write (T-VIEW-20). These tests follow the host's clock.
+//! A view that reads a time period changes at the end of the period, and a row
+//! leaves its views when it expires, both with no write (T-VIEW-20). These tests
+//! follow the host's clock.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -24,14 +25,21 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
 };
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
-    auth::hex,
+    auth::{did, hex},
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
         ClientMessage, FirstMessage, Outcome, Positions, ServerMessage, SubscribeMessage,
         ViewWindow,
     },
+};
+use commonfabric_core_store::{
+    TimestampSecs,
+    binding::{Row, RowLabels, Store},
+    labels::LabelStore,
+    schema::{RelationKey, Value},
 };
 use futures_util::SinkExt;
 use socket::Socket;
@@ -69,6 +77,31 @@ const keep=handler<void,State>((_,s)=>{s.kept.push({url:"https://example.com/"})
 export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
     day:utcDay, size:s.links.length, add:add(s), keep:keep(s),
     [UI]:<div><i>{utcDay}</i>{s.links.map((link)=><a href={link.url}>Link</a>)}</div>
+}));
+"#;
+
+/// A page and an export that show the number of links, and read no period.
+const LINKS: &str = r#"
+import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+export const Clock=pattern((s:PatternState<{links:Default<{url:string}[],[]>}>)=>({
+    size:`${s.links.length} links`,
+    [UI]:<div><i>{`${s.links.length} links`}</i>{s.links.map((link)=><a href={link.url}>Link</a>)}</div>
+}));
+"#;
+
+/// A page that passes its links to a child pattern, which shows them.
+const LINKS_PARENT: &str = r#"
+import {pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+import {Links, type Link} from "./links.tsx";
+export const Clock=pattern((s:PatternState<{links:Default<Link[],[]>}>)=>({
+    [UI]:<section><Links links={s.links}/></section>
+}));
+"#;
+const LINKS_CHILD: &str = r#"
+import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+export interface Link {url:string}
+export const Links=pattern((s:PatternState<{links:Link[]}>)=>({
+    [UI]:<div><i>{`${s.links.length} links`}</i>{s.links.map((link)=><a href={link.url}>Link</a>)}</div>
 }));
 "#;
 
@@ -185,6 +218,68 @@ fn install(
         },
     );
     (compiled.updated_lock, hash, ends)
+}
+
+/// The link that expires.
+const SOON: &str = "https://example.com/soon";
+
+/// Stores two links. `SOON` expires after the second `end`, and only user 3 can
+/// read it if it is `private`. A pattern cannot declare an expiry, so the test
+/// writes the rows itself.
+fn store_links(root: &Path, lock: &PlanLock, hash: PlanHash, end: u64, private: bool) {
+    let plan = fs::read(root.join(format!("{}.plan", hex(&hash.0)))).unwrap();
+    let relation = lock.relations.active["entry#Clock.links"];
+    let key = RelationKey {
+        lineage: decode_executable(&plan).unwrap().header.lineage,
+        relation: RelationId(relation),
+    };
+    let url = FieldId(lock.fields[&relation].active["url"]);
+    let mut store = Store::open(installed::path(root, SPACE)).unwrap();
+    let indexes = store.indexes(key).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |write| {
+            let mut reader = Label::default();
+            if private {
+                let user = Atom::User(did(&installed::id(3)));
+                reader.confidentiality.push(vec![user]);
+            }
+            let reader = write.intern_class(reader)?;
+            for (n, link, expiry, existence) in [
+                (1, "https://example.com/", None, 0),
+                (2, SOON, Some(TimestampSecs(end as i64)), reader),
+            ] {
+                let row = Row {
+                    id: [n; 32],
+                    partition: 0,
+                    owner: installed::id(1),
+                    issuer: None,
+                    labels: RowLabels {
+                        existence,
+                        ..Default::default()
+                    },
+                    expiry,
+                    version: 0,
+                    occurrence: Some(u64::from(n).to_be_bytes().to_vec()),
+                    fields: [(url.0, Value::text(&Text::from(link)))].into(),
+                    field_labels: Default::default(),
+                    reference_labels: Default::default(),
+                    visibility: indexes.iter().map(|&index| (index, existence)).collect(),
+                };
+                write.upsert_row(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.park().unwrap();
+}
+
+/// Whether a message shows `text`.
+fn has_text(text: &str, projection: &[u8], identifiers: &[u8]) -> bool {
+    let encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [projection, identifiers]
+        .iter()
+        .any(|bytes| bytes.windows(encoded.len()).any(|part| part == encoded))
 }
 
 /// Whether a message shows the period that starts at `start`. The values of a
@@ -346,10 +441,8 @@ export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
         let ServerMessage::Frame(frame) = receive_after(&mut socket, ends[0]).await else {
             panic!("Expected an update")
         };
-        let title = "Water the ferns".encode_utf16();
-        let title: Vec<_> = title.flat_map(u16::to_le_bytes).collect();
-        let mut bytes = frame.deltas.iter().map(|delta| &delta.delta);
-        assert!(bytes.any(|bytes| bytes.windows(title.len()).any(|part| part == title)));
+        let mut deltas = frame.deltas.iter();
+        assert!(deltas.any(|delta| has_text("Water the ferns", &delta.delta, &[])));
         assert!(now() >= ends[0]);
         socket.close(None).await.unwrap();
         stop.send(()).unwrap();
@@ -369,6 +462,61 @@ async fn an_open_page_follows_the_clock_of_each_child_pattern() {
     ];
     // The end of the first period sets the timer for the end of the second.
     follows_the_clock(browser(), &modules, &["entry#Clock.[UI]"], 2).await;
+}
+
+/// Checks that the row that expires leaves `view` with no write.
+async fn loses_the_expired_row(kind: ClientKind, modules: &[(&str, &str)], view: &str) {
+    in_time(|seconds| {
+        let kind = kind.clone();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (lock, hash, ends) = install(dir.path(), modules, &[seconds]);
+            store_links(dir.path(), &lock, hash, ends[0], false);
+            let (addr, stop, task) = installed::serve(dir.path()).await;
+            let mut socket = open(addr, hash, 1, kind).await;
+            subscribe(&mut socket, 1, lock.views.active[view], None).await;
+            let ServerMessage::First(first) = receive(&mut socket).await else {
+                panic!("Expected the first release")
+            };
+            // The last valid second of the row is `ends[0]`.
+            if now() > ends[0] {
+                return None;
+            }
+            assert!(has_text(
+                "2 links",
+                &first.rows,
+                &first.dictionaries.identifiers
+            ));
+            let ServerMessage::Frame(frame) = receive_after(&mut socket, ends[0]).await else {
+                panic!("Expected an update")
+            };
+            assert!(now() > ends[0]);
+            let identifiers = &frame.dictionaries.identifiers;
+            let mut deltas = frame.deltas.iter();
+            assert!(deltas.any(|delta| has_text("1 links", &delta.delta, identifiers)));
+            socket.close(None).await.unwrap();
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+            Some(())
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_expired_row_leaves_an_open_page_with_no_write() {
+    loses_the_expired_row(browser(), &[("main.tsx", LINKS)], "entry#Clock.[UI]").await;
+}
+
+#[tokio::test]
+async fn an_expired_row_leaves_a_subscribed_export_with_no_write() {
+    loses_the_expired_row(ClientKind::Row, &[("main.tsx", LINKS)], "entry#Clock.size").await;
+}
+
+#[tokio::test]
+async fn an_expired_row_leaves_a_child_pattern_with_no_write() {
+    let modules = [("main.tsx", LINKS_PARENT), ("links.tsx", LINKS_CHILD)];
+    loses_the_expired_row(browser(), &modules, "entry#Clock.[UI]").await;
 }
 
 /// Opens the page and returns its first release.
@@ -412,11 +560,16 @@ async fn invoke(socket: &mut Socket, lock: &PlanLock, hash: PlanHash, handler: &
 
 /// Closes a page, lets another user write, and opens the page again at the
 /// positions that it held. The write comes after the end of the period, unless
-/// the period is long. Returns the reply and the end of the period, or nothing
-/// if the period ended while the page was open.
-async fn reconnect(seconds: u64) -> Option<(ServerMessage, u64)> {
+/// the period is long. If the `source` reads no period, a link expires at that
+/// time, which is `private` to a third user or public. Returns the reply and the
+/// end of the period, or nothing if the period ended while the page was open.
+async fn reconnect(source: &str, seconds: u64, private: bool) -> Option<(ServerMessage, u64)> {
     let dir = tempfile::tempdir().unwrap();
-    let (lock, hash, ends) = install(dir.path(), &[("main.tsx", SOURCE)], &[seconds]);
+    let (lock, hash, ends) = install(dir.path(), &[("main.tsx", source)], &[seconds]);
+    let period = source.contains("utcDay");
+    if !period {
+        store_links(dir.path(), &lock, hash, ends[0], private);
+    }
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let mut writer = open(addr, hash, 2, browser()).await;
     page(&mut writer, &lock).await;
@@ -424,11 +577,16 @@ async fn reconnect(seconds: u64) -> Option<(ServerMessage, u64)> {
     let mut reader = open(addr, hash, 1, browser()).await;
     let held = page(&mut reader, &lock).await;
     drop(reader);
-    if shows(ends[0], &held.rows, &[]) {
+    if now() >= ends[0] {
         return None;
     }
     if seconds != LONG {
-        next_periods(&mut writer, vec![ends[0]]).await;
+        if period {
+            next_periods(&mut writer, vec![ends[0]]).await;
+        } else {
+            // A reader of a private link gets no update to wait for.
+            tokio::time::sleep(Duration::from_secs(1 + ends[0] - now())).await;
+        }
     }
     // The first write leaves the positions of the closed page as they are. The
     // second moves the space past them.
@@ -443,9 +601,17 @@ async fn reconnect(seconds: u64) -> Option<(ServerMessage, u64)> {
     Some((reply, ends[0]))
 }
 
+/// The page of `SOURCE` with the number of links in place of the period.
+fn counted_links() -> String {
+    SOURCE
+        .replace(",{utcDay}", "")
+        .replace("day:utcDay, ", "")
+        .replace("{utcDay}", "{`${s.links.length} links`}")
+}
+
 #[tokio::test]
 async fn a_page_that_reconnects_after_the_end_of_a_period_shows_the_new_one() {
-    let (reply, end) = in_time(reconnect).await;
+    let (reply, end) = in_time(|seconds| reconnect(SOURCE, seconds, false)).await;
     let ServerMessage::First(page) = reply else {
         panic!("Expected the whole page: {reply:?}")
     };
@@ -453,7 +619,37 @@ async fn a_page_that_reconnects_after_the_end_of_a_period_shows_the_new_one() {
 }
 
 #[tokio::test]
-async fn a_page_that_reconnects_within_a_period_receives_the_changes() {
-    let (reply, _) = reconnect(LONG).await.unwrap();
+async fn a_page_that_reconnects_after_a_row_expired_shows_the_rest() {
+    let source = counted_links();
+    let (reply, _) = in_time(|seconds| reconnect(&source, seconds, false)).await;
+    let ServerMessage::First(page) = reply else {
+        panic!("Expected the whole page: {reply:?}")
+    };
+    // One link was there before, and the other user added two.
+    assert!(has_text("3 links", &page.rows, &[]));
+}
+
+// The reply must not tell the reader that a row that they cannot read expired.
+#[tokio::test]
+async fn a_page_that_reconnects_after_a_withheld_row_expired_receives_the_changes() {
+    let source = counted_links()
+        .replace("{handler,", "{handler, listWithSkip,")
+        .replace("type Default,", "type AllowListingSkip, type Default,")
+        .replace(
+            "{links:Default<Link[],[]>;",
+            "{links:AllowListingSkip<Default<Link[],[]>>;",
+        )
+        .replace("size:s.links.length, ", "")
+        .replace("<i>{`${s.links.length} links`}</i>", "")
+        .replace("s.links.map(", "listWithSkip(s.links).map(");
+    let (reply, _) = in_time(|seconds| reconnect(&source, seconds, true)).await;
     assert!(matches!(reply, ServerMessage::Frame(_)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_page_that_reconnects_within_a_period_receives_the_changes() {
+    for source in [SOURCE, &counted_links()] {
+        let (reply, _) = reconnect(source, LONG, false).await.unwrap();
+        assert!(matches!(reply, ServerMessage::Frame(_)), "{reply:?}");
+    }
 }
