@@ -536,7 +536,6 @@ mod tests {
                     content: "Say hello.".into(),
                     label: None,
                     evidence: None,
-                    data: None,
                 }],
                 idempotency_key: None,
             });
