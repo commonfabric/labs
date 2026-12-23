@@ -919,6 +919,41 @@ fn the_oldest_unanswered_request_is_found_without_reading_answered_ones() {
     ] {
         let (oldest, work) = open.read(|s| oldest_unanswered(s, now)).unwrap();
         assert_eq!(oldest, expected, "{now}");
-        assert!(work.read_steps < 500, "{work:?}");
+        // Fewer steps than one for each of the 2,000 answered requests.
+        assert!(work.read_steps < 1000, "{work:?}");
     }
+}
+
+#[test]
+fn many_expired_requests_cost_each_lookup_a_bounded_amount() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    drop(Outbox::open(open(&path, 4)).unwrap());
+    // Two requests of each of 1,000 batches have expired without an answer,
+    // and the one of batch 1,001 still waits.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<2002)
+         INSERT INTO outbox(idempotency_key, batch, sink, payload, digest, label, principal,
+                            expires_at_ms, state, binding)
+            SELECT CAST(i AS BLOB), i/2, x'', x'', x'', 0, x'',
+                   CASE i WHEN 2002 THEN 100 ELSE 50 END, 0, x'00' FROM n;",
+    )
+    .unwrap();
+    let (mut floor, mut lookups) = (1_u64, 0);
+    while floor < 1001 {
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('history_floor', ?)",
+            [floor.to_le_bytes()],
+        )
+        .unwrap();
+        let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+        let open = space.open_space(0, |_| Ok(())).unwrap();
+        let (oldest, work) = open.read(|s| oldest_unanswered(s, 60)).unwrap();
+        let oldest = oldest.unwrap();
+        assert!(oldest > floor, "{oldest} after {floor}");
+        assert!(work.read_steps < 3000, "{work:?}");
+        (floor, lookups) = (oldest, lookups + 1);
+    }
+    assert_eq!((floor, lookups), (1001, 16));
 }

@@ -49,10 +49,18 @@ pub fn has_pending(store: &Store) -> Result<bool> {
         .is_empty())
 }
 
+/// How many batches one call of [`oldest_unanswered`] examines for each state
+/// of a request.
+const EXAMINED_BATCHES: usize = 64;
+
 /// Finds the oldest batch that sent a request whose answer is not applied.
 /// Applying the answer reads the request's origin from the log, so history
 /// keeps this batch until the request expires. A batch below the history
 /// floor is gone already.
+///
+/// The result can be earlier than that batch: behind many batches whose
+/// requests have all expired, it is the last one examined. History then moves
+/// up to it, and a later call looks further.
 pub fn oldest_unanswered(snapshot: &Snapshot<'_>, now_ms: i64) -> Result<Option<u64>> {
     let db = snapshot.db().read_only();
     if !installed(&db)? {
@@ -60,21 +68,28 @@ pub fn oldest_unanswered(snapshot: &Snapshot<'_>, now_ms: i64) -> Result<Option<
     }
     let floor = crate::log::history_floor(snapshot)?;
     let first = |sql: &str| {
-        let batches = db.query(sql, params![floor, now_ms], |row| row.get::<_, u64>(0))?;
-        Ok::<_, Error>(batches.into_iter().next())
+        let batches = db.query(sql, params![floor, EXAMINED_BATCHES], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let waiting = batches.iter().find(|(_, expires)| *expires > now_ms);
+        Ok::<_, Error>(
+            waiting
+                .or_else(|| batches.get(EXAMINED_BATCHES - 1))
+                .map(|&(batch, _)| batch),
+        )
     };
     let mut oldest = first(
-        "SELECT e.batch FROM events e INDEXED BY waiting_batch
+        "SELECT e.batch, MAX(o.expires_at_ms) FROM events e INDEXED BY waiting_batch
             CROSS JOIN outbox_responses r ON r.ingress=e.ingress
             CROSS JOIN outbox o ON o.idempotency_key=r.request_id
-         WHERE e.outcome IS NULL AND e.batch>=?1 AND o.expires_at_ms>?2
-         ORDER BY e.batch LIMIT 1",
+         WHERE e.outcome IS NULL AND e.batch>=?1
+         GROUP BY e.batch ORDER BY e.batch LIMIT ?2",
     )?;
     for state in [State::Pending, State::Reserved, State::Sent] {
         let batch = first(&format!(
-            "SELECT batch FROM outbox INDEXED BY outbox_ready
-             WHERE binding IS NOT NULL AND state={} AND batch>=?1 AND expires_at_ms>?2
-             ORDER BY batch LIMIT 1",
+            "SELECT batch, MAX(expires_at_ms) FROM outbox INDEXED BY outbox_ready
+             WHERE binding IS NOT NULL AND state={} AND batch>=?1
+             GROUP BY batch ORDER BY batch LIMIT ?2",
             state as u8
         ))?;
         oldest = oldest.into_iter().chain(batch).min();

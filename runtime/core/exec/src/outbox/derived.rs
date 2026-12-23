@@ -787,7 +787,8 @@ impl DerivedRequests {
 
     /// Queue dependent rules in the response batch only when the request
     /// still owns the pending row. A `lost` answer has no plan left to run
-    /// in, so its row shows the error of an expired request.
+    /// in, so its row shows the error of an expired request in place of a
+    /// value. A failure stays the failure it is.
     pub fn receive_with_firings(
         &self,
         outbox: &mut Outbox,
@@ -818,7 +819,10 @@ impl DerivedRequests {
         }
         event.arguments = vec![response.argument()?];
         let expired = OutboxResponse::Error(Failure::Expired);
-        let answer = if lost { &expired } else { &response.response };
+        let answer = match &response.response {
+            OutboxResponse::Ok(_) if lost => &expired,
+            answer => answer,
+        };
         let time = event.admitted_at_ms;
         let relation = self.site.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;

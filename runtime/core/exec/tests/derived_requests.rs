@@ -457,6 +457,36 @@ fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
 }
 
 #[test]
+fn a_lost_failure_stays_the_failure_it_is() {
+    for (response, failure, text) in [
+        (
+            OutboxResponse::Error(Failure::Connector),
+            DerivedFailure::Sink(Failure::Connector),
+            b"Connector".as_slice(),
+        ),
+        (OutboxResponse::Unknown, DerivedFailure::Unknown, b"Unknown"),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, response, 2, false);
+        f.receive_as(id, 3, true);
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        let rows = f.rows();
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(row.fields[&10], Value::Bytes(text.to_vec()));
+    }
+}
+
+#[test]
 fn viewers_share_within_a_class_and_cannot_cross_classes() {
     let mut f = Fixture::new();
     f.ask(1, 0, b"same", 0);
