@@ -230,6 +230,16 @@ fn rejects_an_empty_agent_prompt_array() {
 }
 
 #[test]
+fn a_key_outside_the_options_is_refused() {
+    let source = TASKS.replace("{key:task.version})", "task.version)");
+    let response = format!("{:?}", compile(&source));
+    assert!(
+        response.contains("write the options as an object literal"),
+        "{response}"
+    );
+}
+
+#[test]
 fn t_lang_30() {
     let compiled = accepted(TASKS);
     let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
