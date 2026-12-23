@@ -349,16 +349,16 @@ fn create_and_edit_with(
     authors: &[IntegrityAtom],
     event_field: impl Fn(HandlerId, Datum, &LabelDictionary) -> Datum,
 ) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
-    create_and_edit_in(plan, (origin, delegate), authors, event_field).map(|(stored, _)| stored)
+    create_and_edit_in(plan, (origin, delegate), authors, event_field).map(|(stored, ..)| stored)
 }
 
-/// Also returns the rows that the two writes left.
+/// Also returns the rows that the two writes left, and what their labels mean.
 fn create_and_edit_in(
     plan: &ExecutablePlan,
     (origin, delegate): (EventOrigin, Option<&str>),
     authors: &[IntegrityAtom],
     event_field: impl Fn(HandlerId, Datum, &LabelDictionary) -> Datum,
-) -> Result<([Vec<IntegrityAtom>; 2], World), Refusal> {
+) -> Result<([Vec<IntegrityAtom>; 2], World, LabelDictionary), Refusal> {
     let verified = verify_plan(plan).unwrap();
     let identity = SpaceIdentity::new(&[1; 32]);
     let mut labels = LabelDictionary::new();
@@ -452,7 +452,7 @@ fn create_and_edit_in(
         }
         stored[step] = stored_label.integrity().to_vec();
     }
-    Ok((stored, world))
+    Ok((stored, world, labels))
 }
 
 /// Declares authorship without requiring it, as `AuthoredByCurrentUser` with
@@ -642,17 +642,20 @@ fn a_pattern_reads_whom_a_text_was_written_for_and_can_require_it() {
                 assert_eq!(result.err(), Some(Refusal::Refused), "{kind} {evidence:?}");
                 continue;
             }
-            let (_, world) = result.unwrap();
+            let (_, world, labels) = result.unwrap();
             let row = world.rows.values().next().unwrap();
-            let expected = if found {
-                Value::Some(Datum::new(
-                    Value::Principal("requester".into()),
-                    row.fields[&KEY].label.clone(),
-                ))
-            } else {
-                Value::Undefined
+            let principal = match &*row.fields[&COUNT].value {
+                Value::Some(principal) => Some(principal),
+                Value::Undefined => None,
+                value => panic!("expected an optional principal, not {value:?}"),
             };
-            assert_eq!(*row.fields[&COUNT].value, expected, "{kind} {evidence:?}");
+            let name = principal.map(|principal| (*principal.value).clone());
+            let expected = found.then(|| Value::Principal("requester".into()));
+            assert_eq!(name, expected, "{kind} {evidence:?}");
+            // The author wrote the text, not the name that was read from it.
+            if let Some(principal) = principal {
+                assert_eq!(labels.resolve(&principal.label).unwrap().integrity(), []);
+            }
         }
     }
 }
