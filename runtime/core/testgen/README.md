@@ -1,8 +1,8 @@
 # Generated plans and paired states
 
 This crate generates the inputs of the paired-worlds and differential tests in
-[Verification](../../../docs/specs/compiled-row-runtime/14-verification.md#generators).
-It is a library for tests and is not part of a shipped build.
+[Verification](../../../docs/specs/runtime/14-verification.md#generators). It is
+a library for tests and is not part of a shipped build.
 
 - `handlers::handler` generates a plan whose handler and helper functions are
   new. Everything else in the plan is one fixed schema (`schema.rs`), which

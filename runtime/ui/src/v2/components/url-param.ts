@@ -1,4 +1,4 @@
-/** A value that the page's URL shares, for a compiled row template. */
+/** A value that the page's URL shares, for a template. */
 
 import { LitElement } from "lit";
 
