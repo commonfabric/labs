@@ -3027,6 +3027,40 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
 }
 
 #[test]
+fn rows_share_a_variable_that_no_row_changes() {
+    use commonfabric_core_ir::plan::{Operation, Operator, QueryArgument};
+    let source = r#"
+import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface Item { n:number }
+interface Input { xs:Item[]; parts:Item[] }
+export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
+    VARIABLE
+    return <li>{x.n>1 ? total : 0}</li>;
+})}</ul>}));"#;
+    for (variable, passed) in [
+        ("let total=s.parts.filter(p=>p.n>1).length;", true),
+        (
+            "let own=x.n; let total=s.parts.filter(p=>p.n>own).length;",
+            false,
+        ),
+        ("let total=s.parts.filter(p=>p.n>x.n).length;", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("VARIABLE", variable)));
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        let shared = nodes.filter_map(|node| match &node.operator {
+            Operator::Project { arguments, .. } => QueryArgument::shared_function(arguments),
+            _ => None,
+        });
+        // The shared function returns the variable to every row.
+        let returned = shared.map(|id| &plan.functions[id.0 as usize].body.instructions);
+        let returned = returned
+            .flatten()
+            .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
+        assert_eq!(returned, passed, "{variable}");
+    }
+}
+
+#[test]
 fn a_value_that_rows_share_keeps_the_guard_of_a_wish() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument};
     let (_, plan) = accepted(&request(
@@ -8313,7 +8347,7 @@ export default pattern((s:PatternState<State>)=>({count:count(s)}));
 fn a_lookup_that_reads_every_row_gets_a_notice() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
-interface Item { name:string; count:number; done:boolean; kind:"a"|"b"; next?:Item }
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"|"c"; next?:Item }
 interface Other { first:"a"; same:"b"|"a" }
 interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
 interface Event { name:string; maybe?:string; row:Item; other?:Item; kinds:Other }
@@ -8357,6 +8391,7 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.filter((r)=>r.done)", Some(tests)),
         ("s.items.filter((r)=>r.name===r.kind)", Some(tests)),
         ("s.items.filter((r)=>r.name===r.kind.trim())", Some(tests)),
+        ("s.items.filter((r)=>r.name.trim()===e.name)", Some(tests)),
         ("s.items.find((r)=>r.next===undefined)", Some(absent)),
         ("s.items.find((r,i)=>r.name===e.name)", Some(form)),
         (
@@ -8373,6 +8408,7 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
         ("s.items.find((r)=>r===e.other)", Some(missing)),
         ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
+        ("s.items.find((r)=>r.name===e.kinds.same)", Some(own_type)),
         ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),
     ] {
         let response = compile_in_process(&request(&source.replace("CALL", call)));

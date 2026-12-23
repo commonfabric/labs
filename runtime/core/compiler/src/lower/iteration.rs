@@ -9,8 +9,6 @@ enum Lookup {
     Index(Value),
     /// Every row is read, for the reason given.
     Scan(&'static str),
-    /// The collection is not one of stored rows.
-    Other,
 }
 
 /// Whether a value is only read, from what the handler holds or from one row.
@@ -722,37 +720,30 @@ impl<'a> Lower<'a, '_> {
         let slot = &self.state[source];
         let relation = slot.relation;
         let rel = &self.plan.relations[&relation];
-        if !matches!(rel.source, RelationSource::Stored)
-            || self.plan.inputs[&slot.input].wish.is_some()
-        {
-            return Ok(Lookup::Other);
-        }
-        let Ok(body) = self.graph.callback(&f.file, call) else {
-            return Ok(Lookup::Scan(SCAN_FORM));
-        };
+        let body = self.graph.callback(&f.file, call)?;
         let [param] = body.params.items.as_slice() else {
             return Ok(Lookup::Scan(SCAN_FORM));
         };
         // The parameter is the row, or it names the row's fields.
         let mut row = None;
         let mut names = Map::new();
-        match &param.pattern {
-            BindingPattern::BindingIdentifier(id) => row = id.symbol_id.get(),
-            BindingPattern::ObjectPattern(object) if object.rest.is_none() => {
-                for property in &object.properties {
-                    // A default gives an absent field a value, which no index holds.
-                    let symbol = match &property.value {
-                        BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
-                        _ => None,
-                    };
-                    let name = property.key.static_name().filter(|_| !property.computed);
-                    let (Some(name), Some(symbol)) = (name, symbol) else {
-                        return Ok(Lookup::Scan(SCAN_FORM));
-                    };
-                    names.insert(symbol, name.to_string());
-                }
+        if let BindingPattern::BindingIdentifier(id) = &param.pattern {
+            row = id.symbol_id.get();
+        } else if let BindingPattern::ObjectPattern(object) = &param.pattern
+            && object.rest.is_none()
+        {
+            for property in &object.properties {
+                // A default gives an absent field a value, which no index holds.
+                let symbol = match &property.value {
+                    BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                    _ => None,
+                };
+                let name = property.key.static_name().filter(|_| !property.computed);
+                let (Some(name), Some(symbol)) = (name, symbol) else {
+                    return Ok(Lookup::Scan(SCAN_FORM));
+                };
+                names.insert(symbol, name.to_string());
             }
-            _ => return Ok(Lookup::Scan(SCAN_FORM)),
         }
         let (Some(test), [_]) = (body.returned(), body.body.statements.as_slice()) else {
             return Ok(Lookup::Scan(SCAN_FORM));
@@ -1455,10 +1446,12 @@ impl<'a> Lower<'a, '_> {
         if !f.pure
             && matches!(name.as_str(), "find" | "filter" | "some")
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
-            && self
-                .state
-                .get(&source)
-                .is_some_and(|slot| slot.field.is_none())
+            && self.state.get(&source).is_some_and(|slot| {
+                let stored = &self.plan.relations[&slot.relation].source;
+                slot.field.is_none()
+                    && matches!(stored, RelationSource::Stored)
+                    && self.plan.inputs[&slot.input].wish.is_none()
+            })
         {
             match self.keyed_read(f, c, &source, name != "filter")? {
                 Lookup::Index(result) if name == "some" => {
@@ -1470,7 +1463,6 @@ impl<'a> Lower<'a, '_> {
                 }
                 Lookup::Index(result) => return Ok(result),
                 Lookup::Scan(reason) => scan = Some(reason),
-                Lookup::Other => {}
             }
         } else if !f.pure
             && matches!(name.as_str(), "find" | "filter" | "some")
