@@ -2802,6 +2802,10 @@ impl SpaceInstance {
                     Err(AdminError::Save(reason)) => {
                         EventOutcome::Refused(RefusalReason::class(reason.class()))
                     }
+                    // Nothing of the step remains (STORE-83).
+                    Err(AdminError::Store(Error::WalBudgetExceeded)) => {
+                        EventOutcome::Refused(RefusalReason::CommitPages)
+                    }
                     Err(other) => {
                         self.fenced = true;
                         return Err(other);
