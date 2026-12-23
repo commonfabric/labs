@@ -15044,7 +15044,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     #[derive(Clone, Copy)]
-    enum EngineCase {
+    pub(in crate::directory) enum EngineCase {
         Publish,
         Panic,
         Fail(&'static str),
