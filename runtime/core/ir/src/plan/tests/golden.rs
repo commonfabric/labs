@@ -26,14 +26,45 @@ fn plans() -> [(&'static str, Plan); 2] {
 }
 
 /// Adds to a generated plan the wire forms that few plans use. These are the
-/// input and interface extensions, presence and collaborative text fields,
-/// room reads, blobs and guest event arguments.
+/// JSON shapes, input and interface extensions, presence and collaborative
+/// text fields, room reads, blobs, the names in a component property and guest
+/// event arguments.
 fn extended() -> Plan {
     let mut plan = generated_plan(1);
     plan.debug = Some(debug_info());
     let executable = &mut plan.executable;
     let blob = TypeId(executable.types.len() as u32);
     executable.types.push(TypeDef::Blob);
+
+    let shape = ConstantId(0);
+    let named = |name: &str| JsonField {
+        name: name.into(),
+        shape,
+    };
+    executable.constants.extend(
+        [
+            JsonShape::Scalar,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+            JsonShape::Array { element: shape },
+            JsonShape::Optional { value: shape },
+            JsonShape::Record {
+                fields: vec![named("a"), named("b")],
+            },
+            JsonShape::Tuple {
+                elements: vec![shape; 2],
+            },
+            JsonShape::Union {
+                cases: vec![shape; 2],
+            },
+            JsonShape::Tagged {
+                tag: "kind".into(),
+                cases: vec![shape; 2],
+            },
+        ]
+        .map(|shape| Constant::Json { ty: blob, shape }),
+    );
 
     let input = executable.inputs.get_mut(&InputId(1)).unwrap();
     input.wish = Some(WishSpec {
@@ -101,9 +132,35 @@ fn extended() -> Plan {
             sink: SinkClass::BlobSource,
         },
     );
-    let TemplateNode::Element { events, .. } = &mut template.root else {
+    let TemplateNode::Element {
+        attributes, events, ..
+    } = &mut template.root
+    else {
         panic!("expected an element");
     };
+    let shape = |name: &str, kind: &str, fields| ValueShape {
+        name: name.into(),
+        kind: kind.into(),
+        fields,
+    };
+    attributes.insert(
+        "theme".into(),
+        Attribute::Named {
+            hole: HoleId(0),
+            shape: Box::new(shape(
+                "",
+                "record",
+                vec![
+                    shape("accent", "optional", vec![shape("", "string", vec![])]),
+                    shape(
+                        "density",
+                        "literal",
+                        vec![shape("compact", "string", vec![])],
+                    ),
+                ],
+            )),
+        },
+    );
     events.insert(
         "select".into(),
         EventBinding {

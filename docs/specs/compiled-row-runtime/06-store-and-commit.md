@@ -376,7 +376,12 @@ bounded (CORE-111), so the time one batch can take is bounded.
   new `signers` rows (STORE-86), updated `upstream_watermarks` rows
   (STORE-87), policy and grant records, outbox rows, and the new positions.
   It is one transaction with one sync. Space-partition rows and
-  user-partition rows of one event never commit apart.
+  user-partition rows of one event never commit apart. Wherever these
+  modules count one sync for a transaction, one case may add a second. When
+  a checkpoint (STORE-52) has copied the whole write-ahead log into the
+  database, the next transaction restarts the log, and SQLite may sync the
+  log's new header before it syncs the transaction's own frames. The binding
+  counts both syncs (STORE-54).
 - **STORE-83.** The size of one commit is bounded, and the bound is set
   from the largest event: a batch that holds one event of the largest
   size, whose handler stores what the event carries, commits. Its bytes
@@ -873,7 +878,9 @@ after the database is closed and reopened.
   rule firings are identical.
 - **T-STORE-2. Counts at commit.** One hundred queued events perform one
   transaction and one sync, and so does the first batch after a park and a
-  wake. The count is taken for the batch as a whole:
+  wake. Either batch may take a second sync if it restarts the write-ahead
+  log (STORE-26), and never a third. The count is taken for the batch as a
+  whole:
   the rows it writes to relation tables equal the sum of its handlers' own
   writes, and beside them it writes one log record in all and one `events`
   row for each event. Index entries and change-index entries are counted

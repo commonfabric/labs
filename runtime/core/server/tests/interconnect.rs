@@ -28,6 +28,7 @@ use std::{
 use commonfabric_core_abi::{
     Core,
     describe::{Describe, Described},
+    resolve::{Resolve, Resolved, ResolvedMessage},
     session::{ClientKind, Open, Refused},
 };
 use commonfabric_core_exec::{
@@ -1423,6 +1424,7 @@ async fn only_a_space_the_gate_refuses_is_evicted() {
     let mut route = Route::open(&connection, 1, 10, 1).await;
     let target = (id(10), created(&mut route, 10).await);
     commit(&mut route, target, 1, grant(3)).await;
+    #[cfg(target_os = "linux")]
     let data = &host.own_files(10)[1];
     #[cfg(target_os = "linux")]
     let open = open_files(data);
@@ -3988,4 +3990,350 @@ export const Page = pattern((_s:PatternState<{}>)=>({
     }
 
     host.stop().await;
+}
+
+/// Creates space `n` whose root is an instance of `source`. Returns the
+/// stream it used, the space's own instance and the root.
+async fn installed(connection: &quinn::Connection, n: u8, source: &str) -> (Route, Target, Target) {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+    };
+    use commonfabric_core_compiler::PlanLock;
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_ir::plan::LineageId;
+
+    let lineage = LineageId([n; 32]);
+    let mut route = Route::open(connection, 1, n, 1).await;
+    let mut genesis = Create::decode(&create(n)).unwrap();
+    genesis.genesis.root = Some(lineage);
+    genesis.genesis.sign(&key(n)).unwrap();
+    let reply = route.exchange(genesis.encode().unwrap()).await;
+    let Some(Created {
+        result: CreateResult::Created { space_instance, .. },
+        ..
+    }) = Created::decode(&reply)
+    else {
+        panic!("Create refused")
+    };
+    let target = (id(n), space_instance);
+
+    let lineage_text = lineage.0.iter().map(|b| format!("{b:02x}")).collect();
+    let save = SourceMessage::SavePattern {
+        request_id: 2,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(
+                PlanLock::new(lineage_text)
+                    .unwrap()
+                    .to_json()
+                    .unwrap()
+                    .into_bytes(),
+            ),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::First),
+        ..Default::default()
+    })
+    .unwrap();
+    let saved = SourceMessage::decode(&route.exchange(save).await);
+    assert!(
+        matches!(
+            saved,
+            Some(SourceMessage::SavePatternResult {
+                result: SaveResult::Accepted { .. },
+                ..
+            })
+        ),
+        "{saved:?}"
+    );
+
+    let arguments = commonfabric_core_abi::space::arguments(
+        &[
+            (1, call::Value::Bytes(lineage.0.to_vec())),
+            (2, call::Value::Record(Default::default())),
+            (3, call::Value::Bool(true)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut route,
+        &EventMessage {
+            space: target.0.to_vec(),
+            instance: target.1.to_vec(),
+            handler: SpaceVerbId::Instantiate as u32,
+            client_event_id: vec![79; 32],
+            plan: None,
+            created_at_ms: now() as f64,
+            arguments,
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        },
+    )
+    .await;
+    let Outcome::Committed { allocations } = &frame.outcomes[0].kind else {
+        panic!("expected committed instance: {frame:?}");
+    };
+    let root = (target.0, allocations.as_slice().try_into().unwrap());
+    (route, target, root)
+}
+
+/// A person's Home in space 10, whose `addProfile` takes a reference to the
+/// profile in space 11, as the browser shell's last step in creating one does.
+struct ProfileSpaces {
+    host: Host,
+    home: Target,
+    profile: Target,
+}
+
+/// One of a router's client sessions, as its streams' headers state it.
+#[derive(Clone, Copy)]
+struct ClientSession<'a> {
+    router: &'a quinn::Connection,
+    session_id: [u8; 16],
+    principal: u8,
+}
+
+impl ClientSession<'_> {
+    async fn open(self, (space_id, _): Target) -> Route {
+        let header = StreamOpenHeader {
+            session_id: self.session_id,
+            principal: PrincipalId(id(self.principal)),
+            space: MlDsa65Did::from_digest(space_id),
+            target_epoch: 1,
+            binding: None,
+            extensions: Default::default(),
+        };
+        let (mut send, recv) = self.router.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        Route { send, recv }
+    }
+}
+
+impl ProfileSpaces {
+    const HOME: &'static str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Profile = {name:string};
+type State = {profiles:Default<{target:InstanceRef<Profile>}[], []>};
+const addProfile = handler<{target:InstanceRef<Profile>}, State>(
+    ({target},s)=>{s.profiles.push({target});});
+export const Home = pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), count:s.profiles.length
+}));
+"#;
+    const PROFILE: &'static str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Profile = pattern((s:PatternState<{name:Default<string,"Ada">}>)=>({name:s.name}));
+"#;
+
+    /// Installs both spaces over `router`, and lets principal 2 read the
+    /// profile.
+    async fn install(host: Host, router: &quinn::Connection) -> Self {
+        for n in [10, 11] {
+            host.gate.open(space(n).as_str(), 1);
+        }
+        let (_, _, home) = installed(router, 10, Self::HOME).await;
+        let (mut route, space, profile) = installed(router, 11, Self::PROFILE).await;
+        commit(&mut route, space, 3, grant(2)).await;
+        Self {
+            host,
+            home,
+            profile,
+        }
+    }
+
+    /// Looks the profile up on `route`, which must find it.
+    async fn look_up(&self, route: &mut Route) {
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            self.host.http,
+            did(&self.profile.0),
+            self.profile
+                .1
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let request = Resolve {
+            request_id: 5,
+            address,
+        };
+        let reply = route.exchange(request.encode().unwrap()).await;
+        let result = ResolvedMessage::decode(&reply).unwrap().result;
+        assert!(matches!(result, Resolved::Found { .. }), "{result:?}");
+    }
+
+    /// Sends Home the profile's reference on `route` as client event `n`.
+    async fn add_profile(&self, route: &mut Route, n: u8) -> Outcome {
+        use commonfabric_core_protocol::{
+            argument::{Argument, encode_arguments},
+            describe::Type,
+        };
+        let describe = Describe {
+            request_id: 3,
+            space: self.home.0,
+            instance: self.home.1,
+        };
+        let home = Described::decode(&route.exchange(describe.encode().unwrap()).await).unwrap();
+        let verb = home
+            .exports
+            .iter()
+            .find(|e| e.name == "addProfile")
+            .unwrap();
+        let Some(Type::Record(fields)) = &verb.event else {
+            panic!("{verb:?}")
+        };
+        let target = Argument::ExternalInstance {
+            space: self.profile.0,
+            instance: self.profile.1,
+        };
+        let event = EventMessage {
+            space: self.home.0.to_vec(),
+            instance: self.home.1.to_vec(),
+            handler: verb.id,
+            client_event_id: vec![n; 32],
+            plan: Some(home.plan_hash.0),
+            created_at_ms: now() as f64,
+            arguments: encode_arguments(&[(fields[0].id, target)].into()).unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        };
+        invoke(route, &event).await.outcomes.remove(0).kind
+    }
+}
+
+fn assert_not_found(outcome: &Outcome, case: &str) {
+    assert!(
+        matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{case}: {outcome:?}"
+    );
+}
+
+/// A router splits one client session into a stream for each space, so a
+/// reference the client received from one space reaches another space on a
+/// different stream. The host accepts it there from that session alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_crosses_only_between_streams_of_one_routed_session() {
+    let host = Host::start().await;
+    let (_endpoint, router) = host.router().await;
+    // The routers' certificates name them alike, as a fleet's may.
+    let (_other_endpoint, other_router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+
+    let client = ClientSession {
+        router: &router,
+        session_id: [50; 16],
+        principal: 1,
+    };
+    let mut profile = client.open(spaces.profile).await;
+    let mut home = client.open(spaces.home).await;
+    // Nothing has sent this session the profile yet.
+    assert_not_found(&spaces.add_profile(&mut home, 1).await, "before the lookup");
+    spaces.look_up(&mut profile).await;
+
+    for (n, case, other) in [
+        (
+            2,
+            "another session of the same person",
+            ClientSession {
+                session_id: [51; 16],
+                ..client
+            },
+        ),
+        (
+            3,
+            "the same session identifier from another router",
+            ClientSession {
+                router: &other_router,
+                ..client
+            },
+        ),
+    ] {
+        let mut home = other.open(spaces.home).await;
+        assert_not_found(&spaces.add_profile(&mut home, n).await, case);
+    }
+
+    // Another person's stream found the profile under the same identifier.
+    let shared_id = [52; 16];
+    let mut theirs = ClientSession {
+        session_id: shared_id,
+        principal: 2,
+        ..client
+    }
+    .open(spaces.profile)
+    .await;
+    spaces.look_up(&mut theirs).await;
+    let mut ours = ClientSession {
+        session_id: shared_id,
+        ..client
+    }
+    .open(spaces.home)
+    .await;
+    assert_not_found(
+        &spaces.add_profile(&mut ours, 4).await,
+        "another person's session",
+    );
+
+    // A zero identifier names no session, so its streams share nothing.
+    let unnamed = ClientSession {
+        session_id: [0; 16],
+        ..client
+    };
+    let mut unnamed_profile = unnamed.open(spaces.profile).await;
+    spaces.look_up(&mut unnamed_profile).await;
+    let mut unnamed_home = unnamed.open(spaces.home).await;
+    assert_not_found(
+        &spaces.add_profile(&mut unnamed_home, 5).await,
+        "a zero session identifier",
+    );
+
+    let added = spaces.add_profile(&mut home, 6).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    spaces.host.stop().await;
+}
+
+/// A session's references last while it has a stream open, and a later
+/// session that reuses its identifier starts with none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_sessions_references_end_with_its_last_stream() {
+    let host = Host::start().await;
+    // Streams then hold receivers of the gate's `silent` channel, which
+    // closes once the host has dropped every session.
+    host.gate.muted.store(true, Ordering::SeqCst);
+    let (_endpoint, router) = host.router().await;
+    let spaces = ProfileSpaces::install(host, &router).await;
+    let client = ClientSession {
+        router: &router,
+        session_id: [60; 16],
+        principal: 1,
+    };
+
+    let mut home = client.open(spaces.home).await;
+    let mut profile = client.open(spaces.profile).await;
+    spaces.look_up(&mut profile).await;
+    drop(profile);
+    let added = spaces.add_profile(&mut home, 1).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+
+    drop(home);
+    timeout(socket::LIMIT, spaces.host.gate.silent.closed())
+        .await
+        .unwrap();
+    let mut home = client.open(spaces.home).await;
+    assert_not_found(
+        &spaces.add_profile(&mut home, 2).await,
+        "a reused session identifier",
+    );
+    spaces.host.stop().await;
 }

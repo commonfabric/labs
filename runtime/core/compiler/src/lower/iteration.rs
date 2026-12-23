@@ -1294,6 +1294,9 @@ impl<'a> Lower<'a, '_> {
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
             }
+            (Ty::Builtin(owner), "parse" | "stringify") if owner == "JSON" => {
+                return self.json(f, c, args[0], name == "parse");
+            }
             (Ty::Builtin(owner), "isFinite" | "isInteger" | "isNaN" | "isSafeInteger")
                 if owner == "Number" =>
             {

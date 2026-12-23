@@ -26,6 +26,7 @@ pub mod export;
 pub mod faults;
 pub mod home;
 mod hub;
+mod init;
 mod inline;
 pub mod private;
 mod run;
