@@ -32,6 +32,8 @@ function twice(n: number): number { return n * 2; }"#;
         r#"const found = text.match(/(?<key>a)=(?<value>b)?/);
            s.text = (found?.groups?.key ?? "") + (found?.groups?.value ?? "") + (found?.input ?? "");"#,
         "const found = text.match(/(?<key>a)/); if (found?.groups) s.text = found.groups.key;",
+        "const found = text.match(/(a)?b/); if (found?.[1] === \"a\") s.text = found[0];",
+        "const found = text.match(/(a)?b/); if (found?.at(1)) s.size = found.index;",
         "s.texts = text.match(WORDS) || [];",
         "s.texts = [...text.matchAll(/(a)(b)?/g)].map((found) => found[1] + (found[2] ?? found[0]));",
         "for (const found of text.matchAll(/(a)/g)) s.text += found[1];",
@@ -60,11 +62,11 @@ fn a_read_that_no_match_can_answer_is_refused_with_its_reason() {
     for (body, reason) in [
         (
             r#"s.text = text.match(/(a)/)?.[2] ?? "";"#,
-            "the regular expression has 1 groups",
+            "the regular expression has no group 2",
         ),
         (
             r#"s.text = text.match(/(a)/)?.at(-1) ?? "";"#,
-            "read a group of a match by a constant number",
+            "the regular expression has no group -1",
         ),
         (
             r#"s.text = text.match(/(a)/)?.[n] ?? "";"#,

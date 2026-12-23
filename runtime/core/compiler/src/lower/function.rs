@@ -1708,7 +1708,14 @@ impl<'a> Lower<'a, '_> {
             {
                 self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
             }
-            Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "length"
+                    && !matches!(
+                        self.graph
+                            .checked(&f.file, m.object.get_inner_expression().span())?,
+                        Ty::Match(_)
+                    ) =>
+            {
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self

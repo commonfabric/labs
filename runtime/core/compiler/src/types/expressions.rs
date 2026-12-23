@@ -367,6 +367,21 @@ impl<'a> Checker<'a, '_> {
                     {
                         let v = self.expr(y, None)?;
                         self.refine(x, &v, yes == (b.operator.as_str() == "==="))?;
+                    } else if let Expression::ChainExpression(chain) = x {
+                        let v = self.expr(y, None)?;
+                        let absent = matches!(
+                            v,
+                            T::Undefined
+                                | T::Null
+                                | T::Optional(_)
+                                | T::Nullable(_)
+                                | T::Available(_)
+                                | T::Opaque
+                        );
+                        let equal = yes == (b.operator.as_str() == "===");
+                        if equal && !absent || !equal && v == T::Undefined {
+                            self.narrow_chain(chain)?;
+                        }
                     }
                 }
             }
@@ -412,6 +427,11 @@ impl<'a> Checker<'a, '_> {
                     self.flow.facts.insert(k, narrowed);
                 }
             }
+            Expression::ChainExpression(chain) => {
+                if yes {
+                    self.narrow_chain(chain)?;
+                }
+            }
             _ => {
                 if yes && let Some(p) = self.path(e) {
                     let ty = self.expr(e, None)?;
@@ -423,6 +443,36 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+
+    /// Narrows what an optional chain read, after a test that found a value:
+    /// the receivers of its `?.` and its last field.
+    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>) -> Result<()> {
+        let (member, field) = match &chain.expression {
+            ChainElement::CallExpression(call) => (call.callee.as_member_expression(), false),
+            element => (element.as_member_expression(), true),
+        };
+        let Some(member) = member else {
+            return Ok(());
+        };
+        for link in crate::frontend::chain_links(member) {
+            if link.optional() {
+                self.narrow(link.object(), true)?;
+            }
+        }
+        if field
+            && let Some((root, mut fields)) = self.path(member.object())
+            && let Some((_, name)) = member.static_property_info()
+        {
+            let object = self.expr(member.object(), None)?;
+            let ty = self.read_member(member, object, false)?;
+            if matches!(ty, T::Optional(_) | T::Nullable(_)) {
+                fields.push(name.to_owned());
+                self.flow.facts.insert((root, fields), ty.present());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn member(&mut self, obj: Ty, name: &str, s: Span) -> Result<Ty> {
         self.step(|c| {
             if let Some(f) = obj.fields().and_then(|fs| fs.get(name)) {

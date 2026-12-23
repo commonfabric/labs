@@ -127,15 +127,6 @@ impl<'a> Checker<'a, '_> {
             .parse()
             .ok()
             .and_then(|index| group_type(groups, index))
-            .ok_or_else(|| {
-                self.error(
-                    s,
-                    &format!(
-                        "the regular expression has {} groups, so its match has no text at \
-                         {number}",
-                        groups.len()
-                    ),
-                )
-            })
+            .ok_or_else(|| self.error(s, &format!("the regular expression has no group {number}")))
     }
 }
