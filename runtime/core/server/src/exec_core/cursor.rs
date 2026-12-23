@@ -577,7 +577,7 @@ pub(crate) fn handler(
 pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
     let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
     let mut relations = sources(plan, &query.inputs)?;
-    relations.extend(markers(plan, query.dependencies(plan).1)?);
+    relations.extend(markers(plan, query.dependencies(plan).functions)?);
     relations.insert(RelationId(rule.0));
     Some(Named {
         posting_query: None,
