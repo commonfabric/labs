@@ -115,6 +115,36 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
 }
 
 #[test]
+fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<{ step: number }, List>(({ step }, s) => {
+        let text = "";
+        for (let i = 0; i < 4; i += step) {
+            if (text === "xx") break;
+            text += "x";
+        }
+        while (step === 0) {}
+        s.draft = text;
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = edit(s);
+        return { [UI]: <button onClick={() => change({ step: STEP })}>{s.draft}</button> };
+    });
+    "#;
+    for (step, draft) in [("1", Some("xx")), ("3", Some("xx")), ("5", Some("x")), ("0", None)] {
+        let (mut core, instance) = mount_draft(&source.replace("STEP", step), |_| {});
+        let submission = core.submit_with(click(instance), 2., Ok);
+        match draft {
+            Some(draft) => assert_draft(submission.unwrap(), draft),
+            None => assert_eq!(submission.err(), Some(Refusal::Refused)),
+        }
+    }
+}
+
+#[test]
 fn switching_a_null_branch_replaces_the_buttons_and_their_bindings() {
     let source = r#"
         import { handler, pattern, type PatternState, type Default, type PerSession, UI }

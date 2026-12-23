@@ -1205,3 +1205,84 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert!(failure.detail.contains(expected), "{report}");
     }
 }
+
+const TASKS: &str = r#"import {handler, pattern, type Default, type PatternState, UI} from "@commonfabric/pattern-language";
+type Task = { title: string; size: number; done: boolean };
+type State = { tasks: Default<Task[], []>; note: Default<string, ""> };
+const add = handler<{ title: string; size: number }, State>(({ title, size }, s) => {
+  s.tasks.push({ title, size, done: false });
+});
+// Finishes tasks in order until the next one does not fit.
+const work = handler<{ hours: number }, State>(({ hours }, s) => {
+  let left = hours;
+  for (const task of s.tasks) {
+    if (task.done) continue;
+    if (task.size > left) break;
+    task.done = true;
+    left -= task.size;
+  }
+  s.note = `${left} left`;
+});
+const count = handler<{ step: number }, State>(({ step }, s) => {
+  s.note = "started";
+  let n = 0;
+  while (n < 10) n += step;
+  s.note = `${n}`;
+});
+function bar(size: number): string {
+  let text = "";
+  for (let i = 0; ; i++) {
+    if (i === size) break;
+    if (i % 2 === 1) continue;
+    text += "=";
+  }
+  do { text += "|"; } while (text.length < 3);
+  return text;
+}
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), work: work(s), count: count(s), note: s.note,
+  done: s.tasks.filter(task => task.done).map(task => ({ title: task.title })),
+  [UI]: <ul role="group" aria-label="Sizes">{s.tasks.map(task => <li>{bar(task.size)}</li>)}</ul>,
+}));"#;
+
+#[test]
+fn a_handler_and_a_view_repeat_and_leave_loops() {
+    let tests = r#"import {control, test} from "@commonfabric/pattern-language/test";
+import Tasks from "./main.tsx";
+export const loops = test("loops", t => {
+  const ada = t.owner("Ada");
+  const app = Tasks({});
+  return [
+    ada.sends(app.add, { title: "fig", size: 2 }),
+    ada.sends(app.add, { title: "plum", size: 5 }),
+    ada.sends(app.add, { title: "pear", size: 1 }),
+    ada.sees(control("group", "Sizes").textContent, "=||===|=||"),
+    ada.sends(app.work, { hours: 4 }),
+    ada.sees(app.done, [{ title: "fig" }]),
+    ada.sees(app.note, "2 left"),
+    ada.sends(app.work, { hours: 9 }),
+    ada.sees(app.done, [{ title: "fig" }, { title: "plum" }, { title: "pear" }]),
+    ada.sees(app.note, "3 left"),
+    ada.sends(app.count, { step: 4 }),
+    ada.sees(app.note, "12"),
+  ];
+});"#;
+    let report = list_test(TASKS, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn an_endless_loop_uses_up_the_fuel_and_changes_nothing() {
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import Tasks from "./main.tsx";
+export const endless = test("endless", t => {
+  const ada = t.owner("Ada");
+  const app = Tasks({});
+  return [
+    ada.sends(app.count, { step: 0 }).refused("budget"),
+    ada.sees(app.note, ""),
+  ];
+});"#;
+    let report = list_test(TASKS, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
