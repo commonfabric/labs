@@ -4,6 +4,44 @@ use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::Projection::{Element, Field};
 
+/// How a call in a handler selects rows of a collection.
+enum Lookup {
+    Index(Value),
+    /// Every row is read, for the reason given.
+    Scan(&'static str),
+    /// The collection is not one of stored rows.
+    Other,
+}
+
+/// Whether a value is only read, from what the handler holds or from one row.
+/// Such a value costs the same at any size of the collection.
+fn reads_held_values(instructions: &[Instruction]) -> bool {
+    instructions.iter().all(|i| match &i.operation {
+        Operation::Constant { .. }
+        | Operation::LocalGet { .. }
+        | Operation::RecordGet { .. }
+        | Operation::RowGet { .. }
+        | Operation::RowResolve { .. }
+        | Operation::FieldGet { .. }
+        | Operation::OptionalIsSome { .. }
+        | Operation::OptionalGet { .. }
+        | Operation::Context { .. }
+        | Operation::ContextNumber { .. } => true,
+        // The value of an optional that the checker knows to be present.
+        Operation::If { yes, no, .. } => {
+            no.body.exit == Exit::InvalidValue && reads_held_values(&yes.body.instructions)
+        }
+        _ => false,
+    })
+}
+
+const SCAN_TESTS: &str =
+    "An index serves only fields compared by `===` with a value from outside the row.";
+const SCAN_OTHERS: &str = "An index serves only fields compared by `===` with a value from outside the row. Give those tests a `filter` of their own, and apply the others to its result.";
+const SCAN_KEY: &str = "Assign the value that a field is compared with to a `const` before the call, so that an index can serve it.";
+const SCAN_TYPES: &str = "An index serves only values of the field's own type.";
+const SCAN_OPTIONAL: &str = "Handle the case that the compared value is `undefined` before the call, so that an index can serve it.";
+
 pub(super) struct ComparatorArray<'f> {
     caller: &'f mut Frame,
     array: &'f Value,
@@ -627,21 +665,30 @@ impl<'a> Lower<'a, '_> {
             .eq([receiver.span.start])
     }
 
-    /// Recognizes a conjunction of stored columns and already held values.
-    /// Evaluating a call or an indexed expression before the scan could
-    /// introduce a fault on an empty collection.
+    /// Recognizes a conjunction of `===` tests between stored columns and
+    /// values that the handler can read without the row. It reads those values
+    /// once, before the lookup, so also when the collection is empty. A call or
+    /// a computed value stays inside the test, because it could fault there.
     fn keyed_read(
         &mut self,
         f: &mut Frame,
         call: &'a CallExpression<'a>,
         source: &str,
         first: bool,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Lookup> {
+        let slot = &self.state[source];
+        let relation = slot.relation;
+        let rel = &self.plan.relations[&relation];
+        if !matches!(rel.source, RelationSource::Stored)
+            || self.plan.inputs[&slot.input].wish.is_some()
+        {
+            return Ok(Lookup::Other);
+        }
         let Ok(body) = self.graph.callback(&f.file, call) else {
-            return Ok(None);
+            return Ok(Lookup::Scan(SCAN_TESTS));
         };
         let [param] = body.params.items.as_slice() else {
-            return Ok(None);
+            return Ok(Lookup::Scan(SCAN_TESTS));
         };
         // The parameter is the row, or it names the row's fields.
         let mut row = None;
@@ -657,26 +704,18 @@ impl<'a> Lower<'a, '_> {
                             .get_binding_identifier()
                             .and_then(|id| id.symbol_id.get()),
                     ) else {
-                        return Ok(None);
+                        return Ok(Lookup::Scan(SCAN_TESTS));
                     };
                     names.insert(symbol, name.to_string());
                 }
             }
-            _ => return Ok(None),
+            _ => return Ok(Lookup::Scan(SCAN_TESTS)),
         }
         let Some(test) = body.returned() else {
-            return Ok(None);
+            return Ok(Lookup::Scan(SCAN_TESTS));
         };
         if body.body.statements.len() != 1 {
-            return Ok(None);
-        }
-        let slot = &self.state[source];
-        let relation = slot.relation;
-        let rel = &self.plan.relations[&relation];
-        if !matches!(rel.source, RelationSource::Stored)
-            || self.plan.inputs[&slot.input].wish.is_some()
-        {
-            return Ok(None);
+            return Ok(Lookup::Scan(SCAN_TESTS));
         }
         let row_type = rel.row_type;
         let refs = &self.graph.sources[f.file.as_str()].refs;
@@ -715,6 +754,7 @@ impl<'a> Lower<'a, '_> {
         let mut tests = vec![test];
         let mut pairs = vec![];
         let mut fields = Set::new();
+        let mut others = false;
         let mut trace: Trace = [self.influence(
             f,
             source,
@@ -730,21 +770,20 @@ impl<'a> Lower<'a, '_> {
                 tests.extend([&and.right, &and.left]);
                 continue;
             }
-            let Expression::BinaryExpression(eq) = test.get_inner_expression() else {
-                return Ok(None);
+            let equal = match test.get_inner_expression() {
+                Expression::BinaryExpression(eq) if eq.operator.as_str() == "===" => {
+                    column(&eq.left)
+                        .map(|c| (c, &eq.right))
+                        .or_else(|| column(&eq.right).map(|c| (c, &eq.left)))
+                }
+                _ => None,
             };
-            if eq.operator.as_str() != "===" {
-                return Ok(None);
-            }
-            let Some(((name, field, def), value)) = column(&eq.left)
-                .map(|c| (c, &eq.right))
-                .or_else(|| column(&eq.right).map(|c| (c, &eq.left)))
+            let Some(((name, field, def), value)) =
+                equal.filter(|((_, id, _), _)| fields.insert(*id))
             else {
-                return Ok(None);
+                others = true;
+                continue;
             };
-            if !fields.insert(field) {
-                return Ok(None);
-            }
             let mut root = value.get_inner_expression();
             while let Expression::StaticMemberExpression(m) = root {
                 root = m.object.get_inner_expression();
@@ -757,7 +796,7 @@ impl<'a> Lower<'a, '_> {
             );
             // The callback's own parameter has no binding here.
             if !literal && self.binding(f, root).is_none() {
-                return Ok(None);
+                return Ok(Lookup::Scan(SCAN_KEY));
             }
             trace.insert(self.influence(
                 f,
@@ -767,6 +806,13 @@ impl<'a> Lower<'a, '_> {
                 def.write_ceiling.is_some(),
             ));
             pairs.push((field, value, def.ty.ty, literal));
+        }
+        if others {
+            return Ok(Lookup::Scan(if pairs.is_empty() {
+                SCAN_TESTS
+            } else {
+                SCAN_OTHERS
+            }));
         }
         let mut keys = vec![];
         let mut values = vec![];
@@ -783,26 +829,20 @@ impl<'a> Lower<'a, '_> {
             {
                 self.expected(&mut candidate, value, ty)?
             } else {
-                self.expr(&mut candidate, value)?
+                let read = self.expr(&mut candidate, value)?;
+                // The checker can know that a value is present although its
+                // declaration allows `undefined`.
+                let read_as = self.graph.checked(&f.file, value.span())?;
+                if matches!(read_as, Ty::Optional(_) | Ty::Undefined) {
+                    return Ok(Lookup::Scan(SCAN_OPTIONAL));
+                }
+                self.present(&mut candidate, read)?
             };
-            // The key is read once, before the lookup (LANG-126). It must not
-            // read a whole collection itself.
-            if bound.ty != ty
-                || candidate.block.instructions[start..].iter().any(|i| {
-                    !matches!(
-                        i.operation,
-                        Operation::Constant { .. }
-                            | Operation::LocalGet { .. }
-                            | Operation::RecordGet { .. }
-                            | Operation::RowGet { .. }
-                            | Operation::RowResolve { .. }
-                            | Operation::FieldGet { .. }
-                            | Operation::Context { .. }
-                            | Operation::ContextNumber { .. }
-                    )
-                })
-            {
-                return Ok(None);
+            if bound.ty != ty {
+                return Ok(Lookup::Scan(SCAN_TYPES));
+            }
+            if !reads_held_values(&candidate.block.instructions[start..]) {
+                return Ok(Lookup::Scan(SCAN_KEY));
             }
             values.push(bound.id);
             trace.extend(bound.trace);
@@ -820,7 +860,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.ty(TypeDef::Array { element })
         };
-        Ok(Some(f.push(
+        Ok(Lookup::Index(f.push(
             result,
             Operation::RowSeek {
                 relation,
@@ -1173,6 +1213,7 @@ impl<'a> Lower<'a, '_> {
             }
             _ => {}
         }
+        let mut scan = None;
         if !f.pure
             && matches!(name.as_str(), "find" | "filter" | "some")
             && let Some(Binding::Field(source)) = self.binding(f, m.object())
@@ -1180,16 +1221,19 @@ impl<'a> Lower<'a, '_> {
                 .state
                 .get(&source)
                 .is_some_and(|slot| slot.field.is_none())
-            && let Some(result) = self.keyed_read(f, c, &source, name != "filter")?
         {
-            if name != "some" {
-                return Ok(result);
+            match self.keyed_read(f, c, &source, name != "filter")? {
+                Lookup::Index(result) if name == "some" => {
+                    return Ok(f.push(
+                        bool_ty,
+                        Operation::OptionalIsSome { value: result.id },
+                        result.trace,
+                    ));
+                }
+                Lookup::Index(result) => return Ok(result),
+                Lookup::Scan(reason) => scan = Some(reason),
+                Lookup::Other => {}
             }
-            return Ok(f.push(
-                bool_ty,
-                Operation::OptionalIsSome { value: result.id },
-                result.trace,
-            ));
         }
         if !f.pure
             && matches!(name.as_str(), "find" | "findLast" | "includes")
@@ -1198,6 +1242,24 @@ impl<'a> Lower<'a, '_> {
             && let Some(value) = self.membership(f, c, &name, &source)?
         {
             return Ok(value);
+        }
+        if let Some(mut reason) = scan {
+            let method = &name;
+            if method == "find"
+                && let Some(row) = self.probe_target(&f.file, c, method)
+            {
+                let ty = self.graph.checked(&f.file, row.span())?;
+                reason = match ty {
+                    Ty::Optional(_) => SCAN_OPTIONAL,
+                    _ => SCAN_KEY,
+                };
+            }
+            self.notice(
+                &f.file,
+                c.span,
+                crate::LOOKUP_NOTICE,
+                &format!("This `{method}` reads every row of the collection. {reason}"),
+            );
         }
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";

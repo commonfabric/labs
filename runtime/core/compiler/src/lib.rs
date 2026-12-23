@@ -177,6 +177,9 @@ impl CompiledPlan {
     }
 }
 
+/// The rule that a notice names when a lookup in a handler reads every row.
+pub const LOOKUP_NOTICE: &str = "LANG-126";
+
 /// A source-only module or a type-only check has no executable.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompileResponse {
@@ -185,7 +188,8 @@ pub enum CompileResponse {
         bundle_hash: [u8; 32],
         analysis: Analysis,
         executable: Option<Box<CompiledPlan>>,
-        /// Source notices for the whole bundle, including type-only checks.
+        /// Source notices for the whole bundle. They are flow notices, also
+        /// after a type-only check, and lookups that no index serves.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<Diagnostic>,
     },

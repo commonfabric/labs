@@ -1000,7 +1000,19 @@ pub(crate) fn analyze_with(
         diagnostics.sort_by_key(|d| d.severity == crate::Severity::Notice);
         if stage == crate::Stage::Emit {
             match crate::lower::compile(graph, types, owners, &handlers) {
-                Ok(plan) => executable = plan.map(Box::new),
+                Ok(plan) => {
+                    let lowered = plan.iter().flat_map(|plan| {
+                        let links = plan.links.iter().flat_map(|link| &link.diagnostics);
+                        links.chain(&plan.diagnostics)
+                    });
+                    for notice in lowered.filter(|d| d.rule == crate::LOOKUP_NOTICE) {
+                        // A helper is lowered for each pattern that calls it.
+                        if !diagnostics.contains(notice) {
+                            diagnostics.push(notice.clone());
+                        }
+                    }
+                    executable = plan.map(Box::new)
+                }
                 Err(error) if error.rule == "D16" => return Err(vec![error]),
                 Err(error) => {
                     // A source error already names the binding and call path.

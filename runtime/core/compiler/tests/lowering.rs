@@ -8004,6 +8004,62 @@ export default pattern((s:PatternState<State>)=>({count:count(s)}));
 }
 
 #[test]
+fn a_lookup_that_reads_every_row_gets_a_notice() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { name:string; count:number; done:boolean; kind:"a"|"b"; next?:Item }
+interface State { items:Default<Item[],[]>; names:Default<string[],[]> }
+interface Event { name:string; maybe?:string; row:Item; other?:Item }
+const run=handler<Event,State>((e,s)=>{ const found=CALL; if (!found) throw new Error("None"); });
+export default pattern((s:PatternState<State>)=>({run:run(s)}));
+"#;
+    let tests = "An index serves only fields compared by `===` with a value from outside the row.";
+    let others = "Give those tests a `filter` of their own";
+    let constant = "Assign the value that a field is compared with to a `const`";
+    let missing = "Handle the case that the compared value is `undefined`";
+    let own_type = "An index serves only values of the field's own type.";
+    for (call, reason) in [
+        ("s.items.find((r)=>r.name===e.name)", None),
+        ("s.items.some((r)=>r.next===e.row)", None),
+        ("s.items.find((r)=>r===e.row)", None),
+        ("s.names.filter((n)=>n===e.name)", None),
+        (
+            "s.items.toSorted((a,b)=>a.count-b.count).find((r)=>r.done)",
+            None,
+        ),
+        ("s.items.filter((r)=>r.done)", Some(tests)),
+        ("s.items.some((r)=>r.count>e.row.count)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name||r.done)", Some(tests)),
+        ("s.items.find((r)=>r.name===e.name&&!r.done)", Some(others)),
+        ("s.items.find((r)=>r.name===e.name.trim())", Some(constant)),
+        ("s.items.find((r)=>r.name===e.maybe)", Some(missing)),
+        ("s.items.find((r)=>r===e.other)", Some(missing)),
+        ("s.items.find((r)=>r.kind===e.name)", Some(own_type)),
+        ("s.items.find((r)=>r.name===(e.maybe??''))", Some(constant)),
+    ] {
+        let response = compile_in_process(&request(&source.replace("CALL", call)));
+        let CompileResponse::Analyzed { diagnostics, .. } = response else {
+            panic!("{call}: {response:?}");
+        };
+        let found: Vec<_> = diagnostics
+            .iter()
+            .map(|d| (&*d.rule, &*d.message))
+            .collect();
+        match reason {
+            None => assert!(found.is_empty(), "{call}: {found:?}"),
+            Some(reason) => {
+                let [("LANG-126", message)] = found[..] else {
+                    panic!("{call}: {found:?}");
+                };
+                assert!(message.contains("reads every row"), "{call}: {message}");
+                assert!(message.contains(reason), "{call}: {message}");
+                assert_eq!(diagnostics[0].severity, Severity::Notice);
+            }
+        }
+    }
+}
+
+#[test]
 fn repeated_equality_columns_keep_the_full_predicate() {
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';

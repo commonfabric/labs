@@ -334,6 +334,23 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "name",
         ),
         (
+            name,
+            "({ key }, s) => {
+                const found = s.tasks.find((t) => t.name === key);
+                if (found === undefined) throw new Error(\"Missing\");
+                return s.tasks.filter((t) => t.parent === found).length;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                const found = s.tasks.find((t) => t.name === key);
+                return found === undefined ? 0 : s.tasks.filter((t) => t.owner === found.owner).length;
+            }",
+            "name",
+        ),
+        (
             "Task",
             "({ key }, s) => s.tasks.filter((t) => t.due === key.number).length",
             "task",
@@ -374,13 +391,14 @@ fn a_lookup_reads_only_the_rows_it_returns() {
             Err(_) => -1.,
         });
         // The people and the tasks refer to rows by half of their number.
+        let lookups = handler.matches("asks.").count();
         let two = ["t.owner", "t.parent"].iter().any(|n| handler.contains(n));
         let expected = if two { 2. } else { 1. };
         if found != [expected; 2]
             || runs[0].fuel_used != runs[1].fuel_used
-            || runs
-                .iter()
-                .any(|run| !run.observations.scans.is_empty() || run.observations.ranges.len() != 1)
+            || runs.iter().any(|run| {
+                !run.observations.scans.is_empty() || run.observations.ranges.len() != lookups
+            })
         {
             let fuel = runs.each_ref().map(|run| run.fuel_used);
             failed.push(format!("{handler}: found {found:?}, fuel {fuel:?}"));
