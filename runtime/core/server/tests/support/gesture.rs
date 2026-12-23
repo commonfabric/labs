@@ -405,26 +405,25 @@ impl Harness {
         // As in an installed root, an unbound wish has no column, and its
         // writable slot has one. A server refuses to install a root with a
         // required wish, so these tests leave out its slot as well.
+        let is_wish = |input| {
+            let input = commonfabric_core_ir::plan::InputId(input);
+            verified
+                .inputs
+                .get(&input)
+                .is_some_and(|def| def.wish.is_some())
+        };
+        let is_optional = |relation, field| {
+            let relation = commonfabric_core_ir::plan::RelationId(relation);
+            let field = commonfabric_core_ir::plan::FieldId(field);
+            verified.relations[&relation].fields[&field].ty.optional
+        };
         let required: Vec<_> = inputs
             .iter()
-            .filter(|&&[input, relation, field]| {
-                let def = &verified.relations[&commonfabric_core_ir::plan::RelationId(relation)];
-                verified
-                    .inputs
-                    .get(&commonfabric_core_ir::plan::InputId(input))
-                    .is_some_and(|def| def.wish.is_some())
-                    && !def.fields[&commonfabric_core_ir::plan::FieldId(field)]
-                        .ty
-                        .optional
-            })
+            .filter(|&&[input, relation, field]| is_wish(input) && !is_optional(relation, field))
             .map(|&[_, relation, field]| (relation, field))
             .collect();
         inputs.retain(|&[input, relation, field]| {
-            verified
-                .inputs
-                .get(&commonfabric_core_ir::plan::InputId(input))
-                .is_none_or(|def| def.wish.is_none())
-                && !required.contains(&(relation, field))
+            !is_wish(input) && !required.contains(&(relation, field))
         });
         let hash = write(&plan.plan_hash, &plan.plan_bytes);
         let assets = commonfabric_core_server::http::PlanAssets::with_libraries(
