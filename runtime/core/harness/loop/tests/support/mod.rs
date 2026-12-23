@@ -669,6 +669,10 @@ impl Provider for KitInstance {
         Box::pin(async {})
     }
 
+    fn holds_beyond_process(&self) -> bool {
+        true
+    }
+
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
