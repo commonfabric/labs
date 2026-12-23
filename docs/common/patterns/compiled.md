@@ -171,7 +171,9 @@ string.
 `undefined`. If you have to tell a missing row from a missing note, check the
 row first.
 
-A stored field cannot hold `null` yet. Use an optional field instead.
+A stored field cannot hold `null` yet. If a missing value can stand for `null`,
+store it in an optional field: `issue.closed = closed === null ? undefined :
+closed`. The stored field then no longer tells the two apart.
 
 ## Choose the lifetime and the readers
 

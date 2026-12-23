@@ -168,14 +168,17 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         v: Value,
     ) -> Result<Value> {
-        let span = e.get_inner_expression().span();
-        if !self.admits_null(v.ty)
-            || self
-                .graph
-                .checked(&f.file, span)
-                .map_or(true, Ty::admits_null)
-        {
+        if !self.admits_null(v.ty) {
             return Ok(v);
+        }
+        let span = e.get_inner_expression().span();
+        match self.graph.checked(&f.file, span) {
+            Ok(Ty::Null) if !self.is_null(v.ty) => {
+                let null = self.null_type();
+                return Ok(f.push(null, Operation::Null, v.trace));
+            }
+            Ok(ty) if !ty.admits_null() => {}
+            _ => return Ok(v),
         }
         self.map_optional(f, v, |this, f, value| this.not_null(f, value))
     }

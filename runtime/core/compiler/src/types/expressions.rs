@@ -36,13 +36,11 @@ impl<'a> Checker<'a, '_> {
                     (**t).clone()
                 }
             }
-            (T::Optional(t), T::Null) if matches!(**t, T::Nullable(_)) => {
-                if equal {
-                    T::Null
-                } else {
-                    t.present().optional()
-                }
-            }
+            (T::Optional(t), T::Null) if t.admits_null() => match &**t {
+                _ if equal => T::Null,
+                T::Null => T::Undefined,
+                t => t.present().optional(),
+            },
             (T::Union(parts), T::Literal(_)) => {
                 let keep: Vec<_> = parts
                     .iter()
@@ -807,7 +805,11 @@ impl<'a> Checker<'a, '_> {
                 if matches!((op, &a), ("||" | "??", T::Undefined) | ("||", T::Null)) {
                     b
                 } else if op == "??" {
-                    c.join(a.without_absence(), b, s)?
+                    match a {
+                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        // The fallback is never used.
+                        value => value,
+                    }
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
