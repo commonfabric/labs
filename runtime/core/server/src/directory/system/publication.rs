@@ -298,7 +298,7 @@ async fn startup_recognizes_the_plan_that_it_publishes() {
     let key = SigningKey::from_seed(&[12; 32]);
     let id = key.did().digest();
     let dir = open(root.path(), &key);
-    let earlier = edited(("    expire: expire(state),\n", ""));
+    let earlier = edited(("    reject: reject(state),\n", ""));
     publish_patterns(&dir, &key, &[&earlier]).unwrap();
     drop(dir);
     let dir = open(root.path(), &key);
@@ -340,7 +340,8 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
     let db = rusqlite::Connection::open(file).unwrap();
     for (change, key) in [
         (
-            "UPDATE release_statements SET statement=x'00' WHERE lineage=? AND release_number=1",
+            "UPDATE release_statements SET statement=x'00'
+             WHERE lineage=? AND release_number=x'0000000000000001'",
             PROPOSALS.plan.header.lineage.0,
         ),
         (

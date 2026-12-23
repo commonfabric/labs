@@ -350,13 +350,7 @@ impl Supplied {
 /// reviewed. Its gesture still signs a nonce from the server.
 #[test]
 fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
-    let verb = "    expire: expire(state),\n";
-    let source = PROPOSALS_SOURCE.replace(verb, &format!("{verb}    cancel: expire(state),\n"));
-    let earlier = Pattern::compile(
-        &[("main.tsx", &source)],
-        Some(PROPOSALS.plan.header.lineage.0),
-        BTreeMap::new(),
-    );
+    let earlier = publication::edited(("    expire: expire(", "    withdraw: expire("));
     let releases = [&*PROPOSALS, &earlier];
     assert_ne!(releases[0].hash(), releases[1].hash());
     let propose = releases.map(|pattern| Surface {
@@ -378,18 +372,16 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         .into(),
         ..Default::default()
     };
-    for pattern in releases {
+    for (pattern, last) in releases.into_iter().zip(["expire", "withdraw"]) {
         let view = |name| {
             let surface = policy.surface(pattern.hash(), pattern.verb(name), None);
             surface.unwrap().1
         };
         assert_eq!(view("propose"), None);
-        for name in ["approve", "reject", "expire"] {
+        for name in ["approve", "reject", last] {
             assert!(view(name).is_some(), "{name}");
         }
     }
-    let cancel = policy.surface(earlier.hash(), earlier.verb("cancel"), None);
-    assert!(cancel.unwrap().1.is_some());
 }
 
 /// EFFECT-54. The rules need these names in the pattern's interface.
