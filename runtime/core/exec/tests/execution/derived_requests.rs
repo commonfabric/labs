@@ -244,39 +244,125 @@ fn an_answer_and_its_event_have_the_label_of_their_own_row() {
     }
 }
 
+/// Runs `evaluate` and returns the requests that it makes.
+fn asks(
+    tasks: &mut row_labels::Tasks,
+    evaluate: impl FnOnce(&mut row_labels::Tasks),
+) -> Vec<Asked> {
+    let host = Rc::new(Requests::default());
+    tasks.world.requests = Some(host.clone());
+    evaluate(tasks);
+    host.0.take()
+}
+
+/// Evaluates the page's list for Alice, or the rule that runs for her.
+fn alice_asks(tasks: &mut row_labels::Tasks, by_rule: bool) -> Vec<Asked> {
+    asks(tasks, |tasks| {
+        if by_rule {
+            assert_eq!(row_events::send(tasks).unwrap().failed, []);
+        } else {
+            tasks.list().unwrap();
+        }
+    })
+}
+
+/// A prompt that reads only a public field.
+const RANK: &str = r#"t.rank > 2 ? "late" : "early""#;
+
 /// The second task's text is private to Alice.
 #[test]
 fn a_page_asks_with_the_label_of_each_row() {
-    let ask = "map((t) => ({ busy: generateText({ prompt: t.text }).pending }))";
-    for (list, private_rows) in [
-        ("s.tasks", vec![2]),
-        ("s.tasks.filter((t) => t.rank > 1)", vec![2]),
+    for (list, prompt, private_rows) in [
+        ("s.tasks", "t.text", vec![2]),
+        ("s.tasks.filter((t) => t.rank > 1)", "t.text", vec![2]),
+        ("s.tasks", RANK, vec![]),
         // The filter reads the private text of a row that it keeps.
-        ("s.tasks.filter((t) => t.text !== \"c\")", vec![2]),
+        ("s.tasks.filter((t) => t.text !== \"c\")", RANK, vec![2]),
         // A sort compares all rows with each other.
-        ("s.tasks.toSorted((a, b) => a.rank - b.rank)", vec![2]),
+        (
+            "s.tasks.toSorted((a, b) => a.rank - b.rank)",
+            "t.text",
+            vec![2],
+        ),
         (
             "s.tasks.toSorted((a, b) => a.text < b.text ? -1 : 1)",
+            "t.text",
             vec![1, 2, 3, 4],
         ),
     ] {
-        let list = format!("{{ list: {list}.{ask} }}");
+        let list = format!(
+            "{{ list: {list}.map((t) => ({{ busy: generateText({{ prompt: {prompt} }}).pending }})) }}"
+        );
         let mut tasks = row_labels::with_secret(&list, "secret");
-        let host = Rc::new(Requests::default());
-        tasks.world.requests = Some(host.clone());
-        tasks.list().unwrap();
-        let public = tasks.labels.public();
-        let asked = host.0.take();
+        let asked = alice_asks(&mut tasks, false);
         assert!(!asked.is_empty(), "{list}");
         for asked in asked {
             let private = private_rows.iter().map(|id| Some(row_labels::row_id(*id)));
             assert_eq!(
-                asked.label != public,
+                asked.label != tasks.labels.public(),
                 private.into_iter().any(|id| id == asked.owner),
                 "{list}"
             );
         }
     }
+}
+
+const ASK_ON_PAGE: &str =
+    "{ list: s.tasks.map((t) => ({ busy: generateText({ prompt: t.text }).pending })) }";
+
+/// The answers of the public rows stay valid for everyone who reads them.
+#[test]
+fn one_private_row_among_many_public_ones_makes_one_request() {
+    let in_rule = "{ send, list: s.tasks.map((t) => {
+        const answer = generateText({ prompt: t.text });
+        return once(send, answer.result ? { note: answer.result } : undefined).pending;
+    }) }";
+    for (list, by_rule) in [(ASK_ON_PAGE, false), (in_rule, true)] {
+        let mut tasks = row_labels::Tasks::new(list);
+        for id in 1..=1000 {
+            tasks.insert(id, row_labels::PUBLIC, &format!("review {id}"), None);
+        }
+        let before = alice_asks(&mut tasks, by_rule);
+        tasks.insert(1001, row_labels::private(), "secret", None);
+        let mut asked = alice_asks(&mut tasks, by_rule);
+        let known: BTreeSet<_> = before.iter().map(|asked| asked.response).collect();
+        assert_eq!(known.len(), 1000);
+        asked.retain(|asked| !known.contains(&asked.response));
+        let owners: BTreeSet<_> = asked.iter().map(|asked| asked.owner).collect();
+        assert_eq!(owners, [Some(row_labels::row_id(1001))].into());
+        assert_ne!(asked[0].label, tasks.labels.public());
+    }
+}
+
+/// The schema of the listed rows permits it. The responses need no permission of
+/// their own.
+#[test]
+fn a_list_that_leaves_out_a_withheld_row_asks_for_the_others() {
+    let mut tasks = row_labels::with_secret(ASK_ON_PAGE, "secret");
+    let bob = Label {
+        confidentiality: vec![vec![Atom::User("bob".into())]],
+        ..Default::default()
+    };
+    tasks.insert(5, bob.clone(), "withheld", None);
+    let bob = tasks.labels.intern(bob).unwrap();
+    let mut rows = tasks.world.rows.iter_mut();
+    let (_, row) = rows
+        .find(|(key, _)| key.id == row_labels::row_id(5))
+        .unwrap();
+    row.existence = bob;
+    let asked = asks(&mut tasks, |tasks| {
+        assert_eq!(tasks.skip().1, [row_labels::row_id(5)]);
+    });
+    let public = tasks.labels.public();
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|asked| (asked.owner, asked.label == public))
+        .collect();
+    let own = [(1, true), (2, false), (3, true), (4, true)];
+    assert_eq!(
+        asked,
+        own.map(|(id, public)| (Some(row_labels::row_id(id)), public))
+    );
 }
 
 /// Bob's task is private to Bob, and Alice's evaluation asks for the others.

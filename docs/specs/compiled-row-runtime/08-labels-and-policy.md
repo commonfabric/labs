@@ -656,7 +656,9 @@ timing the engine reports, and an audit record.
   withheld row has its mode in the plan: filters, projections, windows,
   joins, distinct, and aggregates. The compiler checks the mode against the
   skip policy of the relation whose rows may be withheld, which in a join
-  is the joined relation's.
+  is the joined relation's. The response to a request that a row makes has the
+  label of that row (LABEL-119), so the policy of the row's own relation decides
+  there too.
 - **LABEL-84.** An audit record is written durably with the read it
   describes and is readable only by the audience the policy names.
 - **LABEL-85.** Whether a strict read is refused depends only on rows whose

@@ -443,7 +443,11 @@ impl QueryCheck<'_, '_> {
                         target: relation, ..
                     }
                     | ViewInput::BindingRelation { relation, .. } => {
-                        require(self.schema.relation(*relation)?.allow_skip, QueryRowSetMode)?
+                        // A reply has the label of the row that asked for it,
+                        // so the policy of that row's relation decides.
+                        let reply = self.schema.plan.reply(RuleId(relation.0)).is_some();
+                        let definition = self.schema.relation(*relation)?;
+                        require(reply || definition.allow_skip, QueryRowSetMode)?
                     }
                     ViewInput::Members { interface, .. } => require(
                         self.schema.interface(*interface)?.allow_skip,

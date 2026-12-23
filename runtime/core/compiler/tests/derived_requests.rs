@@ -677,6 +677,28 @@ export const Note=pattern((s:PatternState<State>)=>{{ {body} }});"#
     }
 }
 
+/// The response of a row has that row's label, so only the listed collection
+/// has to permit that rows are left out.
+#[test]
+fn a_list_that_may_leave_out_rows_makes_a_request_for_each_row() {
+    let source = r#"import {pattern,generateText,listWithSkip,UI,type AllowListingSkip,type PatternState} from "@commonfabric/pattern-language";
+interface State { reviews:AllowListingSkip<{text:string}[]> }
+export const List=pattern((s:PatternState<State>)=>({[UI]:<ul>
+{listWithSkip(s.reviews).map(r=><li>{generateText({prompt:r.text}).result ?? "waiting"}</li>)}
+</ul>}));"#;
+    let mut plan = decode_executable(&accepted(source).plan_bytes).unwrap();
+    let response = RelationId(plan.rules.keys().next().unwrap().0);
+    assert!(!plan.relations[&response].allow_skip);
+    let skips = |query: &QueryDef| query.row_set_mode == RowSetMode::Skip;
+    assert!(plan.queries.values().any(skips));
+    for (&id, relation) in plan.relations.iter_mut() {
+        if id != response {
+            relation.allow_skip = false;
+        }
+    }
+    assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+}
+
 #[test]
 fn an_element_of_a_view_cannot_make_a_request() {
     let source = r#"import {pattern,generateText,UI,type PatternState} from "@commonfabric/pattern-language";
