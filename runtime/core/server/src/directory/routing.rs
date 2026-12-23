@@ -2544,27 +2544,8 @@ impl Shared {
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
         let mut busy = std::mem::take(live.application.busy_sources.get_mut());
-        let mut behind = std::mem::take(live.application.behind.get_mut());
+        let blocked = std::mem::take(live.application.blocked.get_mut());
         let id = live.core.space_id();
-        for spaces in behind.values_mut() {
-            spaces.remove(&id);
-        }
-        // The spaces that kept each source from being read. A provider with
-        // others behind it was not itself the obstacle.
-        let mut blockers: BTreeMap<SpaceId, BTreeSet<SpaceId>> = busy
-            .iter()
-            .map(|&source| {
-                let spaces = match behind.get(&source) {
-                    Some(asked) => asked
-                        .intersection(&busy)
-                        .filter(|&space| !behind.contains_key(space))
-                        .copied()
-                        .collect(),
-                    None => [source].into(),
-                };
-                (source, spaces)
-            })
-            .collect();
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
@@ -2626,7 +2607,11 @@ impl Shared {
                     .filter_map(|t| leases.get(t))
                     .chain(&read.upstream)
                     .chain(waits())
-                    .chain(waits().filter_map(|source| behind.get(source)).flatten())
+                    .chain(
+                        waits()
+                            .filter_map(|source| blocked.get(source))
+                            .flat_map(|b| &b.asked),
+                    )
                 {
                     if trigger {
                         edges.insert(source, EdgeKind::RuleTrigger);
@@ -2666,10 +2651,10 @@ impl Shared {
                 });
                 retained && entry.current(self.heads.get(source).as_ref())
             });
-        // The retry of a busy provider reserves the spaces behind it, so they
-        // need none of their own.
+        // A blocked provider is retried for the spaces behind it, so they need
+        // no retry of their own.
         let hidden = |source: &SpaceId| {
-            !dependencies.contains(source) && behind.values().any(|all| all.contains(source))
+            !dependencies.contains(source) && blocked.values().any(|b| b.asked.contains(source))
         };
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
@@ -2693,35 +2678,42 @@ impl Shared {
             if changed {
                 retry.insert(source, BTreeSet::new());
             } else if busy.contains(&source) && !hidden(&source) {
-                retry.insert(source, blockers.remove(&source).unwrap_or_default());
+                let obstacles = match blocked.get(&source) {
+                    Some(provider) => provider.obstacles.clone(),
+                    None => [source].into(),
+                };
+                retry.insert(source, obstacles);
             }
             live.application.watching.insert(source);
             watchers.entry(source).or_default().extend(entries);
         }
         drop(watchers);
-        for (source, blockers) in retry {
-            let mut spaces = dependencies.clone();
-            spaces.extend(behind.get(&source).into_iter().flatten());
-            self.retry_source(id, source, spaces, &blockers);
+        // Every retry reserves the same spaces. One that held only some of them
+        // while it waited for the rest could block the others again and again.
+        let mut spaces = dependencies;
+        spaces.extend(blocked.values().flat_map(|b| &b.asked));
+        for (source, obstacles) in retry {
+            self.retry_source(id, source, &spaces, &obstacles);
         }
         Ok(())
     }
 
     /// Refreshes the views of `id` that read `source`, and reserves `spaces`
-    /// for them. `blockers` kept `source` from being read. While the gate
+    /// for them. `obstacles` kept `source` from being read. While the gate
     /// refuses all of them, another attempt would meet the same answer, so the
-    /// refresh follows the gate's next change for one of them.
+    /// refresh follows the gate's next change for one of them. A space on
+    /// another server is no obstacle, because a view reads its image.
     fn retry_source(
         self: &Arc<Self>,
         id: SpaceId,
         source: SpaceId,
-        spaces: BTreeSet<SpaceId>,
-        blockers: &BTreeSet<SpaceId>,
+        spaces: &BTreeSet<SpaceId>,
+        obstacles: &BTreeSet<SpaceId>,
     ) {
         let mut refused = vec![];
-        for &space in blockers {
+        for &space in obstacles {
             let changed = self.gate_changed(space);
-            if self.admit_local(space).is_ok() {
+            if self.elsewhere(space) || self.admit_local(space).is_ok() {
                 refused.clear();
                 break;
             }
@@ -4461,6 +4453,7 @@ impl Shared {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
+                            live.application.forget_reads();
                         }
                         return Ok(());
                     };
@@ -4472,6 +4465,7 @@ impl Shared {
                                 .is_disjoint(&live.application.busy_sources.borrow())
                         {
                             peer.busy(&request);
+                            live.application.forget_reads();
                             return Ok(());
                         }
                     }
@@ -5066,6 +5060,7 @@ impl Shared {
                             );
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
+                        live.application.forget_reads();
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -6717,9 +6712,9 @@ pub(super) mod tests {
             assert!(shared.gated.lock().unwrap().is_empty());
             HostResult::Ok(())
         };
-        let retry = |blockers: &[SpaceId]| {
-            let blockers = blockers.iter().copied().collect();
-            shared.retry_source(reader, source, [source, other].into(), &blockers);
+        let retry = |obstacles: &[SpaceId]| {
+            let obstacles = obstacles.iter().copied().collect();
+            shared.retry_source(reader, source, &[source, other].into(), &obstacles);
         };
 
         gate.seal(&name(3));

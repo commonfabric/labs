@@ -17,23 +17,22 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
-/// What each provider asked for that could be read itself but was busy
-/// because a space behind it was.
-pub(in crate::directory) type Behind = BTreeMap<Space, std::collections::BTreeSet<Space>>;
-
-pub(in crate::directory) fn merge_behind(behind: &mut Behind, more: Behind) {
-    for (provider, spaces) in more {
-        behind.entry(provider).or_default().extend(spaces);
-    }
+/// A provider that could be read itself, but not the spaces behind it.
+#[derive(Debug, Default, PartialEq)]
+pub(in crate::directory) struct Blocked {
+    /// Every space the provider asked for, also through another one.
+    pub asked: std::collections::BTreeSet<Space>,
+    /// The spaces that could not be read.
+    pub obstacles: std::collections::BTreeSet<Space>,
 }
 
 /// The spaces that the reads of a turn asked for.
 #[derive(Default)]
 pub(in crate::directory) struct Attempt {
     pub asked: std::collections::BTreeSet<Space>,
-    /// The spaces that a read could not use.
+    /// The spaces that could not be read, and the blocked providers.
     pub busy: std::collections::BTreeSet<Space>,
-    pub behind: Behind,
+    pub blocked: BTreeMap<Space, Blocked>,
 }
 
 impl Attempt {
@@ -44,15 +43,45 @@ impl Attempt {
             &mut worker.remote_dependencies.borrow_mut(),
         );
         std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
-        std::mem::swap(&mut self.behind, &mut worker.behind.borrow_mut());
+        std::mem::swap(&mut self.blocked, &mut worker.blocked.borrow_mut());
     }
 
-    /// Every space asked for, also by a busy provider.
+    /// Every space asked for, also by a blocked provider.
     pub fn all(&self) -> impl Iterator<Item = Space> + '_ {
-        self.asked
+        let behind = self.blocked.values().flat_map(|b| &b.asked);
+        self.asked.iter().chain(behind).copied()
+    }
+
+    /// The spaces that could not be read, also behind a provider.
+    pub fn obstacles(&self) -> impl Iterator<Item = Space> + '_ {
+        let own = self
+            .busy
             .iter()
-            .chain(self.behind.values().flatten())
-            .copied()
+            .filter(|space| !self.blocked.contains_key(*space));
+        let behind = self.blocked.values().flat_map(|b| &b.obstacles);
+        own.chain(behind).copied()
+    }
+
+    /// Adds what `provider` asked for while `reader` read it. Returns whether
+    /// an obstacle blocked the provider. The obstacles are busy for the reader
+    /// too, because whether an event can wait depends on them.
+    fn add(&mut self, reader: Space, provider: Space, read: &Attempt) -> bool {
+        if read.busy.is_empty() {
+            return false;
+        }
+        let found = self.busy.contains(&provider) && !self.blocked.contains_key(&provider);
+        let blocked = self.blocked.entry(provider).or_default();
+        // An earlier read of this turn could not use the provider itself.
+        if found {
+            blocked.obstacles.insert(provider);
+        }
+        blocked.asked.extend(read.all().filter(|&s| s != reader));
+        blocked
+            .obstacles
+            .extend(read.obstacles().filter(|&s| s != reader));
+        self.busy.insert(provider);
+        self.busy.extend(&self.blocked[&provider].obstacles);
+        true
     }
 }
 
@@ -183,6 +212,14 @@ impl Drop for Display<'_> {
 }
 
 impl Worker {
+    /// Forgets the reads of a request that is answered `busy`. The turn would
+    /// otherwise refresh the open views for them. A client repeats the request,
+    /// and it would find its source in use by that refresh each time.
+    pub(in crate::directory) fn forget_reads(&self) {
+        Attempt::default().swap(self);
+        self.observed.take();
+    }
+
     /// Marks what this space evaluates next as shown to viewers alone.
     pub(super) fn display(&self) -> Display<'_> {
         self.remote.borrow_mut().display = true;
@@ -669,25 +706,14 @@ impl Live {
         Some((turn, reserved))
     }
 
-    /// Marks a provider as busy if one of the spaces it asked for was, and
-    /// returns whether it did. The spaces that were busy for the provider are
-    /// busy here too, because whether an event can wait depends on them. A
-    /// refresh reserves all that the provider asked for before it reads the
-    /// provider again.
-    fn blocked_by(&self, provider: Space, mut attempt: Attempt) -> bool {
-        if attempt.busy.is_empty() {
-            return false;
-        }
-        let worker = &self.application;
-        let asked = attempt.all().collect();
-        let mut behind = worker.behind.borrow_mut();
-        merge_behind(&mut behind, attempt.behind);
-        merge_behind(&mut behind, [(provider, asked)].into());
-        attempt.busy.remove(&self.core.space_id());
-        let mut busy = worker.busy_sources.borrow_mut();
-        busy.insert(provider);
-        busy.append(&mut attempt.busy);
-        true
+    /// Marks a provider as busy if a space it asked for could not be read, and
+    /// returns whether it did.
+    fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
+        let mut attempt = Attempt::default();
+        attempt.swap(&self.application);
+        let blocked = attempt.add(self.core.space_id(), provider, read);
+        attempt.swap(&self.application);
+        blocked
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -1323,7 +1349,7 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            if self.blocked_by(address.space, attempt) {
+            if self.blocked_by(address.space, &attempt) {
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1407,7 +1433,7 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            if self.blocked_by(live.core.space_id(), attempt) {
+            if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;
@@ -2801,6 +2827,44 @@ export const Shelf=pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn foreign_commits_record_transitive_positions_on_cold_and_warm_reads() -> HostResult<()> {
     foreign_windows(SHELF, Check::Transitive).await
+}
+
+#[test]
+fn a_blocked_provider_names_only_the_spaces_that_could_not_be_read() {
+    let [page, provider, middle, leaf, other] = [1, 2, 3, 4, 5].map(|n| [n; 32]);
+    let unread = |space: Space| Attempt {
+        asked: [space].into(),
+        busy: [space].into(),
+        ..Default::default()
+    };
+    let read = |space: Space| Attempt {
+        asked: [space].into(),
+        ..Default::default()
+    };
+
+    // The page reads the provider, which reads the leaf through another one.
+    let mut inner = read(middle);
+    assert!(inner.add(provider, middle, &unread(leaf)));
+    let mut outer = read(provider);
+    assert!(!outer.add(page, other, &read(leaf)));
+    assert!(outer.add(page, provider, &inner));
+    let blocked = Blocked {
+        asked: [middle, leaf].into(),
+        obstacles: [leaf].into(),
+    };
+    assert_eq!(outer.blocked, [(provider, blocked)].into());
+    assert_eq!(outer.busy, [provider, leaf].into());
+
+    // A provider that an earlier read could not use is an obstacle as well.
+    let mut turn = unread(provider);
+    assert!(turn.add(page, provider, &unread(leaf)));
+    assert_eq!(turn.blocked[&provider].obstacles, [provider, leaf].into());
+
+    // The page never waits for itself.
+    let mut turn = read(provider);
+    assert!(turn.add(page, provider, &unread(page)));
+    assert_eq!(turn.blocked[&provider], Blocked::default());
+    assert_eq!(turn.busy, [provider].into());
 }
 
 // Run a real leaf commit synchronously between the two shelf reads. The
@@ -4236,6 +4300,19 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 }
                 Ok(())
             };
+            // Reads the shelves for the page, as after a read that found them
+            // in use.
+            let refresh = async || -> HostResult<()> {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                for page in &providers {
+                    let shelf = space(page)?;
+                    let worker = &mut live.application;
+                    worker.remote_dependencies.get_mut().insert(shelf);
+                    worker.busy_sources.get_mut().insert(shelf);
+                }
+                shared.finish_sources(live)
+            };
             // A refresh either ends or waits for the gate. One that repeats
             // would keep the shelves in use.
             let tasks = shared.tasks.len();
@@ -4261,6 +4338,14 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 matches!(frame.outcomes[0].kind, Outcome::Busy { .. }),
                 "{frame:?}"
             );
+
+            // The event does not refresh the page. Its turn has ended once the
+            // next one starts.
+            drop(shared.turn(consumer).await.unwrap());
+            quiet(false).await;
+
+            // A refresh of the page waits for the gate.
+            refresh().await?;
             quiet(true).await;
             assert!(
                 shared.watchers.lock().unwrap()[&leaf]
@@ -4300,6 +4385,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 assert!(matches!(frame.replies[0].kind, Outcome::Rejected { .. }));
             }
             assert_eq!(batch(), before);
+            refresh().await?;
             quiet(true).await;
 
             // Making an instance that is bound to the leaf follows the same rule.

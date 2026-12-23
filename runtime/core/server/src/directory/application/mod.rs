@@ -3,7 +3,7 @@
 
 mod compose;
 pub use compose::Child;
-pub(in crate::directory) use compose::{Attempt, Behind, merge_behind};
+pub(in crate::directory) use compose::{Attempt, Blocked};
 pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
@@ -102,7 +102,8 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    pub behind: RefCell<Behind>,
+    /// The providers that a space behind them blocked in the current turn.
+    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
@@ -418,7 +419,7 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
-            behind: Default::default(),
+            blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
