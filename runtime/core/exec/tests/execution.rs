@@ -4807,6 +4807,15 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
     use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
+    let bytes = [
+        BytesFromBase64,
+        BytesFromHex,
+        BytesFromText,
+        BytesToBase64,
+        BytesToHex,
+        BytesToText,
+        BytesSha256,
+    ];
     [
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
@@ -4815,8 +4824,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringRepeat, LibraryOp::String("repeat")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
+    .into_iter()
+    .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
-    .into()
+    .collect()
 }
 
 fn oracle_query(
@@ -6473,12 +6484,20 @@ mod session_draft;
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/bytes.rs"]
+mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/null.rs"]
 mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/foreign_files.rs"]
+mod foreign_files;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]

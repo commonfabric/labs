@@ -63,6 +63,13 @@ else.
   Under [LABEL-100](08-labels-and-policy.md#rulings-needed), tagged
   field 5 carries the session identifier and dictionary entry for the
   instance's existence label, in the format of CALL-28.
+  Tagged field 9, which has no content, is present where the server
+  supplies the instance's plan itself and enforces rules of its own for its
+  verbs. Two patterns have it: `Proposals` (EFFECT-54) and
+  `HarnessRequests`, the queue of agent requests. The server also supplies
+  the space instance, whose description has no such field. A lineage says
+  which pattern an instance runs, not who supplies its plan. With the field,
+  a client needs no list of plan hashes.
 - **READ-5.** `described` also carries, for each export, the description
   its author wrote, which the compiler takes from the comment on the
   declaration and stores in the plan's `debug` section
@@ -316,7 +323,10 @@ struct Export {
 
 - **T-READ-9. Person evidence.** Rust and TypeScript decode and re-encode
   shared descriptions with both values. A live Home instance marks its
-  reviewed decisions true and its delegable proposal verb false.
+  reviewed decisions true and its delegable proposal verb false. Its
+  description has field 9. The description of an edited pattern with the
+  same lineage does not, and neither does that of the same pattern under
+  another lineage.
 
 ## Interfaces to other modules
 

@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
@@ -23,11 +23,12 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
+    space::Genesis,
 };
 
 const OWNER: PrincipalId = PrincipalId([1; 32]);
@@ -1152,6 +1153,58 @@ fn branch_denial_discards_writes_and_effects() {
 }
 
 #[test]
+fn a_branch_refuses_a_file_of_another_space() {
+    const SPACE: [u8; 32] = [7; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("test")).unwrap();
+    s.initialize_space(Genesis {
+        space_id: SPACE,
+        first_owner: OWNER,
+        root_lineage: None,
+        created_at_ms: 0,
+    })
+    .unwrap();
+    s.set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut plan = plan();
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32 - 1);
+    let fields = &mut plan.relations.get_mut(&R.relation).unwrap().fields;
+    let mut field = fields[&FieldId(3)].clone();
+    field.ty.ty = ty;
+    fields.insert(FieldId(4), field.clone());
+    let TypeDef::Row { fields } = &mut plan.types[2] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(4), field.ty);
+    s.install_plan(&plan).unwrap();
+    declare(&mut s, declaration(&[], None));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    for (n, space) in [(1, SPACE), (2, [8; 32])] {
+        let mut held = row(n, 9);
+        held.fields.insert(
+            4,
+            Value::Blob(Box::new(BlobRef {
+                space,
+                hash: [6; 32],
+                size: 3,
+                media_type: "image/png".into(),
+                upload: None,
+            })),
+        );
+        branch
+            .record(&mut s, event(n.into()), writes(vec![held], &[]))
+            .unwrap();
+    }
+    let branch = Branch::open(&s, OWNER, 9).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    assert_eq!(
+        branch.events()[1].outcome,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
+}
+
+#[test]
 fn failed_commit_rolls_back_policy_and_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = setup(&dir.path().join("test"));
@@ -1515,6 +1568,34 @@ fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() 
         );
         operation(&mut s);
         assert_eq!(ids(&s), [1]);
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
+/// SEARCH-17. The creation of an instance writes its starting rows this way.
+#[test]
+fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() {
+    let changes: [fn(&Writer) -> binding::Result<()>; 2] = [
+        |w| w.upsert(R, &row(3, 3)),
+        |w| w.delete(R, &[1; 32]).map(|_| ()),
+    ];
+    for change in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| change(w))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
         assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
         assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
     }
