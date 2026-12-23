@@ -118,6 +118,9 @@ reading or changing Topics on Watershed, use `skills/topics/SKILL.md`.
 
 If you are developing runtime code, start with:
 
+- `docs/common/concepts/updating-patterns-and-the-runtime.md` - Why a runtime
+  update asks nobody for approval, and what to do when a change affects patterns
+  that are already installed
 - `docs/development/LOCAL_DEV_SERVERS.md` - **CRITICAL**: How to start local dev
   servers correctly (use `bin/cf dev`)
 - `docs/development/TESTING.md` - Running the test suites, and the hub that

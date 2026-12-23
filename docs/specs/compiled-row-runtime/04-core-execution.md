@@ -518,10 +518,11 @@ boundary.
   operations a plan can name and what each means, the fuel cost table, the
   limits of a run, and the regular-expression dialect. A plan names the
   profile it was compiled for, and a core runs a plan only under a profile
-  it implements. The profile changes only when a core could not run an
-  installed plan, or would run it with another meaning. The server then
-  compiles installed plans again
-  ([LIFE-90](13-lifecycle-and-migration.md#saving-a-pattern)).
+  it implements. A core may implement an earlier one too
+  ([LIFE-92](13-lifecycle-and-migration.md#saving-a-pattern)). The profile
+  changes only when a core could not run an installed plan, or would run it
+  with another meaning. The server then compiles installed plans again
+  (LIFE-90).
 - **CORE-113.** The _data versions_ of a core are those of its Unicode
   tables, its time zone data, its mathematical functions, and, in the
   server, SQLite and its extensions. They belong to the build and are not

@@ -62,7 +62,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
-| A declared label loosens | It is refused | |
+| A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | |
 
 - **LIFE-6.** A default supplied for old rows carries the declared label of
   its field and none of the integrity that a write by a principal carries.
@@ -164,21 +164,48 @@ source with the plan.
   LIFE-90. The upgrade keeps the stored bundle, so the source records of
   the two plans name one bundle and differ in the compiler's version.
 - **LIFE-90.** A runtime update needs no act of an owner or a publisher.
-  Where the core cannot run a plan that a space holds, or where the
-  operator asks, the server compiles the stored bundle again with its
-  stored lock. It installs the result where the plan verifier accepts it
-  and the comparisons of LIFE-10 and
-  [FOLLOW-31](25-releases-and-following.md#what-a-release-may-add) find no
-  difference in relations, fields, labels, verbs, views, sites, writers, or
-  reach. Two writers are equal here where their permanent identifiers are
-  equal. The input names the host, as a rewind's does (LIFE-87). It acts
-  for no principal, changes no row, and is evidence of no gesture. This
-  holds for a followed lineage too, and it changes nothing in the follow.
-  Where there is a difference, or the bundle does not compile, the server
-  installs nothing and reports it to the operator and to the space's
-  owners. The operator can run the same check over every distinct bundle of
-  a deployment before its servers change build. This requirement is
-  proposed and not built. What it may carry for protected fields and
+  The server compiles the stored bundle again with its stored lock where
+  the core cannot run a plan that a space holds, where a later build will
+  not (LIFE-92), or where the build brings a compiler fix that installed
+  patterns are to have. It installs the result as an upgrade (LIFE-10)
+  where the plan verifier accepts it and LIFE-12 does not refuse it. A
+  loosened label is not a reason to refuse here, unless LIFE-91 holds: the
+  source is the one the owners accepted, and the maintainers of the
+  runtime are responsible for what a new build makes of it. The input
+  names the host, as a rewind's does (LIFE-87). It acts for no principal
+  and is evidence of no gesture. This holds for a followed lineage too,
+  and it changes nothing in the follow. Where the result is refused, or
+  the bundle does not compile, the space keeps the plan it runs. No person
+  is prompted in either case. The succession (LIFE-62) records the host as
+  what admitted the upgrade, with the list of changes, and owners can read
+  it. Where an upgrade brings new source, the server compares its plan
+  with the stored bundle compiled by the same compiler, so that LIFE-12
+  judges what the source changed and not what the compiler changed.
+- **LIFE-91.** A pattern's source, or an owner for an instance, may state
+  that a runtime update never loosens a label. Such an update is then not
+  installed in that space until an owner admits it. Because all instances
+  of a lineage in a space run one plan (LIFE-15), the statement on one
+  instance holds back all of them. Where the core no longer runs the plan
+  they hold, they stop until an owner decides. The statement is off by
+  default, and no surface offers it unasked.
+- **LIFE-92.** A build that replaces a form of plan, or an operation's
+  meaning, also runs the old one, and compiles the plans that use it again
+  in background turns, in parked spaces too. A later build drops the old
+  form when no installed plan uses it, or when the publishers of those
+  that remain have had notice. A fix for a security fault may drop it at
+  once, and its release says what stops.
+- **LIFE-93.** A server can compile every bundle it holds with a new build
+  and install nothing. The report of such a _blind run_ holds only members
+  of fixed lists (kinds of change, compiler error codes, and kinds of
+  language construct) and coarse counts of them. It holds no name,
+  literal, source text, identifier, or hash. It goes to whoever maintains
+  the runtime, and its format is a declared release of information about
+  sources that may be private.
+
+  LIFE-90 to LIFE-93 are proposed and not built. The owner has ruled on
+  the direction, which
+  [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
+  states. What LIFE-90 may do about labels, protected fields, and
   endorsements is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
@@ -216,7 +243,8 @@ that space's queue.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
-  - a label is loosened, on confidentiality or on integrity;
+  - a label is loosened, on confidentiality or on integrity, other than by
+    a runtime update (LIFE-90);
   - a verb or an exported view that a bound consumer relies on changes in a
     way the consumer's contract does not accept
     ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)), and
@@ -243,7 +271,8 @@ that space's queue.
   A release is rehearsed by an `apply` that names a branch
   ([FOLLOW-25](25-releases-and-following.md#installing-a-release)). A
   follow in the mode `auto` installs releases with no rehearsal, which its
-  owner chose with the mode.
+  owner chose with the mode. A runtime update is not rehearsed in each
+  space. A blind run stands in for that (LIFE-93).
 - **LIFE-17.** There is no downgrade. An earlier state is reached by
   recovery. Earlier source is reached by saving its modules again with a
   lock that extends the present one (LIFE-56). The save is an upgrade like
@@ -760,8 +789,8 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-2. Schema changes.** For each row of the schema-change table: an
   upgrade on a space with data that makes that change is accepted or
   refused as the table says, and the count of rows rewritten is as the table
-  says. An upgrade that loosens a label on confidentiality, and one that
-  loosens it on integrity, are each refused.
+  says. An upgrade whose source loosens a label on confidentiality, and one
+  whose source loosens it on integrity, are each refused.
 - **T-LIFE-3. Migration under load.** A transforming migration runs over
   100,000 rows while events commit. The 95th percentile of a durable event
   stays within a stated multiple of its value with no migration. Rows
@@ -849,10 +878,18 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-26. A runtime update.** A server whose core does not implement
   the profile of a space's plan opens the space with no owner connected. It
   compiles the stored bundle again, installs the result, and serves the
-  space, for a lineage with a follow and for one without. Every row, the
-  follow, and the lock are unchanged, and the recorded input names the host.
-  A compiler that gives the plan another sink, a looser label, or another
-  field installs nothing, and the operator and the owner are told (LIFE-90).
+  space, for a lineage with a follow and for one without. The follow and
+  the lock are unchanged, the recorded input names the host, and an owner
+  reads the list of changes in the succession. A compiler that tightens a
+  label installs, and stored rows carry the tighter label. A compiler that
+  loosens one installs, and does not where the pattern or an instance
+  states LIFE-91. A plan that breaks a bound consumer is not installed, and
+  the space keeps serving the old one while the core runs it. A save of
+  new source that loosens a label is refused under that same compiler.
+- **T-LIFE-27. A blind run.** A run over bundles whose names, literals, and
+  identifiers are marked installs nothing, and no mark and no hash of a
+  bundle or a plan is in its report. Two bundles that differ only in names
+  and literals give the same report.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

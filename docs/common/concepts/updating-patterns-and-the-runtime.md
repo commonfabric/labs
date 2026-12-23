@@ -1,35 +1,151 @@
 # Updating patterns and updating the runtime
 
 Read this before you change how a pattern is upgraded, or change anything in
-the runtime that already installed patterns depend on. It states who decides
-each kind of update. The specification modules it links hold the exact rules.
+the runtime that installed patterns depend on. It states the philosophy: who is
+responsible for an update, who is asked, and how much may change. The first
+sections describe where this is going, and little of that is built.
+[What is built](#what-is-built) says what works now and what to do until the
+rest exists. The specification modules linked at the end hold the exact rules.
+
+## The model is the web browser
+
+Common Fabric is meant to be an open ecosystem. Operators provide
+infrastructure and cannot see the data or the private source of the people they
+serve. That is close to the web, and updates work the way browser updates do:
+
+| On the web | Here | What they do about a runtime update |
+| --- | --- | --- |
+| The browser's maker | The maintainers of this repository | Make it safe, and answer for what it breaks |
+| The hosting provider | The operator of a deployment | Deploys it. Cannot inspect what it does to a person's data |
+| The site's developer | The publisher of a pattern, and the agent that writes it | Is asked rarely, when the source has to change |
+| The visitor | The owners and members of a space | Are not asked |
+
+A browser changes under every site several times a year. It fixes bugs, and it
+tightens security rules and sometimes relaxes them. Its makers do this
+carefully, try not to break existing pages, and occasionally break some for a
+good reason. They almost never ask the visitor. We take the same position.
+**Most runtime updates are fine, and the work of making them safe is ours.**
+Do not add an approval, a version pin, or a refusal to move that work to
+someone else.
 
 ## Two kinds of update
 
-| | A pattern update | A runtime update |
-| --- | --- | --- |
-| What changes | The pattern's source | The server, the compiler, the core, or the data they are built with |
-| Who decides | An owner of the space, by saving or by following a publisher | The operator of the deployment |
-| What a space's owner does | Saves, or follows once | Nothing |
-| What it may change | Anything the upgrade rules allow | Nothing the source does not already say |
+A **pattern update** changes the pattern's source. It needs an owner's
+authority: an owner saves the new source, or has recorded a follow that lets a
+publisher's later releases in. Nothing else brings new source into a space.
 
-An owner approves source. A plan is what the compiler makes from that source,
-so a plan compiled again from the same source needs no second approval. The
-owner already relies on the server's core to run every plan and to enforce
-every label ([The trusted base](../../specs/compiled-row-runtime/04-core-execution.md#the-trusted-base)).
+A **runtime update** changes the server, the compiler, the core, or the data
+they are built with. The source stays the same, so nobody approves anything
+again. Owners approved source. The plan is what our compiler makes of it, and a
+space already relies on our core to run the plan and enforce its labels.
 
-Three rules follow:
+The rest of this document is about runtime updates.
 
-1. **New source needs an owner's authority.** A save comes from an owner. A
-   later release installs under a follow that an owner recorded. Nothing else
-   brings new source into a space.
-2. **A runtime update asks nothing of owners or publishers, and leaves every
-   space working.** If a runtime change would stop installed patterns, the
-   change is not ready to deploy. A security fix may stop a pattern that
-   cannot run safely. Its release says which patterns stop and why.
-3. **A runtime update brings in no new behavior under the name of a
-   recompile.** If compiling the same source gives a plan that stores, admits,
-   or sends something different, the server does not install it on its own.
+## What a runtime update may do
+
+It may change what an installed pattern does. A compiler fix that changes
+nothing would not be a fix. In particular, it may:
+
+- **Tighten a label or a check.** Stored rows get the tighter label.
+- **Relax a label or a check** that was stricter than it needed to be. If every
+  relaxation needed a person's approval, we could never correct a rule that is
+  too strict.
+
+A change to what Contextual Flow Control decides still goes through its
+specification first
+([the procedure](../../development/cfc-spec-correspondence.md)). That review is
+where a relaxation is argued. It does not happen again in each space.
+
+A label that becomes looser by accident is a security bug, like any other.
+[Finding regressions](#finding-regressions) describes how to find those.
+Refusing every relaxation is not the way to do it.
+
+## When a change would break patterns
+
+Use the first of these that works:
+
+1. **Change nothing the pattern can notice.** Most changes are of this kind.
+2. **Convert it ourselves.** The server compiles the stored source again, or
+   the core or compiler carries a mechanical migration.
+3. **Ask the publisher.** This is for a change that needs a decision about what
+   the pattern should do. The publisher is told what changes, why, and by when.
+   Their agent updates the source, and followers get it as a release.
+4. **Let a user's agent change a fork**, where the publisher does not respond.
+
+Asking someone makes sense only when an agent could decide something that we
+cannot do mechanically. If the answer would be the same for every pattern, it
+belongs in step 2.
+
+We can break patterns more often than browsers break pages, for two reasons the
+web does not have:
+
+- **Agents write nearly all patterns.** Once a publisher is notified, their
+  agent can do the upgrade. On the web, a person had to find the time.
+- **Users can fork.** An owner can take over a pattern's source, have an agent
+  fix it, and go on with almost the same rights. What a fork loses is
+  integrity: endorsements of the original do not cover changed code. Ideally it
+  loses that only for the parts that were changed.
+
+This is not permission to do it often. Each break costs work for many people
+and agents, some patterns have nobody looking after them, and a runtime that
+keeps breaking things is one nobody builds on. A change that breaks patterns
+states what it gains and why steps 1 and 2 were not enough.
+
+**Remove old behavior in two releases.** The first runs both the old and the
+new form and converts installed patterns in the background, including those in
+spaces nobody has open. A later one removes the old form, once no installed
+plan uses it or the remaining publishers have had their notice. An urgent
+security fix may skip this and stop some patterns. It says so.
+
+## Why we do not ask users
+
+A person using a space usually cannot tell whether a label change is safe. If
+we ask anyway, the answer is nearly always "yes", because the change is nearly
+always fine. People learn to approve without reading. The dialog then protects
+nobody, and an attacker who can cause one gets an approval.
+
+So a runtime update never prompts. The space records what changed, and an owner
+or their agent can read it there.
+
+**The exception is a setting for the most sensitive data.** A pattern, or an
+owner for an instance, may state that a runtime update must never relax its
+labels. An update that would is then held back until an owner decides. All
+instances of a pattern in a space run one plan, so this holds back all of them.
+If the runtime drops the old form in the meantime, the pattern stops there.
+That is the cost of the setting, and why it is off by default and why no
+interface should suggest it for ordinary data.
+
+## Finding regressions
+
+Browsers find most breakage before a release reaches everyone, by testing
+against known pages and by collecting anonymous failure reports from early
+releases. The equivalents here are:
+
+1. **Compare the patterns we can read.** Continuous integration compiles the
+   patterns in this repository, and generated ones, with the old and the new
+   compiler, and compares the plans in full.
+2. **State what should change.** A compiler change names the kinds of
+   difference it is expected to cause, such as "label relaxed". Any other kind
+   is a bug until someone explains it.
+3. **Do a blind run.** This is our canary release. The new build compiles the
+   patterns installed in a deployment without installing the results. Nobody
+   sees the patterns. It reports only from a fixed list: the kind of
+   difference, the compiler's error code, the kinds of language construct
+   involved, and coarse counts. It never reports a name, a literal, source
+   text, an identifier of a space or a lineage, or a hash, since a hash
+   confirms a guess about which pattern a space runs.
+4. **Reproduce it from the report.** The generator builds patterns from the
+   reported constructs until one shows the same difference.
+5. **Enlist the publishers' agents.** A publisher can read their own source, so
+   their agent can try the new build early and report failures in detail, or
+   send us a small example. This is voluntary.
+
+The blind run still says something about private source, so its report is a
+deliberate, reviewed release of information with a fixed format. It is not
+logging.
+
+When a regression gets through, we fix it in the next runtime update. That fix
+reaches every space the same way, without asking anyone.
 
 ## What a runtime change has to do
 
@@ -40,14 +156,14 @@ Find the first row that describes the change.
 | Data the core is built with: Unicode tables, time zones, SQLite, mathematical functions | Untouched. They run with the new data | Rebuild what was computed from the old data |
 | A faster executor, or a fix to an operation that was wrong | Untouched | The same |
 | A new operation, or a new part of the plan format | Untouched. Only newly compiled plans use it | Untouched |
-| A change after which the core cannot run an installed plan, or would run it with another meaning | The server compiles them again from their stored source | Untouched |
-| A change after which stored source no longer compiles | Avoid it. Keep accepting the source, or ship the security fix described in rule 2 | Untouched |
+| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label or a type changed |
+| A change after which stored source no longer compiles or no longer means the same | See [When a change would break patterns](#when-a-change-would-break-patterns) | Depends on the change |
 
 ### Changing Unicode or time zone data
 
-A web browser updates its Unicode tables and time zones without asking the
-author of any page. The same holds here. These versions belong to the build of
-the core and are not part of a plan's execution profile
+A browser updates its Unicode tables and time zones without asking the author
+of any page. The same holds here. These versions belong to the build of the
+core and are not part of a plan's execution profile
 ([CORE-113](../../specs/compiled-row-runtime/04-core-execution.md#the-executor)).
 The plan, its hash, its signed releases, and its follows all stay as they are.
 
@@ -66,36 +182,35 @@ older data. Its predictions and local views can differ for the few characters
 that changed. The server that holds a space decides what is stored there, and
 a browser gets the new build when it reloads.
 
-### Compiling installed patterns again
-
-The server does this when its core cannot run a plan that a space holds, or
-when the operator asks for it, for example to deliver a compiler fix
-([LIFE-90](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#saving-a-pattern)).
-It uses the exact source and lock the space holds, verifies the result like any
-plan, and compares it with the plan it replaces. It installs the result only
-if the two have the same relations, fields, labels, verbs, views, writers, and
-reach. Followed patterns are included, because their publisher signed the
-source as well as the plan.
-
-Before a deployment switches to a build that needs this, the operator compiles
-every distinct bundle in the deployment with the new build. A failure or a
-difference is found then, while the old build is still serving.
-
 ## What is built
 
-Changing the core's data works today: the execution profile in the code is one
-fixed name that states no data version.
+| Part | State |
+| --- | --- |
+| Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
+| Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Whether endorsements carry to later code is not settled |
+| Recompiling an installed pattern on the server's own decision | Not built. An operation exists, and no command or message calls it |
+| Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
+| Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
-Automatic recompiling is **not built**. The server has an operation that
-compiles a stored bundle again for an owner, but no command or message calls
-it. Until automatic recompiling exists, do not merge a runtime change that
-needs it. Three questions have to be settled first:
+**The missing parts are not a reason to hold back a runtime update.** Until
+they exist:
 
-- **Protected fields and endorsements.** The Contextual Flow Control
-  specification treats a recompiled plan as new code. It lets an owner or a
-  follow authorize that code to write a protected field, and names no other
-  way (§8.15.12). It has to say whether the same source, compiled again by the
-  server, keeps the authority of the plan it replaces.
+- Prefer a change that leaves installed plans running. If the core can cheaply
+  run both the old and the new form, let it.
+- If installed patterns have to be saved again, say so in the pull request, and
+  say which ones and who will do it.
+- Review a compiler change for labels that became looser or tighter without
+  anyone intending it. No automatic check does this yet.
+- Do not build a stricter rule as a stand-in for the missing parts.
+
+Before the server can recompile on its own, these questions need an answer:
+
+- **Labels and authority.** The Contextual Flow Control specification treats a
+  recompiled plan as new code, and lets only an owner or a follow authorize new
+  code to write a protected field (§8.15.12). It has to say that the same
+  source, compiled again by the server, keeps the authority and endorsements of
+  the plan it replaces, that a runtime update may relax a label, and whether a
+  relaxation reaches rows already stored.
 - **Plans with no source.** A space can hold a plan without its bundle, and a
   publisher can offer a release without one. The server cannot compile those
   again.
@@ -106,7 +221,8 @@ needs it. Three questions have to be settled first:
 ## Where the rules are
 
 - [Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md):
-  saving, recompiling, what an upgrade keeps, and when it is refused.
+  saving, runtime updates (LIFE-90 to LIFE-93), what an upgrade keeps, and when
+  it is refused.
 - [Releases and following](../../specs/compiled-row-runtime/25-releases-and-following.md):
   how a publisher's later versions reach a space.
 - [Core execution](../../specs/compiled-row-runtime/04-core-execution.md): the
