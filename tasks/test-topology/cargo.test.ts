@@ -89,6 +89,9 @@ describe("cargo", () => {
           "runtime/core/Cargo.toml",
           "runtime/core/rust-toolchain.toml",
           "deno.jsonc",
+          "deno.lock",
+          "runtime/client/integration/browser.ts",
+          "runtime/client/src/address/mod.ts",
         ]
       ) {
         expect([file, reached("cargo-checks", file).includes("work-limits")])
