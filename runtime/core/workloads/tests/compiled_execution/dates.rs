@@ -5,6 +5,10 @@ use super::*;
 const USES: &str = include_str!("../dates/uses.ts");
 const VECTORS: &str = include_str!("../../../oplib/vectors/temporal.json");
 
+fn plain(text: &Text) -> String {
+    String::from_utf16(&text.to_utf16()).unwrap()
+}
+
 fn pattern(source: &str) -> Survey {
     Survey::compile(CompileRequest {
         entry: "entry.tsx".into(),
@@ -57,7 +61,7 @@ fn each_member_of_temporal_gives_what_the_standard_gives() {
         let Value::Text(found) = app.output(operation) else {
             panic!("expected a text");
         };
-        let found = found.to_string();
+        let found = plain(&found);
         assert_eq!(found.split('\n').collect::<Vec<_>>(), lines, "{case}");
     }
 }
@@ -90,9 +94,9 @@ fn decode_reads_the_texts_that_the_standard_reads() {
             panic!("expected a text");
         };
         match case["output"].as_str() {
-            Some(expected) => assert_eq!(found.to_string(), expected, "{case}"),
+            Some(expected) => assert_eq!(plain(&found), expected, "{case}"),
             None => assert!(
-                found.to_string().starts_with("decode: "),
+                plain(&found).starts_with("decode: "),
                 "{found:?} {case}"
             ),
         }
