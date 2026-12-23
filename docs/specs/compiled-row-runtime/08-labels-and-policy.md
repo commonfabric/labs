@@ -822,8 +822,8 @@ sequence numbers.
 
 - **LABEL-87.** A handler's time is the time its event was admitted,
   coarsened to one second. A view reads time only as a declared bucket of
-  at least one second. No pattern code reads a finer clock, and no handler
-  argument carries one.
+  at least one minute (LANG-47). No pattern code reads a finer clock, and no
+  handler argument carries one.
 - **LABEL-54.** A viewer cleared to see a row delta receives it on the next
   frame tick (16 ms), with one exception for UI updates from a gesture
   (D13). A release sent at the first tick after its wave completes reveals
