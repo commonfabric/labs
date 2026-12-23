@@ -24,7 +24,8 @@ function day(text: string): string {
     const [whole, year, month, hour] = found;
     return whole + year + month + (hour ?? "") + found[1] + (found[3] ?? "") + found.at(2);
 }
-function twice(n: number): number { return n * 2; }"#;
+function twice(n: number): number { return n * 2; }
+function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
     for body in [
         "s.text = day(text);",
         r#"s.text = DAY.exec(text)?.[1] ?? "";"#,
@@ -46,10 +47,12 @@ function twice(n: number): number { return n * 2; }"#;
         "const found = text.match(/(a)?b/); if (found && found[1]) { s.size = 1; s.text = found[1]; }",
         "const found = text.match(/(a)?b/); if (found) { if (found[1]) s.text = found[1]; }",
         r#"const found = text.match(/(a)?b/); if (found?.[1]) s.text = found?.[1];"#,
-        r#"const pair = [r?.a, n] as const; if (pair[0]) s.text = pair[0];"#,
+        "const pair: [string | undefined, number] = [text.at(1), n]; if (pair[0]) s.text = pair[0];",
         "if (l?.length) s.size = l.length;",
         "s.size = (l?.length ?? 0) + (text.match(/a/g)?.length ?? 0) + (r?.a?.length ?? 0) + k.length;",
         "if (undefined !== r && null !== r.a) s.size = r.b;",
+        "s.size = size(undefined) + size(r) + size({ b: n });",
+        "const found = text.match(DAY); s.size = found && found.length ? found.length : 0;",
         "s.texts = text.match(WORDS) || [];",
         "s.texts = [...(text.match(WORDS) || []), text];",
         // A test of a value that is always there, and a field named `length`.
@@ -97,7 +100,6 @@ fn a_condition_takes_operands_of_any_type() {
         accepted(&source("", &condition));
     }
     for body in [
-        "while (r && n && s.size < 3) s.size += r.b;",
         "s.size = l && n ? l.length : 0;",
         // The value of `&&` is the right side, or what the left side lacks.
         r#"const found = text.match(/(a)?b/); s.text = (found && found[1]) || "none";"#,

@@ -518,6 +518,9 @@ longer one ends the event. Split it first, for example by lines with
 `text.match(/a/g) || []`. After `?.` use `??`, as in
 `text.match(/a(b)/)?.[1] ?? ""`.
 
+`text[i]` is `undefined` if the text ends before, so its type is
+`string | undefined`. `text.charAt(i)` gives `""` there.
+
 `Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
 device. The last digit can differ from the one that a browser gives.
 

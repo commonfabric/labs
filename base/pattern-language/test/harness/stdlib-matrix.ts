@@ -526,7 +526,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     { greater: true, sorted: ["\ue000", "𐀀"] },
   ),
   "text index and code units": expression(
-    '({ second: value[1], tenth: value[9] ?? "none", code: value.charCodeAt(0), at: value.at(9) ?? "none" })',
+    '({ second: value[1] ?? "none", tenth: value[9] ?? "none", code: value.charCodeAt(0), at: value.at(9) ?? "none" })',
     { second: "b", tenth: "none", code: 97, at: "none" },
     'const value = "ab";',
   ),
@@ -590,7 +590,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     }
     export function probe() {
       return [
-        both(0, "", 0n, null), both(NaN, "a", 2n, { v: 0 }, { v: 0 }), both(-0, "a", 0n, { v: 5 }, { v: 5 }),
+        both(0, "", 0n, null, undefined), both(NaN, "a", 2n, { v: 0 }, { v: 0 }), both(-0, "a", 0n, { v: 5 }, { v: 5 }),
       ];
     }`,
     [
@@ -614,7 +614,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     }
     export function probe() {
       return [
-        tests(0, "", 0n, null), tests(NaN, "", 0n, null), tests(1, "a", 2n, { v: 0 }, { v: 0 }),
+        tests(0, "", 0n, null, undefined), tests(NaN, "", 0n, null, undefined), tests(1, "a", 2n, { v: 0 }, { v: 0 }),
         tests(NaN, "a", 0n, { v: 1 }, { v: 1 }), tests(-0, "", 5n, null, { v: 2 }),
       ];
     }`,

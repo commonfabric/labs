@@ -659,6 +659,13 @@ impl<'a> Checker<'a, '_> {
             return self.match_text(groups, &key, s);
         }
         self.require(&key, &T::Number, s)?;
+        if matches!(obj, T::Nullable(_) | T::Optional(_)) {
+            let name = match &key {
+                T::Numeric(n) => n,
+                _ => "[…]",
+            };
+            return self.member(obj, name, s);
+        }
         if matches!(obj, T::String | T::Text | T::Literal(_)) {
             return Ok(T::String.optional());
         }
@@ -1190,9 +1197,13 @@ impl<'a> Checker<'a, '_> {
             c.session_reads += 1;
         }
         if let Some(path) = c.path(e)
-            && let Some(t) = c.flow.facts.get(&path)
+            && let Some(t) = c.flow.facts.get(&path).cloned()
         {
-            return Ok(t.clone());
+            // The lowering needs the type of what the value is read from too.
+            if let Some(m) = e.as_member_expression() {
+                c.expr(m.object(), None)?;
+            }
+            return Ok(t);
         }
         let t = match e {
             BooleanLiteral(x) => T::Boolean(x.value),
