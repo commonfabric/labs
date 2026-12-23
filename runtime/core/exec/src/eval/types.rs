@@ -70,8 +70,7 @@ pub(crate) fn event(
     if !changed.is_empty() {
         let mut values = values.clone();
         values.extend(changed);
-        let values = Datum::new(Value::Record(values), event.label.clone());
-        *event = event.with_data(values);
+        event.replace_data(&Datum::new(Value::Record(values), event.label.clone()));
     }
     Ok(())
 }
@@ -244,7 +243,7 @@ fn matches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_kernel::{IntegrityAtom, Label, TimedLabel};
 
     // A value that a pattern selected is no longer the work of its author.
     #[test]
@@ -271,7 +270,7 @@ mod tests {
             ..Default::default()
         };
         let authored = labels.intern(authored).unwrap();
-        let text = |label: &_| Datum::new(Value::Text("a".into()), label.clone());
+        let text = |label: &TimedLabel| Datum::new(Value::Text("a".into()), label.clone());
         for (select_event, select_field, expected) in [
             (false, false, &authored),
             (false, true, &public),
