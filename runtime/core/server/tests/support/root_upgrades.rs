@@ -1,5 +1,6 @@
 //! Upgrades of the lineage behind a space's root, saved by an owner.
 
+use super::instance_bindings::{bind_input, instance, pattern};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::administration::LockEdit;
@@ -16,7 +17,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// Drops a list and adds state of every kind and scope. A child component
-/// gains an input too.
+/// gains an input too. The client supplies the default of the session's draft,
+/// so the server only has to resolve that input.
 const SECOND: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Members,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
 interface Named { label:string }
@@ -87,13 +89,21 @@ fn input(lock: &PlanLock, name: &str) -> u32 {
     lock.exports.active[&format!("input:entry#Page.{name}")]
 }
 
-/// Saves the second revision, which retires the names of the dropped list.
-async fn upgrade(owner: &mut Socket, space: [u8; 32], source: String, lock: &PlanLock) -> PlanLock {
-    let retired = [
-        ("relations", "entry#Page.dropped"),
-        ("derivedSites", "entry#add/row-create:dropped"),
-        ("exports", "input:entry#Page.dropped"),
-    ];
+/// The names that belong to the dropped list.
+const DROPPED: &[(&str, &str)] = &[
+    ("relations", "entry#Page.dropped"),
+    ("derivedSites", "entry#add/row-create:dropped"),
+    ("exports", "input:entry#Page.dropped"),
+];
+
+/// Saves the second revision.
+async fn upgrade(
+    owner: &mut Socket,
+    space: [u8; 32],
+    source: String,
+    lock: &PlanLock,
+    retired: &[(&str, &str)],
+) -> PlanLock {
     let (saved, _) = save_message(
         owner,
         SourceMessage::SavePattern {
@@ -109,12 +119,13 @@ async fn upgrade(owner: &mut Socket, space: [u8; 32], source: String, lock: &Pla
         },
         Options {
             edits: retired
-                .map(|(section, name)| LockEdit {
+                .iter()
+                .map(|&(section, name)| LockEdit {
                     section: section.into(),
                     name: name.into(),
                     rename_to: None,
                 })
-                .into(),
+                .collect(),
             ..options(21, Condition::ExpectedRevision(1))
         },
     )
@@ -183,11 +194,11 @@ async fn upgraded(dir: &Path, title: Title, rooted: bool) -> Upgraded {
     let mut owner = server.connect(1).await;
     invoke_unit(&mut owner, app, "add", 20).await;
     shows(&server, 2, app, view(&lock, "[UI]"), &["first"]).await;
-    // The save leaves the installation as it was. A space upgraded by any
-    // server therefore holds the same bytes as this one.
+    // A save does not rewrite the installation, so an upgraded root is always
+    // read with the one its first revision stored.
     let before = installations(dir, app.0);
     assert_eq!(before.len(), usize::from(rooted && title != Title::Bound));
-    let lock = upgrade(&mut owner, app.0, title.source(SECOND), &lock).await;
+    let lock = upgrade(&mut owner, app.0, title.source(SECOND), &lock, DROPPED).await;
     assert_eq!(installations(dir, app.0), before);
     Upgraded { server, app, lock }
 }
@@ -207,38 +218,40 @@ async fn check_upgrade(title: Title, rooted: bool, open_first: bool) {
         let shown = [title.text(), &["first", "initial note", "initial mine"]].concat();
         shows(&server, 2, app, page, &shown).await;
     }
-    for (note, mine) in [
-        ("initial note", "initial mine"),
-        ("changed note", "changed mine"),
-        ("changed note", "changed mine"),
-    ] {
-        // These sessions stay connected while the page opens.
-        for (session, mine) in sessions.iter_mut().zip([mine, "initial mine"]) {
-            for (name, value) in [
-                ("titles", "first"),
-                ("note", note),
-                ("mine", mine),
-                ("heading", "no heading"),
-            ] {
-                let rows = rows(session, app, view(&lock, name), None).await;
-                assert_value(&rows, text(value));
-            }
+    // These sessions stay connected while the page opens.
+    reads(&mut sessions, app, &lock, "initial note", "initial mine").await;
+    invoke_unit(&mut sessions[0], app, "change", 30).await;
+    for restarted in [false, true] {
+        if restarted {
+            server.stop().await;
+            server = Server::start(dir.path(), 99).await;
+            sessions = [server.connect(1).await, server.connect(2).await];
         }
-        if note == "initial note" {
-            invoke_unit(&mut sessions[0], app, "change", 30).await;
-            continue;
-        }
+        reads(&mut sessions, app, &lock, "changed note", "changed mine").await;
         let rows = rows(&mut sessions[0], app, view(&lock, "tracks"), None).await;
         assert_value(&rows, text("new track"));
-        for (viewer, mine) in [(1, mine), (2, "initial mine")] {
-            let shown = [title.text(), &["first", note, mine]].concat();
+        for (viewer, mine) in [(1, "changed mine"), (2, "initial mine")] {
+            let shown = [title.text(), &["first", "changed note", mine]].concat();
             shows(&server, viewer, app, page, &shown).await;
         }
-        server.stop().await;
-        server = Server::start(dir.path(), 99).await;
-        sessions = [server.connect(1).await, server.connect(2).await];
     }
     server.stop().await;
+}
+
+/// Reads the views of the second revision as two people. Only the first has
+/// changed their own state.
+async fn reads(sessions: &mut [Socket; 2], app: Space, lock: &PlanLock, note: &str, mine: &str) {
+    for (session, mine) in sessions.iter_mut().zip([mine, "initial mine"]) {
+        for (name, value) in [
+            ("titles", "first"),
+            ("note", note),
+            ("mine", mine),
+            ("heading", "no heading"),
+        ] {
+            let rows = rows(session, app, view(lock, name), None).await;
+            assert_value(&rows, text(value));
+        }
+    }
 }
 
 #[tokio::test]
@@ -256,6 +269,8 @@ async fn a_saved_revision_adds_scalars_beside_those_of_a_root() {
     check_upgrade(Title::Defaulted, true, true).await;
 }
 
+// A bound root and an ordinary instance store no installation. They show that
+// the same upgrade works where every input comes from the lock.
 #[tokio::test]
 async fn a_saved_revision_adds_state_to_a_bound_root() {
     check_upgrade(Title::Bound, true, true).await;
@@ -264,4 +279,56 @@ async fn a_saved_revision_adds_state_to_a_bound_root() {
 #[tokio::test]
 async fn a_saved_revision_adds_state_to_an_ordinary_instance() {
     check_upgrade(Title::Missing, false, true).await;
+}
+
+const LIST: &str = r#"
+import {pattern,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.items.length}</p>}));
+"#;
+
+const LINKED: &str = r#"
+import {pattern,type PatternState,type Default,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; note:Default<string,"initial note">; card?:InstanceRef<{title:string}>};
+export const Page = pattern((s:PatternState<State>)=>({
+    note:s.note, linked:s.card === undefined ? "absent" : "present", [UI]: <p>{s.note}</p>
+}));
+"#;
+
+const CARD: &str = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, [UI]: <p>{s.title}</p>}));
+"#;
+
+/// The optional input is bound while the root has no row for its scalars. The
+/// row that opening the page stores has to keep the bound instance.
+#[tokio::test]
+async fn an_upgraded_root_keeps_an_instance_bound_before_its_page_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", LIST)];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = upgrade(&mut owner, app.0, LINKED.into(), &lock, &[]).await;
+    let card = pattern(&mut owner, space, CARD, 40).await;
+    let card = instance(&mut owner, space, &card, 41, &[("title", text("present"))]).await;
+    let linked = view(&lock, "linked");
+    assert_value(&rows(&mut owner, app, linked, None).await, text("absent"));
+
+    let input = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, input, 42, Value::Ref(card.1)).await;
+    assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
+    shows(&server, 1, app, view(&lock, "[UI]"), &["initial note"]).await;
+    for _ in 0..2 {
+        let mut owner = server.connect(1).await;
+        assert_value(&rows(&mut owner, app, linked, None).await, text("present"));
+        server.stop().await;
+        server = Server::start(dir.path(), 99).await;
+    }
+    server.stop().await;
 }

@@ -164,7 +164,10 @@ impl ProviderRead<'_> {
             return None;
         }
         let ui = Ui {
-            inputs: Some(inputs.clone()),
+            seed: Some(crate::exec_core::Bootstrap {
+                inputs: inputs.clone(),
+                ..Default::default()
+            }),
             edits: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();

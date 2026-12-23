@@ -23,7 +23,7 @@ fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
-async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
+pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
     let (saved, _) = if source == CARD {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
@@ -57,7 +57,7 @@ async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> Plan
     PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
 }
 
-async fn instance(
+pub(super) async fn instance(
     owner: &mut Socket,
     target: Space,
     lock: &PlanLock,
@@ -941,7 +941,7 @@ async fn bind_title(
     .await;
 }
 
-async fn bind_input(
+pub(super) async fn bind_input(
     owner: &mut Socket,
     target: Space,
     id: [u8; 32],
