@@ -1878,7 +1878,11 @@ test("a publication that hangs ends and lets the next one start", async () => {
       `timeout-minutes ${bound[1]} is not an anchored bound`,
     );
   }
-  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const { env, jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  assert(
+    Number(env?.MIRROR_TIMEOUT_MINUTES) < Number(env?.INSTALL_TIMEOUT_MINUTES),
+    "the step that downloads from the mirrors ends before it can change them",
+  );
   const headroom = 10;
   let browserInstalls = 0;
   for (const [id, job] of Object.entries(jobs)) {
@@ -1902,7 +1906,7 @@ test("a publication that hangs ends and lets the next one start", async () => {
       );
     }
   }
-  assertEquals(browserInstalls, 1, "the step that installs the browsers");
+  assertEquals(browserInstalls, 3, "the steps that install the browsers");
 });
 
 for (
