@@ -11519,6 +11519,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 #[path = "lowering/nested.rs"]
 mod nested;
 
+#[path = "lowering/dates.rs"]
+mod dates;
+
 #[path = "lowering/search.rs"]
 mod search;
 

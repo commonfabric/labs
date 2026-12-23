@@ -12,7 +12,8 @@ use super::{DIRECTORY_BASE, Document, Index, fts5, sqlite_version};
 
 /// The layout of the index. It also stands for how the engine computes the
 /// texts and parts of a filtered or mapped row: raise it when a change to the
-/// engine gives another result for the same plan and row.
+/// engine, or to its Unicode or time zone data, gives another result for the
+/// same plan and row.
 pub const FORMAT: i64 = 4;
 
 const USER_MERGE: u64 = 16;
