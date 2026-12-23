@@ -223,25 +223,6 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// The directory supplies membership evidence and resolves destinations
-/// for a mounted plan in its own field namespace.
-pub(in crate::directory) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
-    child.reads_membership()
-        || child
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::BlobSource
-                        | SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                )
-            })
-}
-
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn project_windows(
@@ -268,7 +249,7 @@ fn project_windows(
             continue;
         }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if needs_mounted_window(&child) {
+        if crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
     }
@@ -325,6 +306,17 @@ impl Live {
                 return None;
             }
             dependencies.insert(target.space);
+            let directory = self.application.directory.upgrade()?;
+            if directory.elsewhere(target.space) {
+                // The address cache keeps the cut that showed the target.
+                return self
+                    .application
+                    .observed
+                    .borrow()
+                    .contains_key(&target.space)
+                    .then(|| self.application.remote.borrow().address(peer, &target))
+                    .flatten();
+            }
             remote = self.source(target.space)?;
             (remote.slot.live.as_deref()?, *target.instance.as_bytes())
         } else {
@@ -739,7 +731,7 @@ pub(super) struct Destinations {
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
-    foreign: BTreeMap<[u8; 32], ([u8; 32], Weak<crate::exec_core::PublishedSpaceHead>)>,
+    foreign: BTreeMap<[u8; 32], ([u8; 32], crate::directory::remote::SourceCut)>,
     handles: BTreeSet<[u8; 32]>,
 }
 
@@ -938,7 +930,7 @@ impl Destinations {
                     if cached(id)
                         && let Some((space, old)) = self.foreign.get(id)
                         && let Some(head) = live.observe(*space)
-                        && old.ptr_eq(&Arc::downgrade(&head))
+                        && old.is_head(&head)
                     {
                         dependencies.insert(*space);
                         live.application
@@ -972,7 +964,7 @@ impl Destinations {
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
                             let observed = live.application.observed.borrow();
-                            foreign.insert(*id, (space, observed.get(&space)?.head.clone()));
+                            foreign.insert(*id, (space, observed.get(&space)?.cut.clone()));
                         }
                         next.0.insert(*id, address);
                     }

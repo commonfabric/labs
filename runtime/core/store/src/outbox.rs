@@ -12,7 +12,26 @@ use crate::{
     labels::{GrantId, LabelStore},
     log::LoggedArgument,
     schema::install_outbox,
+    sequencer::{BatchLimits, queued_len},
 };
+
+/// The largest response that can reach its handler. Its event takes a batch,
+/// and no batch above the limit commits.
+pub fn largest_response() -> usize {
+    // From 64 KiB on, the encoding adds the same number of bytes to each.
+    let response = OutboxResponse::Ok(vec![0; 1 << 16]);
+    let target = EventTarget {
+        instance: [0; 32],
+        handler: 0,
+        owning_row: Some([0; 32]),
+    };
+    let argument = LoggedArgument {
+        value: encode(&response).expect("a response of bytes"),
+        label: 0,
+    };
+    let event = queued_len(target.encode().len(), None, None, &[argument]);
+    BatchLimits::default().max_bytes - (event - (1 << 16))
+}
 
 /// Reports unfinished deliveries or responses without installing a dispatcher.
 pub fn has_pending(store: &Store) -> Result<bool> {
@@ -279,6 +298,76 @@ pub struct Attempt {
     pub egress: Option<Egress>,
 }
 
+/// Names every attempt that the space holds, in the order of the attempts.
+pub fn attempts(store: &Store) -> Result<Vec<(RequestId, u32)>> {
+    if !dispatches(store)? {
+        return Ok(vec![]);
+    }
+    store.db().query(
+        "SELECT request_id,attempt FROM outbox_attempts ORDER BY request_id,attempt",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// How many attempts the space holds, and how many of them have an end.
+pub fn count_attempts(store: &Store) -> Result<[u64; 2]> {
+    if !dispatches(store)? {
+        return Ok([0, 0]);
+    }
+    let counts = store.db().query(
+        "SELECT (SELECT count(*) FROM outbox_attempts),(SELECT count(*) FROM outbox_egress)",
+        [],
+        |r| Ok([r.get(0)?, r.get(1)?]),
+    )?;
+    Ok(counts.into_iter().next().unwrap_or_default())
+}
+
+/// Whether a dispatcher has installed its tables. A space that never sent a
+/// request can be without them.
+fn dispatches(store: &Store) -> Result<bool> {
+    let tables = store.db().query(
+        "SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name IN ('outbox_attempts','outbox_egress')",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(tables.len() == 2)
+}
+
+pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attempt>> {
+    let bytes = store
+        .db()
+        .query(
+            "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
+            params![id, number],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop();
+    bytes
+        .map(|bytes| {
+            Ok(Attempt {
+                number,
+                reservation: decode(&bytes)?,
+                egress: egress(store, id, number)?,
+            })
+        })
+        .transpose()
+}
+
+fn egress(store: &Store, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
+    store
+        .db()
+        .query(
+            "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
+            params![id, attempt],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop()
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// Owns the space writer during dispatch.
 pub struct Outbox {
     admission: EventAdmission<'static>,
@@ -441,16 +530,7 @@ impl Outbox {
     }
 
     pub fn egress(&self, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
-        self.store()
-            .db()
-            .query(
-                "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
-                params![id, attempt],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop()
-            .map(|bytes| decode(&bytes))
-            .transpose()
+        egress(self.store(), id, attempt)
     }
 
     fn finish_write(&mut self, result: Result<()>) -> Result<()> {
@@ -481,7 +561,8 @@ impl Outbox {
     }
 
     fn apply_reservation(&mut self, request: &Request, attempt: u32, bytes: &[u8]) -> Result<()> {
-        self.store_mut().write(|w| {
+        // The row holds the payload, and a longer attempt number moves it.
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 if db.execute(
                     "UPDATE outbox SET state=1, attempt=? WHERE idempotency_key=? AND state=0 AND attempt=?",
@@ -507,7 +588,8 @@ impl Outbox {
     }
 
     fn apply_egress(&mut self, request: &Request, bytes: &[u8], retry: bool) -> Result<()> {
-        self.store_mut().write(|w| {
+        // A response can be as large as the batch that delivers it.
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 if db.execute(
                     "UPDATE outbox SET state=? WHERE idempotency_key=? AND state=1 AND attempt=?",
@@ -531,24 +613,7 @@ impl Outbox {
 
     /// Reads the synced attempt and any outcome for directory replication.
     pub fn attempt(&self, id: RequestId, number: u32) -> Result<Option<Attempt>> {
-        let bytes = self
-            .store()
-            .db()
-            .query(
-                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
-                params![id, number],
-                |r| r.get::<_, Vec<u8>>(0),
-            )?
-            .pop();
-        bytes
-            .map(|bytes| {
-                Ok(Attempt {
-                    number,
-                    reservation: decode(&bytes)?,
-                    egress: self.egress(id, number)?,
-                })
-            })
-            .transpose()
+        attempt(self.store(), id, number)
     }
 
     /// Reconciles one trusted directory record, in attempt order, before
@@ -645,7 +710,7 @@ impl Outbox {
                 owning_row: request.binding.owning_row,
             },
         )?;
-        self.store_mut().write(|w| {
+        self.store_mut().write_batch(|w| {
             w.write_op(|db| {
                 let changed = db.execute(
                     "UPDATE outbox SET state=? WHERE idempotency_key=?
@@ -685,5 +750,44 @@ fn reopening_an_installed_outbox_needs_no_writer_transaction() -> Result<()> {
     let second = Outbox::open(admission)?;
     let work = second.store().take_work();
     assert_eq!((work.transactions, work.syncs), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
+    use crate::{
+        log::EventOutcome,
+        sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+    for (size, fits) in [(0, true), (1, false)] {
+        let mut store = Store::open_in_memory()?;
+        let target = EventTarget {
+            instance: [1; 32],
+            handler: 1,
+            owning_row: Some([2; 32]),
+        };
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [3; 32],
+            target: target.encode(),
+            retry_key: None,
+            plan_hash: [4; 32],
+            arguments: vec![LoggedArgument {
+                value: encode(&OutboxResponse::Ok(vec![0; largest_response() + size]))?,
+                label: 0,
+            }],
+            evidence: None,
+            admitted_at_ms: 1000,
+            random_seed: [5; 32],
+        };
+        let result = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions::default(),
+        );
+        assert_eq!(result.is_ok(), fits, "{:?}", result.err());
+    }
     Ok(())
 }

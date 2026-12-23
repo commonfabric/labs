@@ -1,0 +1,89 @@
+{
+  "title": "A run that was told of a response with no text and no tool call fails at the second one with the class `empty-response`",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-17"
+    ],
+    "does": "Tells the model once, as this harness does, and fails the turn at the second such response with the class `provider-unavailable`."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-17"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "submit_result"
+      ],
+      "owes": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "word"
+              ],
+              "properties": {
+                "word": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": ""
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": ""
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Return the word."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "run": {
+        "state": "failed",
+        "class": "empty-response"
+      }
+    }
+  ]
+}

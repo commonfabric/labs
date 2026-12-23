@@ -614,9 +614,12 @@ timing the engine reports, and an audit record.
   label of the whole result covers that. A strict read (LABEL-39) still
   refuses the whole list when a row of it is withheld. A list that a pattern
   passes to a child pattern keeps the label of the whole list on each
-  element. So does an event that `once` sends from inside a `map`, and a
-  request that such a row makes: where the list is refused, none of its rows
-  sends an event or makes a request, so each of them depends on all rows.
+  element. So does a request that a row makes: where the list is refused, none
+  of its rows makes a request, so each request depends on all rows. An event
+  that `once` sends from inside a `map` has the label of its own row where the
+  rows are evaluated one at a time
+  ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of the whole
+  list elsewhere.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.

@@ -48,6 +48,7 @@ A sink's declaration holds:
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
 | Budget class and deadline | What a request is charged to, and when it is abandoned |
+| Largest response | The number of bytes above which a response fails its request |
 
 - **EFFECT-1.** A plan declares each sink it uses by name and types. Which
   concrete sink a name is bound to in a space is a binding that the
@@ -58,7 +59,9 @@ A sink's declaration holds:
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
   it enters. A response that does not decode is a response of kind `error`.
-  No value of the declared type exists for it.
+  No value of the declared type exists for it. The same holds for a response
+  above the sink's largest one, and no sink allows more than what the event
+  of a response can carry.
 - **EFFECT-5.** A check at a sink that cannot parse what it checks refuses.
 - **EFFECT-6.** The only way a function reaches a sink is an effect node the
   plan declares. The compiler infers each function's effects through the
@@ -123,8 +126,9 @@ firings with no session-event ancestor).
   its reservation and its egress record are also in the restore journal
   ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)), so
   a file restored from a backup does not forget an attempt made after the
-  backup. A dispatcher that starts over the same database continues from
-  what the database and the journal say:
+  backup. The egress record holds the response, because a restored file whose
+  outbox row is not cleared delivers it. A dispatcher that starts over the
+  same database continues from what the database and the journal say:
 
   | Found at start | Action |
   | --- | --- |

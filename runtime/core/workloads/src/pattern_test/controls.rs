@@ -10,6 +10,18 @@ pub(super) enum Draft {
     Message(TemplateId, commonfabric_core_ir::identity::Id, String),
 }
 
+/// Returns the arm of a region that `selector` shows.
+pub(super) fn selected_arm(selector: &Datum) -> Result<u32> {
+    Ok(match &*selector.value {
+        Value::Bool(b) => u32::from(*b),
+        Value::Enum(n) | Value::Union { tag: n, .. } => *n,
+        Value::Int(n) => u32::try_from(*n).map_err(debug)?,
+        Value::Some(_) => 1,
+        Value::Undefined => 0,
+        _ => return Err("invalid region selector".into()),
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct Observation {
     role: String,
@@ -291,14 +303,7 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let arm = match &*self.hole(row, t, *selector)?.value {
-                    Value::Bool(b) => u32::from(*b),
-                    Value::Enum(n) | Value::Union { tag: n, .. } => *n,
-                    Value::Int(n) => u32::try_from(*n).map_err(debug)?,
-                    Value::Some(_) => 1,
-                    Value::Undefined => 0,
-                    _ => return Err("invalid region selector".into()),
-                };
+                let arm = selected_arm(self.hole(row, t, *selector)?)?;
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(Shown::default());
                 };
@@ -585,14 +590,11 @@ fn inline_style(css: &str, key: &str) -> Result<String> {
 }
 
 impl Runner<'_> {
-    fn control_projection(
-        &mut self,
-        actor: usize,
-        index: usize,
-    ) -> Result<(ViewId, client::views::Delivered)> {
+    /// Returns the view that shows the pattern in a browser.
+    fn presentation(&self, index: usize) -> Option<ViewId> {
         let source = self.instances[index].source;
         let root = &source.plans.last().unwrap().root;
-        let view = self.instances[index]
+        self.instances[index]
             .plan
             .verified()
             .interface
@@ -603,9 +605,45 @@ impl Runner<'_> {
                     .copied()
                     .map(ViewId)
             })
-            .ok_or("pattern has no view")?;
+    }
+
+    fn control_projection(
+        &mut self,
+        actor: usize,
+        index: usize,
+    ) -> Result<(ViewId, client::views::Delivered)> {
+        let view = self.presentation(index).ok_or("pattern has no view")?;
         let (projection, _) = self.projection(actor, index, view, None)?;
         Ok((view, projection))
+    }
+
+    /// Renders the view of every instance that computes a style, for each
+    /// session that can read it, and reports a declaration that no style can
+    /// hold. On a server, such a view shows nothing, which a test that reads
+    /// only outputs would miss. This runs no rule and starts no request.
+    pub(super) fn check_styles(&mut self) -> Result<()> {
+        for index in 0..self.instances.len() {
+            let computed = self.instances[index]
+                .plan
+                .verified()
+                .templates
+                .values()
+                .flat_map(|template| template.holes.values())
+                .any(|hole| hole.sink == SinkClass::Style);
+            let Some(view) = self.presentation(index).filter(|_| computed) else {
+                continue;
+            };
+            for actor in 0..self.session_principals.len() {
+                // Another refusal, such as a missing role, is for a step to expect.
+                match self.look(actor, index, view) {
+                    Err(error) if error.starts_with(execution::REFUSED_STYLE) => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, actor: usize, index: usize, params: Json) -> Result<Json> {
@@ -782,7 +820,7 @@ impl Runner<'_> {
             Draft::Field(name.clone())
         };
         let key = (actor, index, draft);
-        let (binding, payload) = if let Some(v) = &value {
+        let (bindings, payload) = if let Some(v) = &value {
             if tag == "cf-principal-input"
                 && v.as_str()
                     .is_none_or(|s| commonfabric_core_identity::parse_mldsa65_did(s).is_err())
@@ -790,17 +828,26 @@ impl Runner<'_> {
                 return Ok(None);
             }
             self.staged.insert(key.clone(), v.clone());
-            let Some(binding) = events
-                .get(&Text::from("input"))
-                .or_else(|| events.get(&Text::from("cf-input")))
-                .or_else(|| events.get(&Text::from("change")))
-                .or_else(|| events.get(&Text::from("cf-change")))
-            else {
-                return Ok(None);
+            let bound = |name: &str| events.get(&Text::from(name));
+            // In the browser, a text component announces an edit as `cf-input`
+            // and then lets the native `input` event through.
+            let component = matches!(tag.as_str(), "cf-input" | "cf-textarea");
+            let bindings = match (bound("cf-input"), bound("input")) {
+                (Some(edit), Some(native)) if component => vec![edit, native],
+                (edit, native) => {
+                    let Some(binding) = native
+                        .or(edit)
+                        .or_else(|| bound("change"))
+                        .or_else(|| bound("cf-change"))
+                    else {
+                        return Ok(None);
+                    };
+                    vec![binding]
+                }
             };
-            (binding, &[][..])
+            (bindings, &[][..])
         } else if send {
-            (&events[&Text::from("cf-send")], &["message"][..])
+            (vec![&events[&Text::from("cf-send")]], &["message"][..])
         } else if let Some(binding) = events
             .get(&Text::from("click"))
             .or_else(|| events.get(&Text::from("submit")))
@@ -811,89 +858,105 @@ impl Runner<'_> {
             } else {
                 &[]
             };
-            (binding, fields)
+            (vec![binding], fields)
         } else {
             (
-                events
-                    .get(&Text::from("cf-submit"))
-                    .ok_or("no activation binding")?,
+                vec![
+                    events
+                        .get(&Text::from("cf-submit"))
+                        .ok_or("no activation binding")?,
+                ],
                 &["value"][..],
             )
         };
-        let (handler, review) = match &binding.target {
-            EventBindingTarget::Handler { handler } => (*handler, None),
-            EventBindingTarget::Reviewed {
-                handler,
-                node,
-                discloses,
-            } if matches!(action, Activation::Press) => {
-                let definition = &plan.templates[template];
-                let (_, contract) = definition
-                    .reviewed_action(*node, &plan.constants)
-                    .ok_or("missing reviewed action declaration")?;
-                let owner = if definition.view == view {
-                    self.instances[index].id
-                } else {
-                    *row.id.as_bytes()
-                };
-                let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
-                for hole in discloses {
-                    let value = tree.hole(row, *template, *hole)?;
-                    let ty = definition.holes[hole].ty;
-                    let Some(shown) =
-                        commonfabric_core_exec::cfc::disclosure_text(&plan, ty, value)
-                    else {
-                        return Ok(Some(execution::refused(ReasonClass::Evidence)));
+        // Every event reads the row as the edit found it, and the first one
+        // refused ends the edit.
+        let mut gestures = vec![];
+        for binding in bindings {
+            let (handler, review) = match &binding.target {
+                EventBindingTarget::Handler { handler } => (*handler, None),
+                EventBindingTarget::Reviewed {
+                    handler,
+                    node,
+                    discloses,
+                } if matches!(action, Activation::Press) => {
+                    let definition = &plan.templates[template];
+                    let (_, contract) = definition
+                        .reviewed_action(*node, &plan.constants)
+                        .ok_or("missing reviewed action declaration")?;
+                    let owner = if definition.view == view {
+                        self.instances[index].id
+                    } else {
+                        *row.id.as_bytes()
                     };
-                    disclosed.insert(hole.0.to_string(), shown);
-                }
-                (
-                    *handler,
-                    Some(gesture::Surface::Template {
-                        hash: template_hash(definition).map_err(debug)?,
-                        node: *node,
-                        owner,
-                        contract,
-                        disclosed,
-                    }),
-                )
-            }
-            _ => return Err("unresolved control binding".into()),
-        };
-        let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize] else {
-            return Err("expected an event row".into());
-        };
-        let mut args = PlanTable::new();
-        for (&id, argument) in &binding.arguments {
-            let datum = match argument {
-                EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
-                EventArgument::Constant { value } => tree.constant(*value)?,
-                EventArgument::Payload { name } => {
-                    let v = match (&value, payload) {
-                        (Some(v), _) => Some(v),
-                        (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
-                        (_, fields) if fields.iter().any(|f| name.index_key() == f.as_bytes()) => {
-                            self.staged.get(&key)
-                        }
-                        _ => None,
+                    let mut disclosed = commonfabric_core_kernel::trusted::Values::new();
+                    for hole in discloses {
+                        let value = tree.hole(row, *template, *hole)?;
+                        let ty = definition.holes[hole].ty;
+                        let Some(shown) =
+                            commonfabric_core_exec::cfc::disclosure_text(&plan, ty, value)
+                        else {
+                            return Ok(Some(execution::refused(ReasonClass::Evidence)));
+                        };
+                        disclosed.insert(hole.0.to_string(), shown);
                     }
-                    .ok_or_else(|| format!("missing field {}", text(name)))?;
-                    value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                    (
+                        *handler,
+                        Some(gesture::Surface::Template {
+                            hash: template_hash(definition).map_err(debug)?,
+                            node: *node,
+                            owner,
+                            contract,
+                            disclosed,
+                        }),
+                    )
                 }
-                _ => return Err("unresolved event argument".into()),
+                _ => return Err("unresolved control binding".into()),
             };
-            args.insert(id.0, datum);
+            let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize] else {
+                return Err("expected an event row".into());
+            };
+            let mut args = PlanTable::new();
+            for (&id, argument) in &binding.arguments {
+                let datum = match argument {
+                    EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
+                    EventArgument::Constant { value } => tree.constant(*value)?,
+                    EventArgument::Payload { name } => {
+                        let v = match (&value, payload) {
+                            (Some(v), _) => Some(v),
+                            (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
+                            (_, fields)
+                                if fields.iter().any(|f| name.index_key() == f.as_bytes()) =>
+                            {
+                                self.staged.get(&key)
+                            }
+                            _ => None,
+                        }
+                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                    }
+                    _ => return Err("unresolved event argument".into()),
+                };
+                args.insert(id.0, datum);
+            }
+            gestures.push((
+                handler,
+                Datum::new(Value::Record(args), tree.public.clone()),
+                review,
+            ));
         }
-        let disposition = self.send(
-            actor,
-            index,
-            handler,
-            Datum::new(Value::Record(args), tree.public),
-            review,
-        )?;
-        if matches!(disposition, Disposition::Committed { .. }) && send && value.is_none() {
+        let mut outcome = None;
+        for (handler, argument, review) in gestures {
+            let disposition = self.send(actor, index, handler, argument, review)?;
+            let committed = matches!(disposition, Disposition::Committed { .. });
+            outcome = Some(disposition);
+            if !committed {
+                break;
+            }
+        }
+        if matches!(outcome, Some(Disposition::Committed { .. })) && send && value.is_none() {
             self.staged.remove(&key);
         }
-        Ok(Some(disposition))
+        Ok(outcome)
     }
 }

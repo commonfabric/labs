@@ -511,6 +511,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
 }
 
 #[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     let s = Server::start();
     let (space, first) = release_fixture(&s);
@@ -2773,6 +2798,78 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
 }
 
 #[test]
+fn named_batches_round_trip_and_keep_the_numeric_form_for_scripts() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Status = "open" | "closed";
+type Item = {title:string; status:Status};
+type State = {items:Default<Item[],[]>};
+const publish = handler<{rows:Item[]},State>(({rows},s)=>{
+  for(const item of rows) s.items.push({title:item.title,status:item.status});
+});
+export const Store=pattern((s:PatternState<State>)=>{
+    const rows=s.items.map(item=>({status:item.status,title:item.title}));
+    return {publish:publish(s),rows};
+});"#;
+    let (_, app, _) = install_newest(&s, source);
+    let publish = format!("{app}/publish");
+    let rows = format!("{app}/rows");
+    let missing = format!("{app}/missing");
+    for named in [false, true] {
+        let mut invalid = vec!["follow", &rows, "--count", "0"];
+        let mut unknown = vec!["follow", &missing];
+        if named {
+            invalid.push("--named");
+            unknown.push("--named");
+        }
+        s.run(1, &invalid, 2);
+        s.run(1, &unknown, 11);
+    }
+    let batch = json!({"rows":[{"title":"First","status":"open"}]});
+    assert_eq!(call(&s, &publish, batch.clone())["status"], "committed");
+    let fields = |named: bool| {
+        let mut args = vec!["read", &rows];
+        if named {
+            args.push("--named");
+        }
+        let result = s.ok(&args);
+        result["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    let first = fields(true);
+    assert_eq!(first, batch);
+    let numeric = fields(false);
+    assert_eq!(
+        numeric.as_object().unwrap().values().next().unwrap(),
+        &json!([{"0":1,"1":"First"}])
+    );
+    assert_eq!(call(&s, &publish, first)["status"], "committed");
+    assert_eq!(
+        call(&s, &publish, json!({"rows":[{"0":"closed","1":"Second"}]}))["status"],
+        "committed"
+    );
+    for invalid in [
+        json!({"title":"X","status":"open","0":"closed"}),
+        json!({"title":"X","status":"open","other":1}),
+        json!({"title":"X","status":"unknown"}),
+    ] {
+        let args = json!({"rows":[invalid]}).to_string();
+        assert_eq!(s.run(1, &["call", &publish, &args], 2)["status"], "usage");
+    }
+    assert_eq!(
+        fields(true)["rows"],
+        json!([
+            {"title":"First","status":"open"},{"title":"First","status":"open"},{"title":"Second","status":"closed"}
+        ])
+    );
+}
+
+#[test]
 fn special_numbers_survive_a_call_and_read_after_restart() {
     let s = Server::start();
     let source = NEWEST.replace(
@@ -3485,10 +3582,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
+        // The log is written in frames of a page and its 24-byte header, and
+        // each commit writes the 32-byte record of how far the log is synced.
         // The first commit after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
         (
             count("rows_read"),
             count("pages_read"),
@@ -3863,7 +3961,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let file = |body: &str, rest: &str| {
         invoke(
             "file",
-            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+            json!({"rows":[{"author":"Ada","body":body,"continuation":[rest],"title":"Lunch"}]}),
         )
     };
     let first = file("Hello", " world");
@@ -3872,6 +3970,15 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let two = second["minted"][0].as_str().unwrap();
     let activity = format!("{app}/activity");
     let page = s.ok(&["read", &activity, "--count", "1"]);
+    let named = s.ok(&["read", &activity, "--count", "1", "--named"]);
+    assert_eq!(named["projection"], page["projection"]);
+    assert!(
+        named["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["fields"]["title"] == "Lunch")
+    );
     let cursor = two.rsplit_once(':').unwrap().1;
     let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
     for (window, expected) in [(page, two), (next, one)] {
