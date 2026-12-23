@@ -599,9 +599,8 @@ export default pattern((s: PatternState<State>) => {
   reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
-  of processor time, 250 took 12, and 1,000 took 105. The other events of the
-  space wait while it stores the answers that have arrived. One more review in
-  a list of 1,000 took 0.4 seconds.
+  of processor time, 250 took 12, and 1,000 took 105. Other events of the space
+  run in between. One more review in a list of 1,000 took 0.4 seconds.
 - Write the instruction in `system` and pass the stored text as `prompt`. The
   rows of a long list share the work of one evaluation ("Send an event for each
   row" below). With 1,000 reviews, a review of up to about 7,800 characters is
