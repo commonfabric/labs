@@ -40,7 +40,9 @@ type NativeIntrinsic = {
 /** Presentation attributes shared by the supported SVG shapes. */
 type ShapeProps = NativeProps<{
   class?: string;
-  role?: string;
+  role?: "img" | "none" | "presentation";
+  "aria-hidden"?: boolean | "true" | "false";
+  "aria-label"?: string;
   fill?: string;
   stroke?: string;
   strokeWidth?: string | number;
@@ -167,6 +169,16 @@ export declare namespace JSX {
     "cf-principal": { value: Principal };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;
+    };
+    /**
+     * Shares a session value with a parameter of the page's URL. The pattern
+     * at the root of the page controls the URL. The element does nothing
+     * elsewhere.
+     */
+    "cf-url-param": {
+      name: string;
+      value: string;
+      "oncf-change": (event: { detail: { value: string } }) => void;
     };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.

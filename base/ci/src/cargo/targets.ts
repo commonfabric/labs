@@ -3,9 +3,9 @@
  * the units a suite of Rust tests is built from.
  */
 
-import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
 import { type CargoTargetKind, readWorkspace } from "./manifest.ts";
+import { modulesOf } from "./modules.ts";
 
 export type { CargoTargetKind } from "./manifest.ts";
 
@@ -53,18 +53,24 @@ export interface CargoTarget {
   harness: boolean;
 
   /**
-   * The repository files a change to which reaches the target: every Rust
-   * file under the directory holding its root, other than the roots of the
-   * package's other targets, since a library's tests live beside the code
-   * they test and an integration test's shared modules sit beside it. A
-   * change elsewhere, such as to the library an integration test calls,
-   * does not reach it.
+   * Each of its modules whose body is in a file of its own, by its path
+   * from the root (the root itself under ""), and the repository files its
+   * items are written in, as `modulesOf()` in `./modules.ts` reads them. A
+   * test is written in the files of the nearest of these modules enclosing
+   * it.
+   */
+  modules: ReadonlyMap<string, readonly string[]>;
+
+  /** The files among those of its modules that hold a test. */
+  tested: readonly string[];
+
+  /**
+   * The repository files a change to which reaches the target: the files
+   * of all its modules. A change elsewhere, such as to the library an
+   * integration test calls, does not reach it.
    */
   sources: readonly string[];
 }
-
-/** Directories no source file of a package lies under. */
-const SKIPPED_DIRECTORIES = [/[\\/](?:target|\.git)$/];
 
 /** A crate of a workspace, and the crates of the same workspace it uses. */
 export interface CargoCrate {
@@ -126,9 +132,15 @@ export async function cargoTargets(
         ),
       ),
     ].sort();
-    const roots = new Set(declared.targets.map((target) => target.root));
     for (const target of declared.targets.filter(({ test }) => test)) {
       const unit = relativeInside(root, target.root);
+      const tree = await modulesOf(target.root);
+      const modules = new Map(
+        [...tree.modules].map(([module, files]) => [
+          module,
+          files.map((file) => relativeInside(root, file)),
+        ]),
+      );
       targets.push({
         unit,
         package: declared.name,
@@ -138,18 +150,10 @@ export async function cargoTargets(
         packageFeatures: declared.features,
         memberFeatures,
         harness: target.harness,
-        sources: [
-          unit,
-          ...(await Array.fromAsync(
-            walk(path.dirname(target.root), {
-              exts: [".rs"],
-              includeDirs: false,
-              skip: SKIPPED_DIRECTORIES,
-            }),
-          )).flatMap(({ path: file }) =>
-            roots.has(file) ? [] : [relativeInside(root, file)]
-          ),
-        ].sort(),
+        modules,
+        tested: [...tree.tested].map((file) => relativeInside(root, file))
+          .sort(),
+        sources: [...new Set([...modules.values()].flat())].sort(),
       });
     }
   }

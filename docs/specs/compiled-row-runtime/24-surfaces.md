@@ -202,13 +202,19 @@ description is missing, invalid or names another deployment, the run
 fails without falling back to another client. The model loop gets its
 tools from the target's `described` interface.
 
-| Run setting | Environment default | Meaning on a row session |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
-| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
-| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
-| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
+A profile lists the session as a built-in `fabric` provider, whose trust is
+`mediator` and whose mediator is `server`. These are its settings, and the
+harness reads none of them from the environment:
+
+| Setting | Meaning on a row session |
+| --- | --- |
+| `target` | The address of the target instance, a bound name, `~root` or `~space`. Its authority is the server the harness connects to. |
+| `deployment` | The deployment identifier. A run without a person present must verify which deployment it reached. |
+| `identity` | The path of the agent's own signing key, in the form written by `cf keygen`. |
+| `delegation` | The paths of the `acts-for` chain from the person to the agent, in issuer order. |
+| `journal` | A private directory for the session's journal. |
+
+The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -232,7 +238,7 @@ tools from the target's `described` interface.
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
-| Stop a run | EFFECT-39, CALL-26 | The agent's pattern exports `stop`, which is called like any verb. |
+| Stop a run | EFFECT-39, EFFECT-55, CALL-26 | The agent's pattern exports `stop`, and the queue of harness requests exports `cancel`. Each is called like any verb. |
 | Cancel an event that was sent | Not served | CALL-26 defines no message that cancels an event, and an admitted event settles. |
 
 ## CFS and Loom

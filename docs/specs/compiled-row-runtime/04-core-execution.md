@@ -49,8 +49,9 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
 [Targets and measurement](01-targets-and-measurement.md#floors)),
-`workloads` (plans written by hand, and the builder for them), and `tests`
-(harnesses that span crates).
+`workloads` (plans written by hand, and the builder for them), `testgen`
+([generators](14-verification.md#generators) of plans and states), and
+`tests` (harnesses that span crates).
 
 - **CORE-1.** `reference` does not depend on `exec` or `store`, and `exec`
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
@@ -150,9 +151,13 @@ browser (D1). Both builds are held to one result for one input.
   250,000 gzip bytes for WebAssembly and 220,000 for JavaScript. Report their
   combined decoded size as well. Moving work between the two counts as a
   size reduction only if the total falls. From the client milestone on,
-  continuous integration enforces the ceilings in
-  [Client and rendering](09-client-and-rendering.md). The ceilings follow
-  the cold-open budget and are not raised to make a change pass.
+  continuous integration enforces the JavaScript ceilings in
+  [Client and rendering](09-client-and-rendering.md), and warns when
+  WebAssembly or the total is over its limit. It fails when WebAssembly
+  exceeds **655,360 gzip bytes** (`runtime/core/wasm-size-ceiling.txt`).
+  That ceiling is an exception to the 250,000-byte limit, which stays the
+  target. The owner set it for the planned language and runtime steps
+  together (2026-12-22). A ceiling is not raised to make a change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
   from a pinned toolchain, and fails when the two differ in any byte.
   A deployment fixes the build it serves in one of three ways. It uses
@@ -267,6 +272,11 @@ source.
   which is possible because every control-flow merge in the representation
   states the types of the values that enter it. The verifier iterates to no
   fixed point and recurses to no depth that input sets.
+  A single pass over a part of the plan needs no count. The checks count the
+  work that each use of a shared part repeats, and refuse a plan that needs
+  more than 1,048,576 units, with the reason `SizeLimit`. A unit is one entry
+  that a check follows or looks up, 32 entries that it compares, or 32 bytes
+  of text that it reads. Comparing two names of up to 32 bytes is one entry.
 
 **Types inside a function**
 

@@ -30,6 +30,11 @@ pub struct BatchView<'a> {
 }
 
 impl BatchView<'_> {
+    /// The durable state that the accepted writes apply to.
+    pub fn snapshot(&self) -> &Snapshot<'_> {
+        self.snapshot
+    }
+
     /// Reads the most recent accepted row, falling through to durable state.
     pub fn get(&self, relation: RelationKey, id: &RowId) -> Result<Option<Row>> {
         match self.changes.get(&(relation, *id)) {

@@ -197,7 +197,7 @@ struct Plan {
 | Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
 | Inputs | For each input: its type, its kind (value, reference, or query), for a reference the fields the plan reads and the fields it writes through it, and for a wish its source and the export's name (PLAN-99) | Binding, the write check |
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
-| Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
+| Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
@@ -405,13 +405,22 @@ an `Apply`.
 - **PLAN-28.** A recognized shape and its `Apply` form give the same value
   for every input. The compiler's tests run both on generated rows and
   compare them.
+- **PLAN-106.** Where a callback over rows does work that does not depend
+  on the row, and that work reads or walks a collection, the plan
+  calculates it once for each use of the operator, when the first row
+  arrives. An operator that receives no row does none of it. Each row
+  gets the same values as if it did the work itself, and every value
+  keeps the evidence it would have there. A row's label joins the label
+  of everything the shared work read. If that work fails, so does the
+  operator, and it reports this failure before one in a row. Work under a
+  condition that depends on the row stays with the row.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
   | What reads it | The index's key, after its visibility class |
   | --- | --- |
   | A window | The fields its filters compare for equality, then its order keys |
-  | A filter or a `find` by equality that no order follows, in a view or in a handler | The fields compared |
+  | A filter, a `find` or a `some` by equality that no order follows, in a view or in a handler | The fields compared |
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
@@ -521,7 +530,7 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
@@ -861,7 +870,8 @@ know about a plan without reading its body.
 ### Diagnostics
 
 A diagnostic is an error or a notice. An error stops the build. A notice
-reports a cost or a possible flow refusal and allows the build to proceed.
+reports a cost, a possible flow refusal, or an event that waits for the server,
+and allows the build to proceed.
 
 | Class | Reported when | Kind |
 | --- | --- | --- |
@@ -888,6 +898,7 @@ reports a cost or a possible flow refusal and allows the build to proceed.
 | Lock change | The compile would change the lock | Error, unless asked to update |
 | Recomputed over an unbounded collection | An `Apply` has an input with no bound | Notice |
 | No index | A filter or an order has no index to serve it | Notice |
+| Event without a prediction | The client cannot predict the handler of an event binding ([CLIENT-50](09-client-and-rendering.md)) | Notice |
 
 - **PLAN-61.** Every path through the compiler's lowering ends in an emitted
   node or in an error with a location. No path returns a placeholder: not
@@ -902,10 +913,11 @@ reports a cost or a possible flow refusal and allows the build to proceed.
   column, and where one exists gives the typed rewrite that is in the
   language.
 - **PLAN-64.** The plan's interface records cost notices as counts of
-  work. Flow notices appear in the compiler response and the corresponding
-  plan's debug section (PLAN-60). The compiler manifest records their
-  bundle count in `flowNotices` when nonzero. A replayed installation
-  receipt need not reproduce compiler notices.
+  work. Every notice of a build appears once in the compiler response and in
+  the corresponding plan's debug section (PLAN-60), in the order of their
+  places in the source. The compiler manifest records the bundle's count of
+  flow notices in `flowNotices` when nonzero. A replayed installation receipt
+  need not reproduce compiler notices.
 - **PLAN-65.** A JSX attribute, a JSX child, and an event binding are held
   to the same rule as a function body. A style object, an event other than
   a click, and a handler with a block body are each lowered completely or

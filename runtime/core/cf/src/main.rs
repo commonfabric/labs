@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+mod agent;
+#[cfg(not(target_arch = "wasm32"))]
 mod bundle;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
@@ -120,6 +122,30 @@ fn view(v: &View) -> Result<Read> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+async fn read_view(client: &mut Client, v: &View) -> Result<Value> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.read_named(&target, view(v)?).await
+    } else {
+        client.read(&target, view(v)?).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn follow_view(
+    client: Client,
+    v: &View,
+    emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let target = address(&v.address)?;
+    if v.named {
+        client.follow_named(&target, view(v)?, emit).await
+    } else {
+        client.follow(&target, view(v)?, emit).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn confirm(terms: &Value, allow_redirected_prompt: bool) -> Result<bool> {
     if !io::stdin().is_terminal() || (!allow_redirected_prompt && !io::stderr().is_terminal()) {
         return Ok(false);
@@ -200,7 +226,8 @@ async fn run(cli: Cli) -> Result<Value> {
     if cli.branch.is_some()
         && matches!(
             cli.command,
-            Home(_)
+            Agent(_)
+                | Home(_)
                 | Create { .. }
                 | Source { .. }
                 | Outcome { .. }
@@ -250,6 +277,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Identity {
             action: Some(args::Identity::Retire { confirm }),
         } => retire::run(&mut client, confirm).await,
+        Agent(action) => agent::run(&mut client, &cli, action, &mut review).await,
         Home(args::Home::Setup { entry, lock }) => {
             install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }
@@ -257,7 +285,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
-        Read(v) => client.read(&address(&v.address)?, view(v)?).await,
+        Read(v) => read_view(&mut client, v).await,
         Session => {
             tokio::task::LocalSet::new()
                 .run_until(session::run(client))
@@ -268,13 +296,12 @@ async fn run(cli: Cli) -> Result<Value> {
                 return Err(usage("Provide a lineage or --standing for release settings").into());
             }
             let v = &f.view;
-            client
-                .follow(&address(&v.address)?, view(v)?, |value| {
-                    writeln!(io::stdout(), "{value}")?;
-                    io::stdout().flush()?;
-                    Ok(())
-                })
-                .await?;
+            follow_view(client, v, |value| {
+                writeln!(io::stdout(), "{value}")?;
+                io::stdout().flush()?;
+                Ok(())
+            })
+            .await?;
             Ok(Value::Null)
         }
         Publish { .. }
@@ -328,10 +355,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::CompileWorker {
         memory_bytes,
+        cpu_seconds,
         check_types,
     } = cli.command
     {
-        return match worker::run(memory_bytes, check_types) {
+        return match worker::run(memory_bytes, cpu_seconds, check_types) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };

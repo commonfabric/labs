@@ -95,8 +95,9 @@ dedicated worker.
   separately and sum the sizes. JavaScript includes the shell, browser host,
   components and worker. Count the worker once. Report the combined decoded
   size alongside the compressed total and the actual network transfer.
-  WebAssembly has its own limit of 250,000 gzip bytes. JavaScript has limits
-  of 220,000 gzip bytes and 750,000 decoded bytes. The time from fetching
+  WebAssembly has its own limit of 250,000 gzip bytes, and CORE-17 states the
+  higher ceiling that fails a build. JavaScript has limits of 220,000 gzip
+  bytes and 750,000 decoded bytes. The time from fetching
   WebAssembly to first entry has a separate budget. The build is loaded
   with the shell, compiled while it streams, and cached under its hash.
   Fault codes are static identifiers, and the build carries no formatting
@@ -347,7 +348,7 @@ states what a committed outcome and a refusal carry:
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
 | `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
-| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the
@@ -377,7 +378,11 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for the Cell renderer;
+  for the Cell renderer. A row numbers record fields and enum cases, so a hole
+  that gives a component such a value also carries their names. The plan
+  verifier matches the names to the type, and the client restores them before
+  the component receives the value. The engine names the case of an enum in
+  Markdown's `content` itself, because the release check reads that text;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -393,6 +398,14 @@ A template holds:
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different
   values read different columns.
+  Text, an attribute and the value of a native control receive the scalar a
+  person sees: a string literal union gives the name of its case, and a union
+  of scalars gives the value it holds. The client gives a component property
+  the same scalar from the names its hole carries, except that a union with a
+  principal keeps its case number. A reviewed action discloses those same
+  characters (CLIENT-65), and a pattern test reads them in text and in
+  accessible names (LIFE-81). The row keeps its typed value for event
+  arguments and region selectors.
 - **CLIENT-28.** A template has no placeholder. A JSX expression the compiler
   cannot lower, an event attribute it does not support, an attribute value of
   a type the component does not accept, and a component it cannot resolve are
@@ -803,6 +816,31 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-132.** `cf-url-param` shares one string with a parameter in the
+  fragment of the page's URL, the part after the `#`. Its `name` is a
+  constant of up to 32 lowercase letters, digits, `-`, and `_` that begins
+  with a letter. The shell keeps `panel`, `k`, and every name that begins
+  with `cf-`. When the page opens with the parameter and the pattern shows
+  another `value`, the host sends the control's `change` event once with the
+  text from the URL. The text stays in the URL until `value` changes, so a
+  handler that refuses it leaves it there. After that the URL follows
+  `value`, with no new entry in the page's history, and an empty `value`
+  removes the parameter. Copying the URL therefore copies the state it
+  names. Where a control has read the URL, a change of the fragment by the
+  person opens the page again.
+  - A person can be led to open a link without choosing what it says, so
+    the event counts as no gesture. A plan is refused unless the event is
+    bound to a handler that runs on the client (CLIENT-52), and such a
+    handler writes only session-scope rows. The text is untrusted: the
+    handler checks it.
+  - The address bar is a display to the viewer, so `value` may hold what
+    that viewer may read, a private value included (CLIENT-62). A browser
+    sends no fragment to a server. It does keep the URL in its history, and
+    a person who copies the URL shares what it holds.
+  - Only the root template of the page's own pattern controls the URL. The
+    control does nothing in a sub-pattern, in an item of a list, in one arm
+    of a conditional, in an instance the page shows inside another, in a
+    past version, or in a frame.
 - **CLIENT-92.** The file control lets a person pick files. When the
   person picks, the host uploads each file (EFFECT-57) and then sends the
   control's event once, with the name and the blob reference of each
@@ -1336,18 +1374,41 @@ presence.
   starts from `default-src 'none'`. It admits the one script by its hash, the
   compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
-  It admits no connection, no frame, and no form target. The shell serves its
-  own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
-  where a guest can navigate its own frame: the browser loads `about:srcdoc`
-  under this policy and blocks HTTP navigation by `location.href`, a refresh
-  directive, or a link click before sending a request, including to the
-  shell's own origin. A guest has no network access. The frame receives only
-  the grants its guest node states (LANG-133). The `pointer-lock` grant adds
-  the `sandbox` token that allows it, `gamepad` lets the frame read
-  controllers, and `autoplay` lets media start with no gesture. A frame whose
-  node states none has none of them. No declaration grants fullscreen, which
-  would let a guest cover a surface the shell draws (CLIENT-73), or a camera,
-  a microphone, a location, or a read of the clipboard.
+  It admits no connection, no frame, and no form target. A `srcdoc` document
+  also runs under the policy of the document that embeds it. The shell's page
+  admits no inline script but its own (CLIENT-133), so the shell places each
+  guest inside a _holder_: a document the server serves at `/.guest`, which
+  the shell loads in a frame with the same `sandbox` attribute. The holder
+  makes the guest's frame from the message its embedder sends once and passes
+  it the bridge's port. It then takes only the color scheme of the page around
+  it, which keeps a transparent guest transparent. It accepts messages only
+  from its embedder, and only where that is a page of the server's own origin.
+  A host page on another origin embeds the guest itself. The holder's policy
+  has `frame-src 'none'`, and a host page that shows guests states it in its
+  own. This restricts where a guest can navigate its own frame: the browser
+  loads `about:srcdoc` under this policy and blocks HTTP navigation by
+  `location.href`, a refresh directive, or a link click before sending a
+  request, including to the shell's own origin. A guest has no network access.
+  The frame receives only the grants its guest node states (LANG-133). The
+  `pointer-lock` grant adds the `sandbox` token that allows it, `gamepad` lets
+  the frame read controllers, and `autoplay` lets media start with no gesture.
+  A frame whose node states none has none of them. No declaration grants
+  fullscreen, which would let a guest cover a surface the shell draws
+  (CLIENT-73), or a camera, a microphone, a location, or a read of the
+  clipboard.
+- **CLIENT-133.** The server sends the shell's page with a content security
+  policy that starts from `default-src 'none'`. It admits scripts from the
+  server's own origin, the inline scripts written in the page by their hashes,
+  and the compilation of WebAssembly. It admits no other inline script, no
+  event-handler attribute, no script from another origin or from a `data:` or
+  `blob:` location, and no JavaScript made from a string. Workers, frames, and
+  connections come from the server's own origin. Images and media come from
+  any location, because a pattern may show them, and a file a person uploads is
+  shown from a `blob:` location. The policy admits no plugin, no `base`
+  element that changes the page's address, and no form target. It names no
+  exception for a development server. A host that serves the shell's build from
+  its own origin sets its own policy. The policy does not protect the page
+  from a script the server itself serves.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -1572,6 +1633,7 @@ presence.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
+| The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1682,9 +1744,10 @@ run in a native application in place of a browser.
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
-  build's compressed size or its time to first entry exceeds its budget, or
-  when the JavaScript loaded before the first screen exceeds either ceiling.
-  It also fails when their combined gzip size exceeds the CLIENT-12 total.
+  build's compressed size exceeds the ceiling of CORE-17, when its time to
+  first entry exceeds its budget, or when the JavaScript loaded before the
+  first screen exceeds either ceiling. It warns when the WebAssembly build
+  exceeds its limit in CLIENT-12, or their combined gzip size the total.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
@@ -1704,6 +1767,18 @@ run in a native application in place of a browser.
   evidence. A guest whose declaration grants pointer lock, a gamepad, and
   autoplay uses each, and the same guest with no grants is refused each. A
   request for fullscreen is refused whatever the declaration states.
+  Each attempt to reach a location or another window is made both by a guest
+  its page embeds and by one in the server's holder document.
+- **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
+  added to the shell's page holds an inline script, an event-handler
+  attribute, a script from another origin, and one from a `data:` location,
+  and the page adds an inline script, a script from a `blob:` location, and a
+  `base` element while it runs. None of the scripts runs, no request reaches
+  the other origin, and the page's base address does not change. The same
+  markup runs on the same page sent with no policy. Under the policy, a person
+  signs in, a pattern with a guest frame is drawn and commits, and Members,
+  History, Inspector, an update of the build, and the embedded form of the
+  page work with no violation reported.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
@@ -1866,6 +1941,16 @@ run in a native application in place of a browser.
   synthetic click dispatched by a script in the page opens nothing. A guest
   frame that calls `window.open` or sets its parent's location opens and moves
   nothing.
+- **T-CLIENT-36. A parameter of the URL.** A pattern binds `cf-url-param`
+  to a session-scope field. Opening the page with the parameter shows what
+  it names, and changing the field changes the URL with no reload and no
+  new entry in the history. The URL opened in a second browser shows the
+  same. An empty value removes the parameter. A plan that binds the event
+  to a handler that writes a space-scope field is refused, as is one whose
+  name is `panel` or is not a constant. A value private to the viewer
+  reaches the URL, no request carries it, and a value the viewer may not
+  read does not reach it. The control in a sub-pattern neither reads nor
+  changes the URL.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

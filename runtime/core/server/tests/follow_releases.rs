@@ -332,6 +332,68 @@ async fn automatic_release_repairs_rejected_home() {
     recover(true).await;
 }
 
+/// The owner stops following, changes the pattern and saves the released
+/// source again (LIFE-17). The plan is the release's. Its source is that of
+/// the later save, which the next save and a branch both read.
+#[test]
+fn a_home_returns_to_released_source_after_a_local_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let file = root.join("main.tsx");
+    fs::write(&file, ROOT).unwrap();
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "setup", "main.tsx", "--lock", "profile.lock"]);
+    let base = home["address"].as_str().unwrap();
+    let lineage = home["lineage"].as_str().unwrap();
+    let title = format!("{base}/~root/title");
+    s.call(1, &["call", &format!("{base}/~root/update"), "{}"]);
+
+    let released = ROOT.replace("Update</button>", "Save</button>");
+    fs::write(&file, &released).unwrap();
+    let publication = s.call(1, &["create"]);
+    let source = publication["address"].as_str().unwrap();
+    let lock = ["--lock", "profile.lock"];
+    let release = s.call(
+        1,
+        &[&["save", source, "main.tsx", "--first"][..], &lock].concat(),
+    );
+    let publish = ["publish", source, lineage, "--audience", "everyone"];
+    s.call(1, &[&publish[..], &["--offer-source"]].concat());
+    let follow = ["follow", base, lineage, "--source", source, "--publisher"];
+    let settings = ["--mode", "auto", "--hold-ms", "0", "--keep-source"];
+    s.call(1, &[&follow[..], &[&did(1)], &settings].concat());
+    s.call(1, &["wake-followers", source, lineage]);
+    s.call(1, &["unfollow", base, lineage]);
+
+    let save = |source: &str, revision: &str| {
+        fs::write(&file, source).unwrap();
+        let args = ["save", base, "main.tsx", "--update-lock", "--revision"];
+        let reply = s.call(1, &[&args[..], &[revision], &lock].concat());
+        fs::write(root.join("profile.lock"), reply["lock"].as_str().unwrap()).unwrap();
+        reply
+    };
+    let changed = released
+        .replace(
+            "type State = {",
+            r#"type State = {note: Default<string,"empty">, "#,
+        )
+        .replace("title: s.title,", "title: s.title, note: s.note,");
+    assert_eq!(save(&changed, "2")["revision"], 3);
+    let returned = save(&released, "3");
+    assert_eq!(returned["plan_hash"], release["plan_hash"]);
+    assert_ne!(returned["lock"], release["lock"]);
+    let position = returned["receipt"]["position"].to_string();
+    s.call(1, &["branch", base, &position]);
+    assert_eq!(
+        save(&format!("{released}// A comment.\n"), "4")["revision"],
+        5
+    );
+    drop(s);
+    let s = Server::start(root, &cli);
+    assert_title(s.call(1, &["read", &s.address(&title)]), "Ada");
+}
+
 #[test]
 fn home_lineage_is_pinned_to_the_original_pattern_names() {
     assert_eq!(
@@ -527,6 +589,7 @@ fn merge_release(delegated: bool) {
         let link = Delegation::issue(
             &owner,
             key.did().clone(),
+            Some(SigningKey::from_seed(&[9; 32]).did().clone()),
             Kind::ActsFor,
             Scope::ALL,
             now,

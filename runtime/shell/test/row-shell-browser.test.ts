@@ -77,9 +77,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           });
           const shell = await page.goto(link.href);
           expect(shell?.status()).toBe(200);
-          expect(shell?.headers()["content-security-policy"]).toBe(
-            "frame-src 'none'",
+          expect(shell?.headers()["content-security-policy"]).toContain(
+            "script-src 'self' 'wasm-unsafe-eval';",
           );
+          // The bundle awaits its hashing core first, so `load` can precede this.
+          await page.locator("body[data-fragment-cleared]")
+            .waitFor({ state: "attached" });
           expect(
             await page.evaluate(
               () => [
@@ -192,11 +195,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
-/** Saves source and opens a new instance in a fresh space or beside the installed root. */
+/** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
   visit: (page: Page) => Promise<void>,
   standalone = false,
+  imports: readonly string[] = [],
 ) {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
@@ -220,7 +224,14 @@ async function exerciseInstance(
         const { result } = await driver.save(
           {
             entry,
-            modules: new Map([[entry, await Deno.readFile(source)]]),
+            modules: new Map([
+              [entry, await Deno.readFile(source)],
+              ...await Promise.all(
+                imports.map(async (name) =>
+                  [name, await Deno.readFile(new URL(name, source))] as const
+                ),
+              ),
+            ]),
           },
           "init",
           undefined,
@@ -347,6 +358,72 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await item.waitFor();
       },
+    );
+  });
+  it("shares the open topic with the page's URL in both directions (T-CLIENT-36)", async () => {
+    await exerciseInstance(
+      new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
+      async (page) => {
+        const fragment = () => new URL(page.url()).hash;
+        const heading = (text: string) =>
+          page.getByRole("heading", { name: text, exact: true });
+        const file = async (title: string) => {
+          await page.getByLabel("Title").locator("input").fill(title);
+          await page.getByLabel("Body").locator("input").fill("Text");
+          await page.getByRole("button", { name: "File Topic", exact: true })
+            .click();
+          await page.getByRole("button", { name: title + " · " }).waitFor();
+        };
+        await page.getByText("New Topic", { exact: true }).click();
+        await file("Lunch");
+        await file("Dinner");
+
+        const entries = await page.evaluate(() => history.length);
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await heading("#1 Lunch").waitFor();
+        await page.waitForURL(/#topic=1$/);
+        await page.getByRole("button", { name: "#2 Dinner · " }).click();
+        await heading("#2 Dinner").waitFor();
+        await page.waitForURL(/#topic=2$/);
+        expect(await page.evaluate(() => history.length)).toBe(entries);
+
+        await page.reload();
+        await heading("#2 Dinner").waitFor();
+        expect(fragment()).toBe("#topic=2");
+
+        const peer = await page.context().newPage();
+        await peer.goto(page.url().replace("topic=2", "topic=1"));
+        await peer.getByRole("heading", { name: "#1 Lunch", exact: true })
+          .waitFor();
+        expect(new URL(peer.url()).hash).toBe("#topic=1");
+        await peer.close();
+        expect(fragment()).toBe("#topic=2");
+
+        // The search text is private and stays out of the URL.
+        await page.getByLabel("Search").locator("input").fill("lunch");
+        await page.getByRole("button", { name: "#2 Dinner · " }).waitFor({
+          state: "hidden",
+        });
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/#topic=1$/);
+
+        // A link pasted into the open page changes only the fragment.
+        await page.goto(page.url().replace("topic=1", "topic=2"));
+        await heading("#2 Dinner").waitFor();
+
+        for (const text of ["nonsense", "0x2"]) {
+          await page.goto(page.url().replace(/topic=.*/, "topic=" + text));
+          await page.getByText("Select a topic to read the discussion.")
+            .waitFor();
+          // Nothing was displayed in its place, so the text stays until the
+          // next selection.
+          expect(fragment()).toBe("#topic=" + text);
+        }
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/#topic=1$/);
+      },
+      false,
+      ["audit.ts", "board.ts"],
     );
   });
 });

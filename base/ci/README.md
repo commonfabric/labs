@@ -155,19 +155,22 @@ throws, naming the field, which is a reason to extend `src/cargo/manifest.ts`.
 The check `src/cargo/metadata.ts <workspace>`, run where there is one, fails
 where the reading differs from what `cargo metadata` says, and a repository with
 a Rust workspace runs it over that workspace as a check of its own; the tests in
-`test/cargo/` run it over their fixture. Every Rust file under the directory
-holding a target's root, other than another target's root, reaches it, since a
-library's tests live beside its code and an integration test's shared modules
-sit beside it. A target's names are qualified by its file. A target whose
-manifest says `harness = false` runs whole, as one test named for the target,
-and one whose binary lists no tests, as most binaries do, is one test named for
-the target and skipped. `cargoSuite()` throws for a target needing a feature the
-suite does not turn on. `featuresOff()` throws where a feature the target needs
-and the suite leaves off is one another member can turn on through its
-dependency on the target's package: Cargo unifies features across the packages
-one build selects, so whether it builds the target would depend on which
-packages a build selects with it. A library's doctests are not among its tests:
-a repository whose libraries hold doctests runs `cargo test --doc` as a check.
+`test/cargo/` run it over their fixture. A target is reached by the files of its
+modules, which `src/cargo/modules.ts` reads from its root by the rules rustc
+follows, for the forms the runtime's crates use, and throws for any other form,
+naming the file and the form. A test of a target is written in the files of the
+nearest module around it that has files of its own, and a change makes it
+mandatory only where it changes one of those. A target's names are qualified by
+its file. A target whose manifest says `harness = false` runs whole, as one test
+named for the target, and one whose binary lists no tests, as most binaries do,
+is one test named for the target and skipped. `cargoSuite()` throws for a target
+needing a feature the suite does not turn on. `featuresOff()` throws where a
+feature the target needs and the suite leaves off is one another member can turn
+on through its dependency on the target's package: Cargo unifies features across
+the packages one build selects, so whether it builds the target would depend on
+which packages a build selects with it. A library's doctests are not among its
+tests: a repository whose libraries hold doctests runs `cargo test --doc` as a
+check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
 the batch's targets with one `cargo test --no-run --no-fail-fast` that selects

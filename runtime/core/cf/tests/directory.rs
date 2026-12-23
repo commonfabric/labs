@@ -28,6 +28,8 @@ struct Server {
     dir: TempDir,
     origin: String,
     deployment: String,
+    /// The lines that the server logs, ending when it does.
+    log: std::sync::mpsc::Receiver<String>,
 }
 
 fn did(n: u8) -> String {
@@ -193,10 +195,15 @@ impl Server {
         else {
             return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
         };
+        let (lines, log) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
+            for line in stderr.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = lines.send(line);
+            }
         });
         Ok(Self {
+            log,
             _process: process,
             deployment,
             dir,
@@ -501,6 +508,31 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#;
     assert_eq!(replay["plan_hash"], saved["plan_hash"]);
     assert_eq!(replay["receipt"]["position"], saved["receipt"]["position"]);
     assert_eq!(replay["diagnostics"], json!([]));
+}
+
+#[test]
+fn a_button_that_waits_for_the_server_is_a_notice_on_check_and_save() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let source = r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#;
+    fs::write(s.dir.path().join("names.tsx"), source).unwrap();
+    for command in ["check", "save"] {
+        let reply = s.ok(&[command, space, "names.tsx", "--first"]);
+        let notices = reply["diagnostics"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|notice| {
+                notice["rule"] == "CLIENT-50"
+                    && notice["severity"] == "Notice"
+                    && notice["file"] == "names.tsx"
+                    && notice["line"] == 4
+            }),
+            "{reply}"
+        );
+    }
 }
 
 #[test]
@@ -2766,6 +2798,78 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
 }
 
 #[test]
+fn named_batches_round_trip_and_keep_the_numeric_form_for_scripts() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Status = "open" | "closed";
+type Item = {title:string; status:Status};
+type State = {items:Default<Item[],[]>};
+const publish = handler<{rows:Item[]},State>(({rows},s)=>{
+  for(const item of rows) s.items.push({title:item.title,status:item.status});
+});
+export const Store=pattern((s:PatternState<State>)=>{
+    const rows=s.items.map(item=>({status:item.status,title:item.title}));
+    return {publish:publish(s),rows};
+});"#;
+    let (_, app, _) = install_newest(&s, source);
+    let publish = format!("{app}/publish");
+    let rows = format!("{app}/rows");
+    let missing = format!("{app}/missing");
+    for named in [false, true] {
+        let mut invalid = vec!["follow", &rows, "--count", "0"];
+        let mut unknown = vec!["follow", &missing];
+        if named {
+            invalid.push("--named");
+            unknown.push("--named");
+        }
+        s.run(1, &invalid, 2);
+        s.run(1, &unknown, 11);
+    }
+    let batch = json!({"rows":[{"title":"First","status":"open"}]});
+    assert_eq!(call(&s, &publish, batch.clone())["status"], "committed");
+    let fields = |named: bool| {
+        let mut args = vec!["read", &rows];
+        if named {
+            args.push("--named");
+        }
+        let result = s.ok(&args);
+        result["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    let first = fields(true);
+    assert_eq!(first, batch);
+    let numeric = fields(false);
+    assert_eq!(
+        numeric.as_object().unwrap().values().next().unwrap(),
+        &json!([{"0":1,"1":"First"}])
+    );
+    assert_eq!(call(&s, &publish, first)["status"], "committed");
+    assert_eq!(
+        call(&s, &publish, json!({"rows":[{"0":"closed","1":"Second"}]}))["status"],
+        "committed"
+    );
+    for invalid in [
+        json!({"title":"X","status":"open","0":"closed"}),
+        json!({"title":"X","status":"open","other":1}),
+        json!({"title":"X","status":"unknown"}),
+    ] {
+        let args = json!({"rows":[invalid]}).to_string();
+        assert_eq!(s.run(1, &["call", &publish, &args], 2)["status"], "usage");
+    }
+    assert_eq!(
+        fields(true)["rows"],
+        json!([
+            {"title":"First","status":"open"},{"title":"First","status":"open"},{"title":"Second","status":"closed"}
+        ])
+    );
+}
+
+#[test]
 fn special_numbers_survive_a_call_and_read_after_restart() {
     let s = Server::start();
     let source = NEWEST.replace(
@@ -3478,10 +3582,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // header) on the writer for one event.
     let writer = |event: &Value| {
         let count = |name: &str| event["writer"][name].as_u64().unwrap();
-        // The log is written in frames of a page and its 24-byte header.
+        // The log is written in frames of a page and its 24-byte header, and
+        // each commit writes the 32-byte record of how far the log is synced.
         // The first commit after a checkpoint emptied the log also writes
         // the log's 32-byte header, and syncs it.
-        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 64);
         (
             count("rows_read"),
             count("pages_read"),
@@ -3530,6 +3635,11 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
 }
 
 fn unified_server() -> Server {
+    let (dir, deployment) = unified_deployment();
+    serve_unified(dir, deployment, &[])
+}
+
+fn unified_deployment() -> (TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_cf");
     let root = dir.path();
@@ -3561,12 +3671,17 @@ fn unified_server() -> Server {
     }
     assert_eq!(init()["status"], "found");
     assert_eq!(fs::read(seed).unwrap(), saved);
+    (dir, deployment)
+}
+
+fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
     let process = Process(
-        Command::new(binary)
+        Command::new(env!("CARGO_BIN_EXE_cf"))
             .arg("serve")
-            .arg(root)
+            .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
             .env("CF_COMPILE_MODE", "isolated")
+            .envs(settings.iter().copied())
             .env_remove("CF_AUTHORITY")
             .env_remove("CF_SIGNING_SEED_FILE")
             .stderr(Stdio::piped())
@@ -3574,6 +3689,49 @@ fn unified_server() -> Server {
             .unwrap(),
     );
     Server::listening(process, dir, deployment)
+}
+
+#[test]
+fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
+    let (dir, deployment) = unified_deployment();
+    // A server that writes a program for its child has nowhere to put it.
+    let missing = dir.path().join("missing");
+    let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+#[test]
+fn a_compile_past_its_deadline_is_logged_and_the_next_setup_completes() {
+    let (dir, deployment) = unified_deployment();
+    let s = serve_unified(dir, deployment, &[("CF_COMPILE_TIMEOUT_MS", "1")]);
+    let setup = ["home", "setup"];
+    assert_eq!(s.run(1, &setup, 9)["status"], "fault");
+    let Server {
+        _process: process,
+        dir,
+        deployment,
+        log,
+        ..
+    } = s;
+    drop(process);
+    let failures: Vec<_> = log
+        .iter()
+        .filter(|line| line.starts_with("Isolated compile failed: "))
+        .collect();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("the child passed its deadline after "),
+        "{failures:?}"
+    );
+    let s = serve_unified(dir, deployment, &[]);
+    let home = s.ok(&setup);
+    assert_eq!(home["status"], "committed");
+    let again = s.ok(&setup);
+    assert_eq!(again["status"], "found");
+    assert_eq!(again["instance"], home["instance"]);
+    assert_eq!(again["proposals"], home["proposals"]);
+    drop(s._process);
+    assert!(!s.log.iter().any(|l| l.contains("compile failed")));
 }
 
 #[test]
@@ -3803,7 +3961,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let file = |body: &str, rest: &str| {
         invoke(
             "file",
-            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+            json!({"rows":[{"author":"Ada","body":body,"continuation":[rest],"title":"Lunch"}]}),
         )
     };
     let first = file("Hello", " world");
@@ -3812,6 +3970,15 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
     let two = second["minted"][0].as_str().unwrap();
     let activity = format!("{app}/activity");
     let page = s.ok(&["read", &activity, "--count", "1"]);
+    let named = s.ok(&["read", &activity, "--count", "1", "--named"]);
+    assert_eq!(named["projection"], page["projection"]);
+    assert!(
+        named["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edit| edit["fields"]["title"] == "Lunch")
+    );
     let cursor = two.rsplit_once(':').unwrap().1;
     let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
     for (window, expected) in [(page, two), (next, one)] {

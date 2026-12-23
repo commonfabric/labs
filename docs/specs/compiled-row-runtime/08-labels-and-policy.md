@@ -583,7 +583,36 @@ timing the engine reports, and an audit record.
 - **LABEL-36.** A projection carries the labels of the fields it returns.
   The labels of whatever decided which rows appear and in what order
   (predicates, join keys, order keys, and the references followed) go to the
-  existence component of each output row.
+  existence component of each output row that depends on it (LABEL-118).
+- **LABEL-118.** A step of a query that works on one row at a time (a scan,
+  a filter, a `map`, or a lookup for each row) puts what it reads for a row
+  into the label of that row. It does not put it into the label of another
+  row. With one private task among many public ones,
+  `s.tasks.map((t) => ({ title: t.title }))` gives one private row, and the
+  other rows stay public. A step that looks at several rows at once (a sort
+  by a field, a window, a group, `distinct`, `flatMap`, `reduce`, a join, or
+  `find`) puts what it read into the label of every row it returns. A
+  function that reads its row's index, the array itself, or an aggregate
+  over the array gets the label of the whole array. The label of the result
+  as a whole, which covers its length and its order, is the join over all
+  rows, including those that a filter left out. This follows CFC §8.5.4.3,
+  which gives an element the label of its own reads and gives the container
+  the observations of membership, order, and length. Integrity follows the
+  same division: a field a row copies keeps its author, and a row never
+  gains evidence that only another row carries.
+- **LABEL-119.** The label of a row covers every read that decided that the
+  row is present. That a filter left another row out is part of the label
+  of the whole result only, and nothing under a row's own label says so. A
+  fault or a reached limit in one row refuses the whole list, and only the
+  label of the whole result covers that. A strict read (LABEL-39) still
+  refuses the whole list when a row of it is withheld. A list that a pattern
+  passes to a child pattern keeps the label of the whole list on each
+  element. So does a request that a row makes: where the list is refused, none
+  of its rows makes a request, so each request depends on all rows. An event
+  that `once` sends from inside a `map` has the label of its own row where the
+  rows are evaluated one at a time
+  ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of the whole
+  list elsewhere.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -1112,6 +1141,17 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   LABEL-94, a `~space` membership verb, a handler that enqueues an outbox
   entry, or a handler whose flow fails a confidentiality or integrity check
   is refused before entering the live root.
+- **T-LABEL-44. One row and another.** A list has public tasks and one
+  private task. Mapped or filtered, it gives a private row for the private
+  task and public rows for the others. For each spelling that lets one row
+  learn about another (the index and array arguments of a callback, a
+  variable outside it, a sort, a window, `distinct`, `find`, a nested query,
+  a reference to another row, and a filter on the private field), states that
+  differ only in the private task give a reader of the public rows the same
+  rows. The evaluator and the reference interpreter give the same labels. A
+  copied field keeps its own author and gains no other row's. A fault in one
+  row's function refuses the list. An event that `once` sends for a row has
+  the label of the whole list.
 
 ## Interfaces to other modules
 

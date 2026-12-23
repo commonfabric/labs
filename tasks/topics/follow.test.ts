@@ -25,7 +25,13 @@ async function withBoard(run: (board: Board, seen: string) => Promise<void>) {
   const dir = await Deno.makeTempDir();
   try {
     await run(
-      { address: topic, env: {}, scope: "Alice", path: join(dir, "board") },
+      {
+        address: topic,
+        viewer: "did:key:alice",
+        env: {},
+        scope: "Alice",
+        path: join(dir, "board"),
+      },
       join(dir, "seen"),
     );
   } finally {

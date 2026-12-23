@@ -10,6 +10,7 @@ pub(super) fn control() -> Vec<u8> {
     Delegation::issue(
         &key(2),
         key(1).did().clone(),
+        None,
         Kind::Represents,
         Scope::ALL,
         0,
@@ -413,6 +414,7 @@ async fn t_conn_14() {
         Delegation::issue(
             &key(2),
             key(1).did().clone(),
+            Some(key(99).did().clone()),
             Kind::Represents,
             Scope::ALL,
             start,
@@ -517,6 +519,7 @@ async fn t_ident_14() {
     let device = Delegation::issue(
         &key(1),
         key(4).did().clone(),
+        Some(key(99).did().clone()),
         Kind::Represents,
         Scope::ALL,
         start,
@@ -536,6 +539,7 @@ async fn t_ident_14() {
     let grant = ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(1).did().clone()]),
@@ -590,6 +594,7 @@ async fn t_ident_14() {
     let agent = Delegation::issue(
         &key(1),
         key(5).did().clone(),
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         start,
@@ -771,6 +776,7 @@ async fn private_world(dir: &Path, home: &Inbox, consumer: &Inbox, text: &str) -
     let grant = ReadDelegation::issue(
         &key(1),
         key(2).did().clone(),
+        Some(key(99).did().clone()),
         ReadsFor,
         Scope {
             spaces: Covered::Only(vec![key(1).did().clone()]),

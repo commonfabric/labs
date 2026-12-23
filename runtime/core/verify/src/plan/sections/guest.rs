@@ -17,12 +17,13 @@ fn path(name: &Text) -> bool {
 impl Schema<'_> {
     pub(super) fn guest(
         &self,
-        template: &TemplateDef,
+        scene: &Scene<'_>,
         row: TypeId,
         frame: &GuestFrame,
         events: &PlanTable<Text, EventBinding>,
         bound: &mut PlanKeys<HandlerId>,
     ) -> Check {
+        let template = scene.template;
         require(
             frame.version == 1 && frame.grants.len() <= 3 && frame.assets.len() <= 4094,
             InvalidTemplate,
@@ -111,7 +112,7 @@ impl Schema<'_> {
                 } else {
                     collections.insert(id.ty, Some(template.holes[&hole].field));
                 }
-                self.guest_shape(&b.shape, self.ty(data.ty)?, 0)?;
+                self.value_shape(&b.shape, self.ty(data.ty)?, 0, true)?;
                 continue;
             }
             require(
@@ -119,7 +120,7 @@ impl Schema<'_> {
                     || matches!(kind, b"verb" | b"scalar" | b"empty"),
                 InvalidTemplate,
             )?;
-            self.guest_shape(&b.shape, ty, 0)?;
+            self.value_shape(&b.shape, ty, 0, true)?;
             match kind {
                 b"input" if b.hole.is_some() => {}
                 b"attribute"
@@ -176,7 +177,7 @@ impl Schema<'_> {
                         }),
                         InvalidEventBinding,
                     )?;
-                    self.event_binding(template, event, row, bound, EventSource::Guest)?;
+                    self.event_binding(scene, event, row, bound, EventSource::Guest)?;
                     if kind == b"empty" {
                         require(
                             b.hole.is_none()
@@ -194,7 +195,7 @@ impl Schema<'_> {
                         let clear = events
                             .get(&Text::from(format!("clear:{name}").as_str()))
                             .ok_or(InvalidEventBinding)?;
-                        self.event_binding(template, clear, row, bound, EventSource::Guest)?;
+                        self.event_binding(scene, clear, row, bound, EventSource::Guest)?;
                         require(
                             clear.prediction == Prediction::SessionLocal
                                 && clear.arguments.is_empty()
@@ -259,7 +260,7 @@ impl Schema<'_> {
                             Some(EventArgument::Payload { name: key })
                                 if key.index_key() == name =>
                             {
-                                self.guest_shape(arg, self.ty(def.ty)?, 0)?;
+                                self.value_shape(arg, self.ty(def.ty)?, 0, true)?;
                             }
                             _ => return Err(InvalidEventBinding),
                         }
@@ -300,22 +301,39 @@ impl Schema<'_> {
         let RefKind::Writable { row_type, field } = self.reference(reference.ty)? else {
             return Err(InvalidEventBinding);
         };
-        let rooms = self
-            .query(self.view(template.view)?.query)?
-            .presence_fields(self.plan);
+        let rooms = self.presence(self.view(template.view)?.query)?;
+        self.charge(rooms.len())?;
         require(
             rooms.iter().any(|room| {
-                room.field == *field && self.relations_for(*row_type).contains(&room.relation)
+                room.field == *field
+                    && self
+                        .relation(room.relation)
+                        .is_ok_and(|relation| relation.row_type == *row_type)
             }),
             InvalidEventBinding,
         )?;
         Ok(input)
     }
 
-    fn guest_shape(&self, s: &GuestShape, ty: &TypeDef, depth: u32) -> Check {
+    /// Matches a shape to its plan type. A guest accepts a closed set of types.
+    /// A component property may hold any type, and `value` leaves a part as it is.
+    pub(super) fn value_shape(
+        &self,
+        s: &ValueShape,
+        ty: &TypeDef,
+        depth: u32,
+        guest: bool,
+    ) -> Check {
         self.charge(1)?;
-        require(depth < 32, InvalidTemplate)?;
         let children = &s.fields;
+        // The browser decoder reads 32 levels of shapes. Children add a level.
+        require(
+            depth + u32::from(!children.is_empty()) < 32,
+            InvalidTemplate,
+        )?;
+        if !guest && s.kind.index_key() == b"value" {
+            return require(children.is_empty(), InvalidTemplate);
+        }
         let kind = match ty {
             TypeDef::String => "string",
             TypeDef::Number => "number",
@@ -329,20 +347,20 @@ impl Schema<'_> {
                 require(fields.len() == children.len(), InvalidTemplate)?;
                 for (&id, field) in fields {
                     let child = children.get(id as usize).ok_or(InvalidTemplate)?;
-                    let item = if field.optional {
+                    let (item, depth) = if field.optional {
                         require(
                             child.kind.index_key() == b"optional" && child.fields.len() == 1,
                             InvalidTemplate,
                         )?;
-                        &child.fields[0]
+                        (&child.fields[0], depth + 2)
                     } else {
-                        child
+                        (child, depth + 1)
                     };
-                    self.guest_shape(item, self.ty(field.ty)?, depth + 1)?;
+                    self.value_shape(item, self.ty(field.ty)?, depth, guest)?;
                 }
                 "record"
             }
-            TypeDef::Row { fields } => {
+            TypeDef::Row { fields } if guest => {
                 require(fields.len() == children.len(), InvalidTemplate)?;
                 for (child, field) in children.iter().zip(fields.values()) {
                     if matches!(
@@ -356,7 +374,7 @@ impl Schema<'_> {
                             InvalidTemplate,
                         )?;
                     } else {
-                        self.guest_shape(child, self.ty(field.ty)?, depth + 1)?;
+                        self.value_shape(child, self.ty(field.ty)?, depth + 1, guest)?;
                     }
                 }
                 "record"
@@ -365,7 +383,7 @@ impl Schema<'_> {
                 let [child] = children.as_slice() else {
                     return Err(InvalidTemplate);
                 };
-                self.guest_shape(child, self.ty(*element)?, depth + 1)?;
+                self.value_shape(child, self.ty(*element)?, depth + 1, guest)?;
                 if matches!(ty, TypeDef::Array { .. }) {
                     "array"
                 } else {
@@ -383,6 +401,21 @@ impl Schema<'_> {
                 )?;
                 "literal"
             }
+            // A component tells a principal from the text of another case by
+            // the tag, so the shape must leave that union as it is.
+            TypeDef::Union { cases }
+                if !guest
+                    && !cases
+                        .values()
+                        .any(|ty| self.ty(*ty).is_ok_and(|ty| *ty == TypeDef::Principal)) =>
+            {
+                require(cases.len() == children.len(), InvalidTemplate)?;
+                for (&tag, ty) in cases {
+                    let child = children.get(tag as usize).ok_or(InvalidTemplate)?;
+                    self.value_shape(child, self.ty(*ty)?, depth + 1, guest)?;
+                }
+                "union"
+            }
             _ => return Err(InvalidTemplate),
         };
         if kind == "record" {
@@ -396,18 +429,18 @@ impl Schema<'_> {
         }
         require(
             s.kind.index_key() == kind.as_bytes()
-                && (matches!(kind, "array" | "optional" | "record" | "literal")
+                && (matches!(kind, "array" | "optional" | "record" | "literal" | "union")
                     || children.is_empty()),
             InvalidTemplate,
         )
     }
 }
-fn field(s: &GuestShape, name: &[u8], kind: &[u8]) -> bool {
+fn field(s: &ValueShape, name: &[u8], kind: &[u8]) -> bool {
     s.fields
         .iter()
         .any(|f| f.name.index_key() == name && f.kind.index_key() == kind)
 }
-fn profile(s: &GuestShape) -> bool {
+fn profile(s: &ValueShape) -> bool {
     s.kind.index_key() == b"record"
         && field(s, b"principal", b"principal")
         && field(s, b"displayName", b"string")

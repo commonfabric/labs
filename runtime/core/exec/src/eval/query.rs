@@ -33,6 +33,8 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod rows;
+#[cfg(not(target_arch = "wasm32"))]
 mod slice;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
@@ -92,28 +94,47 @@ impl QueryOutput {
         input: InputId,
         array: Datum,
     ) -> Option<Self> {
+        Self::array_rows(identity, collection, input, &array, false)
+    }
+
+    // Only a direct projection carries provider occurrence identities.
+    // Ordinary arrays can repeat a copied element at several positions.
+    pub(super) fn array_rows(
+        identity: &SpaceIdentity,
+        collection: Id,
+        input: InputId,
+        array: &Datum,
+        member: bool,
+    ) -> Option<Self> {
         let Value::Array(items) = &*array.value else {
             return None;
         };
         let rows = items
             .iter()
             .enumerate()
-            .map(|(index, record)| OutputRow {
-                id: mint(
-                    identity,
-                    &Cause::Occurrence {
-                        collection,
-                        ingress: u64::from(input.0),
-                        ordinal: index as u64,
-                    },
-                ),
-                record: record.clone(),
-                order: ordinal(index),
+            .map(|(index, record)| {
+                let occurrence = record.query_cursor().filter(|_| member);
+                OutputRow {
+                    id: mint(
+                        identity,
+                        &Cause::Occurrence {
+                            collection: occurrence.map_or(collection, |cursor| cursor.id),
+                            ingress: u64::from(input.0),
+                            ordinal: if occurrence.is_some() {
+                                0
+                            } else {
+                                index as u64
+                            },
+                        },
+                    ),
+                    record: record.clone(),
+                    order: ordinal(index),
+                }
             })
             .collect();
         Some(Self {
             rows,
-            existence: array.label,
+            existence: array.label.clone(),
             cursors: Default::default(),
         })
     }
@@ -152,15 +173,19 @@ pub(super) fn evaluate(
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     #[cfg(not(target_arch = "wasm32"))]
-    let original = (evaluator.mounted.is_some() || evaluator.slice_view == Some(query))
-        .then(|| (counts.clone(), branch.clone()));
+    let original = (evaluator.mounted.is_some()
+        || evaluator.slice_view == Some(query)
+        || evaluator.provider_indexes.is_some())
+    .then(|| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
     counts.refused_wish = None;
+    counts.waiting = false;
     counts.clearance_denied = false;
     let mut read = Read {
         evaluator,
-        observation: branch,
+        observation: branch.clone(),
+        shared: branch,
         labels,
         counts,
         fuel: Fuel::new(budget),
@@ -189,6 +214,7 @@ pub(super) fn evaluate(
         return evaluate(
             &Evaluator {
                 mounted: None,
+                provider_indexes: None,
                 slice_view: None,
                 ..*evaluator
             },
@@ -212,7 +238,7 @@ pub(super) fn evaluate(
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
     let (mut rows, cursors) = result?;
     for row in &mut rows {
-        row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+        row.record.label = cfc::join(read.labels, &read.shared, &row.record.label)?;
     }
     read.counts.rows_returned += rows.len() as u64;
     Ok(QueryOutput {
@@ -236,28 +262,34 @@ impl Evaluator<'_> {
     ) -> Option<Vec<Id>> {
         let id = self.plan.views.get(&view)?.query;
         let query = self.plan.queries.get(&id)?;
+        let reads = |id: FunctionId| &self.plan.functions[id.0 as usize].effects.reads;
         // A second scan or a nested query would see only the candidates.
         for node in query.nodes.iter().skip(1) {
             let function = match &node.operator {
                 Operator::Project {
-                    sources, function, ..
-                } if sources.is_empty() => function,
+                    sources,
+                    function,
+                    arguments,
+                    ..
+                } if sources.is_empty()
+                    && QueryArgument::shared_function(arguments).is_none_or(|shared| {
+                        reads(shared).queries.is_empty() && reads(shared).relations.is_empty()
+                    }) =>
+                {
+                    function
+                }
                 Operator::Sort { compare, .. } => compare,
                 Operator::Window { .. } => continue,
                 _ => return None,
             };
-            if !self.plan.functions[function.0 as usize]
-                .effects
-                .reads
-                .queries
-                .is_empty()
-            {
+            if !reads(*function).queries.is_empty() {
                 return None;
             }
         }
         let mut read = Read {
             evaluator: self,
             observation: labels.public(),
+            shared: labels.public(),
             labels,
             counts: &mut EvalCounters::default(),
             fuel: Fuel::new(budget),
@@ -290,7 +322,12 @@ struct Read<'a, 'b> {
     evaluator: &'a Evaluator<'a>,
     labels: &'b mut LabelDictionary,
     counts: &'b mut EvalCounters,
+    /// Labels everything read so far. The result's length, its order, and a
+    /// refusal depend on all of it.
     observation: TimedLabel,
+    /// Labels the part of `observation` that every later row depends on. What
+    /// was read for one row alone is only in that row's label (LABEL-118).
+    shared: TimedLabel,
     fuel: Fuel,
     budget: u64,
     queries: Vec<QueryId>,
@@ -301,6 +338,16 @@ struct Read<'a, 'b> {
     omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
+}
+
+/// The state of a read before a shortcut that may be abandoned.
+#[cfg(not(target_arch = "wasm32"))]
+struct Mark {
+    observation: TimedLabel,
+    shared: TimedLabel,
+    counts: EvalCounters,
+    fuel: u64,
+    row_bytes: usize,
 }
 
 struct Unavailable {
@@ -361,9 +408,48 @@ impl Read<'_, '_> {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mark(&self) -> Mark {
+        Mark {
+            observation: self.observation.clone(),
+            shared: self.shared.clone(),
+            counts: self.counts.clone(),
+            fuel: self.fuel.remaining(),
+            row_bytes: self.row_bytes,
+        }
+    }
+
+    /// Forgets what was read since `mark`, so that an abandoned shortcut
+    /// leaves nothing in a label, a counter or the budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rewind(&mut self, mark: Mark) {
+        self.observation = mark.observation;
+        self.shared = mark.shared;
+        *self.counts = mark.counts;
+        self.fuel = Fuel::new(mark.fuel);
+        self.row_bytes = mark.row_bytes;
+    }
+
+    /// Adds a label to the current row, or to every later row outside a row.
+    fn depend(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
+        let same = self.shared == self.observation;
+        self.observation = cfc::join(self.labels, &self.observation, label)?;
+        self.shared = if same {
+            self.observation.clone()
+        } else {
+            cfc::join(self.labels, &self.shared, label)?
+        };
+        Ok(())
+    }
+
+    /// Makes every later row depend on everything read so far.
+    fn share(&mut self) {
+        self.shared.clone_from(&self.observation);
+    }
+
     fn observe(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
         let clearance = self.evaluator.session.clearance();
-        self.observation = cfc::join(self.labels, &self.observation, label)?;
+        self.depend(label)?;
         // RULING-PENDING(LABEL-92)
         if !self
             .labels
@@ -413,7 +499,7 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             if matches!(*value.value, Value::Reason(_))
-                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+                && matches!(parameter.source, ParameterSource::Input { .. })
             {
                 self.unavailable.push(Unavailable {
                     parameter: parameter.id,
@@ -456,15 +542,16 @@ impl Read<'_, '_> {
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
         }
+        let unguarded = |input: &&Unavailable| {
+            !query
+                .guards
+                .iter()
+                .any(|g| g.parameter == input.parameter && g.path == input.path)
+        };
         let reasons = self
             .unavailable
             .iter()
-            .filter(|input| {
-                !query
-                    .guards
-                    .iter()
-                    .any(|g| g.parameter == input.parameter && g.path == input.path)
-            })
+            .filter(unguarded)
             .inspect(|entry| {
                 if entry.path.is_empty()
                     && let ParameterSource::Input { input } = params[&entry.parameter].0.source
@@ -477,6 +564,19 @@ impl Read<'_, '_> {
             .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
         if let Some(reason) = crate::availability::Unavailable::first(reasons) {
             self.counts.unavailable = Some(reason);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use UnavailableReason::{Pending, Syncing};
+                let waits = |entry: &Unavailable| {
+                    matches!(*entry.reason.value, Value::Reason(Pending | Syncing))
+                        || entry.path.is_empty()
+                            && matches!(
+                                params[&entry.parameter].0.source,
+                                ParameterSource::Input { input } if self.evaluator.unmatched(input)
+                            )
+                };
+                self.counts.waiting = self.unavailable.iter().filter(unguarded).all(waits);
+            }
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
@@ -505,6 +605,73 @@ impl Read<'_, '_> {
             &Value::Reference(Reference::Row(RowKey::start(relation))),
             n.saturating_mul(copies),
         )
+    }
+
+    /// Only the proved leading equality can narrow this scan. Reexecute
+    /// the predicate on the candidates before the authored sort and window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn member_candidates(&mut self, id: QueryId, params: &Params<'_>) -> Option<(Vec<Id>, u64)> {
+        let e = self.evaluator;
+        let lookup = e.provider_indexes?;
+        let world = e.world;
+        if lookup.query != id
+            || !std::ptr::eq(lookup.plan, e.plan())
+            || !std::ptr::eq(lookup.world, world)
+            || !std::ptr::eq(lookup.session, e.session)
+            || self.queries.len() != 1
+            || self.counts.observations.is_some()
+            || e.derivations.is_some()
+            || !self.unavailable.is_empty()
+            || !world.reasons.is_empty()
+            || !world.positions.is_empty()
+            || !world.deferred.is_empty()
+            || !world.references.is_empty()
+            || world.rows.len() > MAX_VALUE_BYTES / 512
+            || 64 * world.rows.len() as u64 > self.fuel.remaining()
+        {
+            return None;
+        }
+        let (relation, key) = commonfabric_core_verify::member_lookup(e.plan(), id)?;
+        let membership = cfc::membership(world, relation, self.labels).ok()?;
+        let field = world.field_labels.get(&(relation, key.field))?;
+        if !self
+            .labels
+            .can_access_id(e.session.clearance(), field)
+            .ok()?
+            || e.plan().relations[&relation].fields[&key.field]
+                .ty
+                .requires_integrity
+                .is_some()
+            || e.plan().interface.field_scopes.contains_key(&FieldUse {
+                relation,
+                field: key.field,
+            })
+            || !self
+                .labels
+                .can_access_id(e.session.clearance(), &membership)
+                .ok()?
+        {
+            return None;
+        }
+        let QueryArgument::Parameter { id } = key.argument else {
+            return None;
+        };
+        let mut value = &params.get(&id)?.1;
+        if let Some(field) = key.member {
+            let Value::Record(fields) = &*value.value else {
+                return None;
+            };
+            value = fields.get(&field)?;
+        }
+        let (rows, width) = lookup.indexes.try_borrow_mut().ok()?.candidates(
+            e,
+            (relation, key.field),
+            value,
+            self.counts,
+            self.fuel.remaining(),
+            self.labels,
+        )?;
+        Some((rows.into_iter().map(|row| row.id).collect(), width))
     }
 
     /// A verified slice with a final item projection can read its prefix
@@ -784,30 +951,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = vec![
-            NodeUse {
-                uses: 0,
-                windowed: true,
-                fused: None
-            };
-            end + 1
-        ];
-        demand[end].uses = 1;
-        demand[end].windowed = false;
-        for index in (0..=end).rev() {
-            if demand[index].uses != 0 {
-                let op = &query.nodes[index].operator;
-                // A final one-to-one map feeds a paged output directly.
-                let windowed = demand[index].windowed
-                    || matches!(op, Operator::Window { .. })
-                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-                visit_inputs(op, |edge| {
-                    let source = &mut demand[edge.node.0 as usize];
-                    source.uses += 1;
-                    source.windowed &= windowed;
-                });
-            }
-        }
+        let mut demand = node_uses(query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -839,6 +983,7 @@ impl Read<'_, '_> {
         {
             results.push(vec![]);
             results.push(self.search_hits(prepared, query)?);
+            self.share();
         } else if demand.get(1).is_some_and(|node| node.uses != 0)
             && let Some(source) = self.evaluator.postings
             && let Some(site) = source.sites.get(&id)
@@ -849,6 +994,7 @@ impl Read<'_, '_> {
                 .select(source, site, id, &params, None)?
                 .ok_or(Refusal::Missing)?;
             results.push(self.search_hits(&prepared, query)?);
+            self.share();
         }
         #[cfg(not(target_arch = "wasm32"))]
         let sliced = results.len() == 2 && postings::slice(query).is_some();
@@ -859,7 +1005,14 @@ impl Read<'_, '_> {
             && demand[0].uses == 1
             && (!linked || demand.get(1).is_some_and(|node| node.uses != 0))
             && let Operator::Scan { relation } = query.nodes[0].operator
-            && let Some(prefix) = self.window_prefix(id, &params)
+            && let Some((prefix, member)) = self
+                .window_prefix(id, &params)
+                .map(|rows| (rows, None))
+                .or_else(|| {
+                    demand.get(1).filter(|node| node.uses != 0)?;
+                    self.member_candidates(id, &params)
+                        .map(|(rows, width)| (rows, Some(width)))
+                })
             && prefix.iter().all(|&id| {
                 self.evaluator
                     .world
@@ -867,7 +1020,12 @@ impl Read<'_, '_> {
                     .contains_key(&RowKey { relation, id })
             })
         {
-            if linked {
+            if let Some(width) = member {
+                // A string equality runs both order comparisons, each
+                // inspecting and comparing both operands. Reserve the full scan in
+                // case the available budget requires the ordinary evaluator.
+                self.cover_scan(relation, 1, 64 + 4 * width, 2)?;
+            } else if linked {
                 // Each omitted miss costs two scan charges, two arguments,
                 // two call units, at most six instructions and two exits,
                 // one branch entry and 16 comparison units. Hits run in full.
@@ -882,10 +1040,15 @@ impl Read<'_, '_> {
             self.existence(relation)?;
             let mut rows = Vec::with_capacity(prefix.len());
             for id in prefix {
-                self.counts.index_rows += 1;
+                if member.is_some() {
+                    self.counts.rows_scanned += 1;
+                } else {
+                    self.counts.index_rows += 1;
+                }
                 self.charge(1)?;
                 let key = RowKey { relation, id };
-                let row = self.scan_row(&key, &self.evaluator.world.rows[&key], true)?;
+                let row = &self.evaluator.world.rows[&key];
+                let row = self.for_row(|read| read.scan_row(&key, row, true))?;
                 self.push_row(&mut rows, row)?;
             }
             if linked {
@@ -909,20 +1072,13 @@ impl Read<'_, '_> {
             && demand[2].uses != 0
             && self.evaluator.slice_view == Some(id)
         {
-            let saved = (
-                self.observation.clone(),
-                self.counts.clone(),
-                self.fuel.remaining(),
-                self.row_bytes,
-            );
+            let start = self.mark();
             if let Some(rows) = self.indexed_slice(query, &params) {
+                self.share();
                 results.extend([vec![], vec![], rows]);
             } else {
                 self.omitted_fuel = 0;
-                self.observation = saved.0;
-                *self.counts = saved.1;
-                self.fuel = Fuel::new(saved.2);
-                self.row_bytes = saved.3;
+                self.rewind(start);
             }
         }
         let mut filtered: Option<Rows> = None;
@@ -934,6 +1090,19 @@ impl Read<'_, '_> {
             .skip(results.len())
         {
             let usage = &demand[i];
+            // The first match depends on every row before it, also on those that
+            // an earlier step rejected.
+            let by_row = matches!(
+                node.operator,
+                Operator::Scan { .. }
+                    | Operator::Project { first: false, .. }
+                    | Operator::Lookup { .. }
+                    | Operator::Filter { .. }
+                    | Operator::Map { .. }
+            );
+            if !by_row && usage.uses != 0 {
+                self.share();
+            }
             let mut rows = if let Some(rows) = filtered.take() {
                 rows
             } else if let Some((source, key)) = usage.fused.clone() {
@@ -967,6 +1136,7 @@ impl Read<'_, '_> {
                         })?;
                     }
                     self.charge(rows.len())?;
+                    self.share();
                     results.push(rows);
                     continue;
                 }
@@ -982,6 +1152,10 @@ impl Read<'_, '_> {
             } else {
                 Vec::new()
             };
+            // A nested query can have read rows on their own.
+            if !by_row && usage.uses != 0 {
+                self.share();
+            }
             // Apply a provider-approved omission only at the requested edge.
             // In particular it must not pull older rows into a bounded window.
             if self.evaluator.plan.interface.listing_reads.get(&id) == Some(&NodeId(i as u32)) {
@@ -1256,6 +1430,7 @@ impl Read<'_, '_> {
             ),
             Operator::Scan { relation } => self.scan(
                 *relation,
+                self.may_omit(NodeId(graph.len() as u32)),
                 matches!(
                     self.evaluator.plan.types[node.row_type.0 as usize],
                     TypeDef::Reference {
@@ -1264,6 +1439,51 @@ impl Read<'_, '_> {
                 ),
             ),
             Operator::Input { input, arguments } => {
+                self.evaluator.world.withheld.read_input(input);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(source) = self.evaluator.world.member_arrays.get(input) {
+                    use crate::runtime::ArraySource;
+                    let (handle, array, member) = match source {
+                        ArraySource::Member(handle, interface, field) => (
+                            *handle,
+                            self.evaluator
+                                .world
+                                .member_values
+                                .get(&(*handle, *interface, Some(*field)))
+                                .ok_or(Refusal::Refused)?,
+                            true,
+                        ),
+                        ArraySource::Passed(handle, value) => (*handle, value, true),
+                        ArraySource::Capture(parent, value) => (*parent, value, false),
+                    };
+                    let declaration = &self.evaluator.plan.inputs[input];
+                    if !self.meets_integrity(declaration.requires_integrity, array)? {
+                        return Err(Refusal::Refused);
+                    }
+                    // The optional discriminator controls whether there can be rows.
+                    let array = if matches!(
+                        self.evaluator.plan.types[declaration.ty.0 as usize],
+                        TypeDef::Optional { .. }
+                    ) {
+                        self.observe(&array.label)?;
+                        match &*array.value {
+                            Value::Some(value) => value,
+                            Value::Undefined => return Ok(vec![]),
+                            _ => return Err(Refusal::InvalidInput),
+                        }
+                    } else {
+                        array
+                    };
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        handle,
+                        *input,
+                        array,
+                        member,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
                 }
@@ -1457,15 +1677,21 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let (args, guarded, inputs) = match operator {
+        let mut later = None;
+        let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
                 sources,
                 arguments,
                 ..
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
-                let guarded = self.append_arguments(&mut args, arguments, params)?;
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
+                let (fixed, shared) = QueryArgument::split_shared(arguments);
+                let mut guarded = self.append_arguments(&mut args, fixed, params)?;
+                if !input.is_empty() && !shared.is_empty() {
+                    later = Some(self.shared.clone());
+                    self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
                     && !args.is_empty()
@@ -1491,71 +1717,101 @@ impl Read<'_, '_> {
             display_reads,
             ..inputs
         };
+        let first = matches!(operator, Operator::Project { first: true, .. });
         for row in input {
-            let record = match operator {
-                Operator::Project {
-                    function, filter, ..
-                } => {
-                    let Some(record) =
-                        self.project_row(*function, &args, &guarded, *filter, row, inputs.clone())?
-                    else {
-                        continue;
-                    };
-                    record
-                }
-                Operator::Lookup { field, .. } => {
-                    self.lookup(row.field(*field)?, None)?
-                        .unwrap_or_else(|| self.no_match(row.id))
-                        .record
-                }
-                Operator::Filter { predicate, .. } => {
-                    if !self.predicate(*predicate, row)? {
-                        continue;
-                    }
-                    row.record.clone()
-                }
-                Operator::Map {
-                    function, sub_key, ..
-                } => {
-                    let (record, _) = self.call_observed(
-                        *function,
-                        vec![row.record.clone()],
-                        &[],
-                        inputs.clone(),
-                    )?;
-                    if let Some(key) = sub_key {
-                        let items = self.array_items(&record)?;
-                        for (index, item) in items.iter().enumerate() {
-                            let value = self.unary(key.key, item)?;
-                            let id = self.derive(key.site, &value, DerivedKey::SubKey(row.id))?;
-                            self.push_row(
-                                &mut output,
-                                OutputRow {
-                                    id,
-                                    record: item.clone(),
-                                    order: ascending(row.order.clone(), ordinal(index)),
-                                },
-                            )?;
-                        }
-                        continue;
-                    }
-                    record
-                }
-                _ => unreachable!("Row transformation"),
-            };
-            self.push_row(
-                &mut output,
-                OutputRow {
-                    id: row.id,
-                    order: row.order.clone(),
-                    record,
-                },
-            )?;
-            if matches!(operator, Operator::Project { first: true, .. }) {
+            let start = output.len();
+            let shared = self.shared.clone();
+            // The row is here because of what its label covers, even if the
+            // function does not read it.
+            self.depend(&row.record.label)?;
+            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+            // Only the row changes after the first call. Checking a large
+            // array again would cost its length for every row.
+            if checked.len() != args.len() {
+                checked = (0..args.len()).collect();
+            }
+            for row in &mut output[start..] {
+                row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+            }
+            if !first {
+                self.shared = shared;
+            } else if !output.is_empty() {
                 break;
             }
         }
+        // The rows of this operator depend on the values they share. The rows
+        // of a later one do not, unless a first match let them through.
+        if let Some(later) = later
+            && !first
+        {
+            self.shared = later;
+        }
         Ok(output)
+    }
+
+    /// Appends the rows that `operator` makes from one input row.
+    fn transform_row(
+        &mut self,
+        operator: &Operator,
+        row: &OutputRow,
+        (args, guarded, inputs): (&[Datum], &[usize], &QueryInputs),
+        output: &mut Rows,
+    ) -> Result<(), Refusal> {
+        let record = match operator {
+            Operator::Project {
+                function, filter, ..
+            } => {
+                let Some(record) =
+                    self.project_row(*function, args, guarded, *filter, row, inputs.clone())?
+                else {
+                    return Ok(());
+                };
+                record
+            }
+            Operator::Lookup { field, .. } => {
+                self.lookup(row.field(*field)?, None)?
+                    .unwrap_or_else(|| self.no_match(row.id))
+                    .record
+            }
+            Operator::Filter { predicate, .. } => {
+                if !self.predicate(*predicate, row)? {
+                    return Ok(());
+                }
+                row.record.clone()
+            }
+            Operator::Map {
+                function, sub_key, ..
+            } => {
+                let (record, _) =
+                    self.call_observed(*function, vec![row.record.clone()], &[], inputs.clone())?;
+                if let Some(key) = sub_key {
+                    let items = self.array_items(&record)?;
+                    for (index, item) in items.iter().enumerate() {
+                        let value = self.unary(key.key, item)?;
+                        let id = self.derive(key.site, &value, DerivedKey::SubKey(row.id))?;
+                        self.push_row(
+                            output,
+                            OutputRow {
+                                id,
+                                record: item.clone(),
+                                order: ascending(row.order.clone(), ordinal(index)),
+                            },
+                        )?;
+                    }
+                    return Ok(());
+                }
+                record
+            }
+            _ => unreachable!("Row transformation"),
+        };
+        self.push_row(
+            output,
+            OutputRow {
+                id: row.id,
+                order: row.order.clone(),
+                record,
+            },
+        )
     }
 
     /// Observes the array shape and charges for visiting every element.
@@ -1689,6 +1945,41 @@ impl Read<'_, '_> {
         Ok(guarded)
     }
 
+    /// Calculates the values that every row of a projection reads. Each keeps
+    /// the label it would have in the row's own function. A projection without
+    /// rows skips this, so it observes nothing on their behalf.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn append_shared(
+        &mut self,
+        args: &mut Vec<Datum>,
+        shared: &[QueryArgument],
+        checked: &mut Vec<usize>,
+        inputs: &mut QueryInputs,
+    ) -> Result<(), Refusal> {
+        let Some(QueryArgument::Shared { function, .. }) = shared.first() else {
+            return Ok(());
+        };
+        let handed = crate::runtime::Handed::default();
+        let calculation = QueryInputs {
+            handed: Some(handed.clone()),
+            ..inputs.clone()
+        };
+        self.call_observed(*function, args.clone(), checked, calculation)?;
+        let values = handed.0.take();
+        for argument in shared {
+            let QueryArgument::Shared { field, .. } = argument else {
+                return Err(Refusal::InvalidInput);
+            };
+            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
+            let (value, rows) = value.clone();
+            inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
+            // The verifier fixed the type that this function returns.
+            checked.push(args.len());
+            args.push(value);
+        }
+        Ok(())
+    }
+
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
         self.observe(&output.existence)?;
         self.observe_rows(&output.rows)?;
@@ -1778,11 +2069,27 @@ impl Read<'_, '_> {
         Ok(rows)
     }
 
-    fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
-        let skip = self.queries.last().is_some_and(|id| {
-            self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip
-                && !self.evaluator.plan.interface.listing_reads.contains_key(id)
-        });
+    /// Reports whether this source may leave out the rows its reader may not see.
+    /// A listing names the edge that omits. A scan ahead of that edge stays strict,
+    /// because its window would otherwise fill up with older rows.
+    fn may_omit(&self, source: NodeId) -> bool {
+        let plan = self.evaluator.plan();
+        self.queries.last().is_some_and(|id| {
+            plan.queries[id].row_set_mode == RowSetMode::Skip
+                && plan
+                    .interface
+                    .listing_reads
+                    .get(id)
+                    .is_none_or(|edge| *edge == source)
+        })
+    }
+
+    fn scan(
+        &mut self,
+        relation: RelationId,
+        skip: bool,
+        references: bool,
+    ) -> Result<Rows, Refusal> {
         if skip {
             if !self.evaluator.plan().relations[&relation].allow_skip {
                 return Err(Refusal::Refused);
@@ -1814,7 +2121,7 @@ impl Read<'_, '_> {
             self.charge(1)?;
             if skip {
                 let before = self.observation.clone();
-                match self.scan_row(key, row, references) {
+                match self.for_row(|read| read.scan_row(key, row, references)) {
                     Ok(item)
                         if cfc::readable(
                             &item.record,
@@ -1846,12 +2153,24 @@ impl Read<'_, '_> {
                     Err(error) => return Err(error),
                 }
             } else {
-                let next = self.scan_row(key, row, references)?;
+                let next = self.for_row(|read| read.scan_row(key, row, references))?;
                 self.push_row(&mut output, next)?;
             }
         }
         sort_rows(&mut output, &mut self.fuel)?;
         Ok(output)
+    }
+
+    /// Runs `read` for one row. What it reads is part of this row's label and
+    /// of the whole result's, and of no other row's.
+    fn for_row<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let shared = self.shared.clone();
+        let result = read(self);
+        self.shared = shared;
+        result
     }
 
     fn scan_row(
@@ -1872,7 +2191,7 @@ impl Read<'_, '_> {
         };
         Ok(OutputRow {
             id: key.id,
-            record: Datum::new(value, self.observation.clone()),
+            record: Datum::new(value, self.shared.clone()),
             order: Rc::new(QueryOrder::Scan {
                 occurrence: occurrence.map(|x| x.0),
                 id: key.id,
@@ -1940,7 +2259,7 @@ impl Read<'_, '_> {
     fn no_match(&self, id: Id) -> OutputRow {
         OutputRow {
             id,
-            record: Datum::new(Value::Undefined, self.observation.clone()),
+            record: Datum::new(Value::Undefined, self.shared.clone()),
             order: Rc::new(QueryOrder::Identity(id)),
         }
     }
@@ -1963,7 +2282,8 @@ impl Read<'_, '_> {
         if relation.is_some_and(|rel| rel != key.relation) {
             return Err(Refusal::InvalidInput);
         }
-        self.existence(key.relation)?;
+        let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
+        self.observe(&label)?;
         if !self.evaluator.in_scope(key) {
             return Ok(None);
         }
@@ -1988,15 +2308,15 @@ impl Read<'_, '_> {
             QueryArgument::GuardedParameter { id, path, .. } => {
                 self.guarded_parameter(*id, path, params)
             }
-            QueryArgument::Constant { id } => {
-                self.evaluator.constant_with_label(*id, &self.observation)
-            }
+            QueryArgument::Constant { id } => self.evaluator.constant_with_label(*id, &self.shared),
             QueryArgument::Compute { function } => self.function(*function, Vec::new()),
             QueryArgument::ComputeWithParameter { id, function } => {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } => Err(Refusal::InvalidInput),
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
+                Err(Refusal::InvalidInput)
+            }
         }
     }
 
@@ -2058,7 +2378,7 @@ impl Read<'_, '_> {
         } else {
             Ok(Datum::new(
                 Value::Reason(UnavailableReason::Refused),
-                self.observation.clone(),
+                self.shared.clone(),
             ))
         }
     }
@@ -2107,7 +2427,7 @@ impl Read<'_, '_> {
             }
             value = self.guarded_integrity(declared.requires_integrity, value)?;
         }
-        value.label = cfc::join(self.labels, &self.observation, &value.label)?;
+        value.label = cfc::join(self.labels, &self.shared, &value.label)?;
         Ok(value)
     }
 
@@ -2232,7 +2552,7 @@ impl Read<'_, '_> {
             args,
             guarded,
             ExecutionOrigin::Query {
-                branch: self.observation.clone(),
+                branch: self.shared.clone(),
                 legacy_reasons: !self.unavailable.is_empty(),
                 inputs,
             },
@@ -2849,6 +3169,36 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     edges
 }
 
+/// How the nodes up to the output use each other. The output counts as one use.
+fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+    let end = query.output.node.0 as usize;
+    let mut demand = vec![
+        NodeUse {
+            uses: 0,
+            windowed: true,
+            fused: None
+        };
+        end + 1
+    ];
+    demand[end].uses = 1;
+    demand[end].windowed = false;
+    for index in (0..=end).rev() {
+        if demand[index].uses != 0 {
+            let op = &query.nodes[index].operator;
+            // A final one-to-one map feeds a paged output directly.
+            let windowed = demand[index].windowed
+                || matches!(op, Operator::Window { .. })
+                || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
+            visit_inputs(op, |edge| {
+                let source = &mut demand[edge.node.0 as usize];
+                source.uses += 1;
+                source.windowed &= windowed;
+            });
+        }
+    }
+    demand
+}
+
 /// Visits dependencies in declaration order without a per-node allocation.
 fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
     match operator {
@@ -2908,6 +3258,8 @@ impl Evaluator<'_> {
         caller: &mut std::slice::Iter<'_, Datum>,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Datum>, Refusal> {
+        // A wish must not stand in for a value the host withholds.
+        self.world.withheld.read_parameter(&(id, parameter.id));
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -2969,6 +3321,7 @@ impl Evaluator<'_> {
             | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
             QueryArgument::Constant { .. }
             | QueryArgument::Compute { .. }
+            | QueryArgument::Shared { .. }
             | QueryArgument::Column { .. } => None,
         };
         let ids = [
@@ -2999,6 +3352,7 @@ impl Evaluator<'_> {
         Read {
             evaluator: self,
             observation: output.existence.clone(),
+            shared: output.existence.clone(),
             labels,
             counts: counters,
             fuel: Fuel::new(fuel),
@@ -3075,7 +3429,11 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let params = self.window_parameters(query, window, caller, labels, false)?;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let rows = read.window(&output.rows, window, &params, None)?;
+        let mut rows = read.window(&output.rows, window, &params, None)?;
+        // Which rows are inside the window depends on all of them.
+        for row in &mut rows {
+            row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+        }
         Ok(QueryOutput {
             rows,
             existence: read.observation,

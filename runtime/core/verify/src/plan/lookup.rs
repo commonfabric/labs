@@ -258,6 +258,61 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     .then_some(read)
 }
 
+/// Recognizes just the leading predicate of a provider method. The caller
+/// must check that the scan has a single use and run every later stage,
+/// including any custom comparator, on the matches in original scan order.
+pub fn member_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<(RelationId, Equality)> {
+    let q = plan.queries.get(&id)?;
+    let [scan, filter, ..] = q.nodes.as_slice() else {
+        return None;
+    };
+    let Operator::Scan { relation } = scan.operator else {
+        return None;
+    };
+    let Operator::Project {
+        from,
+        sources,
+        arguments,
+        function,
+        filter: true,
+        first: false,
+    } = &filter.operator
+    else {
+        return None;
+    };
+    if from.node.0 != 0
+        || !sources.is_empty()
+        || !q.guards.is_empty()
+        || q.row_set_mode != RowSetMode::Strict
+        || plan.interface.listing_reads.contains_key(&id)
+        || !matches!(
+            plan.types[scan.row_type.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        )
+        || !matches!(
+            plan.relations.get(&relation)?.source,
+            RelationSource::Stored
+        )
+        || plan.functions.get(function.0 as usize)?.kind != FunctionKind::Pure
+    {
+        return None;
+    }
+    let key = equality(plan, relation, *function, arguments)?;
+    let QueryArgument::Parameter { id } = key.argument else {
+        return None;
+    };
+    if !q
+        .parameters
+        .iter()
+        .any(|p| p.id == id && p.source == ParameterSource::Caller)
+    {
+        return None;
+    }
+    Some((relation, key))
+}
+
 // The complete body must compute the equality. A residual condition could
 // discard a row after the index has already stopped at the window boundary.
 fn equality(
@@ -268,7 +323,12 @@ fn equality(
 ) -> Option<Equality> {
     let body = &plan.functions.get(function.0 as usize)?.body;
     let n = body.parameters.len();
-    if n != args.len() + 1 || n > 2 || body.instructions.len() > 7 {
+    // A shared value is only calculated once a row reaches the projection.
+    if n != args.len() + 1
+        || n > 2
+        || body.instructions.len() > 7
+        || matches!(args, [QueryArgument::Shared { .. }])
+    {
         return None;
     }
     let (last, prefix) = body.instructions.split_last()?;
