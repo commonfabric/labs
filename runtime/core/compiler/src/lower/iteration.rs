@@ -690,6 +690,10 @@ impl<'a> Lower<'a, '_> {
                         | TypeDef::Enum { .. }
                         | TypeDef::Date
                         | TypeDef::Time
+                        | TypeDef::Principal
+                        | TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
                 ))
             .then_some((name, field, def))
         };
@@ -730,16 +734,16 @@ impl<'a> Lower<'a, '_> {
             while let Expression::StaticMemberExpression(m) = root {
                 root = m.object.get_inner_expression();
             }
-            match root {
-                Expression::Identifier(_)
-                    if matches!(
-                        self.binding(f, root),
-                        Some(Binding::Local(_) | Binding::Mutable(..))
-                    ) => {}
-                Expression::StringLiteral(_)
-                | Expression::NumericLiteral(_)
-                | Expression::BooleanLiteral(_) => {}
-                _ => return Ok(None),
+            // The callback's own parameter has no binding here.
+            if self.binding(f, root).is_none()
+                && !matches!(
+                    root,
+                    Expression::StringLiteral(_)
+                        | Expression::NumericLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                )
+            {
+                return Ok(None);
             }
             trace.insert(self.influence(
                 f,
@@ -762,8 +766,8 @@ impl<'a> Lower<'a, '_> {
         for (field, value, ty) in pairs {
             let start = candidate.block.instructions.len();
             let bound = self.expr(&mut candidate, value)?;
-            // A local can still hold a row reference. Only plain record
-            // projections are safe to lift out of a short-circuited test.
+            // The key is read once, before the lookup (LANG-126). It must not
+            // read a whole collection itself.
             if bound.ty != ty
                 || candidate.block.instructions[start..].iter().any(|i| {
                     !matches!(
@@ -771,6 +775,11 @@ impl<'a> Lower<'a, '_> {
                         Operation::Constant { .. }
                             | Operation::LocalGet { .. }
                             | Operation::RecordGet { .. }
+                            | Operation::RowGet { .. }
+                            | Operation::RowResolve { .. }
+                            | Operation::FieldGet { .. }
+                            | Operation::Context { .. }
+                            | Operation::ContextNumber { .. }
                     )
                 })
             {

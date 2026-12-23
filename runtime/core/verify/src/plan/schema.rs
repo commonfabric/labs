@@ -1176,7 +1176,7 @@ impl<'a> Schema<'a> {
         }
         for index in relation.indexes.values() {
             match index {
-                IndexDef::Ordered { keys } => self.order(relation.row_type, keys)?,
+                IndexDef::Ordered { keys } => self.index_key(relation.row_type, keys)?,
                 IndexDef::Text { fields, filter, .. } => {
                     for field in fields {
                         require(
