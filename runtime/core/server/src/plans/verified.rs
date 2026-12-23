@@ -27,8 +27,11 @@ use std::{
 /// holds at the moment.
 const IDLE_BYTES: usize = 256 * 1024 * 1024;
 
-/// The memory of a verified plan for each byte of its stored form.
-const EXPANSION: usize = 16;
+/// Estimates the memory of a verified plan from the size of its stored form.
+/// A small plan has a larger share of fixed parts.
+const fn estimate(stored: usize) -> usize {
+    24 * 1024 + 16 * stored
+}
 
 /// A verified plan with the bytes it was decoded from.
 pub(crate) struct PlanAsset {
@@ -58,7 +61,7 @@ impl PlanAsset {
     }
 
     fn cost(&self) -> usize {
-        self.bytes.len() * EXPANSION
+        estimate(self.bytes.len())
     }
 }
 

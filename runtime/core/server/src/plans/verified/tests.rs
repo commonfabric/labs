@@ -1,5 +1,5 @@
 use super::*;
-use commonfabric_core_ir::plan::encode_executable;
+use commonfabric_core_ir::plan::{LineageId, encode_executable};
 
 /// A plan of its own lineage, with its stored form.
 fn stored(lineage: u8) -> (PlanHash, Vec<u8>) {
@@ -11,7 +11,7 @@ fn stored(lineage: u8) -> (PlanHash, Vec<u8>) {
 
 /// A server that keeps `idle` plans of the fixture's size.
 fn server(idle: usize) -> Arc<VerifiedPlans> {
-    let size = stored(0).1.len() * EXPANSION;
+    let size = estimate(stored(0).1.len());
     Arc::new(VerifiedPlans::with_limit(idle * size))
 }
 
