@@ -9,7 +9,7 @@ use std::{
 use rusqlite::Connection;
 
 use crate::{
-    binding::{Error, Store},
+    binding::{Error, FullSyncFailure, Store, with_failed_fullfsync},
     log::read_batch,
     park::{fault, lock::sidecar},
     schema::Value,
@@ -345,6 +345,12 @@ fn refuse_a_transaction(path: &Path) -> (Store, Connection) {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
         .unwrap();
+    exceed_the_budget(&mut store);
+    (store, reader)
+}
+
+/// Leaves the frames of a refused transaction in the log.
+fn exceed_the_budget(store: &mut Store) {
     let refused = store.write(|writer| {
         for number in 1_000..13_000 {
             writer.upsert(RELATION, &row(number, 0))?;
@@ -353,7 +359,6 @@ fn refuse_a_transaction(path: &Path) -> (Store, Connection) {
     });
     assert!(matches!(refused, Err(Error::WalBudgetExceeded)));
     assert!(store.wal_bytes().unwrap() > REFUSED_BYTES);
-    (store, reader)
 }
 
 /// Opens a connection as the server does for its own records.
@@ -604,10 +609,12 @@ fn damage_to_a_synced_last_commit_is_refused() {
         last.copy(&target, &last.wal[..len], Some(&last.after));
         last.assert_refused(&target, name);
     }
-    let mut stopped = last.wal.clone();
-    stopped[..4].fill(0);
-    last.copy(&target, &stopped, Some(&last.after));
-    last.assert_refused(&target, "header magic");
+    for len in [4, 32, 512, 4096] {
+        let mut wal = last.wal.clone();
+        wal[..len].fill(0);
+        last.copy(&target, &wal, Some(&last.after));
+        last.assert_refused(&target, &format!("first {len} bytes"));
+    }
 }
 
 #[test]
@@ -628,7 +635,131 @@ fn damage_before_a_later_commit_is_refused_under_an_old_synced_record() {
         wal[start + last.frame / 2..start + last.frame].fill(0);
         last.copy(&target, &wal, Some(&last.before));
         last.assert_refused(&target, &format!("Frame at {start}"));
+
+        let mut wal = later.clone();
+        wal[start + 8..start + 16].fill(0xff);
+        last.copy(&target, &wal, Some(&last.before));
+        last.assert_refused(&target, &format!("Salts at {start}"));
     }
+}
+
+/// SQLite can fail to publish a commit whose sync returned. The caller sees an
+/// error, and the next transaction takes the commit's place in the log.
+#[test]
+fn a_space_opens_after_a_recorded_commit_is_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    store
+        .write(|writer| writer.upsert(RELATION, &row(1, 0)))
+        .unwrap();
+    // An open reader keeps the store from emptying a long log.
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
+        .unwrap();
+    let copy = |name: &str| copied_rows(&path, name);
+    with_failed_fullfsync(FullSyncFailure::Publication, || {
+        store.write(|writer| writer.upsert(RELATION, &row(2, 0)))
+    })
+    .unwrap_err();
+    assert_eq!(copy("unpublished"), [true, true]);
+
+    exceed_the_budget(&mut store);
+    assert_eq!(copy("replaced"), [true, false]);
+
+    // The old frames are gone from the disk before a commit is written there.
+    store.take_work();
+    store
+        .write_batch(|writer| writer.upsert(RELATION, &row(3, 0)))
+        .unwrap();
+    assert_eq!(store.take_work().syncs, 3, "Record, shorter log, commit");
+    store
+        .write(|writer| writer.upsert(RELATION, &row(4, 0)))
+        .unwrap();
+    assert_eq!(store.take_work().syncs, 1);
+    assert_eq!(copy("committed"), [true, false]);
+}
+
+/// SQLite keeps the salts of a cycle whose first transaction failed.
+#[test]
+fn a_space_opens_after_the_first_commit_of_a_cycle_is_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    store
+        .write(|writer| writer.upsert(RELATION, &row(1, 0)))
+        .unwrap();
+    other_connection(&path)
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            assert_eq!(row.get::<_, u32>(1)?, row.get::<_, u32>(2)?);
+            Ok(())
+        })
+        .unwrap();
+    let salts = || fs::read(sidecar(&path, "-wal")).unwrap()[16..24].to_vec();
+    let checkpointed = salts();
+    with_failed_fullfsync(FullSyncFailure::Publication, || {
+        store.write(|writer| writer.upsert(RELATION, &row(2, 0)))
+    })
+    .unwrap_err();
+    let failed = salts();
+    assert_ne!(failed, checkpointed);
+    assert_eq!(copied_rows(&path, "unpublished"), [true, true]);
+
+    exceed_the_budget(&mut store);
+    assert_eq!(salts(), failed);
+    assert_eq!(copied_rows(&path, "replaced"), [true, false]);
+}
+
+/// Whether a copy of the space holds rows 1 and 2.
+fn copied_rows(path: &Path, name: &str) -> [bool; 2] {
+    let target = path.with_file_name(name);
+    for suffix in ["", "-wal", "-synced"] {
+        fs::copy(sidecar(path, suffix), sidecar(&target, suffix)).unwrap();
+    }
+    let store = Store::open(&target).unwrap_or_else(|error| panic!("{name}: {error}"));
+    [1, 2].map(|number| {
+        let row = store.read(|snapshot| snapshot.get(RELATION, &id(number)));
+        row.unwrap().is_some()
+    })
+}
+
+#[test]
+fn every_connection_records_its_commits() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let recorded = || {
+        let record = fs::read(sidecar(&path, "-synced")).unwrap();
+        let wal = fs::metadata(sidecar(&path, "-wal")).unwrap().len();
+        (u64::from_be_bytes(record[16..24].try_into().unwrap()), wal)
+    };
+    let (end, wal) = recorded();
+    assert_eq!(end, wal);
+    other_connection(&path)
+        .execute_batch("CREATE TABLE other(value)")
+        .unwrap();
+    let (next, wal) = recorded();
+    assert_eq!(next, wal);
+    assert!(next > end);
+}
+
+#[test]
+fn an_unreadable_synced_record_is_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let target = directory.path().join("unreadable.sqlite");
+    // Without a record, this damage reads as a corrupt log.
+    let mut wal = last.wal.clone();
+    *wal.last_mut().unwrap() ^= 1;
+    last.copy(&target, &wal, None);
+    // Reading a directory fails on every platform that keeps the record.
+    fs::create_dir(sidecar(&target, "-synced")).unwrap();
+    let error = Store::open(&target).err().unwrap();
+    assert!(matches!(error, Error::Io(_)), "{error}");
 }
 
 #[test]
@@ -645,6 +776,7 @@ fn a_damaged_last_commit_is_refused_without_a_readable_synced_record() {
         ("missing record", None),
         ("empty record", Some(&[][..])),
         ("short record", Some(&last.before[..31])),
+        ("long record", Some(&[&last.before[..], &[0]].concat()[..])),
         ("zeroed record", Some(&[0; 32][..])),
         ("damaged record", Some(&flipped[..])),
     ] {
@@ -690,6 +822,63 @@ fn a_torn_first_commit_of_a_new_wal_cycle_is_discarded() {
     drop(space);
     let mut space = lifecycle(&target, 16);
     assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 3);
+}
+
+/// A backup or a restore can bring together files from different moments.
+#[test]
+fn a_copied_space_opens_unless_its_log_is_older_than_its_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let last = LastCommit::new(directory.path());
+    let backup = directory.path().join("backup.sqlite");
+    last.copy(&backup, &last.wal, None);
+    let mut space = lifecycle(&last.source, 16);
+    let open = wake_writer(&mut space, &last.source).unwrap();
+    let event = admit(open, b"next cycle");
+    submit(open, vec![event], false, &[]).unwrap();
+    drop(space);
+    let next_wal = fs::read(sidecar(&last.source, "-wal")).unwrap();
+    let next_record = fs::read(sidecar(&last.source, "-synced")).unwrap();
+    assert_ne!(next_wal[16..24], last.wal[16..24], "The WAL must restart");
+    assert_ne!(next_record[8..16], last.after[8..16]);
+
+    let target = directory.path().join("copied.sqlite");
+    for (name, database, wal, record, batch) in [
+        ("older record", &backup, &last.wal, &last.before, 3),
+        (
+            "record of a later cycle",
+            &backup,
+            &last.wal,
+            &next_record,
+            3,
+        ),
+        (
+            "record of an earlier cycle",
+            &last.source,
+            &next_wal,
+            &last.after,
+            4,
+        ),
+        ("empty log", &last.source, &Vec::new(), &last.after, 3),
+    ] {
+        last.copy(&target, wal, Some(record));
+        fs::copy(database, &target).unwrap();
+        for commits in 0..2 {
+            let mut space = lifecycle(&target, 16);
+            let open = wake_writer(&mut space, &target)
+                .unwrap_or_else(|error| panic!("{name}, {commits} commits: {error}"));
+            assert_eq!(open.durable().batch, batch + commits, "{name}");
+            let event = admit(open, &commits.to_le_bytes());
+            submit(open, vec![event], false, &[]).unwrap();
+        }
+    }
+
+    // Removing the record accepts the older log.
+    let older = &last.wal[..last.start];
+    last.copy(&target, older, Some(&last.after));
+    last.assert_refused(&target, "older log");
+    last.copy(&target, older, None);
+    let mut space = lifecycle(&target, 16);
+    assert_eq!(wake(&mut space, &target).unwrap().durable().batch, 2);
 }
 
 #[test]

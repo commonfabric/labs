@@ -3,19 +3,14 @@
 //! before a checkpoint copies any frame into the database file.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
     path::Path,
 };
 
-use crate::binding::Result;
+use crate::binding::{Result, probe};
 
-use super::{
-    lock::sidecar,
-    wal::{Checksum, HEADER},
-};
-
-const MAGIC: &[u8; 8] = b"cfsynced";
+use super::{lock::sidecar, wal::HEADER};
 
 /// The end of the last commit in one WAL cycle whose sync returned. A cycle
 /// is the run of frames that share the salts in the WAL header.
@@ -26,16 +21,28 @@ pub(crate) struct Synced {
 }
 
 impl Synced {
-    /// Returns `None` when the record is missing or fails its checksum.
-    pub(crate) fn read(database: &Path) -> Option<Self> {
-        let bytes: [u8; 32] = fs::read(sidecar(database, "-synced"))
-            .ok()?
-            .try_into()
-            .ok()?;
-        (bytes[..8] == *MAGIC && Self::checksum(&bytes).matches(&bytes[24..])).then(|| Self {
+    /// Returns `None` when the record is missing, has another length, or fails
+    /// its checksum.
+    pub(crate) fn read(database: &Path) -> Result<Option<Self>> {
+        let mut bytes = Vec::with_capacity(33);
+        match File::open(sidecar(database, "-synced")) {
+            Ok(file) => file.take(33).read_to_end(&mut bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(bytes) = <[u8; 32]>::try_from(bytes) else {
+            return Ok(None);
+        };
+        let record = Self {
             salts: bytes[8..16].try_into().expect("WAL salts"),
             end: u64::from_be_bytes(bytes[16..24].try_into().expect("synced end")),
-        })
+        };
+        Ok((record.encode() == bytes).then_some(record))
+    }
+
+    /// Whether these bytes hold a frame of a cycle with a synced commit.
+    pub(crate) fn has_frame(&self, bytes: &[u8]) -> bool {
+        self.end > HEADER as u64 && bytes.windows(8).any(|salts| salts == self.salts)
     }
 
     /// Returns the synced end of the cycle with these salts. The record can
@@ -44,22 +51,8 @@ impl Synced {
         if self.salts == *salts { self.end } else { 0 }
     }
 
-    fn checksum(bytes: &[u8; 32]) -> Checksum {
-        let mut checksum = Checksum::new(true);
-        checksum.add(&bytes[..24]);
-        checksum
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn encode(&self) -> [u8; 32] {
-        let mut bytes = [0; 32];
-        bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..16].copy_from_slice(&self.salts);
-        bytes[16..24].copy_from_slice(&self.end.to_be_bytes());
-        let [a, b] = Self::checksum(&bytes).words;
-        bytes[24..28].copy_from_slice(&a.to_be_bytes());
-        bytes[28..].copy_from_slice(&b.to_be_bytes());
-        bytes
+        probe::encode_synced(&self.salts, self.end)
     }
 }
 
@@ -69,7 +62,7 @@ impl Synced {
 pub(crate) fn prepare(database: &Path) -> Result<()> {
     use std::os::unix::fs::FileExt;
 
-    let recorded = Synced::read(database);
+    let recorded = Synced::read(database)?;
     let current = match File::open(sidecar(database, "-wal")) {
         Ok(mut wal) => {
             let end = wal.metadata()?.len();

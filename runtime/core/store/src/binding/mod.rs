@@ -11,7 +11,7 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
-mod probe;
+pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
     any(target_os = "macos", target_os = "linux")
@@ -163,7 +163,7 @@ impl fmt::Display for Error {
                 formatter.write_str("Text search index retired during rebuild")
             }
             Self::CommitOutcomeIndeterminate => {
-                formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
+                formatter.write_str("The commit outcome is indeterminate until the store reopens")
             }
             Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
             Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),

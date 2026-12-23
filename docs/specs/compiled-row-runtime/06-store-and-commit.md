@@ -377,11 +377,12 @@ bounded (CORE-111), so the time one batch can take is bounded.
   (STORE-87), policy and grant records, outbox rows, and the new positions.
   It is one transaction with one sync. Space-partition rows and
   user-partition rows of one event never commit apart. Wherever these
-  modules count one sync for a transaction, one case may add a second. When
+  modules count one sync for a transaction, two cases add more. When
   a checkpoint (STORE-52) has copied the whole write-ahead log into the
   database, the next transaction restarts the log, and SQLite may sync the
-  log's new header before it syncs the transaction's own frames. The binding
-  counts both syncs (STORE-54).
+  log's new header before it syncs the transaction's own frames. A
+  transaction that follows a refused or failed one can add two syncs
+  (STORE-91). The binding counts every sync (STORE-54).
 - **STORE-83.** The size of one commit is bounded, and the bound is set
   from the largest event: a batch that holds one event of the largest
   size, whose handler stores what the event carries, commits. Its bytes
@@ -787,23 +788,36 @@ around it.
     the database, named with the suffix `-synced`. It holds the salts of the
     write-ahead log's current cycle and the end of the last synced commit.
     The store writes it after each commit's sync returns and before the
-    acknowledgment. A log that ends before the recorded position is damaged
-    too.
-  - A later frame of the same cycle follows the commit in the log. The store
-    syncs each commit before it writes the next.
+    acknowledgment. A log that has a header and ends before the recorded
+    position is damaged too.
+  - A later frame of the same cycle follows the commit's last frame in the
+    log. The store syncs each commit before it writes the next.
 
   When the synced record is missing or fails its checksum, a complete damaged
-  frame in a commit is an error, and only an incomplete last frame is
-  discarded. A writer creates the record, and syncs it and its directory
+  frame in a commit is an error. An incomplete last frame is discarded, and so
+  is everything from a zero page number on, which is how the store marks a
+  failed commit that it cannot cut from the log. A record that cannot be read
+  is an error. A writer creates the record, and syncs it and its directory
   entry, before its first commit.
+
+  A copy of a space's files holds the database, its log and the record from
+  one moment. A log copied before a commit that the record covers looks
+  damaged, and the store refuses it. Removing the record accepts such a log,
+  without the commits it lacks.
 - **STORE-91.** A commit writes the synced record without syncing it, so a
   commit still performs one sync. A checkpoint syncs the record after it has
   chosen the frames to copy and before it copies any of them, so the database
   file never holds part of a commit that recovery could discard. A commit
   whose record cannot be written has an unknown outcome, and reopening the
-  store recovers it. One loss remains unreported: power fails before the
-  operating system writes out the record, and the frames of the newest synced
-  commits are damaged in a way that leaves no later frame as evidence.
+  store recovers it. When a refused or failed transaction has left frames in
+  the log, the next transaction first moves the record back to the end of the
+  last commit and syncs it, then cuts the frames and syncs the log. Two losses
+  remain unreported:
+  - Power fails before the operating system writes out the record, and the
+    frames of the newest synced commits are damaged in a way that leaves no
+    later frame as evidence or hides where a commit ended.
+  - The log is missing or empty, or nothing of its last cycle can be
+    recognized. A checkpoint also leaves the log empty.
 - **STORE-63.** On open the store checks that the positions in `meta` and
   `partitions` equal those of the last record in `batch_log`. A full
   integrity check of the file runs on a schedule and not on a wake, because

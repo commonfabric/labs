@@ -77,7 +77,7 @@ impl Extent {
     fn read(path: &Path, file: &mut File) -> Result<Self> {
         // Read the record first. A concurrent writer can then only extend the
         // WAL past it, or start another with other salts.
-        let synced = Synced::read(path);
+        let synced = Synced::read(path)?;
         file.rewind()?;
         let mut header = Vec::with_capacity(HEADER);
         file.by_ref().take(HEADER as u64).read_to_end(&mut header)?;
@@ -108,11 +108,23 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
     let header: &[u8; HEADER] = header.as_slice().try_into().map_err(|_| error(0))?;
     let synced_end = synced.as_ref().map(|record| record.end(&header[16..24]));
     let mut checksum = Checksum::new(match be(&header[..4]) {
-        0 if synced_end > Some(0) => return Err(error(0)),
-        0 if !repair => return Ok(HEADER as u64),
         0 => {
-            file.set_len(0)?;
-            file.sync_all()?;
+            // The VFS zeroes the magic number to discard a cycle that it never
+            // synced. Damage can zero the salts too, and then the frames show
+            // which cycle the header began.
+            let mut frames = Vec::new();
+            file.read_to_end(&mut frames)?;
+            if synced_end > Some(HEADER as u64)
+                || synced
+                    .as_ref()
+                    .is_some_and(|record| record.has_frame(&frames))
+            {
+                return Err(error(0));
+            }
+            if repair {
+                file.set_len(0)?;
+                file.sync_all()?;
+            }
             return Ok(HEADER as u64);
         }
         0x377f_0682 => false,
@@ -167,13 +179,16 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
             if commit {
                 return Err(error(first));
             }
-        } else if same_cycle {
+        } else {
             // A writer syncs each commit before it writes the next, so a frame
-            // after the damaged commit shows that its sync returned.
-            if damaged_commit_ended {
+            // after the damaged commit shows that its sync returned. SQLite can
+            // also repeat a commit's last frame to pad a sector, before that
+            // sync. It does so only with `psow=0`, which no server connection
+            // sets, and such a commit is refused.
+            if same_cycle && damaged_commit_ended {
                 return Err(error(first));
             }
-            damaged_commit_ended = commit;
+            damaged_commit_ended |= commit;
         }
     }
     if synced_end.is_some_and(|end| committed_end < end) {
@@ -192,7 +207,7 @@ fn scan(file: &mut File, extent: &Extent, repair: bool) -> Result<u64> {
 /// SQLite's cumulative WAL checksum, which the synced record also uses.
 pub(super) struct Checksum {
     big_endian: bool,
-    pub(super) words: [u32; 2],
+    words: [u32; 2],
 }
 
 impl Checksum {
