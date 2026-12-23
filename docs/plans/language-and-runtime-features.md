@@ -205,6 +205,24 @@ _Done when_, for each pure function, there are test vectors that give the same
 result on every target
 ([T-CORE-11](../specs/compiled-row-runtime/04-core-execution.md)).
 
+## Large responses
+
+25. [ ] **A large response is a stored file.** A response reaches its handler
+    as one event. A batch has to hold that event, so no response above about
+    9 MiB can be delivered, and a value cannot hold a text above 1,048,576
+    UTF-16 code units. EFFECT-50 stores a large response as a file and puts a reference
+    in the response row. The HTTP connector lacks four things for it. It keeps
+    the whole response in memory, and has to write it to the space's files while
+    it arrives. It does not count those bytes against the limit for one file.
+    Its response has no form with a `BlobRef` in place of the text. And a
+    handler cannot read a stored file in parts, which an import needs for a
+    large archive.
+    _Done when_ a response of 50 MB arrives as a file that a view offers for
+    download and a handler reads in parts, the server's memory does not grow
+    with it, and a restart during the transfer leaves no bytes that nothing
+    refers to. A response above the limit for one file is refused and leaves
+    no bytes either. _Needs_ step 13.
+
 ## Cost of naming a collection
 
 17. [ ] **Naming a collection must not change its cost.** The compiler follows
@@ -310,8 +328,9 @@ result on every target
 
 Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 23 can start at once. Step 3
 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
-follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, and step 22
-follows 5. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
+and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out
 the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
 and change the compiler's lowering. Check them before editing the same files.
 
