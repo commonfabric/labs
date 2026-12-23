@@ -330,9 +330,6 @@ pub(super) struct QueryCheck<'s, 'p> {
     pub schema: &'s Schema<'p>,
     pub query: &'p QueryDef,
     guarded_inputs: OnceCell<PlanKeys<InputId>>,
-    /// The relations that a lookup may read. An entry with a field admits a
-    /// lookup through that field only.
-    lookup_targets: OnceCell<PlanSet<(Option<FieldId>, RelationId)>>,
 }
 
 impl<'s, 'p> QueryCheck<'s, 'p> {
@@ -341,7 +338,6 @@ impl<'s, 'p> QueryCheck<'s, 'p> {
             schema,
             query,
             guarded_inputs: OnceCell::new(),
-            lookup_targets: OnceCell::new(),
         }
     }
 }
@@ -408,25 +404,11 @@ impl QueryCheck<'_, '_> {
             .collect()
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn guarded_wish(&self, input: InputId) -> bool {
         self.guarded_inputs
             .get_or_init(|| self.find_guarded_inputs())
             .contains(&input)
-    }
-
-    fn admits_lookup(&self, field: FieldId, target: RelationId) -> bool {
-        let targets = self.lookup_targets.get_or_init(|| {
-            let inputs = self.query.inputs.iter();
-            inputs
-                .filter_map(|input| match input {
-                    ViewInput::ThroughField { field, target } => Some((Some(field.field), *target)),
-                    ViewInput::Relation { relation }
-                    | ViewInput::BindingRelation { relation, .. } => Some((None, *relation)),
-                    _ => None,
-                })
-                .collect()
-        });
-        targets.contains(&(Some(field), target)) || targets.contains(&(None, target))
     }
 
     /// Checks that this query declares every input of a query that it reads.
@@ -1033,7 +1015,9 @@ impl QueryCheck<'_, '_> {
                     }
                 }
                 for &target in s.relations_for(*row_type)? {
-                    require(self.admits_lookup(*field, target), UndeclaredQueryInput)?;
+                    s.charge_scan(self.query.inputs.len())?;
+                    require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
+                        || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
                 }
             }
             Operator::FirstRows {

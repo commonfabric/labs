@@ -356,20 +356,23 @@ fn compatible_interface(
 /// Counts the units for comparing an interface with another one. That reads
 /// each entry and the text of its names.
 pub(super) fn interface_work(contract: &MinimumInterface) -> usize {
-    let fields = contract.inputs.values().chain(contract.outputs.values());
-    let fields = fields.map(|field| name_work(&field.name));
-    let queries = contract.queries.values();
-    let queries = queries.map(|query| query.parameters.len() + name_work(&query.name));
-    let verbs = contract.verbs.values().map(|verb| name_work(&verb.name));
-    fields.chain(queries).chain(verbs).sum()
+    let mut work = 0;
+    for field in contract.inputs.values().chain(contract.outputs.values()) {
+        work += name_work(&field.name);
+    }
+    for query in contract.queries.values() {
+        work += query.parameters.len() + name_work(&query.name);
+    }
+    for verb in contract.verbs.values() {
+        work += name_work(&verb.name);
+    }
+    work
 }
 
 /// Counts the units for comparing an export name and its former names.
 pub(super) fn name_work(name: &ExportName) -> usize {
-    std::iter::once(&name.current)
-        .chain(&name.former)
-        .map(|text| 1 + scan_work(text.index_key().len()))
-        .sum()
+    let text = |text: &Text| 1 + scan_work(text.index_key().len());
+    name.former.iter().map(text).sum::<usize>() + text(&name.current)
 }
 
 /// Resolves a unique export across independent plan identifier spaces.

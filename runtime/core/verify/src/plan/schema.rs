@@ -420,6 +420,7 @@ impl<'a> Schema<'a> {
 
     /// Charges for comparing each entry of a table, or for reading that many
     /// bytes of text.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn charge_scan(&self, entries: usize) -> Check {
         self.charge(1 + scan_work(entries))
     }
@@ -448,6 +449,7 @@ impl<'a> Schema<'a> {
 
     /// Lists the relations of a row type. Each caller follows all of them, so
     /// the lookup charges for that.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn relations_for(&self, row: TypeId) -> Check<&[RelationId]> {
         let relations = self
             .relations_by_row

@@ -232,12 +232,12 @@ impl ReviewedSite<'_> {
 impl TemplateDef {
     /// Whether this template participates in gesture routing by hash.
     pub fn has_reviewed_event(&self) -> bool {
-        self.reviewed_site(|_, _| true).is_some()
+        self.reviewed_site(&mut |_, _| true).is_some()
     }
 
     /// Returns the event at a reviewed action of this template.
     pub fn reviewed(&self, node: u32) -> Option<&EventBinding> {
-        self.reviewed_site(|id, _| id == node)
+        self.reviewed_site(&mut |id, _| id == node)
             .map(|site| site.event)
     }
 
@@ -247,7 +247,7 @@ impl TemplateDef {
         node: u32,
         constants: &[Constant],
     ) -> Option<(&EventBinding, UiContract)> {
-        let site = self.reviewed_site(|id, _| id == node)?;
+        let site = self.reviewed_site(&mut |id, _| id == node)?;
         Some((site.event, site.contract(constants)?))
     }
 
@@ -255,7 +255,7 @@ impl TemplateDef {
     /// differently.
     pub fn reviewed_sites(&self) -> PlanTable<u32, ReviewedSite<'_>> {
         let mut sites = Vec::new();
-        self.reviewed_site(|node, site| {
+        self.reviewed_site(&mut |node, site| {
             sites.push((node, site));
             false
         });
@@ -265,7 +265,7 @@ impl TemplateDef {
     /// Visits the reviewed events until the test accepts one.
     fn reviewed_site<'a>(
         &'a self,
-        mut accepts: impl FnMut(u32, ReviewedSite<'a>) -> bool,
+        accepts: &mut dyn FnMut(u32, ReviewedSite<'a>) -> bool,
     ) -> Option<ReviewedSite<'a>> {
         let mut pending = vec![(&self.root, None)];
         while let Some((item, mut surface)) = pending.pop() {

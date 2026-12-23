@@ -1888,7 +1888,7 @@ impl Schema<'_> {
                             && event.prediction == Prediction::ConfirmedOnly
                             && (self.predecessor
                                 || match site.contract(constants) {
-                                    Some(contract) => self.admits_action(*handler, contract)?,
+                                    Some(contract) => self.admits_action(*handler, &contract)?,
                                     None => false,
                                 }),
                         InvalidEventBinding,
@@ -2285,14 +2285,16 @@ impl Schema<'_> {
                 )?;
             }
         }
-        let exports: PlanSet<_> = interface
-            .module_policies
-            .values()
-            .flat_map(|policy| policy.exports().map(|symbol| (policy.module, symbol)))
-            .collect();
+        let policies = interface.module_policies.values();
+        let exports: usize = policies.map(|policy| policy.exports().count()).sum();
         for (&id, op) in &interface.transformations {
+            let symbol = 1 + scan_work(op.symbol.index_key().len());
+            self.charge(exports.saturating_mul(symbol))?;
             require(
-                exports.contains(&(op.module, &op.symbol))
+                interface
+                    .module_policies
+                    .values()
+                    .any(|policy| policy.module == op.module && policy.mentions(&op.symbol))
                     && transformation_binding(self.plan, id, &op.module, &op.symbol)
                         == Ok(op.binding),
                 InvalidPolicy,

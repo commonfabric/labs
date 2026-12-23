@@ -3,20 +3,31 @@
 
 use std::cell::{Cell, OnceCell};
 
-use super::{reasons::*, schema::scan_work, *};
+use super::{reasons::*, *};
 
 pub(super) struct Facts<'a> {
-    policies: PlanTable<PolicyId, PolicyFacts<'a>>,
-    queries: PlanTable<QueryId, QueryFacts>,
-    handlers: PlanTable<HandlerId, HandlerFacts>,
-    /// The gestures that a policy admits for a write by each handler.
-    actions: OnceCell<PlanKeys<(HandlerId, UiContract)>>,
+    policies: ById<PolicyId, PolicyFacts<'a>>,
+    queries: ById<QueryId, QueryFacts>,
+    handlers: ById<HandlerId, HandlerFacts>,
+}
+
+/// Values for the entries of one plan table. The table supplies them in the
+/// order of their IDs.
+struct ById<K, V>(Vec<(K, V)>);
+
+impl<K: Copy + Ord, V> ById<K, V> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn get(&self, id: K) -> Option<&V> {
+        let index = self.0.binary_search_by_key(&id, |entry| entry.0).ok()?;
+        Some(&self.0[index].1)
+    }
 }
 
 /// What one policy requires.
 pub(super) struct PolicyFacts<'a> {
     /// The mandatory gesture.
     pub action: Option<&'a PolicyAtom>,
+    contract: Option<UiContract>,
     pub adds_integrity: bool,
     pub write_conditions: bool,
     pub session_local: bool,
@@ -35,6 +46,9 @@ struct QueryFacts {
 
 #[derive(Default)]
 struct HandlerFacts {
+    /// The gestures of its reviewed writer conditions.
+    contracts: Vec<UiContract>,
+    /// The policies that require a gesture for the fields that it writes.
     gestures: OnceCell<Vec<PolicyId>>,
     session: OnceCell<SessionReads>,
     /// Whether the handler passed the check for a session-local event.
@@ -94,50 +108,57 @@ fn reviewed_writers(policy: &PolicyDef, predecessor: bool) -> Option<PlanKeys<Ha
 
 impl<'a> Facts<'a> {
     pub fn new(plan: &'a ExecutablePlan, predecessor: bool) -> Self {
+        let policies = plan.policies.iter().map(|(&id, policy)| {
+            let action = policy.condition(atom_kind::UI_ACTION);
+            let facts = PolicyFacts {
+                action,
+                contract: action.and_then(PolicyAtom::ui_contract),
+                adds_integrity: policy.condition(atom_kind::ADD_INTEGRITY).is_some(),
+                write_conditions: policy.has_write_conditions(),
+                session_local: policy.session_local(),
+                reviewed: reviewed_writers(policy, predecessor),
+            };
+            (id, facts)
+        });
+        let queries = plan.queries.keys().map(|&id| (id, Default::default()));
+        let handlers = plan.handlers.keys().map(|&id| (id, Default::default()));
+        let mut handlers = ById::<_, HandlerFacts>(handlers.collect());
+        for (id, contract) in plan.writer_actions() {
+            if let Ok(index) = handlers.0.binary_search_by_key(&id, |entry| entry.0) {
+                handlers.0[index].1.contracts.push(contract);
+            }
+        }
         Self {
-            policies: plan
-                .policies
-                .iter()
-                .map(|(&id, policy)| {
-                    let facts = PolicyFacts {
-                        action: policy.condition(atom_kind::UI_ACTION),
-                        adds_integrity: policy.condition(atom_kind::ADD_INTEGRITY).is_some(),
-                        write_conditions: policy.has_write_conditions(),
-                        session_local: policy.session_local(),
-                        reviewed: reviewed_writers(policy, predecessor),
-                    };
-                    (id, facts)
-                })
-                .collect(),
-            queries: plan
-                .queries
-                .keys()
-                .map(|&id| (id, QueryFacts::default()))
-                .collect(),
-            handlers: plan
-                .handlers
-                .keys()
-                .map(|&id| (id, HandlerFacts::default()))
-                .collect(),
-            actions: OnceCell::new(),
+            policies: ById(policies.collect()),
+            queries: ById(queries.collect()),
+            handlers,
         }
     }
 }
 
 impl<'a> Schema<'a> {
+    fn query_facts(&self, id: QueryId) -> Check<&QueryFacts> {
+        self.facts.queries.get(id).ok_or(UnknownQuery(id))
+    }
+
+    fn handler_facts(&self, id: HandlerId) -> Check<&HandlerFacts> {
+        self.facts.handlers.get(id).ok_or(UnknownHandler(id))
+    }
+
     pub(super) fn writer_id(&self, atom: &PolicyAtom) -> Option<HandlerId> {
         writer_id(self.predecessor, atom)
     }
 
     pub fn policy(&self, id: PolicyId) -> Check<&PolicyFacts<'a>> {
-        self.facts.policies.get(&id).ok_or(UnknownPolicy(id))
+        self.facts.policies.get(id).ok_or(UnknownPolicy(id))
     }
 
     /// Collects the room snapshot fields that a query reads, directly or
     /// through another query.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn presence(&self, id: QueryId) -> Check<&PlanKeys<FieldUse>> {
         let query = self.query(id)?;
-        once(&self.facts.queries[&id].presence, || {
+        once(&self.query_facts(id)?.presence, || {
             let dependencies = query.dependencies(self.plan);
             self.charge(dependencies.work)?;
             Ok(dependencies.presence)
@@ -155,16 +176,14 @@ impl<'a> Schema<'a> {
     /// session.
     pub fn reads_session(&self, id: QueryId) -> Check<bool> {
         let query = self.query(id)?;
-        once(&self.facts.queries[&id].session, || {
-            self.session_query(query)
-        })
-        .copied()
+        once(&self.query_facts(id)?.session, || self.session_query(query)).copied()
     }
 
     /// Finds the policies that require a gesture for the fields that a handler
     /// writes.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn gestures(&self, id: HandlerId) -> Check<&[PolicyId]> {
-        let Some(facts) = self.facts.handlers.get(&id) else {
+        let Some(facts) = self.facts.handlers.get(id) else {
             return Ok(&[]);
         };
         let gestures = once(&facts.gestures, || {
@@ -183,31 +202,29 @@ impl<'a> Schema<'a> {
 
     /// Checks the handler and gesture together for each writer alternative and
     /// for the fields that the handler writes.
-    pub fn admits_action(&self, handler: HandlerId, contract: UiContract) -> Check<bool> {
-        self.charge(contract_work(&contract))?;
-        let actions = once(&self.facts.actions, || {
-            let mut actions: Vec<_> = self.plan.writer_actions().collect();
-            for &id in self.plan.handlers.keys() {
-                for &policy in self.gestures(id)? {
-                    if let Some(contract) = self
-                        .policy(policy)?
-                        .action
-                        .and_then(PolicyAtom::ui_contract)
-                    {
-                        self.charge(contract_work(&contract))?;
-                        actions.push((id, contract));
-                    }
-                }
-            }
-            Ok(actions.into_iter().collect())
-        })?;
-        Ok(actions.contains(&(handler, contract)))
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn admits_action(&self, handler: HandlerId, contract: &UiContract) -> Check<bool> {
+        let contracts = &self.handler_facts(handler)?.contracts;
+        let gestures = self.gestures(handler)?;
+        // The event compares its text with each of them.
+        let words = contract.required_event_integrity.iter();
+        let text = words.fold(
+            contract.action.len() + contract.trusted_pattern.len(),
+            |sum, word| sum + word.len(),
+        );
+        self.charge_scan(text.saturating_mul(contracts.len() + gestures.len()))?;
+        Ok(contracts.contains(contract)
+            || gestures.iter().any(|&id| {
+                self.policy(id)
+                    .is_ok_and(|policy| policy.contract.as_ref() == Some(contract))
+            }))
     }
 
     /// Collects the session reads that each event of a handler has to declare.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn session_reads(&self, id: HandlerId) -> Check<&SessionReads> {
         let handler = self.handler(id)?;
-        once(&self.facts.handlers[&id].session, || {
+        once(&self.handler_facts(id)?.session, || {
             let function = self.function(handler.function)?;
             let reads = &function.effects.reads;
             let mut room = false;
@@ -250,19 +267,11 @@ impl<'a> Schema<'a> {
     /// Runs the check of a handler that a session-local event can call, unless
     /// it passed for an earlier event.
     pub fn session_local(&self, id: HandlerId) -> Check {
-        self.handler(id)?;
-        let passed = &self.facts.handlers[&id].local;
+        let passed = &self.handler_facts(id)?.local;
         if !passed.get() {
             self.local_handler(id)?;
             passed.set(true);
         }
         Ok(())
     }
-}
-
-/// Counts the units for reading a contract.
-fn contract_work(contract: &UiContract) -> usize {
-    let words = contract.required_event_integrity.iter();
-    1 + scan_work(contract.action.len() + contract.trusted_pattern.len())
-        + words.map(|word| 1 + scan_work(word.len())).sum::<usize>()
 }

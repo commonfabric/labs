@@ -37,7 +37,7 @@ record! {
 }
 
 /// A reviewed action names the shell surface and its ordered attestations.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiContract {
     pub action: String,
     pub trusted_pattern: String,

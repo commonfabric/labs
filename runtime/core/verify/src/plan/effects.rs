@@ -125,19 +125,20 @@ impl Schema<'_> {
                 FunctionSignature,
             )?;
         }
-        // One pass over the bodies finds the functions that issue for a rule.
+        // One pass over the bodies finds the rules that each function issues for.
         let mut issues = Vec::new();
         if !self.plan.rules.is_empty() {
-            for (index, function) in self.plan.functions.iter().enumerate() {
+            for function in &self.plan.functions {
+                let mut rules = Vec::new();
                 function.body.contains_op(|op| {
                     if let Operation::Issue { rule, .. } = op {
-                        issues.push((FunctionId(index as u32), *rule));
+                        rules.push(*rule);
                     }
                     false
                 });
+                issues.push(rules);
             }
         }
-        let issues: PlanKeys<_> = issues.into_iter().collect();
         for (&id, rule) in &self.plan.rules {
             let query = self.durable_query(rule.query)?;
             require(!self.reads_session(rule.query)?, InvalidRule)?;
@@ -154,10 +155,13 @@ impl Schema<'_> {
                 let dependencies = query.dependencies(self.plan);
                 // The scope check walks the same entries again.
                 self.charge(dependencies.work.saturating_mul(2))?;
-                let issued = dependencies
-                    .functions
-                    .iter()
-                    .any(|function| issues.contains(&(*function, id)));
+                let mut issued = false;
+                for function in dependencies.functions {
+                    let rules = issues.get(function.0 as usize);
+                    let rules = rules.ok_or(UnknownFunction(function))?;
+                    self.charge_scan(rules.len())?;
+                    issued |= rules.contains(&id);
+                }
                 require(
                     rule.mode == RuleMode::LatestState
                         && rule.trigger == RuleTrigger::Change

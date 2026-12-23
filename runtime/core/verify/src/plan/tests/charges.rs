@@ -38,7 +38,8 @@ fn uses_and_entries_multiply_only_for_a_scan_by_each_use() {
             set_buttons(&mut plan, &button, events, shown);
             plan
         }),
-        ("reviewed event, contract", 0, |events, contracts| {
+        // An event compares its 19 bytes of review text with each contract.
+        ("reviewed event, contract", 19, |events, contracts| {
             let (mut plan, button) = reviewed_fixture();
             let other = (0..contracts).map(|id| reviewed_writer(&format!("Other {id}")));
             let policy = writer_policy(other.chain([reviewed_writer("Save")]));
