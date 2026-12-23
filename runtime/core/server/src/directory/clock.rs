@@ -83,9 +83,9 @@ impl Shared {
             // not start a second one. The refresh sets the next timer, which
             // must not cancel this task.
             let mut timers = self.view_timers.lock().expect("view timers");
-            if !timers
+            if timers
                 .get(&id)
-                .is_some_and(|(_, timer)| timer.id() == tokio::task::id())
+                .is_none_or(|(_, timer)| timer.id() != tokio::task::id())
             {
                 return;
             }
