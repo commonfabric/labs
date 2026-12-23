@@ -29,12 +29,12 @@ impl Rows {
         if !delivery.delta {
             *self = Self::default();
         }
-        // Slot 0 has the rows of the export. Other rows only support them.
-        let edits = delivery.changes.into_iter();
-        for edit in edits
-            .filter(|((_, slot), _)| *slot == 0)
-            .flat_map(|(_, edits)| edits)
-        {
+        let mut windows = delivery.changes.into_values();
+        let edits = windows.next().unwrap_or_default();
+        if windows.next().is_some() {
+            return Err(malformed("Expected a single row projection"));
+        }
+        for edit in edits {
             match edit {
                 TypedEdit::Remove(id) => {
                     self.order.retain(|row| *row != id);
