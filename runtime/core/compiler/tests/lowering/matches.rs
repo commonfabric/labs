@@ -17,6 +17,8 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.siz
 fn a_match_is_read_by_number_by_name_and_by_destructuring() {
     let module = r#"
 const DAY = /^(\d+)-(\d+)(?:T(\d+))?/;
+const YEAR = 1;
+const HOUR = 3;
 const WORDS = new RegExp("[a-z]+", "gi");
 function day(text: string): string {
     const found = text.match(DAY);
@@ -30,6 +32,8 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         "s.text = day(text);",
         r#"s.text = DAY.exec(text)?.[1] ?? "";"#,
         r#"s.text = text.match(DAY)?.at(3) ?? "";"#,
+        r#"s.text = text.match(DAY)?.at(HOUR) ?? DAY.exec(text)?.[HOUR] ?? "";"#,
+        "const found = text.match(DAY); if (found) s.text = found[HOUR] ?? found[YEAR];",
         "const found = DAY.exec(text); if (found !== null) s.size = found.index + found.length;",
         r#"const found = text.match(/(?<key>a)=(?<value>b)?/);
            s.text = (found?.groups?.key ?? "") + (found?.groups?.value ?? "") + (found?.input ?? "");"#,
@@ -42,6 +46,8 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         r#"const found = text.match(/(a)?b/); s.text = found?.[1] ? found[1] + found[0] : "none";"#,
         "if (r?.a === \"a\") s.text = r.a + String(r.b);",
         "if (r?.a !== undefined) s.size = r.b;",
+        "if (r?.a === null) { const none: null = r.a; s.size = none ?? r.b; }",
+        "s.text = String(Boolean(undefined)) + String(Boolean(r?.a));",
         "if (q?.b === 1) s.size = q.b;",
         r#"if (u?.kind === "a") s.text = u.x; else if (u?.kind === "b") s.size = u.y;"#,
         "const found = text.match(/(a)?b/); if (found && found[1]) { s.size = 1; s.text = found[1]; }",
@@ -242,4 +248,13 @@ fn a_read_that_no_match_can_answer_is_refused_with_its_reason() {
     }
     let held = source("interface Held { found: RegExpMatchArray }", "");
     assert!(matches!(parity(&held), CompileResponse::Rejected(_)));
+}
+
+/// A vector is an object, so `&&` gives the right side.
+#[test]
+fn a_vector_is_true_in_a_condition() {
+    accepted(&request(
+        r#"import { pattern, type PatternState, toVector } from '@commonfabric/pattern-language';
+export default pattern((s: PatternState<{ n: number }>) => ({ size: toVector([1, 2.1]) && s.n }));"#,
+    ));
 }

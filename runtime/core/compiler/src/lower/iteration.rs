@@ -1335,8 +1335,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(self.library(f, Op::IntConvert, TypeDef::Int, vec![value]));
         }
         if matches!(&target,Ty::Builtin(n) if n=="Boolean") {
-            let value = self.expr(f, args[0])?;
-            return self.truthy(f, value);
+            return self.condition(f, args[0]);
         }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
@@ -1478,7 +1477,8 @@ impl<'a> Lower<'a, '_> {
                 return self.find(f, Op::RegExpExec, vec![text], &regex, literal);
             }
             (Ty::Match(_), "at") => {
-                let index = group_number(args[0])
+                let index = self
+                    .group_number(f, args[0])
                     .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
                 let found = self.expr(f, m.object())?;
                 return self.match_text(f, &found, index);

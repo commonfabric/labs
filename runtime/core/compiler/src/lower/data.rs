@@ -768,7 +768,9 @@ impl<'a> Lower<'a, '_> {
         }
         for link in links {
             let number = match link {
-                MemberExpression::ComputedMemberExpression(link) => group_number(&link.expression),
+                MemberExpression::ComputedMemberExpression(link) => {
+                    self.group_number(f, &link.expression)
+                }
                 _ => None,
             }
             .map(|number| number.to_string());

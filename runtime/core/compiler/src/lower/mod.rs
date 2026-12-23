@@ -40,7 +40,6 @@ use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
-use text::group_number;
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.

@@ -9,16 +9,15 @@ use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 const TEXTS: u32 = 0;
 const MATCH_FIELDS: [&str; 4] = ["[texts]", "index", "input", "groups"];
 
-/// The number of a group that `e` writes as a literal.
-pub(super) fn group_number(e: &Expression) -> Option<usize> {
-    let Expression::NumericLiteral(number) = e.get_inner_expression() else {
-        return None;
-    };
-    (number.value.fract() == 0. && (0. ..=4096.).contains(&number.value))
-        .then_some(number.value as usize)
-}
-
 impl<'a> Lower<'a, '_> {
+    /// The number of the group that `e` names, as a literal or as a constant.
+    pub(super) fn group_number(&self, f: &Frame, e: &Expression) -> Option<usize> {
+        match self.graph.checked(&f.file, e.get_inner_expression().span()) {
+            Ok(Ty::Numeric(number)) => number.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Lowers `method`, which the text or literal text `m.object()` has.
     pub(super) fn text_method(
         &mut self,

@@ -1432,7 +1432,7 @@ impl<'a> Lower<'a, '_> {
                         .arguments
                         .first()
                         .and_then(Argument::as_expression)
-                        .and_then(group_number)
+                        .and_then(|e| self.group_number(f, e))
                         .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
                     return self.chain(f, member, Some(&index.to_string()));
                 }
@@ -1646,7 +1646,8 @@ impl<'a> Lower<'a, '_> {
                     Ty::Match(_)
                 ) =>
             {
-                let index = group_number(&m.expression)
+                let index = self
+                    .group_number(f, &m.expression)
                     .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
                 let found = self.expr(f, &m.object)?;
                 self.match_text(f, &found, index)

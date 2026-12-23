@@ -478,8 +478,8 @@ page has. LANG-144 lists what is kept.
 
 ## Take a text apart
 
-`match` gives the first match of a regular expression, or `null`. Read its
-groups by number or by name:
+`match` gives the first match of a regular expression without the flag `g`, or
+`null`. Read its groups by number or by name:
 
 ```tsx
 import {

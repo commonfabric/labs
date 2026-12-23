@@ -1,5 +1,27 @@
 //! Contextual expression types and path-sensitive facts about narrowed reads.
 use super::*;
+/// What a test found at the end of an optional chain.
+enum Found {
+    /// Exactly `null`.
+    Null,
+    /// A value, which can be `null`.
+    Present,
+    /// A value other than `null`.
+    Value,
+}
+
+impl Found {
+    /// What `===` finds if the other side has the type `ty`, which excludes
+    /// absence.
+    fn equal_to(ty: &Ty) -> Self {
+        match ty {
+            T::Null => Self::Null,
+            ty if ty.admits_null() => Self::Present,
+            _ => Self::Value,
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn checked(&mut self, e: &'a Expression<'a>, want: &Ty) -> Result<Ty> {
         let t = self.expr(e, Some(want))?;
@@ -427,7 +449,7 @@ impl<'a> Checker<'a, '_> {
                         let v = self.expr(y, None)?;
                         if yes == (b.operator.as_str() == "===") {
                             if v.excludes_absence() {
-                                self.narrow_chain(chain, v.admits_null())?;
+                                self.narrow_chain(chain, Found::equal_to(&v))?;
                                 if matches!(v, T::Literal(_))
                                     && let Some(m) = chain.expression.as_member_expression()
                                 {
@@ -435,7 +457,7 @@ impl<'a> Checker<'a, '_> {
                                 }
                             }
                         } else if v == T::Undefined {
-                            self.narrow_chain(chain, true)?;
+                            self.narrow_chain(chain, Found::Present)?;
                         }
                     }
                 }
@@ -484,7 +506,7 @@ impl<'a> Checker<'a, '_> {
             }
             Expression::ChainExpression(chain) => {
                 if yes {
-                    self.narrow_chain(chain, false)?;
+                    self.narrow_chain(chain, Found::Value)?;
                 }
             }
             _ => {
@@ -500,9 +522,8 @@ impl<'a> Checker<'a, '_> {
     }
 
     /// Narrows what an optional chain read, after a test that found a value:
-    /// the receivers of its `?.` and its last field. `null` says that this
-    /// value can be `null`.
-    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, null: bool) -> Result<()> {
+    /// the receivers of its `?.` and its last field.
+    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, found: Found) -> Result<()> {
         let (member, field) = match &chain.expression {
             ChainElement::CallExpression(call) => (call.callee.as_member_expression(), false),
             element => (element.as_member_expression(), true),
@@ -521,10 +542,10 @@ impl<'a> Checker<'a, '_> {
                 return Ok(());
             };
             let ty = self.read_member(member, object, false)?;
-            let found = if null {
-                ty.without_absence()
-            } else {
-                ty.present()
+            let found = match found {
+                Found::Null => T::Null,
+                Found::Present => ty.without_absence(),
+                Found::Value => ty.present(),
             };
             if found != ty {
                 self.flow.facts.insert(path, found);

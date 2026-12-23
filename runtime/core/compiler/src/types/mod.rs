@@ -249,6 +249,8 @@ impl Ty {
                 | Self::Map(..)
                 | Self::Set(_)
                 | Self::Bytes
+                | Self::Vector(_)
+                | Self::Headers(_)
         )
     }
     /// Reports whether the type says that a value is there. A type parameter
