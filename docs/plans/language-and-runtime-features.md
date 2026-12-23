@@ -100,13 +100,16 @@ the same pull request.
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
-   `rows.find((r) => r.id === id)` uses an index, and the same call with
-   `e.id`, a destructured parameter, a field of a stored row, or a reference
-   reads every row. LANG-126 promises a lookup for each. Looking a row up and
-   then writing it is also how a handler avoids duplicates (LANG-38), so an
-   import depends on this step. A view reads every row for the same calls, and
-   for a `filter` on a stored reference. That costs about 300 units of fuel per
-   row, so a browser reaches its limit of 1,048,576 at about 3,500 rows.
+   `rows.find((r) => r.id === id)` uses an index however the value is written:
+   as `e.id`, a destructured parameter, a field of a stored row, or a reference
+   (LANG-126). A call that no index serves produces a notice. Looking a row up
+   and then writing it is also how a handler avoids duplicates (LANG-38), so an
+   import depends on this step. Two parts are left. Before a handler's lookup,
+   the server still loads the list whole when its rows hold a reference, a record
+   or an array, or when the same handler reads the list in another way. A view
+   reads every row for the same calls, and for a `filter` on a stored reference.
+   That costs about 300 units of fuel per row, so a browser reaches its limit of
+   1,048,576 at about 3,500 rows.
    _Done when_ each spelling reads only the rows it returns at 20,000 rows, in a
    handler and in a view, and an expression that cannot use an index produces a
    notice.
