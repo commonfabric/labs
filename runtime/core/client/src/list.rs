@@ -329,7 +329,7 @@ mod tests {
         let insert = vec![place(3, 1), update(3, &columns(3., "three"))];
         assert_eq!(next(true, insert), [two, three.clone(), one("uno")]);
         let remove = vec![TypedEdit::Remove([2; 32]), TypedEdit::Remove([1; 32])];
-        assert_eq!(next(true, remove), [three.clone()]);
+        assert_eq!(next(true, remove), std::slice::from_ref(&three));
         // A fresh baseline replaces what came before it.
         let fresh = vec![place(3, 0), update(3, &columns(3., "three"))];
         assert_eq!(next(false, fresh), [three]);
