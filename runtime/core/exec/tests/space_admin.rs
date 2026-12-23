@@ -2505,3 +2505,237 @@ fn branch_save_preserves_captures_after_main_deletes_the_owner() {
         ));
     }
 }
+
+const LARGE_ROWS: usize = 6_400;
+const LARGE_BATCH: usize = 800;
+/// Sixteen values of this size stay in the row and fill about two pages.
+const NARROW: Texts = Texts {
+    fields: 16,
+    bytes: 480,
+};
+/// Each value fills a page of its own outside the row.
+const WIDE: Texts = Texts {
+    fields: 250,
+    bytes: 3_600,
+};
+
+#[derive(Clone, Copy)]
+struct Texts {
+    fields: u32,
+    bytes: usize,
+}
+
+impl Texts {
+    fn row(self, n: usize) -> Row {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+        let mut fields = BTreeMap::from([(F.0, Value::Int(n as i64))]);
+        for field in 0..self.fields {
+            let text = format!("{n}/{field}/{}", "x".repeat(self.bytes));
+            fields.insert(20 + field, Value::text(&Text::from(text.as_str())));
+        }
+        Row {
+            id,
+            partition: 0,
+            owner: [11; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields,
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: [(Index::Owner, 0)].into(),
+        }
+    }
+
+    fn plan(self, indexed: bool) -> ExecutablePlan {
+        let mut p = plan();
+        let text = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::String);
+        let mut fields = vec![(F, field(INT))];
+        fields.extend((0..self.fields).map(|n| (FieldId(20 + n), field(text))));
+        stored(&mut p, &fields);
+        if indexed {
+            let keys = [OrderColumn::Field { field: F }, OrderColumn::RowIdentity]
+                .map(|column| OrderKey {
+                    column,
+                    direction: Direction::Ascending,
+                })
+                .into();
+            p.relations
+                .get_mut(&R)
+                .unwrap()
+                .indexes
+                .insert(SearchIndexId(1), IndexDef::Ordered { keys });
+        }
+        p
+    }
+
+    fn save(self, s: &mut SpaceInstance, id: u8, indexed: bool) -> Result<SaveResult, AdminError> {
+        let p = self.plan(indexed);
+        let files = SourceFiles {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), vec![b'a' + id])].into(),
+            lock: b"fixed".to_vec(),
+        };
+        let plans = [SourcePlan {
+            plan: &p,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        }];
+        let texts: Vec<_> = (0..self.fields).map(|n| format!("text{n}")).collect();
+        let mut names = vec![
+            (1, LockScope::Relation, Some("rows")),
+            (2, LockScope::Fields(R), Some("amount")),
+        ];
+        names.extend(
+            (20..)
+                .zip(&texts)
+                .map(|(n, name)| (n, LockScope::Fields(R), Some(name.as_str()))),
+        );
+        let lock = LockSnapshot::new(LINEAGE, names, BTreeMap::new()).unwrap();
+        let previous = s.running(LINEAGE).map(|saved| (saved.bundle_id, &lock));
+        s.save(
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            || {
+                Ok(CompiledSave {
+                    plans: &plans,
+                    files: &files,
+                    compiler_version: "v1",
+                    lock: &lock,
+                    previous_lock: previous,
+                    consumers: &[],
+                    diagnostics: vec![],
+                })
+            },
+        )
+    }
+
+    /// Runs one instance of the plan without the index over `rows` rows.
+    fn populated(self, f: &Fixture, rows: usize, batch: usize) -> SpaceInstance {
+        let mut s = f.create();
+        assert!(matches!(
+            self.save(&mut s, 1, false),
+            Ok(SaveResult::Saved(_))
+        ));
+        s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
+            .unwrap();
+        let mut store = s.into_store().unwrap();
+        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        let running = executable_hash(&self.plan(false)).unwrap().0;
+        for start in (0..rows).step_by(batch) {
+            let event = QueuedEvent {
+                plan_hash: running,
+                ..event(1_000 + start as u64, OWNER)
+            };
+            let options = BatchOptions {
+                coarse_time_ms: 110,
+                ..Default::default()
+            };
+            sequencer
+                .submit(
+                    vec![event],
+                    &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                        Ok(self.insert(event, batch))
+                    },
+                    options,
+                )
+                .unwrap();
+        }
+        drop(sequencer);
+        SpaceInstance::open(store, false).unwrap()
+    }
+
+    fn insert(self, event: &QueuedEvent, batch: usize) -> EventOverlay {
+        let start = event.ingress as usize - 1_000;
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts = (start..start + batch).map(|n| (REL, self.row(n))).collect();
+        overlay
+    }
+}
+
+fn active_plans(s: &SpaceInstance) -> Vec<PlanHash> {
+    let instances = s.instances(OWNER).unwrap();
+    instances
+        .into_iter()
+        .map(|i| {
+            let id = i.instance_id;
+            s.store().read(|r| r.instance(id)).unwrap().unwrap().plan
+        })
+        .collect()
+}
+
+#[test]
+fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
+    let f = Fixture::new("large-save");
+    let copy = Fixture::new("large-save-copy");
+    let mut replay = copy.create().into_store().unwrap();
+    let mut s = NARROW.populated(&f, LARGE_ROWS, LARGE_BATCH);
+    let hash = executable_hash(&NARROW.plan(true)).unwrap();
+    let SaveResult::Saved(saved) = NARROW.save(&mut s, 2, true).unwrap() else {
+        panic!()
+    };
+    assert_eq!((saved.revision, saved.plan_hash), (2, hash));
+    assert_eq!(active_plans(&s), [hash]);
+
+    s.store()
+        .read(|snapshot| {
+            let head = snapshot.image_positions()?.batch;
+            let mut sequencer = Sequencer::open(&mut replay, Default::default())?;
+            for batch in 1..=head {
+                sequencer.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, event, _| Ok(NARROW.insert(event, LARGE_BATCH)),
+                    Default::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(s);
+    assert!(!replay.reclaim_release(LINEAGE, 1).unwrap(), "tables left");
+    drop(replay);
+    for path in [&f, &copy] {
+        let reopened = path.open();
+        assert_eq!(reopened.running(LINEAGE).unwrap().plan_hash, hash);
+        assert_eq!(active_plans(&reopened), [hash]);
+        for n in [0, 1, LARGE_ROWS - 1] {
+            let mut expected = NARROW.row(n);
+            expected.visibility.insert(Index::Declared(1), 0);
+            let row = reopened
+                .store()
+                .read(|r| r.get(REL, &expected.id))
+                .unwrap()
+                .unwrap();
+            expected.version = row.version;
+            assert_eq!(row, expected);
+        }
+    }
+}
+
+#[test]
+fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() {
+    let f = Fixture::new("oversized-save");
+    let mut s = WIDE.populated(&f, 64, 8);
+    let first = s.running(LINEAGE).unwrap();
+    let result = WIDE.save(&mut s, 2, true);
+    assert!(
+        matches!(result, Err(AdminError::Save(SaveRefusal::TooLarge))),
+        "{result:?}"
+    );
+    assert_eq!(s.running(LINEAGE), Some(first));
+    assert_eq!(active_plans(&s), [first.plan_hash]);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.running(LINEAGE).unwrap().plan_hash, first.plan_hash);
+    let SaveResult::Saved(next) = WIDE.save(&mut s, 3, false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(next.revision, 2);
+}

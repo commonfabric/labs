@@ -531,9 +531,12 @@ impl Recorder<'_> {
                     self.observe(Membership, Source::Grants)?;
                 }
                 let aspect = match op.member_parts() {
-                    Some((LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE, ..)) => {
-                        Absence
-                    }
+                    Some((
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                        | LibraryOpId::MEMBER_SYNCING
+                        | LibraryOpId::VIEW_UNAVAILABLE,
+                        ..,
+                    )) => Absence,
                     _ if op == LibraryOpId::UNAVAILABLE => Absence,
                     _ => Payload,
                 };

@@ -12,8 +12,8 @@ use commonfabric_core_ir::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Error, Result, Snapshot, SourceBundleRecord, SourceFiles, SourcePlan, from_bytes, source,
-    to_bytes,
+    Error, ReleaseMigration, Result, Snapshot, SourceBundleRecord, SourceFiles, SourcePlan,
+    from_bytes, release::MigrationImage, source, to_bytes,
 };
 use crate::{
     events::AdmittedEvent,
@@ -38,11 +38,33 @@ struct Installation {
     ingress_bound: Option<[u8; 8]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provenance: Option<Provenance>,
+    /// The tables that earlier commits filled for this save. See `encode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration: Option<Vec<MigrationImage>>,
 }
 
 impl Installation {
+    /// The fields are positional. With a migration, an absent provenance
+    /// keeps its place.
+    fn encode(&self) -> Result<Vec<u8>> {
+        if self.migration.is_none() {
+            return to_bytes(self);
+        }
+        to_bytes(&(
+            &self.compiler_version,
+            serde_bytes::Bytes::new(&self.bundle),
+            &self.plans,
+            &self.receipt,
+            self.ingress_bound
+                .as_ref()
+                .map(|bound| serde_bytes::Bytes::new(bound)),
+            &self.provenance,
+            &self.migration,
+        ))
+    }
+
     fn canonical(&self, evidence: &[u8]) -> Result<bool> {
-        if to_bytes(self)? == evidence {
+        if self.encode()? == evidence {
             return Ok(true);
         }
         // A three-element CFPS record omits both trailing fields.
@@ -181,6 +203,7 @@ impl<'a> SourceInstall<'a> {
             receipt: receipt.clone(),
             ingress_bound: Some([0; 8]),
             provenance: None,
+            migration: None,
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -228,6 +251,12 @@ impl<'a> SourceInstall<'a> {
                 .map_or(0, |_| crate::log::LoggedSignature::CARRIED_BYTES),
         )
     }
+}
+
+/// The filled tables that an installation publishes.
+enum Stage<'a> {
+    Live(&'a ReleaseMigration),
+    Replayed(Vec<MigrationImage>),
 }
 
 impl Sequencer<'_> {
@@ -306,6 +335,7 @@ impl Sequencer<'_> {
             None,
             bound,
             saved.provenance,
+            saved.migration.map(Stage::Replayed),
         )
     }
 
@@ -319,6 +349,8 @@ impl Sequencer<'_> {
     }
 
     /// Includes the authenticated delegation in the save and its recovery input.
+    /// Rows that need another layout are first copied in earlier commits, so
+    /// the installation fits in one commit whatever the space holds.
     pub fn save_source_with_provenance(
         &mut self,
         install: SourceInstall<'_>,
@@ -333,13 +365,38 @@ impl Sequencer<'_> {
             return Err(Error::Format("Cannot save a followed lineage"));
         }
         let mut install = install;
+        let root = install
+            .plans
+            .last()
+            .ok_or(Error::Format("Missing save root"))?
+            .plan;
+        let lineage = root.header.lineage;
+        let stage = self.store_mut().stage_source(root)?;
         let bound = crate::events::reserved_bound(self.store())?.max(install.event.ingress);
         let evidence = install.event.evidence.as_mut().expect("save payload");
         let mut saved: Installation = from_bytes(evidence)?;
         saved.ingress_bound = Some(bound.to_le_bytes());
         saved.provenance = provenance;
-        *evidence = to_bytes(&saved)?;
-        self.commit_source(install, image, bound, saved.provenance)
+        saved.migration = stage
+            .as_ref()
+            .map(|stage| self.store().read(|snapshot| stage.image(snapshot.db())))
+            .transpose()?;
+        *evidence = saved.encode()?;
+        let staged = stage.is_some();
+        let report = self.commit_source(
+            install,
+            image,
+            bound,
+            saved.provenance,
+            stage.as_ref().map(Stage::Live),
+        )?;
+        drop(stage);
+        if staged {
+            // The installation is durable, so a failure here must not report
+            // it as failed. The next save of the lineage deletes the rest.
+            let _ = self.store_mut().reclaim_source(lineage);
+        }
+        Ok(report)
     }
 
     // Replay uses the original admission decision even when the restored
@@ -350,6 +407,7 @@ impl Sequencer<'_> {
         image: Option<&mut MemoryImage>,
         bound: u64,
         provenance: Option<Provenance>,
+        stage: Option<Stage<'_>>,
     ) -> Result<BatchReport> {
         let SourceInstall {
             receipt,
@@ -382,11 +440,20 @@ impl Sequencer<'_> {
                 if let Some(row) = receipt {
                     row.append(writer)?;
                 }
+                let replayed;
+                let migration = match stage {
+                    None => None,
+                    Some(Stage::Live(migration)) => Some(migration),
+                    Some(Stage::Replayed(image)) => {
+                        replayed = ReleaseMigration::from_image(writer, root.plan, image)?;
+                        Some(&replayed)
+                    }
+                };
                 writer.install(
                     imports,
                     std::slice::from_ref(root),
                     Some(&checked),
-                    None,
+                    migration,
                     true,
                     None,
                 )

@@ -218,15 +218,7 @@ fn field_payload(
     value: &mut Datum,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    if ty.optional
-        && let Value::Some(inner) = &*value.value
-        && !matches!(
-            plan.types[ty.ty.0 as usize],
-            TypeDef::Optional { .. } | TypeDef::Available { .. }
-        )
-    {
-        let mut payload = inner.clone();
-        payload.label = crate::cfc::observe(labels, &payload.label, &value.label)?;
+    if let Some(payload) = crate::eval::types::present(plan, ty, value, labels)? {
         *value = payload;
     }
     Ok(())
