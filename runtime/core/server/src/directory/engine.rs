@@ -15,8 +15,13 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, RulePrincipal, VerbId};
-use commonfabric_core_store::{binding::Store, instances::Instance};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, HandlerId, PlanHash, RulePrincipal, UnavailableReason, VerbId,
+};
+use commonfabric_core_store::{
+    binding::Store,
+    instances::{ExternalInstance, Instance},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -468,6 +473,10 @@ impl LinkReads {
         }
         Some(turn)
     }
+
+    fn absence(&self, target: &ExternalInstance) -> UnavailableReason {
+        self.remote.absence(target, &self.busy)
+    }
 }
 
 #[tokio::test]
@@ -748,26 +757,27 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
-    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+    ) -> HostResult<Result<ExternalInstance, UnavailableReason>> {
+        let refused = Ok(Err(UnavailableReason::Refused));
         let Some(peer) = self.peer.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         if !peer.active() || !peer.verified.covers(&self.space) {
-            return Ok(None);
+            return refused;
         }
         if peer.verified.live(crate::lifecycle::now()).is_err() {
-            return Ok(None);
+            return refused;
         }
         let Some(target) = external(handle)?
             .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
         else {
-            return Ok(None);
+            return refused;
         };
         if target.space == self.space || !peer.verified.covers(&target.space) {
-            return Ok(None);
+            return refused;
         }
         let Some(directory) = self.directory.upgrade() else {
-            return Ok(None);
+            return refused;
         };
         // Concurrent recipients share these source turns. A second reader
         // must wait until the first has returned its borrowed reservations.
@@ -783,23 +793,23 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
-                return Ok(Some(target));
+                return Ok(Ok(target));
             }
             let Some(key) = super::remote::ImageKey::new(&peer, target, reader.hash(), interface)
             else {
-                return Ok(None);
+                return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
                 reads.remote.read(directory.remote.as_ref(), &key)
             else {
-                return Ok(None);
+                return Ok(Err(reads.absence(&target)));
             };
             // XSPACE-59. The provider followed these edges without knowing
             // the edge that leads to it from here.
             if image.hops >= super::wave::MAX_DERIVATION_HOPS
                 || image.sources.iter().any(|s| s.space_id == self.space)
             {
-                return Ok(None);
+                return refused;
             }
             let LinkReads {
                 observed, remote, ..
@@ -810,19 +820,20 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                     .iter()
                     .any(|(_, head)| remote.contradicts(view, &head.basis()))
             {
-                return Ok(None);
+                return Ok(Err(UnavailableReason::Syncing));
             }
             let edge = (handle, interface, mark);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
-                .map(|()| target));
+                .map(|()| target)
+                .ok_or(UnavailableReason::Refused));
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(None);
+            return Ok(Err(reads.absence(&target)));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
-            return Ok(None);
+            return refused;
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
@@ -889,12 +900,14 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
         }
         match result {
-            Some(Ok(())) if ready => Ok(Some(target)),
+            Some(Ok(())) if ready => Ok(Ok(target)),
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
-                Ok(None)
+                refused
             }
-            _ => Ok(None),
+            // Another source on the path is busy or shows a different cut.
+            _ if !ready => Ok(Err(UnavailableReason::Syncing)),
+            _ => Ok(Err(reads.absence(&target))),
         }
     }
 }
@@ -3605,7 +3618,6 @@ mod recovery {
         }
         if matches!(case, Case::ExternalLinks) {
             use crate::exec_core::DirectoryLinks;
-            use commonfabric_core_store::instances::ExternalInstance;
 
             let target = ExternalInstance {
                 space: id,

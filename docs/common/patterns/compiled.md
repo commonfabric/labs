@@ -222,6 +222,12 @@ when the reader has no access to it or the provider fails. For example,
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 
+The provider can be in a space on another server, whose value takes a moment to
+arrive. `isSyncing(state.board.title)` is true while the value is loading and
+while its server cannot be reached. `isUnavailable` is true then too, so test
+`isSyncing` first, and show "Loading…" for a value that is on its way. Every
+other reason, such as a reader without access, leaves `isSyncing` false.
+
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,

@@ -919,15 +919,16 @@ impl BrowserBindings {
                         demand.is_some(),
                     )?
                 } else {
-                    None
+                    Err(UnavailableReason::Refused)
                 };
-                if resolved.is_none() {
+                if let Err(reason) = resolved {
                     crate::directory::application::unavailable_instance(
                         &mut parent.world,
                         &consumer,
                         id,
                         interface,
                         mark,
+                        reason,
                     );
                 }
                 // Clear the previous query parameters on withdrawal, even
@@ -936,7 +937,7 @@ impl BrowserBindings {
                     reader
                         .declaration()
                         .input_arguments(name, id, interface, &mut parent.world)?;
-                if resolved.is_some() {
+                if resolved.is_ok() {
                     arguments.extend(projected);
                 }
                 continue;
@@ -962,6 +963,7 @@ impl BrowserBindings {
                     id,
                     interface,
                     mark,
+                    UnavailableReason::Refused,
                 );
                 reader
                     .declaration()
@@ -1033,6 +1035,7 @@ impl BrowserBindings {
                             id,
                             interface,
                             mark.clone(),
+                            UnavailableReason::Refused,
                         );
                     }
                 };
@@ -1249,14 +1252,13 @@ pub(super) fn resolve_external_handles(
                     &mut mark,
                     targets_read.is_some(),
                 )?,
-                None => None,
+                None => Err(UnavailableReason::Refused),
             };
-            if let Some(target) = projected {
-                resolved.push(target);
-            } else {
-                crate::directory::application::unavailable_instance(
-                    world, plan, id, interface, mark,
-                );
+            match projected {
+                Ok(target) => resolved.push(target),
+                Err(reason) => crate::directory::application::unavailable_instance(
+                    world, plan, id, interface, mark, reason,
+                ),
             }
         }
     }

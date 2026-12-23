@@ -57,8 +57,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
-    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
-        Ok(None)
+    ) -> HostResult<Result<commonfabric_core_store::instances::ExternalInstance, UnavailableReason>>
+    {
+        Ok(Err(UnavailableReason::Refused))
     }
 }
 pub use links::{LinkResolver, LinkWindow};

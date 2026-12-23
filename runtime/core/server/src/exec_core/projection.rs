@@ -852,7 +852,7 @@ impl Read<'_> {
                 && world
                     .member_unavailable
                     .values()
-                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
             {
                 // Withdraw the view even if the failure has another cause. A
                 // failed update keeps the rows it sent before, and they can

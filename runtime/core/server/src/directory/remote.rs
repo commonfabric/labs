@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{FieldType, InterfaceId, PlanHash},
+    plan::{FieldType, InterfaceId, PlanHash, UnavailableReason},
 };
 use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use commonfabric_core_store::{
@@ -184,9 +184,10 @@ impl ExportImage {
             world,
             session,
             |name, ty, shape, labels| {
-                let value = (!self.pending.contains(name))
-                    .then(|| self.export(&plan, name, ty, shape, labels))
-                    .flatten();
+                if self.pending.contains(name) {
+                    return Ok(Err(Unreadable::Syncing(labels.public())));
+                }
+                let value = self.export(&plan, name, ty, shape, labels);
                 Ok(value.ok_or(Unreadable::Refused(labels.public())))
             },
         )
@@ -342,6 +343,8 @@ pub(super) struct Pass {
     pub display: bool,
     reads: BTreeMap<ImageKey, RemoteLookup>,
     cuts: BTreeMap<SpaceId, (ImageKey, Cut)>,
+    /// The instances that a later image can still show.
+    awaited: BTreeSet<(SpaceId, Id)>,
     pub missing: Missing,
     /// The remote spaces that the current provider refers to.
     pub touched: BTreeSet<SpaceId>,
@@ -371,18 +374,40 @@ impl Pass {
                     } else {
                         (key.clone(), image.cut)
                     };
+                    self.awaited.insert((key.space, key.instance));
                     self.lack(view, older, Some(cut));
                     return RemoteLookup::Pending;
                 }
             },
-            RemoteLookup::Refused | RemoteLookup::Unavailable => (),
+            RemoteLookup::Unavailable => {
+                self.awaited.insert((key.space, key.instance));
+            }
+            RemoteLookup::Refused => (),
         }
         found
+    }
+
+    /// Why a view that could not project `target` has no values of it.
+    /// XSPACE-56 has a source that is loading or out of reach read as
+    /// `syncing`. Any other cause reads as `refused`, which tells the viewer
+    /// nothing more. `busy` holds the local spaces that gave no turn.
+    pub fn absence(
+        &self,
+        target: &ExternalInstance,
+        busy: &BTreeSet<SpaceId>,
+    ) -> UnavailableReason {
+        let awaited = self.awaited.contains(&(target.space, target.instance));
+        if awaited || busy.contains(&target.space) {
+            UnavailableReason::Syncing
+        } else {
+            UnavailableReason::Refused
+        }
     }
 
     // An event names every image it lacks before the directory requests
     // them, outside the turn. A view has no later point to do so.
     fn lack(&mut self, view: &dyn RemoteView, key: ImageKey, stale: Option<Cut>) {
+        self.awaited.insert((key.space, key.instance));
         if self.display {
             view.need(key);
         } else {

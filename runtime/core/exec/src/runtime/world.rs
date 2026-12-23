@@ -483,7 +483,10 @@ pub struct World {
     pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Exact events admitted by trusted gesture review for this transaction.
     pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
-    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    /// Labeled absence or refusal decisions, independent of the withheld
+    /// payload. A member is readable at `false` and refused at `true`. The
+    /// reason `Syncing` marks one whose source is still loading or cannot be
+    /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
