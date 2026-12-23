@@ -1046,11 +1046,10 @@ mod tests {
     #[test]
     fn a_failed_value_gives_its_reason_under_the_name_of_its_field() -> Result<()> {
         let mut failed = update(None);
-        let Edit::Update { fields, .. } = &mut failed else {
-            unreachable!()
-        };
-        let field = fields.get_mut(&7).unwrap().as_mut().unwrap();
-        (field.value, field.reason) = (None, Some(UnavailableReason::Error));
+        if let Edit::Update { fields, .. } = &mut failed {
+            let field = fields.get_mut(&7).unwrap().as_mut().unwrap();
+            (field.value, field.reason) = (None, Some(UnavailableReason::Error));
+        }
         for (export, name) in [(Some(export(["title", "note"])), "title"), (None, "7")] {
             let edit = sent(0, failed.clone(), export.as_ref())?;
             assert_eq!(edit["fields"], json!({(name): null}));

@@ -9311,6 +9311,146 @@ export const helper = (on: boolean): string => on ? "color: red" : "float: left"
 }
 
 #[test]
+fn a_style_takes_the_branch_that_a_constant_selects() {
+    let request = |helper: &str, argument: &str| {
+        request(&format!(
+            r##"import {{pattern, type Default, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Kind = {{type: 'plain'}} | {{type: 'marked'; mark: string}};
+type State = {{kind: Kind; word: Default<string, ''>}};
+const css = {helper};
+export const App = pattern((s: PatternState<State>) => ({{
+  [UI]: <p style={{css({argument})}}>{{s.word}}{{s.kind.type}}</p>
+}}));"##
+        ))
+    };
+    // Each helper with an argument that selects the refused declaration, and
+    // one that does not.
+    for (helper, refuses, accepts) in [
+        (
+            "(n: number): string => n === 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n !== 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n < 1 ? 'float: left' : ''",
+            "0",
+            "1",
+        ),
+        (
+            "(n: number): string => n <= 1 ? 'float: left' : ''",
+            "1",
+            "2",
+        ),
+        (
+            "(n: number): string => n > 1 ? 'float: left' : ''",
+            "2",
+            "1",
+        ),
+        (
+            "(n: number): string => n >= 1 ? 'float: left' : ''",
+            "1",
+            "0",
+        ),
+        (
+            "(on: boolean): string => !on ? 'float: left' : ''",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w === undefined ? 'float: left' : w; }",
+            "false",
+            "true",
+        ),
+        (
+            "(on: boolean): string => { const w = on ? 'color: red' : undefined; return w ?? 'float: left'; }",
+            "false",
+            "true",
+        ),
+        // Nothing runs after a throw.
+        (
+            "(on: boolean): string => { if (on) throw new Error('on'); return 'float: left'; }",
+            "false",
+            "true",
+        ),
+    ] {
+        let d = refused(&request(helper, refuses), "PLAN-61");
+        assert!(d.message.contains("`float: left`"), "{helper}: {d:?}");
+        accepted(&request(helper, accepts));
+    }
+
+    // Constants do not decide these. The style is checked when it renders.
+    for (helper, argument) in [
+        (
+            "(w: string): string => { for (const c of w.split('')) { if (c === 'a') return 'float: left'; } return ''; }",
+            "'b'",
+        ),
+        (
+            "(kind: Kind): string => { switch (kind.type) { case 'plain': return ''; case 'marked': return `float: ${kind.mark}`; } }",
+            "s.kind",
+        ),
+        (
+            "(w: string): string => ({small: '', large: `width: ${w}`}).large",
+            "s.word",
+        ),
+    ] {
+        accepted(&request(helper, argument));
+    }
+}
+
+#[test]
+fn an_optional_field_takes_one_case_of_its_union() {
+    for value in [
+        "1.5",
+        "chosen ? 1.5 : 'few'",
+        "count(chosen)",
+        "chosen ? 'few' : count(chosen)",
+        "color(chosen)",
+        "chosen ? 1.5 : color(chosen)",
+        "chosen ? color(chosen) : undefined",
+    ] {
+        accepted(&request(&format!(
+            r#"import {{handler, pattern, type PatternState}} from '@commonfabric/pattern-language';
+type State = {{out?: number | string}};
+const count = (chosen: boolean): number | undefined => chosen ? 2 : undefined;
+const color = (chosen: boolean): 'red' | 'blue' => chosen ? 'red' : 'blue';
+const load = handler<{{text: string}}, State>(({{text}}, s) => {{
+  const chosen = text === 'a';
+  s.out = {value};
+}});
+export const App = pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"#
+        )));
+    }
+}
+
+#[test]
+fn a_guard_in_a_conditional_gives_a_text_or_a_number() {
+    let (_, plan) = accepted(&request(
+        r#"import {isUnavailable, pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+const total = (prices: number[]): number => {
+  if (prices.length === 0) throw new Error('empty');
+  return prices.reduce((sum, price) => sum + price, 0);
+};
+export const App = pattern((s: PatternState<{open: boolean; prices: number[]}>) => {
+  const sum = total(s.prices);
+  return {[UI]: <div>{s.open ? <p>{isUnavailable(sum) ? '?' : sum}</p> : null}</div>};
+});"#,
+    ));
+    // The branch is not shown at first, so its value can be absent.
+    let optional = plan.types.iter().any(|ty| match ty {
+        TypeDef::Row { fields } => fields.values().any(|field| {
+            field.optional && matches!(plan.types[field.ty.0 as usize], TypeDef::Union { .. })
+        }),
+        _ => false,
+    });
+    assert!(optional, "{:?}", plan.types);
+}
+
+#[test]
 fn long_styles_do_not_use_up_the_budget_of_a_build() {
     // Each use of the helper reaches the limit for one style.
     let part = format!(
