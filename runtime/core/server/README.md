@@ -405,9 +405,9 @@ delegations on record, the stream's last frame is the CRAB message `closing`
 with the reason `authority`, and the router ends the client's session for good.
 The server does not send it when the revocation records are unavailable. It then
 resets a new stream and ends an open one without a `closing`, and the client can
-open its session again once the records are back. An expired delegation gets no
-`closing` either, because the router ends the client's session at that time
-itself.
+open its session again once the records are back. A delegation that has expired
+and is not revoked gets no `closing` either, because the router ends the
+client's session at that time itself.
 
 A client may name only an identifier the server has sent to its session
 ([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
