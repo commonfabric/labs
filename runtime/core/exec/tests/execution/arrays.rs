@@ -20,15 +20,30 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
     for (body, expected) in [
         ("const b = a; b.push(4); b[4] = 5; b[0] = 9;", "[9,1,2,4,5]"),
         ("const b = a; b.pop(); b.shift();", "[1]"),
-        ("const b = a.sort((x, y) => x - y); b.push(b.unshift(0, 7));", "[0,7,1,2,3,5]"),
+        (
+            "const b = a.sort((x, y) => x - y); b.push(b.unshift(0, 7));",
+            "[0,7,1,2,3,5]",
+        ),
         ("const r = { l: a }; r.l.reverse(); r.l.pop();", "[2,1]"),
         ("const g = [a, a]; for (const l of g) l.shift();", "[2]"),
-        ("const b = text === \"\" ? [0] : a; b.fill(6, 1);", "[3,6,6]"),
-        ("if (text !== \"\") { const b = a; b.splice(1, 1, 8, 8); }", "[3,8,8,2]"),
+        (
+            "const b = text === \"\" ? [0] : a; b.fill(6, 1);",
+            "[3,6,6]",
+        ),
+        (
+            "if (text !== \"\") { const b = a; b.splice(1, 1, 8, 8); }",
+            "[3,8,8,2]",
+        ),
         ("drop(a);", "[5,1]"),
-        ("const b = [...a]; b.pop(); b[0] = 7; const c = a.slice(); c.sort(); c.shift();", "[3,1,2]"),
+        (
+            "const b = [...a]; b.pop(); b[0] = 7; const c = a.slice(); c.sort(); c.shift();",
+            "[3,1,2]",
+        ),
         ("for (const x of a) { if (x === 3) a.pop(); }", "[3,1]"),
-        ("const kept = a.map((x) => x); a.shift(); a.push(kept.length);", "[1,2,3]"),
+        (
+            "const kept = a.map((x) => x); a.shift(); a.push(kept.length);",
+            "[1,2,3]",
+        ),
         ("while (a.length > 0) a.shift(); a.pop(); a[0] = 4;", "[4]"),
     ] {
         let body = format!("const a = [3, 1, 2]; {body} s.written = JSON.stringify(a);");
@@ -41,7 +56,8 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
 #[test]
 fn a_position_outside_an_array_ends_the_event_when_it_is_assigned() {
     for position in ["4", "-1", "0.5"] {
-        let body = format!("const a = [3, 1, 2]; a[text.length + {position} - 1] = 4; s.written = \"x\";");
+        let body =
+            format!("const a = [3, 1, 2]; a[text.length + {position} - 1] = 4; s.written = \"x\";");
         let run = app(&body).load("x");
         assert!(run.result.is_err(), "{position}: {:?}", run.result);
     }

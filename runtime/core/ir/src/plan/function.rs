@@ -355,6 +355,16 @@ impl ExecutablePlan {
             .is_some_and(|f| f.effects.reads == ReadSummary::default())
     }
 
+    /// Whether a value of the type is a list, or a list that can be absent. A
+    /// view can show the elements of both.
+    pub fn is_list(&self, ty: TypeId) -> bool {
+        let ty = match self.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        matches!(self.types[ty.0 as usize], TypeDef::Array { .. })
+    }
+
     /// A direct projection of members preserves SPACE-9 entry identity.
     /// Only this exact function returns the unmodified snapshot in source order.
     pub fn member_scan<'a>(&self, operator: &'a Operator) -> Option<&'a [QueryArgument]> {
@@ -713,6 +723,8 @@ tagged! {
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        // The stored response to the request a demand rule's query computes for these rows.
+        110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 

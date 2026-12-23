@@ -710,6 +710,15 @@ pub(crate) fn derive(
                 Operation::Query { query, .. } => {
                     effects.reads.queries.insert(*query);
                 }
+                Operation::Request { rule, .. } => {
+                    effects.reads.queries.insert(plan.rules[rule].query);
+                    let relation = RelationId(rule.0);
+                    effects.reads.relations.insert(relation);
+                    effects.reads.fields.insert(FieldUse {
+                        relation,
+                        field: ExecutablePlan::REPLY,
+                    });
+                }
                 Operation::SendVerb { reference, .. } => {
                     effects.sends.insert(EventTarget::VerbParameter {
                         parameter: ParameterId(origin(*reference).0),

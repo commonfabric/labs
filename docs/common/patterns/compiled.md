@@ -268,8 +268,25 @@ board with no activity returns an empty array. An optional field can be
 absent. A list of keyed rows is unavailable when its provider is on another
 server. Export a single array value for a reader there.
 
-Match record fields by name. A provider can export more fields than the
-reader uses. To publish records from a stored collection, select their
+Match record fields by name. A provider can export more fields than the reader
+uses in a record, also inside a list, an optional value, a value that can be
+`null` or the values of a map. It can add a field later without a change to its
+readers. A reader stops working when the provider removes or renames a field the
+reader declares, or changes its type. The lock has an entry for the exported
+value and none for the fields inside it, so `--rename` cannot name such a field.
+`cf check` and `cf save` refuse such an update when a reader in the same space
+was bound with `instantiate` or `cf bind`. They do not see a reader in another
+space, or one whose reference a handler stored. A read there returns `not-found`
+once the field is gone, or `undefined` when the reader declares the exported
+value as optional. Tuples and the members of a tagged union are matched whole,
+so adding a field to one member stops its readers in the same way. A wish also
+matches whole records. Keep the order and the tags of a union's members when you
+change it: a reader tells the members apart by their order. No check finds a new
+tag, or a swap of members whose fields have the same types. When a field of an
+exported record cannot be computed, a reader on the same server still gets the
+other fields. A reader on another server gets no part of the record.
+
+To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
 A raw stored row reference and a record containing its title have different
 types. Recompile the provider to publish names and keyed result shapes.
@@ -427,6 +444,60 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Convert bytes and text
+
+Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
+convert that to text if it holds text.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { note: Default<string, "">; size: Default<number, 0> };
+
+const receive = handler<{ body: string }, State>(({ body }, state) => {
+  const bytes = Uint8Array.fromBase64(body, { alphabet: "base64url" });
+  state.note = new TextDecoder().decode(bytes);
+  state.size = bytes.length;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  note: state.note,
+  size: state.size,
+  receive: receive(state),
+}));
+```
+
+`Uint8Array.fromHex`, `bytes.toBase64()`, `bytes.toHex()` and
+`new TextEncoder().encode(text)` are the other conversions. Write the options in
+the call, as constants. `TextDecoder` reads UTF-8 only.
+
+`sha256(bytes)` gives the SHA-256 hash of a `Uint8Array` as another
+`Uint8Array`. Import it from `@commonfabric/pattern-language`. For the hash of a
+text as hexadecimal, write `sha256(new TextEncoder().encode(text)).toHex()`.
+
+Text that is not base64 or not hexadecimal refuses the event, as text that is
+not JSON does. `TextDecoder` replaces bytes that are not UTF-8 with `\uFFFD`,
+and refuses the event instead with `{ fatal: true }`.
+
+One text holds at most 1,048,576 UTF-16 code units, which its `length` counts.
+That is 786,432 bytes as base64 and 524,288 as hexadecimal. A field can store a `Uint8Array`, and everyone who reads
+the field receives all of its bytes. For a file that a person picks, use
+`BlobRef`.
+
+A handler can decode the longest text that an event carries. It can do less with
+the bytes afterwards: reading them as text and storing that text, as above, fits
+for roughly 400,000 characters of base64, and `sha256` for roughly 490,000
+bytes. For more, send several events.
+
+To compare two `Uint8Array` values or put one into `JSON.stringify`, convert
+them with `toHex()` or `toBase64()` first.
+
 ## Convert HTML to Markdown
 
 A web page or a mail message often arrives as HTML. `htmlToMarkdown` gives its
@@ -569,9 +640,16 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
 `text.match(/a(b)/)?.[1] ?? ""`.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
 
 The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
 lists the methods of texts, numbers, arrays and records, and which of them the
@@ -716,6 +794,92 @@ menu while each tab keeps separate notes. Leave the notes out of the request.
 If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
+
+**Model requests for each row.** Call `generateText` or `generateObject` in a
+`map` over stored rows to ask one question for each row. To keep the answers,
+pass each one to `once`. The answers are then stored even when nobody has the
+pattern open:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  generateText,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Review {
+  text: string;
+  topic?: string;
+}
+interface State {
+  reviews: Review[];
+}
+
+const setTopic = handler<{ review: Review; topic: string }, State>(
+  ({ review, topic }) => {
+    review.topic = topic;
+  },
+);
+
+export default pattern((s: PatternState<State>) => {
+  const save = setTopic(s);
+  return {
+    save,
+    waiting: s.reviews.map((review) => {
+      const answer = generateText({
+        system: "Name the topic of this review in one word.",
+        prompt: review.text,
+      });
+      const event = answer.result !== undefined
+        ? { review, topic: answer.result }
+        : undefined;
+      return once(save, event, review.text).pending;
+    }),
+    [UI]: (
+      <ul>
+        {s.reviews.map((review) => <li>{review.topic ?? "Waiting"}</li>)}
+      </ul>
+    ),
+  };
+});
+```
+
+- Adding a review sends one request. Rows with equal prompts share one
+  request and its answer if the same people can read them.
+- Editing the text sends a new request. The third argument of `once` lets the
+  new answer replace the stored topic. Without it, only the first answer is
+  stored. An answer to the old text that arrives later is not stored.
+- A failed request is sent again only when the text changes, when the time in
+  `freshness_interval_ms` has passed if you set it, or after the server has
+  removed the stored answer. Store `answer.error` in the same way to show it.
+- Each call site sends at most 64 requests per second for rows with the same
+  readers, or `maxRequests` if you set it. The rest follow in the next
+  seconds. Nothing limits the number of requests per day, so importing 5,000
+  reviews sends 5,000 requests.
+- Keep such a list to about 100 rows for now. The server goes through the whole
+  list again for each answer that it stores. Storing 100 answers took 3 seconds
+  of processor time, 250 took 12, and 1,000 took 105. The other events of the
+  space wait while it stores the answers that have arrived. One more review in
+  a list of 1,000 took 0.4 seconds.
+- Write the instruction in `system` and pass the stored text as `prompt`. The
+  rows of a long list share the work of one evaluation ("Send an event for each
+  row" below). With 1,000 reviews, a review of up to about 7,800 characters is
+  sent, and with 5,000 reviews one of up to about 1,400. A text that you build,
+  as in `` `Name the topic: ${review.text}` ``, costs four times as much. A
+  review that is too long sends nothing, and the server's log names the call.
+- Write the `map` directly over the stored list, or over its `filter`,
+  `toSorted` or `slice`. In a list that the pattern returns, as `waiting`
+  above, the callback cannot use a constant that is computed before the `map`.
+  Write that expression in the request.
+- In a test, each `mock("model", { ok: "price" })` supplies one reply. The rows
+  get the replies in the order of the list.
+- A pattern used as an element, such as `<Card text={review.text} />`, cannot
+  make a request. Make the request in the outer pattern and pass the answer to
+  the element.
 
 **Prefer row references over synthetic IDs.** Every stored row already has a
 runtime identity, even when two rows have identical fields. Skip `nextId`,

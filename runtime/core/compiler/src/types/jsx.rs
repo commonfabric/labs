@@ -116,7 +116,7 @@ impl<'a> Checker<'a, '_> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
-                c.expr(&branch.test, None)?;
+                c.test(&branch.test)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;

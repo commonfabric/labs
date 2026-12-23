@@ -123,6 +123,14 @@ impl Machine<'_, '_, '_> {
                     | ArraySort { array, .. } => *array,
                     _ => return Err(RunFault::InvalidPlan.into()),
                 };
+                if let ArrayLen { .. } = operation
+                    && let Value::Bytes(bytes) = &*self.arg(frame, array)?.value
+                {
+                    self.branch_on()?;
+                    self.charge(1)?;
+                    let length = self.size(instruction.result, bytes.0.len());
+                    return self.result(length, false).map(Some);
+                }
                 let (slot, datum) = self.collection(
                     frame,
                     array,

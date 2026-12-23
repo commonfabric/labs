@@ -176,6 +176,12 @@ impl World {
         world
     }
 
+    /// Checks that model request `index` gives `reason` for a refused call.
+    pub fn refused(&self, index: usize, reason: &str) {
+        let asked = String::from_utf8_lossy(&self.gateway.recorded()[index].body).into_owned();
+        assert!(asked.contains(reason), "{asked}");
+    }
+
     /// Writes the profile into the home under the name `main`.
     pub fn write_profiles(&self) {
         let set = ProfileSet {

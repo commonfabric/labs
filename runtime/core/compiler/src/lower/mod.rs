@@ -18,6 +18,7 @@ use std::{
 };
 
 mod arrays;
+mod bytes;
 mod composition;
 mod data;
 mod derived;
@@ -50,6 +51,8 @@ struct PendingUse {
     target: String,
     bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
     mode: SubPlanMode,
+    /// Where the pattern is written as an element of a view.
+    element: Option<(String, Span)>,
 }
 
 /// Function IDs and block paths identify the same loop on each replay
@@ -101,6 +104,7 @@ struct Lower<'a, 'b> {
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
+    request_inputs: Set<ViewInput>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,
     tool_views: Map<String, (ViewId, Ty, Option<Key>)>,
@@ -251,14 +255,15 @@ pub(crate) fn build(
         return Ok(None);
     }
     for pattern in patterns.values() {
-        let state = (&pattern.body_file, &pattern.body, Some(&pattern.state));
-        let events = pattern.handlers.iter();
-        let events = events.map(|((file, _), _, body, types)| (file, body, types[0].fields()));
-        for (file, body, fields) in std::iter::once(state).chain(events) {
-            let mut fields = fields.into_iter().flatten();
-            if let Some(member) =
-                fields.find_map(|(name, field)| interface::unmatched(name, &field.ty))
-            {
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
                 return Err(graph.error(
                     file,
                     body.params.span,
@@ -326,6 +331,7 @@ pub(crate) fn build(
         }
     }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph)?;
+    composition::output_policies(&graph, &patterns, &mut decl)?;
     if !graph.facts.guests.is_empty() {
         let clears: Vec<_> = decl
             .handlers
@@ -456,6 +462,7 @@ pub(crate) fn build(
             extra_arms: None,
             projection: None,
             request_parameters: vec![],
+            request_inputs: Set::new(),
             tools: Set::new(),
             tool_signatures: Map::new(),
             tool_views: Map::new(),
@@ -659,7 +666,21 @@ pub(crate) fn build(
     for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
         let mut targets = Set::new();
         for (id, child) in pending {
-            let hash = installed[&child.target].verified().hash();
+            let target = installed[&child.target].verified();
+            if let Some((file, span)) = &child.element
+                && target
+                    .rules
+                    .keys()
+                    .any(|&rule| target.reply(rule).is_some())
+            {
+                return Err(graph.error(
+                    file,
+                    *span,
+                    "LANG-65",
+                    "this pattern makes a request, which is not sent for an element of another pattern's view. Make the request in the outer pattern, inside the map for a list, and pass its answer as an input",
+                ));
+            }
+            let hash = target.hash();
             targets.insert(child.target);
             plan.sub_plans.insert(
                 id,

@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -527,7 +528,10 @@ impl<'a> Lower<'a, '_> {
             && let Some(groups) = self.matches.get(&v.ty)
         {
             let value = Number::new(groups.len() as f64 + 1.);
-            return Ok(self.literal(f, TypeDef::Number, Literal::Number { value }));
+            let mut length = self.literal(f, TypeDef::Number, Literal::Number { value });
+            // The literal is there only if the text matched.
+            length.trace = v.trace;
+            return Ok(length);
         }
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
@@ -791,6 +795,17 @@ impl<'a> Lower<'a, '_> {
                 }
                 let name =
                     name.ok_or_else(|| frame.fail("use a named property in an optional chain"))?;
+                if name == "length" {
+                    match lower.plan.types[row.ty.0 as usize] {
+                        TypeDef::Array { .. } => return Ok(lower.array_length(frame, row)),
+                        TypeDef::String | TypeDef::Enum { .. } => {
+                            let text = lower.widen_enum(frame, row)?;
+                            let length = Op::StringLength;
+                            return Ok(lower.library(frame, length, TypeDef::Number, vec![text]));
+                        }
+                        _ => {}
+                    }
+                }
                 lower.member(frame, row, name, link.span())
             })?;
         }
@@ -1003,7 +1018,12 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// A record of type `ty` with the given fields.
-    pub(super) fn record_of(&mut self, f: &mut Frame, ty: TypeId, fields: Vec<(u32, Value)>) -> Value {
+    pub(super) fn record_of(
+        &mut self,
+        f: &mut Frame,
+        ty: TypeId,
+        fields: Vec<(u32, Value)>,
+    ) -> Value {
         let mut trace = Trace::new();
         let mut entries = vec![];
         for (field, value) in &fields {
@@ -1387,9 +1407,31 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Whether every value of the type is true in a condition.
+    pub(super) fn always_true(&self, ty: TypeId) -> bool {
+        matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::Reference { .. }
+                | TypeDef::Record { .. }
+                | TypeDef::Array { .. }
+                | TypeDef::Set { .. }
+                | TypeDef::Map { .. }
+                | TypeDef::Bytes
+                | TypeDef::Vector { .. }
+        )
+    }
+
+    /// Evaluates a condition to a boolean.
+    pub(super) fn condition(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        if self.undefined(f, e) {
+            return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: false }));
+        }
+        let value = self.expr(f, e)?;
+        self.truthy(f, value)
+    }
+
     /// Tests a value without replacing the operand returned by short circuiting.
     pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
-        use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
         let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
         if self.is_null(v.ty) {
@@ -1468,13 +1510,7 @@ impl<'a> Lower<'a, '_> {
                     v.trace,
                 ))
             }
-            TypeDef::Reference { .. }
-            | TypeDef::Record { .. }
-            | TypeDef::Array { .. }
-            | TypeDef::Set { .. }
-            | TypeDef::Map { .. }
-            | TypeDef::Bytes
-            | TypeDef::Vector { .. } => {
+            _ if self.always_true(v.ty) => {
                 let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
                 yes.trace = v.trace;
                 Ok(yes)
@@ -1493,15 +1529,18 @@ impl<'a> Lower<'a, '_> {
         let op = expression.operator.as_str();
         let right = &expression.right;
         let span = expression.span;
+        // The checker gives this type to a condition, whose operands need no
+        // type in common.
+        let truth = op != "??" && matches!(self.graph.checked(&f.file, span), Ok(Ty::Bool));
+        let left = if truth { self.truthy(f, left)? } else { left };
+        if op == "&&" && self.always_true(left.ty) {
+            return self.expr(f, right);
+        }
         if matches!(
             self.plan.types[left.ty.0 as usize],
             TypeDef::Reference { .. }
         ) {
-            return if op == "&&" {
-                self.expr(f, right)
-            } else {
-                Ok(left)
-            };
+            return Ok(left);
         }
         if op == "||" && self.only_null(left.ty) {
             return self.expr(f, right);
@@ -1529,7 +1568,9 @@ impl<'a> Lower<'a, '_> {
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let null = self.admits_null(left.ty);
-        let other = if self.undefined(f, right) {
+        let other = if truth {
+            self.condition(&mut evaluate, right)?
+        } else if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
         } else if null && op == "??" {
@@ -1539,12 +1580,12 @@ impl<'a> Lower<'a, '_> {
             self.expr(&mut evaluate, right)?
         };
         trace.extend(other.trace.clone());
-        let absent_ref = and
-            && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
-            if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
+        let absent = and
+            && matches!(self.plan.types[left.ty.0 as usize], TypeDef::Optional { value }
+            if self.always_true(value));
         let ty = if (null && op != "||") || self.admits_null(other.ty) {
             self.scalar(&self.graph.checked(&f.file, span)?.clone())?
-        } else if absent_ref {
+        } else if absent {
             self.optional(other.ty)
         } else if and
             && matches!(
@@ -1556,7 +1597,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             other.ty
         };
-        let (keep, mut allocations) = if op != "??" && !absent_ref && left.ty == ty {
+        let (keep, mut allocations) = if op != "??" && !absent && left.ty == ty {
             let exit = Exit::Yield {
                 value: Some(left.id),
             };
@@ -1565,7 +1606,7 @@ impl<'a> Lower<'a, '_> {
             let mut keep = self.branch_frame(f, u32::from(and))?;
             let first = if and && null {
                 self.falsy(&mut keep, left, ty)?
-            } else if absent_ref {
+            } else if absent {
                 keep.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 let value = if op == "??"

@@ -212,7 +212,7 @@ const surfaces: Readonly<Record<string, LibrarySurface>> = {
   BigIntConstructor: {
     type: "typeof BigInt",
     receiver: "BigInt",
-    accepted: { asIntN: ["(64, 2n ** 63n - 1n)", 9223372036854775807n] },
+    accepted: { asIntN: ["(64, 9223372036854775807n)", 9223372036854775807n] },
     rejected: "asUintN prototype",
   },
   Boolean: { type: "boolean", rejected: "valueOf" },
@@ -526,8 +526,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     { greater: true, sorted: ["\ue000", "𐀀"] },
   ),
   "text index and code units": expression(
-    '[value[1], value[9] ?? "none", value.charCodeAt(0), value.at(9) ?? "none"]',
-    ["b", "none", 97, "none"],
+    '({ second: value[1], tenth: value[9] ?? "none", code: value.charCodeAt(0), at: value.at(9) ?? "none" })',
+    { second: "b", tenth: "none", code: 97, at: "none" },
     'const value = "ab";',
   ),
   "text characters": expression(
@@ -564,12 +564,64 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'const found = "size=4".match(/(?<key>[a-z]+)=(?<value>.*)/);',
   ),
   "a text without a match": expression(
-    '[value.match(/c/) === null, value.match(/c/)?.[0] ?? "none", (value.match(/c/g) || []).length]',
-    [true, "none", 0],
+    '({ none: value.match(/c/) === null, text: value.match(/c/)?.[0] ?? "none", all: (value.match(/c/g) || []).length })',
+    { none: true, text: "none", all: 0 },
     'const value = "ab";',
   ),
+  "groups of a match after a test": admitted(
+    `export function probe() {
+      const found = "b".match(/(a)?b/), other = "ab".match(/(a)?b/);
+      return [
+        found?.[1] ? found[1] : "none", other && other[1] ? other[1] + other[0] : "none",
+        String(found && found.length ? found.length : 0), (found && found[1]) || "absent",
+      ];
+    }`,
+    ["none", "aab", "2", "absent"],
+  ),
+  "the values of && and ||": admitted(
+    `type V = { v: number };
+    function both(n: number, t: string, b: bigint, q: V | null, r?: V) {
+      const number = n && 7, text = t && "x", big = b && 3n, record = q && q.v, optional = r && r.v;
+      return [
+        String(1 / number), text, String(big), record === null ? "null" : String(record),
+        optional === undefined ? "absent" : String(optional),
+        String(n || 7), t || "y", String(b || 3n), String((q || { v: 9 }).v), String((r || { v: 9 }).v),
+      ];
+    }
+    export function probe() {
+      return [
+        both(0, "", 0n, null), both(NaN, "a", 2n, { v: 0 }, { v: 0 }), both(-0, "a", 0n, { v: 5 }, { v: 5 }),
+      ];
+    }`,
+    [
+      ["Infinity", "", "0", "null", "absent", "7", "y", "3", "9", "9"],
+      ["NaN", "x", "3", "0", "0", "7", "a", "2", "0", "0"],
+      ["-Infinity", "x", "0", "5", "5", "7", "a", "3", "5", "5"],
+    ],
+  ),
+  "operands of a condition": admitted(
+    `type V = { v: number };
+    function tests(n: number, t: string, b: bigint, q: V | null, r?: V) {
+      let found = "";
+      if (n && t) found += "a";
+      if (t && b) found += "b";
+      if (b && q) found += "c";
+      if (q && n) found += "d";
+      if (r && r.v) found += "e";
+      if (n || t || b || q || r) found += "f";
+      if (!(n && q) || !(b || r)) found += "g";
+      return (t && n > -5 ? "h" : "i") + found;
+    }
+    export function probe() {
+      return [
+        tests(0, "", 0n, null), tests(NaN, "", 0n, null), tests(1, "a", 2n, { v: 0 }, { v: 0 }),
+        tests(NaN, "a", 0n, { v: 1 }, { v: 1 }), tests(-0, "", 5n, null, { v: 2 }),
+      ];
+    }`,
+    ["ig", "ig", "habcdf", "iefg", "iefg"],
+  ),
   "every match with its groups": expression(
-    '[...value.matchAll(/([a-z])(\\d)?/g)].map((m) => m[1] + (m[2] ?? "-") + m.index)',
+    '[...value.matchAll(/([a-z])(\\d)?/g)].map((m) => `${m[1]}${m[2] ?? "-"}${m.index}`)',
     ["a10", "b-2"],
     'const value = "a1b";',
   ),
@@ -579,8 +631,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'const value = "a, b,c";',
   ),
   "a named regular expression": expression(
-    '[word.test("ab"), "ab cd".replaceAll(words, "x"), "ab cd".search(word)]',
-    [true, "x x", 0],
+    '({ found: word.test("ab"), text: "ab cd".replaceAll(words, "x"), at: "ab cd".search(word) })',
+    { found: true, text: "x x", at: 0 },
     "const word = /[a-z]+/; const words = /[a-z]+/g;",
   ),
   "a named regular expression with a position": rejected(
@@ -596,8 +648,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     "const value = 5n;",
   ),
   "numbers from text": expression(
-    '[Number.parseInt("12px", 10), Number.parseFloat("2.5em"), (255).toString(16)]',
-    [12, 2.5, "ff"],
+    '({ int: Number.parseInt("12px", 10), float: Number.parseFloat("2.5em"), hex: (255).toString(16) })',
+    { int: 12, float: 2.5, hex: "ff" },
   ),
   "nested calls of one helper": admitted(
     `function twice(n: number) { return n * 2; }
