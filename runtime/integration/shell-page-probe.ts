@@ -759,12 +759,12 @@ export async function isShellDocument(page: Page): Promise<boolean> {
  * Fail unless the document in `page` is the shell.
  *
  * The shell's entry document carries an `x-root-view` element, so a document
- * without one came from somewhere else: the toolshed's proxy failure page when
- * it cannot reach the shell dev server, a 404 from a server that serves no
- * shell, a browser error page. Everything a shell test waits for afterwards is
- * read through `globalThis.app`, which such a document never defines, so the
- * wait runs to its bound and reports only that time ran out. Checking here
- * reports the document that arrived instead, at the moment it arrived.
+ * without one came from somewhere else: a proxy's failure page, a 404 from a
+ * server that serves no shell, a browser error page. Everything a shell test
+ * waits for afterwards is read through `globalThis.app`, which such a document
+ * never defines, so the wait runs to its bound and reports only that time ran
+ * out. Checking here reports the document that arrived instead, at the moment it
+ * arrived.
  */
 export async function assertShellDocument(
   page: Page,

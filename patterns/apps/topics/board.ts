@@ -375,6 +375,17 @@ export const selectTopic = handler<
   state.commentDraft = "";
   state.url = "";
 });
+
+/** Opens the topic a link names. Any other text opens none. */
+export const openLinked = handler<Input, Pick<Board, "selectedNumber">>(
+  ({ detail }, state) => {
+    const number = Number(detail.value);
+    state.selectedNumber = Number.isSafeInteger(number) && number > 0 &&
+        String(number) === detail.value
+      ? number
+      : 0;
+  },
+);
 export const changeWindow = handler<{ more: boolean }, Pick<Board, "shown">>(
   ({ more }, state) => {
     state.shown = Math.max(50, state.shown + (more ? 50 : -50));

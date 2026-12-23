@@ -233,6 +233,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-theme", "theme".split(" ")],
+  ["cf-url-param", "name value".split(" ")],
   ["cf-vscroll", "fadeEdges flex showScrollbar snapToBottom".split(" ")],
   [
     "cf-vstack",

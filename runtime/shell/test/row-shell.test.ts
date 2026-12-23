@@ -1,5 +1,6 @@
 import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import {
   type Deployment,
@@ -48,6 +49,7 @@ import {
   consumeRowJoin,
   type InvitationClient,
   joinRowSpace,
+  pageParameters,
   readLocation,
   rowLocation,
   showUnconfirmed,
@@ -1385,7 +1387,9 @@ describe("Row shell browser", () => {
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);
-    expect(() => readLocation(new URL(url.href + "&secret=x"))).toThrow();
+    for (const more of ["&secret=x", "&panel=history", "#k=x", "#Secret=x"]) {
+      expect(() => readLocation(new URL(url.href + more)), more).toThrow();
+    }
     expect(() => rowLocation(url, { ...state, address: address + "#secret" }))
       .toThrow();
     expect(() =>
@@ -1394,6 +1398,94 @@ describe("Row shell browser", () => {
         address: address.replace("server", "SERVER"),
       })
     ).toThrow();
+  });
+
+  it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
+    const state = {
+      address,
+      embed: false,
+      panel: "history" as const,
+      parameters,
+    };
+    const url = rowLocation(new URL(origin), state);
+    expect(url.search).toBe("?panel=history");
+    expect(readLocation(url)).toEqual(state);
+    expect(
+      readLocation(
+        new URL(base + "?panel=history#q=a%20b%2Bc%26d&topic=4819"),
+      ),
+    ).toEqual(state);
+    for (
+      const more of [
+        "?topic=1",
+        "#topic=1&topic=2",
+        "#topic=" + "1".repeat(2048),
+        "/1#topic=1",
+      ]
+    ) expect(() => readLocation(new URL(base + more)), more).toThrow();
+  });
+
+  it("changes a claimed parameter and drops the ones no pattern claims", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base + "#other=x&topic=1&q=tea");
+    const state = readLocation(new URL(page.location.href));
+    const parameters = pageParameters(
+      state,
+      (url) => history.replaceState(null, "", url),
+    );
+    expect(parameters.read("topic")).toBe("1");
+    parameters.write("topic", "2");
+    expect(page.location.hash).toBe("#topic=2");
+    // A second control still receives what the link gave it.
+    expect(parameters.read("q")).toBe("tea");
+    parameters.write("q", "tea");
+    expect(page.location.hash).toBe("#topic=2&q=tea");
+    state.panel = "history";
+    parameters.write("topic", undefined);
+    expect(page.location.search).toBe("?panel=history");
+    expect(page.location.hash).toBe("#q=tea");
+    expect(parameters.read("topic")).toBeUndefined();
+    parameters.write("q", "x".repeat(4096));
+    expect(page.location.hash).toBe("");
+    expect(readLocation(new URL(page.location.href)).panel).toBe("history");
+  });
+
+  it("shows the newest value once the browser accepts changes again", () => {
+    using time = new FakeTime();
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base);
+    let refuse = true;
+    let attempts = 0;
+    const parameters = pageParameters(readLocation(new URL(base)), (url) => {
+      attempts++;
+      if (refuse) throw new DOMException("Too many calls", "SecurityError");
+      history.replaceState(null, "", url);
+    });
+    parameters.write("topic", "1");
+    parameters.write("topic", "2");
+    expect(attempts).toBe(1);
+    time.tick(1000);
+    expect(attempts).toBe(2);
+    expect(page.location.hash).toBe("");
+    refuse = false;
+    time.tick(1000);
+    expect(page.location.hash).toBe("#topic=2");
+    time.tick(5000);
+    expect(attempts).toBe(3);
+  });
+
+  it("opens the page again for a new fragment only once a pattern reads one", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using _page = browser(base + "#topic=1");
+    const state = readLocation(new URL(base + "#topic=1"));
+    const parameters = pageParameters(state, () => {});
+    expect(parameters.moved(new URL(base + "#Section"))).toBe(false);
+    expect(state.parameters?.size).toBe(0);
+    expect(parameters.moved(new URL(base + "#topic=2"))).toBe(false);
+    expect(parameters.read("topic")).toBe("2");
+    expect(parameters.moved(new URL(base + "#topic=3"))).toBe(true);
   });
 
   it("lists each unsaved action before a trusted reload choice (T-CONN-10)", () => {
