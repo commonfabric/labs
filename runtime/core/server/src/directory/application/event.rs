@@ -4314,7 +4314,13 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            if let Some(plan) = &installed {
+            // An answer that changes nothing makes nothing due. Its requester can
+            // be the instance's creator, who must start no agent for the person
+            // whose change led to the request.
+            let changes = prepared.0.changes_rows();
+            if let Some(plan) = &installed
+                && changes
+            {
                 staged = self.stage_issues(
                     &reply.queued,
                     None,
@@ -4325,6 +4331,7 @@ impl Live {
             }
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
+                && changes
             {
                 staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
             }
