@@ -2,10 +2,11 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, ExecutablePlan, ExportQueryId, FunctionKind, Operation, Scope, TemplateNode, Text,
-    ValueShape, decode_hashed_executable,
+    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
+    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
+    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
-use commonfabric_core_verify::verify_plan;
+use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
 
 const COUNTER: &str = r#"
@@ -103,6 +104,152 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
     // Only the case with the same fields is the wider record.
     let guarded = format!("if (shape.kind === 'named') {{ {read} }}");
     refused(&source(&guarded), "PLAN-61");
+}
+
+#[test]
+fn a_listing_that_omits_rows_needs_the_permission_of_their_collection() {
+    let source = |names: &str, list: &str| {
+        request(&format!(
+            r#"
+import {{listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState}} from '@commonfabric/pattern-language';
+interface Other {{ rank: number }}
+interface Row {{ rank: number; next: Other }}
+type Rows = Default<Row[], []>;
+type State = {{ names: {names}; other: Default<Other[], []> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <ul>{{
+  {list}.map(n => <li>{{n.rank}}</li>)
+}}</ul> }}));"#
+        ))
+    };
+    let sorted = "listWithSkip(s.names).toSorted((a, b) => a.rank - b.rank)";
+    let allowed = "AllowListingSkip<Rows>";
+    for (names, list, expected) in [
+        ("Rows", sorted, "declare `names`"),
+        (
+            allowed,
+            "listWithSkip(s.names).filter(n => s.other.some(o => o.rank === n.rank))",
+            "declare `other`",
+        ),
+        (
+            allowed,
+            "listWithSkip(s.names).filter(n => n.next.rank === 1)",
+            "declare `other`",
+        ),
+        (
+            allowed,
+            "[...listWithSkip(s.names), ...s.names]",
+            "combine listWithSkip only with",
+        ),
+    ] {
+        let error = refused(&source(names, list), "PLAN-61");
+        assert!(error.message.contains(expected), "{error:?}");
+        assert_eq!(error.line, 8, "{error:?}");
+    }
+    let compiled = parity(&source(allowed, sorted));
+    assert!(
+        !matches!(compiled, CompileResponse::Rejected(_)),
+        "{compiled:?}"
+    );
+}
+
+#[test]
+fn no_function_receives_the_shortened_rows_of_a_listing() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {listWithSkip,pattern,UI,type AllowListingSkip,type Default,type PatternState} from '@commonfabric/pattern-language';
+type State = { names: AllowListingSkip<Default<{ rank: number }[], []>> };
+export default pattern((s: PatternState<State>) => ({ [UI]: <div>
+  {listWithSkip(s.names).map(n => <p>{n.rank} of {s.names.length}</p>)}
+  {s.names.map(n => <b>{n.rank}</b>)}
+</div> }));"#,
+    ));
+    let (&listing, &omits) = plan.interface.listing_reads.first_key_value().unwrap();
+
+    let mut captured = plan.clone();
+    let sources = captured
+        .queries
+        .get_mut(&listing)
+        .unwrap()
+        .nodes
+        .iter_mut()
+        .find_map(|node| match &mut node.operator {
+            Operator::Project { sources, .. } if !sources.is_empty() => Some(sources),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(sources[0].node, omits);
+    sources[0].node = omits;
+    assert_eq!(
+        verify_plan(&captured).unwrap_err(),
+        PlanRejection::QueryRowSetMode
+    );
+
+    // A function may run the strict list and not the listing.
+    let run = |query: QueryId| {
+        let mut plan = plan.clone();
+        let array = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array {
+            element: plan.queries[&query].output.row_type,
+        });
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![],
+            result: array,
+        });
+        let mut reader = plan.functions[0].clone();
+        reader.signature = TypeId(array.0 + 1);
+        reader.kind = FunctionKind::Pure;
+        reader.locals.clear();
+        reader.calls = Default::default();
+        reader.effects = Default::default();
+        reader.effects.reads.queries.insert(query);
+        reader.body = Block {
+            parameters: vec![],
+            result: None,
+            instructions: vec![Instruction {
+                result: Some(array),
+                operation: Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+            }],
+            exit: Exit::Return {
+                value: Some(ValueId(0)),
+            },
+        };
+        plan.functions.push(reader);
+        verify_plan(&plan).map(|_| ())
+    };
+    let strict = plan.queries.keys().find(|id| **id != listing).unwrap();
+    assert_eq!(run(*strict), Ok(()));
+    assert_eq!(run(listing), Err(PlanRejection::QueryRowSetMode));
+
+    // Another pattern could count the rows of an exported query.
+    let export = |query: QueryId| {
+        let mut plan = plan.clone();
+        let def = &plan.queries[&query];
+        let export = ExportQuery {
+            name: ExportName {
+                current: "rows".into(),
+                former: Default::default(),
+            },
+            query,
+            parameters: def.parameters.clone(),
+            row_type: def.output.row_type,
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        };
+        plan.interface.queries.insert(ExportQueryId(999), export);
+        verify_plan(&plan).map(|_| ())
+    };
+    assert_eq!(export(*strict), Ok(()));
+    assert_eq!(export(listing), Err(PlanRejection::QueryRowSetMode));
 }
 
 #[test]
@@ -1956,6 +2103,89 @@ fn svg_geometry_requires_static_attributes() {
         ),
         "PLAN-7",
     );
+}
+
+#[test]
+fn native_elements_take_language_and_accessibility_attributes() {
+    let view = |content: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        type State={{n:number;open:boolean;tongue:string;tab:"one"|"two"}};
+        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        ))
+    };
+    for content in [
+        r#"<h1 lang="pl" dir="ltr">Dzień dobry</h1>"#,
+        r#"<p lang={s.tongue} dir={s.open ? "rtl" : undefined}>{s.tongue}</p>"#,
+        r#"<span aria-hidden="true">*</span>"#,
+        r#"<span aria-hidden>*</span>"#,
+        r#"<span aria-hidden={s.open}>*</span>"#,
+        r#"<button aria-expanded={s.open} aria-controls="list" aria-describedby="hint">List</button>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : undefined}>One</a>"#,
+        r#"<a href="/x" aria-current={s.tab === "one" ? "page" : false}>One</a>"#,
+        r#"<div role="progressbar" aria-valuemin={0} aria-valuenow={s.n} aria-valuetext={`${s.n} of 9`}/>"#,
+        r#"<div role="status" aria-live="polite" aria-atomic="true">{s.n}</div>"#,
+        r#"<div role="checkbox" aria-checked="mixed"/>"#,
+        r#"<div role="heading" aria-level={2}>Part</div>"#,
+        r#"<input aria-labelledby="name" aria-invalid={s.open} aria-required="true"/>"#,
+        r#"<svg aria-hidden="true"/>"#,
+        r#"<svg aria-hidden/>"#,
+        r#"<svg aria-hidden={true}><path aria-hidden={false} d="M0 0"/></svg>"#,
+        r#"<svg role="img" aria-label="Full moon"><circle r="4"/></svg>"#,
+        r#"<svg role={"img"} aria-label={"Full moon"}/>"#,
+        r#"<svg aria-hidden={"true"}/>"#,
+        r#"<button aria-hidden={false}>Add</button>"#,
+        r#"<cf-cfc-render-boundary maxConfidentiality={[]}>
+            <div role="heading" aria-level={2}>Part</div>
+        </cf-cfc-render-boundary>"#,
+    ] {
+        accepted(&view(content));
+    }
+    for (content, message) in [
+        (r#"<p dir="up"/>"#, "is not assignable"),
+        (r#"<p lang={s.n}/>"#, "is not assignable"),
+        (r#"<p aria-hidden="yes"/>"#, "is not assignable"),
+        (r#"<p aria-live="loud"/>"#, "is not assignable"),
+        (r#"<p aria-level="two"/>"#, "is not assignable"),
+        (r#"<p aria-owns="other"/>"#, "invalid attribute aria-owns"),
+        (
+            r#"<div role="dialog" aria-modal="true"/>"#,
+            "invalid attribute aria-modal",
+        ),
+        (r#"<p aria-lable="Name"/>"#, "invalid attribute aria-lable"),
+        (r#"<cf-text lang="pl"/>"#, "invalid attribute lang"),
+        (r#"<svg lang="pl"/>"#, "invalid attribute lang"),
+        (
+            r#"<button aria-hidden="true">Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<button aria-hidden={s.open}>Add</button>"#,
+            "`aria-hidden` cannot hide `button`, which can take focus",
+        ),
+        (
+            r#"<svg aria-expanded="true"/>"#,
+            "invalid attribute aria-expanded",
+        ),
+        (
+            "<svg aria-hidden={s.open}/>",
+            "write `aria-hidden` on `svg` as a literal",
+        ),
+        (
+            "<svg><path aria-label={s.tongue}/></svg>",
+            "write `aria-label` on `path` as a literal",
+        ),
+        (
+            r#"<svg role="button"/>"#,
+            "`svg` takes the role `img`, `none` or `presentation`",
+        ),
+    ] {
+        let diagnostic = refused(&view(content), "Type error");
+        assert!(
+            diagnostic.message.contains(message),
+            "{content}: {diagnostic:?}"
+        );
+    }
 }
 
 #[test]

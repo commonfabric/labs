@@ -193,15 +193,12 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     })
 }
 
-/// The case of `T | null` that a value written without a case name belongs to.
-/// JSON null needs no name in a longer union either.
-fn unnamed_case<'a>(cases: &'a [Field], v: &Json) -> Option<&'a Field> {
-    let is_null = |f: &Field| matches!(&f.ty, Type::Scalar(name) if name == "null");
-    let null = cases.iter().find(|f| is_null(f))?;
-    match cases {
-        _ if v.is_null() => Some(null),
-        [a, b] => Some(if is_null(a) { b } else { a }),
-        _ => None,
+/// The case that a value written without a case name belongs to. JSON null
+/// needs no name in any union, and the other values of `T | null` need none.
+fn unnamed_case<'a>(union: &'a Type, v: &Json) -> Option<&'a Field> {
+    match union {
+        Type::Union(cases) if v.is_null() => cases.iter().find(|f| f.ty.is_null()),
+        _ => union.beside_null(),
     }
 }
 
@@ -347,7 +344,7 @@ async fn input(
         },
         Type::Opened(_) => return Err(invalid().into()),
         Type::Optional(t) => {
-            if v.is_null() {
+            if v.is_null() && !t.admits_null() {
                 Input::Undefined
             } else {
                 Input::Some(Box::new(
@@ -396,7 +393,7 @@ async fn input(
             }
         }
         Type::Union(fs) => {
-            if let Some(f) = unnamed_case(fs, v) {
+            if let Some(f) = unnamed_case(t, v) {
                 return Ok(Input::Union {
                     tag: f.id,
                     payload: Box::new(Box::pin(input(client, instances, &f.ty, v, base)).await?),
@@ -700,17 +697,21 @@ mod tests {
             ty: Type::Scalar(name.into()),
         };
         let [null, text, flag] = [case(0, "null"), case(1, "string"), case(2, "bool")];
-        let found = |cases: &[Field], v: Json| unnamed_case(cases, &v).map(|f| f.id);
+        let found = |cases: &[&Field], v: Json| {
+            let union = Type::Union(cases.iter().map(|case| (*case).clone()).collect());
+            unnamed_case(&union, &v).map(|f| f.id)
+        };
 
-        let nullable = [null.clone(), text.clone()];
-        assert_eq!(found(&nullable, Json::Null), Some(0));
-        assert_eq!(found(&nullable, json!("2026-01-02")), Some(1));
+        assert_eq!(found(&[&null, &text], Json::Null), Some(0));
+        assert_eq!(found(&[&null, &text], json!("2026-01-02")), Some(1));
 
-        let longer = [null, text.clone(), flag.clone()];
-        assert_eq!(found(&longer, Json::Null), Some(0));
-        assert_eq!(found(&longer, json!({"1": "2026-01-02"})), None);
+        assert_eq!(found(&[&null, &text, &flag], Json::Null), Some(0));
+        assert_eq!(
+            found(&[&null, &text, &flag], json!({"1": "2026-01-02"})),
+            None
+        );
 
-        assert_eq!(found(&[text, flag], Json::Null), None);
+        assert_eq!(found(&[&text, &flag], Json::Null), None);
     }
 
     #[test]

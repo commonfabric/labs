@@ -3,8 +3,7 @@
 The
 [compiler and plan specification](../../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
 defines what a plan represents. The `ir` codec enforces the canonical version 1
-wire format for PLAN-55 and validates that stored schemas exclude function-local
-types. Whole-plan verification of cross-section references, instruction types,
+wire format for PLAN-55. Whole-plan verification of cross-section references, instruction types,
 declared effects, and policy is the responsibility of
 [`runtime/core/verify`](../verify) under
 [M1.5](../../../docs/history/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
@@ -143,14 +142,11 @@ identity key. Absence sorts after all present values in both directions. The
 leading index-key mark orders presence before absence independently of the
 direction used to order present values.
 
-Decoded external data and function-local values can contain `null`.
-`TypeDef::FunctionLocal` (tag 25) with `FunctionType::Null` (tag 0) gives it a
-distinct type. `Operation::Null` (tag 94) produces it, and
-`Operation::OptionalNone` (tag 17) produces `undefined`. A function must map
-`null` into an allowed value before passing it across a stored boundary. Plan
-encoding and decoding reject function-local types anywhere inside a row, input,
-output, event, query parameter, or typed plan constant, including through nested
-type references. Type tag 24 and literal tag 18 are reserved.
+`TypeDef::Null` gives `null` a type of its own. `T | null` is a union whose case
+0 is `null` and whose case 1 is `T`, in a function and in a stored field.
+`Operation::Null` (tag 94) produces it, and `Operation::OptionalNone` (tag 17)
+produces `undefined`. The store keeps `null` as a value that is present, so it
+differs from an absent field. Type tag 24 and literal tag 18 are reserved.
 
 Query guards identify which consumer may inspect an unavailable input and its
 reason. An interface relation stores fields that the compiler selects for shared

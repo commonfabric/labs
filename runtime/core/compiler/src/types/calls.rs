@@ -1530,7 +1530,7 @@ impl<'a> Checker<'a, '_> {
 // Decoding can construct a row. Stringifying one would expose its reference.
 fn json_value(t: &Ty) -> bool {
     match t {
-        // An absent field is left out.
+        // An absent field is left out. A `null` is written.
         T::Undefined | T::Null => true,
         T::Record(fields) => fields
             .values()
@@ -1566,7 +1566,7 @@ fn decodable(t: &Ty) -> bool {
         T::Record(fields) | T::Row(_, fields) => fields
             .values()
             .all(|f| f.attributes.is_empty() && decodable(&f.ty)),
-        T::Optional(t) | T::Array(t, _) => decodable(t),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, _) => decodable(t),
         _ => false,
     }
 }

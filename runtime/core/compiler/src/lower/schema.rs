@@ -1476,15 +1476,9 @@ impl Lower<'_, '_> {
                                 .fields
                                 .values()
                                 .any(|column| !column.attributes.is_empty())
-                            || fields.values().any(|field| {
-                                !matches!(
-                                    self.plan.types[field.ty.ty.0 as usize],
-                                    TypeDef::String
-                                        | TypeDef::Number
-                                        | TypeDef::Bool
-                                        | TypeDef::Enum { .. }
-                                )
-                            })
+                            || !fields
+                                .values()
+                                .all(|field| is_plain_scalar(&self.plan.types, field.ty.ty))
                         {
                             return Err(policy_error(
                                 "starting rows require an entry pattern and a per-space collection of plain scalar fields without policies",

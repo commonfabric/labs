@@ -75,6 +75,27 @@ fn null_and_absence_stay_apart_in_every_operator() {
             ["false", "true", "true", "true"],
         ),
         ("const y = x; return String(x === y)", ["true"; 4]),
+        // A guard leaves `null` alone in one branch.
+        (
+            "const y = x === null ? x : null; return word(y)",
+            ["null"; 4],
+        ),
+        (
+            "const y = x === null ? x : 'b'; return word(y)",
+            ["'b'", "'b'", "null", "'b'"],
+        ),
+        (
+            "const y = x === 'a' ? undefined : null; return y === null ? 'null' : word(y)",
+            ["absent", "null", "null", "null"],
+        ),
+        (
+            "const y = x === 'a' ? undefined : null; return y !== null ? word(y) : word(y)",
+            ["absent", "null", "null", "null"],
+        ),
+        (
+            "const y: string | null = x === undefined ? 'c' : x; return word(y ?? undefined)",
+            ["'a'", "''", "null", "'c'"],
+        ),
         (
             "const y = x ?? null; return String(x === y)",
             ["true", "true", "true", "false"],

@@ -29,7 +29,7 @@ use commonfabric_core_store::{
         RelationKey, Value,
         outcome::{Disposition, ReasonClass},
     },
-    sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
+    sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
     space::Provenance,
 };
@@ -1909,7 +1909,7 @@ fn compatible_value(
     }
     match (ty, value) {
         (TypeDef::Principal, value) => binding_principal(value).is_some(),
-        (TypeDef::Unit, Value::Unit)
+        (TypeDef::Unit | TypeDef::Null, Value::Unit)
         | (TypeDef::Bool, Value::Bool(_))
         | (TypeDef::Number, Value::Number(_))
         | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
@@ -2904,13 +2904,16 @@ impl SpaceInstance {
     }
 
     /// A retained event is individually undoable only when its batch
-    /// contains no other event. M11.3 stores prior values per batch.
+    /// contains no other event. M11.3 stores prior values per batch. The
+    /// hook writes the text index entries of the changed rows. Without one
+    /// the commit unpublishes the indexes over their collections.
     pub fn undo(
         &mut self,
         session: Session,
         sender: PrincipalId,
         event_id: &[u8],
         now_ms: i64,
+        derive: Option<&mut dyn DeriveHook>,
     ) -> Result<UndoReport> {
         let actor = session.principal;
         let role = self.require_role(actor)?;
@@ -2941,6 +2944,7 @@ impl SpaceInstance {
             &mut self.store,
             target.0,
             &call.event(None),
+            derive,
             |report| undo_result(report).into(),
         )?)
     }

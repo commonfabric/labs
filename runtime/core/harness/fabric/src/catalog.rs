@@ -74,6 +74,9 @@ pub(super) fn child(path: &str, key: &str) -> String {
 // References inside a repeated record need separate, indexed handles.
 pub(super) fn indexed(ty: &Type) -> bool {
     fn nested(t: &Type, repeated: bool, inside: bool) -> bool {
+        if let Some(case) = t.beside_null() {
+            return nested(&case.ty, repeated, inside);
+        }
         match t {
             Type::Array(t) => nested(t, true, inside || repeated),
             Type::Record(fs) | Type::Union(fs) => fs
@@ -111,7 +114,8 @@ fn schema(t: &Type, path: &str, refs: &mut Vec<ReferencePosition>, indirect: boo
     match t {
         Type::Record(fs) => record(fs, path, refs, indirect),
         Type::Union(fs) => json!({"anyOf":fs.iter().map(|f| {
-            if matches!(&f.ty, Type::Scalar(s) if s=="unit") {json!({"const":f.name})}
+            if f.ty.is_null() || t.beside_null().is_some() {schema(&f.ty, path, refs, indirect)}
+            else if matches!(&f.ty, Type::Scalar(s) if s=="unit") {json!({"const":f.name})}
             else { record(std::slice::from_ref(f), path, refs,indirect) }
         }).collect::<Vec<_>>()}),
         Type::Optional(t) => json!({"anyOf":[schema(t,path,refs,indirect),{"type":"null"}]}),

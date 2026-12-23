@@ -78,6 +78,8 @@ fn schema(t: &Ty) -> Json {
             }
             json!({"anyOf":cases})
         }
+        // The cases have the order of the plan's union.
+        Ty::Nullable(t) => json!({"anyOf":[{"type":"null"},schema(t)]}),
         Ty::Number => json!({"type":"number"}),
         Ty::Bool => json!({"type":"boolean"}),
         Ty::Record(fields) | Ty::Row(_, fields) => {
@@ -240,7 +242,7 @@ impl<'a> Lower<'a, '_> {
                 Ty::Record(fields) | Ty::Row(_, fields) => {
                     check.extend(fields.values().map(|f| &f.ty))
                 }
-                Ty::Array(t, _) | Ty::Optional(t) => check.push(t),
+                Ty::Array(t, _) | Ty::Optional(t) | Ty::Nullable(t) => check.push(t),
                 Ty::Union(items) if data.printable() => check.extend(items.iter()),
                 Ty::Number
                 | Ty::Bool

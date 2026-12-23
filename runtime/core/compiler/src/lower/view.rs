@@ -1464,6 +1464,8 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        // The verifier accepts only constants in static vector graphics.
+        let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
         p.nodes += 1;
@@ -1505,14 +1507,19 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;
@@ -1541,7 +1548,18 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
-                    } else if component && let Some((ty, value)) = scalar(e) {
+                    } else if vector
+                        && matches!(key, "aria-label" | "aria-hidden" | "role")
+                        && let Expression::StringLiteral(s) = e.get_inner_expression()
+                    {
+                        let ty = self.ty(TypeDef::String);
+                        let value = crate::frontend::literal(s);
+                        Attribute::Constant {
+                            value: self.constant(ty, Literal::String { value }),
+                        }
+                    } else if (component || key.starts_with("aria-"))
+                        && let Some((ty, value)) = scalar(e)
+                    {
                         // A literal is part of the template, so the conditions
                         // around the element add no label to it.
                         let ty = self.ty(ty);

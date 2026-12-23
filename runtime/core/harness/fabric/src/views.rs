@@ -417,6 +417,10 @@ fn references(
             };
         }
         Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
+        Type::Union(_) if value.is_null() => {}
+        Type::Union(_) if let Some(case) = ty.beside_null() => {
+            references(&case.ty, value, path, held, generic)?;
+        }
         Type::Record(fs) | Type::Union(fs) => {
             // The client also accepts a field's ID as its key. A tool's
             // schema has only names, and a skipped field would reach the

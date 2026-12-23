@@ -99,6 +99,34 @@ pub enum Type {
     Opened(Box<Type>),
 }
 
+impl Type {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Scalar(name) if name == "null")
+    }
+
+    /// The case `T` of `T | null`, whose values need no case name to identify
+    /// them.
+    pub fn beside_null(&self) -> Option<&Field> {
+        match self {
+            Self::Union(cases) => match cases.as_slice() {
+                [null, other] | [other, null] if null.ty.is_null() && !other.ty.is_null() => {
+                    Some(other)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `null` is one of the values.
+    pub fn admits_null(&self) -> bool {
+        match self {
+            Self::Union(cases) => cases.iter().any(|case| case.ty.is_null()),
+            _ => self.is_null(),
+        }
+    }
+}
+
 fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
     if id == 0 || seq == Some(0) {
         return None;

@@ -894,6 +894,26 @@ impl InterfaceDef {
     }
 }
 
+/// Whether the rows that a collection starts with can hold this type. It is a
+/// plain scalar, or one that can also be `null`.
+pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            types.get(ty.0 as usize),
+            Some(TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. })
+        )
+    };
+    let null = |ty: TypeId| matches!(types.get(ty.0 as usize), Some(TypeDef::Null));
+    match types.get(ty.0 as usize) {
+        Some(TypeDef::Union { cases }) => {
+            cases.len() == 2
+                && cases.values().any(|&case| null(case))
+                && cases.values().any(|&case| scalar(case))
+        }
+        _ => scalar(ty),
+    }
+}
+
 impl ExecutablePlan {
     /// A linked provider uses its local contract ID for the member's empty
     /// row. Only this private list can embed the named web root directly.

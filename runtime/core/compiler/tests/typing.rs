@@ -557,6 +557,12 @@ fn a_value_that_can_be_null_says_how_to_check_it() {
         "This type allows an absent value and not `null`. Write `undefined`, or leave the field \
          out."
     );
+    let keep = "function keep(x: string | null): string | null { return x ?? undefined }";
+    let response = check(keep);
+    assert!(
+        matches!(response, CompileResponse::Analyzed { .. }),
+        "{response:?}"
+    );
     for body in ["x === null ? 'none' : x", "x || 'none'"] {
         let response = check(&read(body));
         assert!(

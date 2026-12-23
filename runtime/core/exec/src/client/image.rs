@@ -283,7 +283,7 @@ fn pack_principals(
 fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
     use schema::key::Kind as K;
     image::FieldKind::Value(match &plan.types[ty.0 as usize] {
-        TypeDef::Unit => K::Unit,
+        TypeDef::Unit | TypeDef::Null => K::Unit,
         TypeDef::Bool => K::Bool,
         TypeDef::Number => K::Number,
         TypeDef::Int | TypeDef::Time | TypeDef::Date => K::Int,

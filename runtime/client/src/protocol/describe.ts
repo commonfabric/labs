@@ -49,6 +49,12 @@ export function isNull(type: StructuralType): boolean {
   return type.kind === "scalar" && type.name === "null";
 }
 
+/** Whether `null` is one of the values of the type. */
+export function admitsNull(type: StructuralType): boolean {
+  return isNull(type) ||
+    (type.kind === "union" && type.fields.some((f) => isNull(f.type)));
+}
+
 /** The case `T` of `T | null`, whose values need no case name to identify them. */
 export function besideNull(type: StructuralType): InterfaceField | undefined {
   if (type.kind !== "union" || type.fields.length !== 2) return;

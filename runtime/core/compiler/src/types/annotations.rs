@@ -549,7 +549,7 @@ impl<'a> Checker<'a, '_> {
                 while let Some(t) = pending.pop() {
                     self.budget.charge(&self.file, 1)?;
                     match t {
-                        T::Optional(t) | T::Nullable(t) => pending.push(t),
+                        T::Optional(t) => pending.push(t),
                         T::Record(fields) | T::Row(_, fields) => {
                             pending.extend(fields.values().map(|f| &f.ty))
                         }
@@ -565,15 +565,14 @@ impl<'a> Checker<'a, '_> {
                         | T::Literal(_)
                         | T::Numeric(_)
                         | T::Boolean(_)
-                        | T::Undefined
-                        | T::Null => {}
+                        | T::Undefined => {}
                         _ => {
                             return Err(Diagnostic::at(
                                 &self.file,
                                 self.source().program.source_text,
                                 p.span.start as usize,
                                 "PLAN-80",
-                                "Presence requires a scalar, a literal union or a record of those values",
+                                "Presence requires a scalar, a literal union or a record of those values, without `null`",
                             ));
                         }
                     }

@@ -1,0 +1,437 @@
+//! What a firing of a rule that runs as its writer costs and records. The
+//! server and the pattern test runner host these rules and share this code.
+use crate::{
+    Refusal, World,
+    outbox::native,
+    runtime::{Datum, Run, Value},
+};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Text, TypeDef, TypeId,
+};
+use commonfabric_core_kernel::{
+    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, TimedLabel,
+};
+use commonfabric_core_store::{
+    binding::{Row, RowLabels},
+    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
+
+/// How many firings may follow one another from one commit or response (VIEW-70).
+/// The next one is refused and recorded.
+pub const HOP_LIMIT: u32 = 32;
+
+/// The passes in which the rules run after a commit, a response or a wait. A
+/// pass sends the events that the one before it caused. An event has the depth
+/// of the pass that first found it. It keeps that depth while it is held, and
+/// the pass of that depth sends it, so holding an event does not start its
+/// chain again.
+pub struct Passes {
+    depth: u32,
+    last: u32,
+    fired: bool,
+    /// The least depth of the events left to a later pass.
+    left: Option<u32>,
+    /// The markers of the events that no pass of this retry sends.
+    excluded: BTreeSet<[u8; 32]>,
+}
+
+impl Passes {
+    /// A call whose event depends on a refusal is sent as well, so refusals can
+    /// follow one another past the limit. A refusal writes only its own call's
+    /// value, and no call depends on its own value, so there are at most as
+    /// many as rules.
+    pub fn new(plan: &ExecutablePlan) -> Self {
+        Self {
+            depth: 1,
+            last: HOP_LIMIT + writer_rules(plan).count() as u32,
+            fired: false,
+            left: None,
+            excluded: Default::default(),
+        }
+    }
+
+    /// The passes of a retry, which sends the events that a commit left held
+    /// and what they cause. A held event has a depth of at least one, so the
+    /// pass before that sends nothing. It only finds the other events.
+    pub fn retry(plan: &ExecutablePlan) -> Self {
+        Self {
+            depth: 0,
+            ..Self::new(plan)
+        }
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Whether a retry leaves an event to the next commit or read. `held` says
+    /// whether the retry is for this event. Another event that was there before
+    /// the retry sent anything is not part of a chain that the retry continues,
+    /// so no pass sends it. One that only a later pass finds follows from the
+    /// events that were sent.
+    pub fn excludes(&mut self, marker: [u8; 32], held: bool) -> bool {
+        if self.depth == 0 && !held {
+            self.excluded.insert(marker);
+        }
+        !held && self.excluded.contains(&marker)
+    }
+
+    /// Whether a later pass sends an event that was first found at `depth`.
+    pub fn leaves(&mut self, depth: u32) -> bool {
+        let later = depth > self.depth;
+        if later {
+            self.left = self.left.into_iter().chain([depth]).min();
+        }
+        later
+    }
+
+    /// Records that an event of this pass changed something.
+    pub fn fired(&mut self) {
+        self.fired = true;
+    }
+
+    /// Moves to the next pass, or returns false where none is left.
+    pub fn advance(&mut self) -> bool {
+        let left = self.left.take();
+        let next = if std::mem::take(&mut self.fired) {
+            Some(self.depth + 1)
+        } else {
+            left
+        };
+        self.depth = next.unwrap_or(self.last + 1);
+        self.depth <= self.last
+    }
+}
+
+fn writer_rules(plan: &ExecutablePlan) -> impl Iterator<Item = RuleId> {
+    let rules = plan.rules.iter();
+    rules.filter_map(|(&id, rule)| {
+        matches!(rule.principal, RulePrincipal::Writer { .. }).then_some(id)
+    })
+}
+
+/// The markers to delete with the rows `deleted`, which the calls inside
+/// them recorded.
+pub fn owned_markers<E>(
+    plan: &ExecutablePlan,
+    deleted: &BTreeSet<[u8; 32]>,
+    mut scan: impl FnMut(RelationKey) -> Result<Vec<Row>, E>,
+) -> Result<Vec<(RelationKey, [u8; 32])>, E> {
+    let mut markers = vec![];
+    if deleted.is_empty() {
+        return Ok(markers);
+    }
+    for rule in writer_rules(plan) {
+        let relation = RelationKey {
+            lineage: plan.header.lineage,
+            relation: RelationId(rule.0),
+        };
+        markers.extend(
+            scan(relation)?
+                .into_iter()
+                .filter(|marker| deleted.contains(&marker.owner))
+                .map(|marker| (relation, marker.id)),
+        );
+    }
+    Ok(markers)
+}
+
+/// What an event's handler used. A refusal of the event can depend on all of
+/// it, so the error that the call reads carries its label (LABEL-32).
+#[derive(Default)]
+pub struct Used(RefCell<Reads>);
+
+#[derive(Default)]
+enum Reads {
+    #[default]
+    Nothing,
+    /// The handler's inputs were read, and no label states what was used.
+    Unknown,
+    Labeled(FactoredLabel),
+}
+
+impl Used {
+    /// For an event whose run left no record of what it used.
+    pub fn unknown() -> Self {
+        Self(RefCell::new(Reads::Unknown))
+    }
+
+    /// The host is about to read the handler's inputs.
+    pub fn begin(&self) {
+        self.0.replace(Reads::Unknown);
+    }
+
+    pub(crate) fn record(&self, run: &Run, labels: &mut LabelDictionary) {
+        let result = match &run.result {
+            Ok(value) => native::disclosure(value, labels),
+            Err(error) => Some(error.label.clone()),
+        };
+        let used = result.and_then(|mut label| {
+            for part in [&run.branch_label, &run.fuel_label] {
+                label = labels.join_ids(&label, part).ok()?;
+            }
+            labels.resolve(&label).ok().cloned()
+        });
+        self.0.replace(used.map_or(Reads::Unknown, Reads::Labeled));
+    }
+
+    /// The label of a refusal of an event with this trigger. Where the label
+    /// of what was used is not known, only `actor`, whose event it is, may
+    /// read the refusal.
+    pub fn refusal(
+        &self,
+        trigger: &FactoredLabel,
+        actor: String,
+    ) -> Result<FactoredLabel, KernelFault> {
+        Ok(match &*self.0.borrow() {
+            Reads::Nothing => trigger.clone(),
+            Reads::Labeled(label) => trigger.join(label),
+            Reads::Unknown => {
+                let own = Label {
+                    confidentiality: vec![vec![Atom::User(actor)]],
+                    integrity: vec![],
+                };
+                trigger.join(&FactoredLabel::new(own, vec![])?)
+            }
+        })
+    }
+}
+
+/// The events that a rule may send in one interval for each label class of
+/// its trigger (VIEW-69). A refused event uses the allowance as well.
+#[derive(Clone, Copy, Debug)]
+pub struct Allowance {
+    events: u32,
+    interval_ms: u64,
+    window: u64,
+}
+
+impl Allowance {
+    /// The allowance of the interval that contains `time`, in milliseconds.
+    pub fn at(budget: &RuleBudget, time: i64) -> Self {
+        let interval_ms = budget.interval_seconds.saturating_mul(1000);
+        Self {
+            events: budget.effects,
+            interval_ms,
+            window: time as u64 / interval_ms,
+        }
+    }
+
+    /// Whether an event sent at `time` used the allowance of this interval.
+    pub fn covers(&self, time: i64) -> bool {
+        time as u64 / self.interval_ms == self.window
+    }
+
+    /// Whether a class that sent `used` events in this interval may send another.
+    pub fn permits(&self, used: usize) -> bool {
+        used < self.events as usize
+    }
+
+    /// When the next interval starts, in milliseconds. A held event is due then.
+    pub fn renews_at(&self) -> u64 {
+        (self.window + 1).saturating_mul(self.interval_ms)
+    }
+
+    /// How many events `rule` sent in this interval, for each label that a
+    /// trigger had. Each label has an allowance of its own (VIEW-69).
+    pub fn usage(
+        &self,
+        rule: RuleId,
+        world: &World,
+        labels: &LabelDictionary,
+    ) -> Result<HashMap<FactoredLabel, usize>, KernelFault> {
+        let mut usage = HashMap::new();
+        for (key, row) in &world.rows {
+            if key.relation.0 == rule.0
+                && let Some(Value::Int(at)) = row.fields.get(&FieldId(6)).map(|v| &*v.value)
+                && self.covers(*at)
+            {
+                let label = labels.resolve(&row.existence)?.clone();
+                *usage.entry(label).or_default() += 1;
+            }
+        }
+        Ok(usage)
+    }
+}
+
+/// What the call's value reads once the event is recorded.
+pub enum Outcome {
+    /// An agent run that has no answer yet.
+    Pending,
+    /// Why the event was refused, and the label class of that error.
+    Failed(ReasonClass, u32),
+    /// The handler's result, and the label class of the call's value.
+    Returned(Stored, u32),
+}
+
+/// The row that records an event sent under its key. While it exists, the
+/// call sends nothing more under that key.
+pub struct Marker {
+    pub id: [u8; 32],
+    pub instance: [u8; 32],
+    pub owner: [u8; 32],
+    pub partition: u32,
+    /// The label class of the trigger.
+    pub class: u32,
+    pub depth: u32,
+    pub actor: [u8; 32],
+    pub time: i64,
+    /// The outbox request that the handler made, if any.
+    pub request: Option<[u8; 32]>,
+    pub outcome: Outcome,
+}
+
+impl Marker {
+    pub fn row(self, indexes: impl IntoIterator<Item = Index>) -> Row {
+        let class = self.class;
+        let pending = matches!(self.outcome, Outcome::Pending);
+        let mut output = BTreeMap::from([(1, Stored::Bool(pending))]);
+        let mut result_class = class;
+        match self.outcome {
+            Outcome::Pending => {}
+            Outcome::Failed(reason, label) => {
+                output.insert(0, Stored::text(&reason.name().into()));
+                result_class = label;
+            }
+            Outcome::Returned(value, label) => {
+                output.insert(2, value);
+                result_class = label;
+            }
+        }
+        let fields = BTreeMap::from([
+            (0, Stored::Bytes(self.instance.to_vec())),
+            (1, Stored::Bytes(self.id.to_vec())),
+            (2, Stored::Bytes(self.id.to_vec())),
+            (3, Stored::Int(i64::from(class))),
+            (4, Stored::Int(i64::from(self.depth))),
+            (
+                5,
+                Stored::Bytes(self.request.map_or_else(Vec::new, |id| id.to_vec())),
+            ),
+            (6, Stored::Int(self.time)),
+            (7, Stored::Bytes(self.actor.to_vec())),
+            (8, Stored::Int(i64::from(!pending))),
+            (11, Stored::Record(output)),
+        ]);
+        Row {
+            id: self.id,
+            owner: self.owner,
+            partition: self.partition,
+            issuer: None,
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            labels: RowLabels {
+                declared: class,
+                derived: class,
+                integrity: class,
+                existence: class,
+                link: class,
+            },
+            field_labels: fields
+                .keys()
+                .map(|&field| (field, if field == 11 { result_class } else { class }))
+                .collect(),
+            fields,
+            reference_labels: Default::default(),
+            visibility: indexes.into_iter().map(|index| (index, class)).collect(),
+        }
+    }
+}
+
+/// The value and label that a `once` call reads after its handler ran. An
+/// agent run has none until its response arrives.
+pub fn returned(
+    plan: &ExecutablePlan,
+    rule: RuleId,
+    run: &Run,
+    labels: &mut LabelDictionary,
+) -> Result<Option<(Stored, TimedLabel)>, Refusal> {
+    let definition = &plan.rules[&rule];
+    let RulePrincipal::Writer {
+        agent: false,
+        output,
+        ..
+    } = definition.principal
+    else {
+        return Ok(None);
+    };
+    let ty = member(plan, output, 2)?;
+    let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
+    let handler = &plan.handlers[&definition.handler];
+    let result = if matches!(plan.types[handler.result.0 as usize], TypeDef::Unit)
+        && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
+    {
+        Stored::Bool(true)
+    } else {
+        crate::client::encode_field(plan, ty, value)?
+    };
+    let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+    let label = labels
+        .join_ids(&label, &run.branch_label)
+        .map_err(|_| Refusal::Refused)?;
+    Ok(Some((result, label)))
+}
+
+/// Completes the marker row of an agent run. `answer` is the text that the
+/// harness returned, and `schema` is the one that the request stated.
+pub fn answer(
+    plan: &ExecutablePlan,
+    output: TypeId,
+    schema: &serde_json::Value,
+    answer: Option<&[u8]>,
+    row: &mut Row,
+) -> Result<(), Refusal> {
+    let ty = member(plan, output, 3)?;
+    let Some(Stored::Record(value)) = row.fields.get_mut(&11) else {
+        return Err(Refusal::InvalidInput);
+    };
+    let label = LabelDictionary::new().public();
+    let decoded = answer.and_then(|bytes| {
+        let text = Text::from_index_key(bytes).ok()?;
+        let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
+        let result = native::decode(schema, &json, &label)?;
+        crate::client::encode_field(plan, ty, &Datum::new(result, label.clone())).ok()
+    });
+    value.insert(1, Stored::Bool(false));
+    match decoded {
+        Some(result) => value.insert(3, result),
+        None => value.insert(0, Stored::text(&"Agent request failed".into())),
+    };
+    row.fields.insert(8, Stored::Int(1));
+    Ok(())
+}
+
+fn member(plan: &ExecutablePlan, output: TypeId, field: u32) -> Result<TypeId, Refusal> {
+    match &plan.types[output.0 as usize] {
+        TypeDef::Record { fields } => fields.get(&field).map(|f| f.ty),
+        _ => None,
+    }
+    .ok_or(Refusal::InvalidInput)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_allowance_renews_at_the_next_interval() {
+        let budget = RuleBudget {
+            fuel: 1,
+            effects: 2,
+            interval_seconds: 30,
+        };
+        let allowance = Allowance::at(&budget, 95_000);
+        assert!(!allowance.covers(89_999));
+        assert!(allowance.covers(90_000));
+        assert!(allowance.covers(119_999));
+        assert!(!allowance.covers(120_000));
+        assert!(allowance.permits(1));
+        assert!(!allowance.permits(2));
+        assert_eq!(allowance.renews_at(), 120_000);
+    }
+}

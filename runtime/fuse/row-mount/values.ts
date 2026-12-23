@@ -3,6 +3,7 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { parseAddressStrict } from "@commonfabric/client/address";
 import {
+  admitsNull,
   besideNull,
   FrameWriter,
   type InterfaceField,
@@ -116,7 +117,7 @@ export function argumentsFor(type: StructuralType, input: unknown) {
         }
         break;
       case "optional":
-        if (v === null) return w.u8(0);
+        if (v === null && !admitsNull(t.element)) return w.u8(0);
         w.u8(26);
         return write(t.element, v);
       case "union": {

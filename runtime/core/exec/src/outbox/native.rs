@@ -483,8 +483,14 @@ fn bounded(root: &Json) -> Option<()> {
 fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     if let Some(cases) = schema.get("anyOf") {
         let cases = cases.as_array()?;
+        let nullable = cases.first()?["type"] == "null";
         for (tag, case) in cases.iter().enumerate() {
-            if let Some(data) = primitive(case, v) {
+            let data = if nullable {
+                decode_value(case, v, label)
+            } else {
+                primitive(case, v)
+            };
+            if let Some(data) = data {
                 return Some(if cases.len() == 1 {
                     data
                 } else {
@@ -508,7 +514,7 @@ fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
                     .position(|item| item == v)? as u32,
             )
         }
-        "number" | "string" | "boolean" => primitive(schema, v)?,
+        "number" | "string" | "boolean" | "null" => primitive(schema, v)?,
         "array" => Value::Array(
             v.as_array()?
                 .iter()
@@ -550,6 +556,7 @@ fn primitive(schema: &Json, v: &Json) -> Option<Value> {
         "number" => Value::Number(Number::new(v.as_f64()?)),
         "string" => Value::Text(v.as_str()?.into()),
         "boolean" => Value::Bool(v.as_bool()?),
+        "null" if v.is_null() => Value::Null,
         _ => return None,
     })
 }
@@ -560,6 +567,7 @@ pub fn encode_data(schema: &Json, data: &Datum) -> Option<Json> {
         Value::Number(n) => Json::Number(serde_json::Number::from_f64(f64::from_bits(n.bits()))?),
         Value::Text(s) => json!(String::from_utf16(&s.to_utf16()).ok()?),
         Value::Bool(b) => json!(b),
+        Value::Null => Json::Null,
         Value::Enum(n) => schema.get("enum")?.get(*n as usize)?.clone(),
         Value::Union { tag, payload } => {
             encode_data(schema.get("anyOf")?.get(*tag as usize)?, payload)?
