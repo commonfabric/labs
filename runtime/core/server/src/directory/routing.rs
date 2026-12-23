@@ -3273,9 +3273,11 @@ impl Shared {
             .as_deref()
             .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
         let _use = self.authority.read().expect("authority turn");
-        // The source can change while the rules wait for a turn. The later
-        // change has a writer of its own.
-        let current = turn.current && !self.catalog.superseded(&turn.cause)?;
+        // The source can change while the rules wait for a turn. They then run
+        // for the later change, if its writer may write here.
+        let later = self.catalog.later_writers(&turn.cause)?;
+        let mut later = later.iter().map(|writer| live.core.role(writer.actor));
+        let current = turn.current && !later.any(|role| role.is_some_and(Role::can_write));
         let (live, retry, busy) =
             live.fire_space_issues(&turn.cause, peer, current, held, &self.policy)?;
         if let Some(at) = retry
@@ -3349,6 +3351,10 @@ impl Shared {
                             refusal,
                             crate::interconnect::GateRefusal::GateClosed { current: None }
                         );
+                        // For a rule, a space that has left is unavailable.
+                        if closed_unknown && space != id && cause.is_some() {
+                            continue;
+                        }
                         if closed_unknown && directory.has_departed(space) {
                             return Err(Departed);
                         }
@@ -13857,11 +13863,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
+            Self::install_seeded(directory, peer, 3, code, edit).await
+        }
+
+        async fn install_seeded(
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            seed: u8,
+            code: &str,
+            edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
+        ) -> HostResult<Self> {
             use commonfabric_core_compiler::{
                 CompileRequest, CompileResponse, LockMode, compile_in_process,
             };
             use commonfabric_core_ir::plan;
-            let (id, _) = create_space(directory, peer)?;
+            let (id, _) = create_seeded(directory, peer, seed)?;
             let request = CompileRequest {
                 entry: "main.tsx".into(),
                 modules: [("main.tsx".into(), code.into())].into(),
@@ -14676,14 +14692,26 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// Changes a board while other work has its turn, so that the rule of a
-    /// space that watches the board cannot read it. With `later`, a second
-    /// person changes the board too before that work ends. Returns for whom the
-    /// rule ran while the board had no turn to give, and after that.
-    async fn rule_over_busy_board(later: bool) -> HostResult<[Vec<&'static str>; 2]> {
+    /// What happens while a rule waits for the turn of another space.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// A second person changes the board that the rule watches. In the
+        /// space of the rule, this person has the role given here.
+        Change(Role),
+        /// The board is free. The rule's handler reads another space.
+        HandlerReads,
+        /// The rule's space also refers to a space, which leaves the server.
+        Departure,
+    }
+
+    /// Changes a board that the rule of another space watches, while other work
+    /// has the turn of a space that the rule or its handler needs. Returns for
+    /// whom the rule ran before that turn was free, and after.
+    async fn rule_over_occupied_space(case: Meanwhile) -> HostResult<[Vec<&'static str>; 2]> {
         use super::super::catalog::EdgeKind;
         use commonfabric_core_protocol::argument::Argument;
-        use commonfabric_core_store::{members::Subject, schema::Value};
+        use commonfabric_core_store::{binding::ParkedRead, members::Subject, schema::Value};
         let board = r#"
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {n:Default<number,0>}
@@ -14692,71 +14720,114 @@ export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         let watcher = r#"
 import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
-interface State {board?:Board; ran:Default<boolean,false>}
+interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; ran:Default<boolean,false>}
 const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
-const note=handler<{n:number},State>((_,s)=>{s.ran=true;});
+const refer=handler<{board:Board},State>(({board},s)=>{s.other=board;});
+const append=handler<{board:Board},State>(({board},s)=>{s.list.push({to:board});});
+const note=handler<{n:number},State>((_,s)=>{
+ const to=s.list.at(0)?.to;
+ s.ran=to===undefined||to.n===0;
+});
 export const Watcher=pattern((s:PatternState<State>)=>{
  const {board}=s;
  const send=note(s);
  const event=board!==undefined&&board.n>0?{n:board.n}:undefined;
- return {connect:connect(s),send,pending:once(send,event,board!==undefined?board.n:0).pending};
+ return {connect:connect(s),refer:refer(s),append:append(s),send,
+ pending:once(send,event,board!==undefined?board.n:0).pending};
 });"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        for seed in [3, 5, 6] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            gate.table.open(&crate::auth::did(&key.did().digest()), 1);
+        }
         let policy = super::super::CreationPolicy {
-            default: Some(1),
+            default: Some(4),
             ..Default::default()
         };
-        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
         let shared = &directory.shared;
-        let board = RuleSpace::install(&directory, &first, board, |_| {}).await?;
-        let watcher = RuleSpace::install(&directory, &first, watcher, |_| {}).await?;
-        for space in [&board, &watcher] {
+        let watcher = RuleSpace::install_seeded(&directory, &first, 3, watcher, |_| {}).await?;
+        let other = RuleSpace::install_seeded(&directory, &first, 5, board, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &first, 6, board, |_| {}).await?;
+        let file = |space: &RuleSpace| {
             let path = super::super::sharded_path(&dir.path().join("data"), space.id);
-            let mut store = Store::open(path.join("space.sqlite"))?;
-            let member = Subject::Principal(second.session.principal);
-            store.set_member(member, Some(Role::Writer))?;
+            path.join("space.sqlite")
+        };
+        let writes = match case {
+            Meanwhile::Change(role) => role,
+            _ => Role::Writer,
+        };
+        for (space, role) in [
+            (&board, Role::Writer),
+            (&other, Role::Writer),
+            (&watcher, writes),
+        ] {
+            let mut store = Store::open(file(space))?;
+            store.set_member(Subject::Principal(second.session.principal), Some(role))?;
             store.park()?;
         }
         let mut turn = shared.turn(watcher.id).await.unwrap();
         turn.slot.wake(shared, watcher.id)?;
-        let reference = Argument::ExternalInstance {
-            space: board.id,
-            instance: board.instance,
-        };
-        watcher.submit_with(shared, &mut turn, (1, &first), "connect", Some(reference))?;
+        let links = [
+            Some(("connect", &board)),
+            match case {
+                Meanwhile::HandlerReads => Some(("append", &other)),
+                Meanwhile::Departure => Some(("refer", &other)),
+                _ => None,
+            },
+        ];
+        for (n, (verb, to)) in (1..).zip(links.into_iter().flatten()) {
+            let reference = Argument::ExternalInstance {
+                space: to.id,
+                instance: to.instance,
+            };
+            watcher.submit_with(shared, &mut turn, (n, &first), verb, Some(reference))?;
+        }
         drop(turn);
         let watches = BTreeMap::from([(board.id, EdgeKind::RuleTrigger)]);
         shared.catalog.replace_views(watcher.id, &watches)?;
         let marker = watcher.key(watcher.plan.rules.keys().next().unwrap().0);
         let people = [(&first, "first"), (&second, "second")]
             .map(|(peer, name)| (Value::Bytes(peer.session.principal.0.to_vec()), name));
-        // The rule's own turn can be taken while it waits for the board.
-        let path = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+        // The rule can have the turn of its own space while it waits.
         let writers = || -> HostResult<Vec<&'static str>> {
-            let read = binding::ParkedRead::open(path.join("space.sqlite"))?;
+            let read = ParkedRead::open(file(&watcher))?;
             let rows = read.snapshot().scan_relation(marker)?;
             let writer = |id: &Value| people.iter().find(|(person, _)| person == id).unwrap().1;
             Ok(rows.iter().map(|row| writer(&row.fields[&7])).collect())
         };
 
+        let mut occupied = shared.turn(other.id).await.unwrap();
         let mut turn = shared.turn(board.id).await.unwrap();
         turn.slot.wake(shared, board.id)?;
-        let mut change = |n, peer: &Arc<Peer>| -> HostResult<Arc<CancellationToken>> {
-            board.submit(shared, &mut turn, n, peer, "add")?;
+        let change = |turn: &mut Turn, n, peer: &Arc<Peer>| -> HostResult<_> {
+            board.submit(shared, turn, n, peer, "add")?;
             shared.invalidate_from(board.id, Some(RuleCause::session(peer)))?;
             Ok(shared.waves.lock().unwrap().reserved[&watcher.id].clone())
         };
-        let mut wave = change(2, &first)?;
+        let mut wave = change(&mut turn, 7, &first)?;
+        if matches!(case, Meanwhile::HandlerReads | Meanwhile::Departure) {
+            std::mem::swap(&mut turn, &mut occupied);
+        }
+        drop(occupied);
         tokio::select! {
             _ = shared.awaiting_source.notified() => (),
-            _ = wave.cancelled() => panic!("The rule did not wait for the board"),
+            _ = wave.cancelled() => panic!("The rule did not wait"),
         }
         let before = writers()?;
-        if later {
-            wave = change(3, &second)?;
+        match case {
+            Meanwhile::Change(_) => wave = change(&mut turn, 8, &second)?,
+            Meanwhile::Departure => {
+                let name = crate::auth::did(&other.id);
+                gate.table.seal(&name);
+                gate.table.forget(&name);
+                gate.set_location(&name, crate::interconnect::SpaceLocation::Elsewhere);
+            }
+            _ => (),
         }
         drop(turn);
         wave.cancelled().await;
@@ -14766,16 +14837,36 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         Ok([before, after])
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() -> HostResult<()> {
-        assert_eq!(rule_over_busy_board(false).await?, [vec![], vec!["first"]]);
+    async fn check_occupied_space(case: Meanwhile, ran_for: &'static str) -> HostResult<()> {
+        let limit = std::time::Duration::from_secs(60);
+        let runs = tokio::time::timeout(limit, rule_over_occupied_space(case)).await??;
+        assert_eq!(runs, [vec![], vec![ran_for]]);
         Ok(())
     }
 
     #[tokio::test]
+    async fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() -> HostResult<()> {
+        check_occupied_space(Meanwhile::Nothing, "first").await
+    }
+
+    #[tokio::test]
+    async fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() -> HostResult<()> {
+        check_occupied_space(Meanwhile::HandlerReads, "first").await
+    }
+
+    #[tokio::test]
     async fn a_rule_that_waited_runs_for_the_person_who_made_the_last_change() -> HostResult<()> {
-        assert_eq!(rule_over_busy_board(true).await?, [vec![], vec!["second"]]);
-        Ok(())
+        check_occupied_space(Meanwhile::Change(Role::Writer), "second").await
+    }
+
+    #[tokio::test]
+    async fn a_later_change_by_a_reader_does_not_take_the_place_of_a_rule() -> HostResult<()> {
+        check_occupied_space(Meanwhile::Change(Role::Reader), "first").await
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_when_a_space_that_it_waited_for_has_left() -> HostResult<()> {
+        check_occupied_space(Meanwhile::Departure, "first").await
     }
 
     async fn check_local_retry(case: LocalRetry) -> HostResult<()> {

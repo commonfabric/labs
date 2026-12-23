@@ -788,11 +788,13 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   asked for the evaluation, the record of that request says that it failed.
   An input that is pending or syncing (VIEW-80), or a wish without a match, is
   not a failure: the rule waits for it. Where a change of another space asked
-  for the evaluation, a space that the rule reads and that is occupied with
-  other work is not a failure either. The rule is evaluated again once that
-  space is free, for the same writer. If the changed space has by then a later
-  change for which the rule has to run, only the evaluation for the later one
-  takes place.
+  for the evaluation, a space that the rule or its handler reads and that is
+  occupied with other work is not a failure either. The rule is evaluated again
+  once that space is free, for the same writer. If the changed space has by then
+  a later change for which the rule has to run, only the evaluation for the
+  later one takes place, provided that its writer may write in the space of the
+  rule. A space that leaves the server in the meantime is unavailable to the
+  rule, which still runs.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without
@@ -1004,8 +1006,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   evaluation says that it failed. Two such commits give one report, which
   names the bound, and another rule of the same plan still fires. A rule
   whose source is occupied when the source changes fires once the source is
-  free. Where a second person has changed the source by then, the rule fires
-  as that person alone.
+  free, and so does one whose handler reads an occupied space. Where a second
+  person has changed the source by then, the rule fires as that person alone,
+  unless that person may not write there. A space that leaves the server while
+  the rule waits does not stop the rule.
 - **T-VIEW-16. Counts are real.** The counts a read reports equal those of
   instrumentation at the store's binding. A read after a wake counts every
   row it decoded.

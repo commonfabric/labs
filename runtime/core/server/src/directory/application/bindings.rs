@@ -292,45 +292,56 @@ impl Live {
         id: [u8; 32],
         dependencies: &mut BTreeSet<[u8; 32]>,
     ) -> Option<String> {
-        use commonfabric_core_abi::resolve::Resolved;
-        use commonfabric_core_address::{Address, Entity};
         dependencies.insert(id);
-        let remote;
-        let (live, id) = if let Some(target) = self
+        let Some(target) = self
             .reader
             .borrow_mut()
             .read(|s| s.external_instance(Id::from_bytes(id)))
             .ok()?
-        {
-            if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
-                return None;
-            }
-            dependencies.insert(target.space);
-            let directory = self.application.directory.upgrade()?;
-            if directory.elsewhere(target.space) {
-                // The address cache keeps the cut that showed the target.
-                return self
-                    .application
-                    .observed
-                    .borrow()
-                    .contains_key(&target.space)
-                    .then(|| self.application.remote.borrow().address(peer, &target))
-                    .flatten();
-            }
-            remote = self.source(target.space)?;
-            (remote.slot.live.as_deref()?, *target.instance.as_bytes())
-        } else {
-            (self, id)
+        else {
+            return self.instance_address(peer, id);
         };
-        let role = peer.access(live).filter(|r| r.can_read())?;
+        if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
+            return None;
+        }
+        dependencies.insert(target.space);
+        let directory = self.application.directory.upgrade()?;
+        if directory.elsewhere(target.space) {
+            // The address cache keeps the cut that showed the target.
+            return self
+                .application
+                .observed
+                .borrow()
+                .contains_key(&target.space)
+                .then(|| self.application.remote.borrow().address(peer, &target))
+                .flatten();
+        }
+        let (turn, reserved) = self.acquire_source(target.space)?;
+        let address = self.observe(target.space).and_then(|_| {
+            let live = turn.slot.live.as_deref()?;
+            live.instance_address(peer, *target.instance.as_bytes())
+        });
+        // Another read of this refresh can need the same turn.
+        if reserved {
+            let mut sources = self.application.sources.borrow_mut();
+            sources.insert(target.space, turn);
+        }
+        address
+    }
+
+    /// The address of an instance in this space, if the peer may read it.
+    fn instance_address(&self, peer: &Peer, id: [u8; 32]) -> Option<String> {
+        use commonfabric_core_abi::resolve::Resolved;
+        use commonfabric_core_address::{Address, Entity};
+        let role = peer.access(self).filter(|r| r.can_read())?;
         let address = Address::new(
             peer.authority.clone(),
-            Some(did(&live.core.space_id())),
+            Some(did(&self.core.space_id())),
             Some(Entity::Row(id)),
             vec![],
         )
         .ok()?;
-        let Resolved::Found { canonical, .. } = live.resolve(role, &address, peer, None)? else {
+        let Resolved::Found { canonical, .. } = self.resolve(role, &address, peer, None)? else {
             return None;
         };
         Some(canonical)

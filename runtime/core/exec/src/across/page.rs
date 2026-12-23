@@ -753,6 +753,7 @@ impl<'a> Analysis<'a> {
             def,
             used,
             conditions: vec![],
+            repeated: BTreeSet::new(),
             frames: vec![],
             writes: vec![],
             calls: vec![],
@@ -1797,6 +1798,8 @@ struct Walk<'a, 'b> {
     used: &'b Contents,
     /// What each condition in the handler is made from.
     conditions: Vec<Contents>,
+    /// The conditions that can turn out differently in each turn of a loop.
+    repeated: BTreeSet<usize>,
     /// The operations around the current block, below the handler itself.
     frames: Vec<Frame>,
     writes: Vec<Write>,
@@ -1882,38 +1885,47 @@ impl Walk<'_, '_> {
     /// [`Analysis::stores`].
     fn contents(&self, write: &Write, called: &BTreeSet<InputId>) -> Contents {
         let mut contents = write.value.clone();
-        let mut add = |condition: &usize, shown: &dyn Fn(&Sending) -> bool| {
+        let mut add = |condition: &usize, shown: &dyn Fn(&Sending, bool) -> bool| {
             let mut condition = self.conditions[*condition].clone();
-            for call in write.calls.iter().filter(|call| shown(call)) {
-                condition.references.remove(&call.instance);
-                if called.contains(&call.instance) {
+            for call in &write.calls {
+                if shown(call, false) {
+                    condition.references.remove(&call.instance);
+                }
+                if called.contains(&call.instance) && shown(call, true) {
                     condition.exports.remove(&call.instance);
                 }
             }
             contents.add(&condition);
         };
         for cause in write.causes.keys() {
-            add(cause, &|call| self.shows(call, *cause));
+            add(cause, &|call, exports| self.shows(call, *cause, exports));
         }
         // A fault undoes the write and the call.
-        self.faults.iter().for_each(|fault| add(fault, &|_| true));
+        self.faults
+            .iter()
+            .for_each(|fault| add(fault, &|_, _| true));
         contents
     }
 
     /// Whether `call` shows how the condition `cause` turned out. It does not
-    /// if the handler can call the same instance after another outcome.
-    fn shows(&self, call: &Sending, cause: usize) -> bool {
+    /// if the handler can call the same instance after another outcome. For
+    /// what the instance `exports`, that includes calls through other inputs,
+    /// which can name the same instance, and other turns of a loop.
+    fn shows(&self, call: &Sending, cause: usize, exports: bool) -> bool {
+        if exports && self.repeated.contains(&cause) {
+            return false;
+        }
         let Some(side) = call.causes.get(&cause) else {
             return false;
         };
         let steps = self.calls.len() + call.causes.len();
         self.analysis.steps.charge(steps)
             && self.calls.iter().all(|(instance, causes)| {
-                instance.is_some_and(|instance| instance != call.instance)
+                !exports && instance.is_some_and(|instance| instance != call.instance)
                     || causes.get(&cause) == Some(side)
                     // An earlier condition decides which of the two can run.
                     || call.causes.range(..cause).any(|(earlier, side)| {
-                        matches!(
+                        !self.repeated.contains(earlier) && matches!(
                             (side, causes.get(earlier)),
                             (Side::Block(one), Some(Side::Block(other))) if one != other
                         )
@@ -2101,8 +2113,12 @@ impl Walk<'_, '_> {
     }
 
     fn condition(&mut self, contents: Contents) -> usize {
+        let condition = self.conditions.len();
         self.conditions.push(contents);
-        self.conditions.len() - 1
+        if self.frames.iter().any(|frame| frame.turn.is_some()) {
+            self.repeated.insert(condition);
+        }
+        condition
     }
 
     fn instruction(
@@ -2234,6 +2250,7 @@ impl Walk<'_, '_> {
         calls: &[Sending],
     ) -> Option<Outcome> {
         let first = self.condition(Contents::default());
+        self.repeated.insert(first);
         let mut causes = causes.clone();
         causes.insert(first, Side::Block(0));
         self.frames.push(Frame {

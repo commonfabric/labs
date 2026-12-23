@@ -735,6 +735,33 @@ fn a_draft_can_show_that_the_handler_made_a_call() {
             ),
             true,
         ),
+        // The other input can name the same board.
+        (
+            format!(
+                r#"{needs} if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; }}
+                else s.main.post({{text:"x"}});"#
+            ),
+            true,
+        ),
+        // The draft shows in which turn of the loop the call was made.
+        (
+            format!(
+                r#"{needs} for (const n of [1,2,3])
+                    if (board.n===n) {{ board.post({{text:"x"}}); s.draft=`${{n}}`; }}"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"{needs} let sent=false;
+                for (const n of [1,2]) {{
+                    if (n===1) {{
+                        if (board.n>9) {{ board.post({{text:"x"}}); s.draft="full"; sent=true; }}
+                    }} else if (!sent) board.post({{text:"x"}});
+                }}"#
+            ),
+            true,
+        ),
         // The exports decide more than whether the handler makes the call.
         (
             format!(
