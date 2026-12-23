@@ -3785,6 +3785,8 @@ struct Response {
 impl Response {
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
+    // One transaction writes an answer with its event, and one writes a
+    // request with its batch, so every error here means a damaged store.
     fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
@@ -3806,24 +3808,32 @@ impl Response {
             {
                 return Err("Mismatched effect response".into());
             }
-            let origin = reader
-                .read(|s| {
-                    commonfabric_core_store::log::read_batch(
-                        s,
-                        s.image_positions()?.generation,
-                        request.batch,
-                    )
-                })?
-                .ok_or("Missing effect batch")?;
-            let [source] = origin.events.as_slice() else {
-                return Err("Ambiguous effect batch".into());
+            let (origin, floor) = reader.read(|s| {
+                use commonfabric_core_store::log::{history_floor, read_batch};
+                let generation = s.image_positions()?.generation;
+                let origin = read_batch(s, generation, request.batch)?;
+                Ok((origin, history_floor(s)?))
+            })?;
+            let plan_hash = match origin {
+                Some(origin) => {
+                    // `prepare_setter` admits no edit in a plan with effects,
+                    // so a batch that sends a request holds a single event.
+                    let [source] = origin.events.as_slice() else {
+                        return Err("Ambiguous effect batch".into());
+                    };
+                    if !source.outcome.applied()
+                        || source.principal != request.principal.0
+                        || !source.target.starts_with(&target.instance)
+                    {
+                        return Err("Invalid effect origin".into());
+                    }
+                    source.plan_hash
+                }
+                // Without its origin the answer has no plan to run in. No plan
+                // has this hash, so the answer is refused and settles alone.
+                None if request.batch < floor => [0; 32],
+                None => return Err("Missing effect batch".into()),
             };
-            if !source.outcome.applied()
-                || source.principal != request.principal.0
-                || !source.target.starts_with(&target.instance)
-            {
-                return Err("Invalid effect origin".into());
-            }
             let mut random_seed = [0; 32];
             getrandom::fill(&mut random_seed)?;
             let queued = QueuedEvent {
@@ -3831,7 +3841,7 @@ impl Response {
                 principal: event.principal().0,
                 target: target.encode(),
                 retry_key: None,
-                plan_hash: source.plan_hash,
+                plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
                 admitted_at_ms: (now() / 1000 * 1000) as i64,

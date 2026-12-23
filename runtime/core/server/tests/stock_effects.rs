@@ -35,13 +35,16 @@ use commonfabric_core_server::{
         OutboxDispatcher,
         http::{HttpRequest, HttpResponse},
     },
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
+    protocol::{
+        ClientMessage, FrameMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage,
+        ViewWindow,
+    },
 };
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{SourceFiles, SourcePlan, Store},
     events::{PrincipalId, pending_internal},
     labels::{Grant, LabelStore},
-    log::read_batch,
+    log::{read_batch, trim_batch_log},
     members::{Role, Subject},
     outbox::{Failure, OutboxResponse},
     schema::{RelationKey, Value as Stored},
@@ -1242,6 +1245,258 @@ async fn branch_effect(granted: bool) {
     let row = verify(&data, &sink, 0, true);
     assert!(delta.windows(32).any(|v| v == row));
 }
+/// A page whose title a live text field sets, and an action that can send a
+/// request.
+const LETTER: &str = r#"
+import {pattern,handler,fetch,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={title:Default<string,"Room">;sent:Default<number,0>};
+const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const send=handler<void,Pick<State,"sent">>((_,s)=>{
+  s.sent=s.sent+1;
+  fetch({sink:"delivery",method:"POST",url:"/write",body:"one"});
+});
+export const Letter=pattern((s:PatternState<State>)=>({
+  edit:edit(s),send:send(s),title:s.title,sent:s.sent
+}));"#;
+
+/// Joins a text edit to the action, as a client may for a person who types
+/// and then acts at once. Returns the outcomes and the space's batch count.
+async fn act_after_typing(source: &str) -> (Vec<Outcome>, u64) {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_identity::sha256;
+    use commonfabric_core_protocol::interaction as wire;
+
+    let result = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sink = Sink::new().await;
+    let effect = plan.effects.keys().next().copied().unwrap_or(EffectId(1));
+    let hash = directory_plan(root, &sink, &plan, None);
+    let mut effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
+    effects[0]["bindings"][0]["effect"] = json!(effect.0);
+    connectors::deployment(root, effects);
+    let (child, addr) = binary(root).await;
+    let (space, instance) = create_plan_root(addr, 10, plan.header.lineage).await;
+    drop(child);
+    let file = sharded_path(&root.join("spaces/data"), space).join("space.sqlite");
+    let mut store = Store::open(&file).unwrap();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: lock.to_json().unwrap().into_bytes(),
+    };
+    let saved = SourcePlan {
+        plan: &plan,
+        entry: &files.entry,
+        export: "Letter",
+        debug: None,
+    };
+    store
+        .install_plans_with_source(&[saved], &files.record("compiler").unwrap(), Some(&files))
+        .unwrap();
+    install_grant(&mut store, true);
+    store.park().unwrap();
+
+    let (child, addr) = binary(root).await;
+    let view = lock.views.active["entry#Letter.title"];
+    let (mut author, session) = signed_view(addr, 10, hash, 1, view).await;
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let target = |name| wire::Target {
+        instance,
+        handler: lock.exports.active[&format!("verb:entry#Letter.{name}")],
+        owning_row: None,
+    };
+    let edit = wire::ReplayBurst {
+        burst_id: [2; 16],
+        after_burst_id: None,
+        target: target("edit"),
+        plan_hash: hash.0,
+        created_at_ms: time,
+        coalesced_argument: arguments(&[(0, Stored::text(&"Typed".into()))].into()).unwrap(),
+    };
+    let mut send = wire::Signed {
+        request_id: 90,
+        session_slot: session.session_slot,
+        space: key(10).public_key().to_vec(),
+        signature: vec![],
+        body: wire::Body::Invoke(wire::Invocation {
+            client_event_id: vec![3; 32],
+            event_seq: 1,
+            created_at_ms: time,
+            branch: None,
+            action: wire::Action::Event(Box::new(wire::Event {
+                target: target("send"),
+                plan_hash: hash.0,
+                arguments: arguments(&Default::default()).unwrap(),
+                authority: wire::Authority::Ordinary,
+                dependencies: vec![],
+                session_scope_values: vec![],
+                sealed_burst: Some(wire::SealedBurst::Replay(edit)),
+                after_burst_id: None,
+            })),
+        }),
+    };
+    send.signature = key(1)
+        .try_sign_cose(&send.payload(session.session_anchor, None, sha256).unwrap())
+        .unwrap()
+        .to_vec();
+    let reply = exchange(&mut author, send.encode().unwrap()).await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    drop((author, child));
+    let store = Store::open(&file).unwrap();
+    let head = store.reader().unwrap().read(|s| s.image_positions());
+    let outcomes = frame.outcomes.into_iter().map(|o| o.kind).collect();
+    (outcomes, head.unwrap().batch)
+}
+
+#[tokio::test]
+async fn an_edit_never_shares_a_batch_with_an_action_that_can_send_a_request() {
+    timeout(LIMIT * 4, async {
+        let request = LETTER.lines().find(|l| l.contains("fetch({")).unwrap();
+        let (outcomes, batches) = act_after_typing(&LETTER.replace(request, "")).await;
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [Outcome::Committed { .. }, Outcome::Committed { .. }]
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(batches, 1);
+
+        let (outcomes, batches) = act_after_typing(LETTER).await;
+        assert!(
+            matches!(outcomes.as_slice(), [Outcome::Refused { reason }]
+                if reason.class() == ReasonClass::Invalid),
+            "{outcomes:?}"
+        );
+        assert_eq!(batches, 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// Holds two requests while `trim` shortens the stopped space's history, then
+/// answers both after a restart and expects `applied` of the answers to run.
+async fn answer_after(trim: impl FnOnce(Store) -> Store, applied: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut sink = Sink::new().await;
+    let hash = directory_config(root, &sink);
+    let (child, addr) = binary(root).await;
+    let (space, entity) = create_root(addr, 10).await;
+    drop(child);
+    let data = sharded_path(&root.join("spaces/data"), space);
+    let mut store = Store::open(data.join("space.sqlite")).unwrap();
+    install_grant(&mut store, true);
+    let neighbor = PrincipalId(key(2).did().to_bytes());
+    store
+        .set_member(Subject::Principal(neighbor), Some(Role::Writer))
+        .unwrap();
+    store.park().unwrap();
+
+    let (child, addr) = binary(root).await;
+    let mut owner = directory_event(addr, space, entity, hash, true).await;
+    let first = sink.accept().await;
+    send_event(&mut owner, 10, hash, &[8; 32]).await;
+    let sent = outcome(&mut owner, &[8; 32]).await;
+    assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");
+    let second = sink.accept().await;
+    drop(child);
+    drop((owner, first, second));
+    let store = trim(Store::open(data.join("space.sqlite")).unwrap());
+    store.park().unwrap();
+
+    fs::write(
+        root.join("spaces/parking.json"),
+        r#"{"idle_ms":0,"sweep_ms":10}"#,
+    )
+    .unwrap();
+    let (child, addr) = binary(root).await;
+    let (mut neighbor, _) = subscription(
+        signed_socket(addr, 2).await,
+        space.to_vec(),
+        entity.to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
+    for _ in 0..2 {
+        Sink::reply(sink.accept().await).await;
+    }
+    assert_eq!((sink.attempts.len(), sink.keys.len()), (4, 2));
+    // Another member sees each answer that runs and can still act.
+    for _ in 0..applied {
+        settled(&mut neighbor).await;
+    }
+    send_event(&mut neighbor, 10, hash, &[9; 32]).await;
+    let ungranted = outcome(&mut neighbor, &[9; 32]).await;
+    assert!(
+        matches!(&ungranted, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{ungranted:?}"
+    );
+    drop(neighbor);
+    wait_for_park(&data).await;
+    drop(child);
+
+    let store = Store::open(data.join("space.sqlite")).unwrap();
+    let relation = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: fixture::REL,
+    };
+    let (pending, rows) = store
+        .reader()
+        .unwrap()
+        .read(|s| Ok((pending_internal(s)?, s.scan_relation(relation)?)))
+        .unwrap();
+    assert!(pending.is_empty());
+    let answers = rows.iter().filter(|r| r.fields[&0] == Stored::Int(0));
+    assert_eq!((rows.len(), answers.count()), (2 + applied, applied));
+}
+
+#[tokio::test]
+async fn an_answer_runs_after_the_history_window_has_passed_its_request() {
+    use commonfabric_core_exec::space_instance::SpaceInstance;
+    let expire = |store| {
+        let mut space = SpaceInstance::open(store, false).unwrap();
+        for _ in 0..4 {
+            space.retain_outcomes(i64::MAX, 0).unwrap();
+        }
+        space.into_store().unwrap()
+    };
+    timeout(LIMIT * 4, answer_after(expire, 2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_whose_request_left_the_history_is_refused_alone() {
+    let trim = |mut store| {
+        while trim_batch_log(&mut store, 2).unwrap() < 2 {}
+        store
+    };
+    timeout(LIMIT * 4, answer_after(trim, 1)).await.unwrap();
+}
+
 async fn settled(socket: &mut Socket) -> Vec<u8> {
     let ServerMessage::Frame(frame) = receive(socket).await else {
         panic!("Missing receiver frame")
