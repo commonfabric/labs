@@ -1328,7 +1328,10 @@ impl<'a> Lower<'a, '_> {
                             nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
-                        let v = self.expr(f, e)?;
+                        let mut v = self.expr(f, e)?;
+                        if self.admits_null(v.ty) {
+                            v = self.absent_if_null(f, v)?;
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
                             hole: p.hole(v, SinkClass::Text),
@@ -1649,14 +1652,19 @@ impl<'a> Lower<'a, '_> {
                         };
                         let mut values = vec![];
                         for item in &array.elements {
-                            values.push(
-                                self.expr(
-                                    f,
-                                    item.as_expression()
-                                        .ok_or_else(|| f.fail("expected a view value"))?,
-                                )?
-                                .id,
-                            );
+                            let item = item
+                                .as_expression()
+                                .ok_or_else(|| f.fail("expected a view value"))?;
+                            let value = self.expr(f, item)?;
+                            if self.admits_null(value.ty) {
+                                return Err(self.graph.error(
+                                    &f.file,
+                                    item.span(),
+                                    "LANG-122",
+                                    "a disclosed value cannot be `null`. Show and disclose a text made from it, as in `const note = row.note === null ? \"none\" : row.note`",
+                                ));
+                            }
+                            values.push(value.id);
                         }
                         choices.disclosed = Some(values);
                         continue;

@@ -651,6 +651,9 @@ impl<'a> Lower<'a, '_> {
             let html = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::HtmlToMarkdown, TypeDef::String, vec![html]));
         }
+        if name == "decode" {
+            return self.decode(f, c, args[0]);
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {

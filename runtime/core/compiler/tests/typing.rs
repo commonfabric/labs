@@ -1292,6 +1292,75 @@ fn json_parse_reads_only_types_that_json_can_write() {
 }
 
 #[test]
+fn decode_reads_an_unknown_value_as_a_written_type() {
+    let prefix = "import {decode, type Principal} from '@commonfabric/pattern-language'; \
+        interface Item { name: string; note?: string } ";
+    let unknown = "Only a value from parsed JSON can have the type `unknown`";
+    let checked = "Check a value of type `unknown` with `decode<Order>(item)`";
+    let absent = "This value of type `unknown` can be absent. Compare it with `undefined` first.";
+    let types = "decode reads booleans, numbers, strings, and arrays";
+    for (body, message) in [
+        (
+            "const r = decode<Item>(x); return r.status === 'fulfilled' ? r.value.name : r.reason",
+            None,
+        ),
+        (
+            "const r = decode<string | null>(x); return r.status === 'rejected' ? r.reason : r.value ?? undefined",
+            None,
+        ),
+        (
+            "const r = decode<unknown[]>(x); return r.status === 'rejected' ? r.reason : JSON.stringify(r.value[0])",
+            None,
+        ),
+        ("return JSON.stringify(x)", None),
+        (
+            "return decode(x)",
+            Some("write the type of the item, as in decode<Order>(item)"),
+        ),
+        ("return decode<Item>('{}')", Some(unknown)),
+        ("return decode<Item>([x])", Some(unknown)),
+        ("return decode<Item>([x].at(0))", Some(absent)),
+        (
+            "const made: unknown = 1; return JSON.stringify(made)",
+            Some(unknown),
+        ),
+        (
+            "const both: unknown[] = [x, 1]; return JSON.stringify(both)",
+            Some(unknown),
+        ),
+        // `??` replaces only an absent value, and `x` is never absent.
+        ("return x ?? 1", None),
+        ("return Boolean(x)", Some(checked)),
+        ("return Boolean([x].at(0))", Some(checked)),
+        (
+            "return decode<unknown | null>(x)",
+            Some("`unknown` covers every value"),
+        ),
+        (
+            "return decode<string | unknown>(x)",
+            Some("`unknown` covers every value"),
+        ),
+        (
+            "const first = [x].at(0); return first === undefined ? 'none' : JSON.stringify(first)",
+            None,
+        ),
+        ("return decode<Principal>(x)", Some(types)),
+        ("return decode<Item | undefined>(x)", Some(types)),
+        ("return decode<bigint>(x)", Some(types)),
+        ("const r = decode<Item>(x); return r.value.name", Some("")),
+    ] {
+        let source = format!("{prefix}function read(x: unknown) {{ {body} }}");
+        match (check(&source), message) {
+            (CompileResponse::Analyzed { .. }, None) => {}
+            (CompileResponse::Rejected(ds), Some(message)) => {
+                assert!(ds[0].message.starts_with(message), "{source}: {ds:?}")
+            }
+            (response, _) => panic!("{source}: {response:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_test_for_the_last_case_keeps_what_is_known_about_the_records_around_it() {
     let source = |body: &str| {
         format!(

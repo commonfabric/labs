@@ -578,9 +578,11 @@ run's inputs and of nothing else.
   the profile, plus a stated amount for each byte of the event's
   arguments. An event can therefore pay for decoding, checking, and
   storing what it carries, and a handler's other work is bounded by the
-  base at every size of event. The time bound of CORE-74 holds for the
-  base, and the time a run takes beyond it is proportional to the bytes
-  the event carries. A read's fuel limit has no such part.
+  base at every size of event. What `JSON.parse` leaves of the amount for a
+  text pays for reading the items that it gives as text (LANG-142). The time
+  bound of CORE-74 holds for the base, and the time a run takes beyond it is
+  proportional to the bytes the event carries. A read's fuel limit has no such
+  part.
 - **CORE-112.** The size limit of a value is the one bound on the length
   of a string. No encoding of an argument, a row, a frame, or a stored
   value has a smaller bound on a string's length, so a string that a

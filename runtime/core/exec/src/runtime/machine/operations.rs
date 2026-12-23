@@ -184,18 +184,23 @@ impl Machine<'_, '_, '_> {
         frame: &Frame<'_>,
         op: LibraryOpId,
         ids: &[ValueId],
-    ) -> Step<Vec<Datum>> {
+    ) -> Step<(Vec<Datum>, u64)> {
         let arguments = self.frozen_args(frame, ids)?;
         self.branch_on()?;
-        if let [text] = arguments.as_slice()
-            && (op == LibraryOpId::JSON_PARSE || op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32)
-        {
-            self.parses(text);
-        }
+        let unspent = match arguments.as_slice() {
+            [text] if matches!(op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_DECODE) => {
+                self.parses(text)
+            }
+            [text] if op.0 == BootstrapLibraryOp::HtmlToMarkdown as u32 => {
+                self.parses(text);
+                0
+            }
+            _ => 0,
+        };
         for argument in &arguments {
             self.inspect(argument, false)?;
         }
-        Ok(arguments)
+        Ok((arguments, unspent))
     }
 
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
@@ -553,7 +558,7 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
                 }
-                let arguments = match self.inspected_args(frame, *op, arguments) {
+                let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
                             && matches!(*kind, FailureKind::Unavailable) =>
@@ -720,7 +725,7 @@ impl Machine<'_, '_, '_> {
                 if op.is_text_field() {
                     return self.text_operation(*op, &arguments);
                 }
-                if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY) {
+                if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(Failure::invalid_plan());
                     };
@@ -733,7 +738,13 @@ impl Machine<'_, '_, '_> {
                         &label,
                         &mut self.fuel,
                     )?;
-                    return self.library_result(value);
+                    let result = self.library_result(value)?;
+                    if let (1.., Some(result)) = (unspent, &result) {
+                        let array = result.mutable.as_ref().map(|cell| cell.borrow());
+                        let value = array.as_ref().map_or(&result.datum, |array| &array.datum);
+                        self.input.pass_on(unspent, value);
+                    }
+                    return Ok(result);
                 }
                 let regex = regex
                     .map(|id| {

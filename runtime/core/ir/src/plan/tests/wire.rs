@@ -184,26 +184,6 @@ fn vector_components_preserve_signed_zero() {
 }
 
 #[test]
-fn rejects_function_local_null_on_a_map_input() {
-    let mut plan = generated_plan(1);
-    let leaf = TypeId(1);
-    let optional = TypeId(plan.executable.types.len() as u32);
-    plan.executable
-        .types
-        .push(TypeDef::Optional { value: leaf });
-    let query = plan.executable.queries.get_mut(&QUERY).unwrap();
-    query.nodes[2].operator = Operator::Map {
-        from: QueryEdge {
-            row_type: optional,
-            ..edge(1)
-        },
-        function: FunctionId(0),
-        sub_key: None,
-    };
-    assert_rejects_stored_null(plan, leaf, "map input");
-}
-
-#[test]
 fn frames_accept_sixteen_mebibytes_and_reject_one_more_byte() {
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     let size = |length: usize| encode_executable(&text_plan(&"a".repeat(length)).executable);

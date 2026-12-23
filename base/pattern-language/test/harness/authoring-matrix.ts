@@ -324,6 +324,10 @@ export const excludedAuthoringExports = new Map<string, string>([
     "Presence, viewer, member list and row label reads checked by the native compiler and executor tests",
   ),
   ...excluded(
+    "decode",
+    "Its check of the written type is in the plan, and the executor tests cover it",
+  ),
+  ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",
     "CFC registry metadata is type-only in the authoring module",
   ),
