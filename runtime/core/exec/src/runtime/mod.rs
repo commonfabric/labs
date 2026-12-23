@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
 mod keyed;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use keyed::ProviderIndexes;
 pub use keyed::{KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
