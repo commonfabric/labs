@@ -141,14 +141,19 @@ fn both_executors_give_a_conversion_the_label_of_its_source() {
         assert!(found.len() - failed >= taken, "{source}: {found:?}");
         assert!(refused > 0 || failed == 0, "{source}: {found:?}");
         for datum in found.into_iter().flatten() {
-            // A record has the label on each field that comes from the text.
-            let parts: Vec<_> = match &*datum.value {
-                Value::Record(fields) => fields.values().cloned().collect(),
-                _ => vec![datum.clone()],
-            };
-            for part in parts.iter().filter(|part| *part.value != text("a")) {
-                let label = app.labels.resolve(&part.label).unwrap();
-                assert_eq!(label.confidentiality(), private, "{source}: {part:?}");
+            // The label is on each value that comes from the text, and not on
+            // the record or the list around it.
+            let mut parts = vec![&datum];
+            while let Some(part) = parts.pop() {
+                match &*part.value {
+                    Value::Record(fields) => parts.extend(fields.values()),
+                    Value::Array(items) => parts.extend(items.iter()),
+                    value if *value == text("a") => {}
+                    _ => {
+                        let label = app.labels.resolve(&part.label).unwrap();
+                        assert_eq!(label.confidentiality(), private, "{source}: {part:?}");
+                    }
+                }
             }
         }
     }
