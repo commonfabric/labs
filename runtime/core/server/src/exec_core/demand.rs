@@ -98,6 +98,21 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// The directory resolves membership, checked destinations and the
+/// endpoints of captured verbs in the mounted plan's own namespace.
+pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
+    child.reads_membership()
+        || checked_destinations(child)
+        || child.inputs.values().any(|input| {
+            matches!(
+                child.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Verb { .. }
+                }
+            )
+        })
+}
+
 impl Demand {
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
@@ -466,9 +481,7 @@ impl Demand {
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                child.reads_membership()
-                    || !child.interface.opened_handlers.is_empty()
-                    || checked_destinations(&child)
+                needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
             });
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.

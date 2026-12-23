@@ -98,10 +98,15 @@ embedded files can serve sessions without a browser build.
 
 Under `data/spaces`, the first two bytes of a space ID select two levels of
 directories. For an ID starting with `abcd`, the registration lives at
-`records/ab/cd/<id>`, the database at `data/ab/cd/<id>/space.sqlite`, and the
-restore journal at `restore/ab/cd/<id>`. Each leaf uses the full 64-character
-lowercase hexadecimal ID. Readers also accept flat entries directly under each
-tree. A deleted space keeps its registration tombstone.
+`records/ab/cd/<id>` and the database at `data/ab/cd/<id>/space.sqlite`. The
+restore journal is two files that belong together: `restore/ab/cd/<id>.entries`
+with an entry for each thing that a restored space must not forget, among them
+the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
+which counts the entries. Back up and move both, with the files that SQLite
+keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
+64-character lowercase hexadecimal ID. Readers also accept flat entries directly
+under each tree. A deleted space keeps its registration tombstone and, in the
+checkpoint, the revocations that it signed.
 
 Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
 backup. Copy and restore each space directory whole, so `space.sqlite`, its
