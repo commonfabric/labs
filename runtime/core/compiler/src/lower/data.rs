@@ -400,6 +400,7 @@ impl<'a> Lower<'a, '_> {
         target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        let checked = &checked.undated();
         let ty = match self.plan.types[target.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => target,

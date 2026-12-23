@@ -772,3 +772,36 @@ export function ZonedDateTime_toString(at: Zoned): string {
   return localText(value) + fractionText(value) +
     offsetText(minute(ahead(at) * 1000) / 1000) + "[" + at.zone + "]";
 }
+
+/** Orders two values as a sort needs it. */
+function order(one: number, two: number): number {
+  return one < two ? -1 : one > two ? 1 : 0;
+}
+
+export function Instant_compare(one: number, two: number): number {
+  return order(one, two);
+}
+
+export function PlainDate_compare(one: number, two: number): number {
+  return order(one, two);
+}
+
+export function PlainDateTime_compare(one: number, two: number): number {
+  return order(one, two);
+}
+
+export function ZonedDateTime_compare(one: Zoned, two: Zoned): number {
+  return order(one.instant, two.instant);
+}
+
+export function Instant_equals(one: number, two: number): boolean {
+  return one === two;
+}
+
+export function PlainDate_equals(one: number, two: number): boolean {
+  return one === two;
+}
+
+export function PlainDateTime_equals(one: number, two: number): boolean {
+  return one === two;
+}

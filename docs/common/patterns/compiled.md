@@ -255,6 +255,84 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Read and compute with dates
+
+Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
+`Temporal.PlainDate` a day without a time or a zone, and
+`Temporal.ZonedDateTime` an instant with the time zone in which to read it.
+Declare a field with one of them, and compute with `add`, `until` and the other
+methods. `decode` reads a text that may not be a date, such as the `Date` header
+of a mail:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Mail {
+  subject: string;
+  sent: Temporal.Instant;
+}
+
+type State = {
+  zone: Default<string, "Europe/Zurich">;
+  mails: Default<Mail[], []>;
+  problem: Default<string, "">;
+};
+
+const receive = handler<{ subject: string; date: string }, State>(
+  ({ subject, date }, s) => {
+    const sent = decode<Temporal.Instant>(date);
+    if (sent.status === "fulfilled") {
+      s.mails.push({ subject, sent: sent.value });
+    } else {
+      s.problem = sent.reason;
+    }
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  problem: s.problem,
+  mails: s.mails
+    .toSorted((a, b) => Temporal.Instant.compare(b.sent, a.sent))
+    .slice(0, 50)
+    .map((mail) => {
+      const local = mail.sent.toZonedDateTimeISO(s.zone);
+      return {
+        subject: mail.subject,
+        day: local.toPlainDate().toString(),
+        answerBy: local.toPlainDate().add({ days: 3 }).toString(),
+      };
+    }),
+}));
+```
+
+`decode<Temporal.Instant>` reads ISO 8601 with an offset, such as
+`2026-12-23T10:00:00+01:00`, and the dates of mail, such as
+`Wed, 23 Dec 2026 10:00:00 +0100 (CET)`. It reads no other form. A mail that
+names its zone by letters other than `GMT`, `UT` and the North American ones is
+read as UTC, as RFC 5322 suggests, because such letters are ambiguous. An
+unreadable text gives a `reason` that does not repeat it. `from`, for example
+`Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
+texts that you wrote yourself.
+
+- A pattern cannot ask for the present time. A handler gets the time of its event
+  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
+  `if (date)` are compile errors. Test a date that can be absent with
+  `date !== undefined`.
+- Instants keep milliseconds.
+- A caller outside a pattern, such as the command line, sends and gets an instant
+  as its milliseconds since 1970, and a plain date as its days since 1970.
+
+LANG-165 lists the members that a pattern has.
+
 ## Read a response and its headers
 
 In a pattern's body, a GET request with `fetch` gives the status, the text and

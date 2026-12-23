@@ -77,6 +77,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -404,6 +406,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,

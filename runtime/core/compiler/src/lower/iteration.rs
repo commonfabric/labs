@@ -600,9 +600,12 @@ impl<'a> Lower<'a, '_> {
             };
             self.bind_value(&mut f, &p.pattern, v)?;
         }
-        let value = self
-            .body(&mut f, body)?
-            .ok_or_else(|| f.fail("return a comparison"))?;
+        self.ordering = body
+            .returned()
+            .map(|e| (f.file.clone(), e.get_inner_expression().span()));
+        let value = self.body(&mut f, body);
+        self.ordering = None;
+        let value = value?.ok_or_else(|| f.fail("return a comparison"))?;
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
         if let Some(source) = source {

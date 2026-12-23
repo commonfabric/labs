@@ -20,6 +20,20 @@ impl<'a> Lower<'a, '_> {
                 None => f.push(ty, Operation::OptionalNone, Trace::new()),
             });
         }
+        // A sort needs only the sign, and an index has the order of a difference.
+        if self.ordering == Some((f.file.clone(), span))
+            && date.function.ends_with("_compare")
+            && let [one, two] = values.as_slice()
+            && self.plan.types[one.ty.0 as usize] == TypeDef::Number
+        {
+            let trace = one.trace.iter().chain(&two.trace).cloned().collect();
+            let operation = Operation::NumberArithmetic {
+                op: Arithmetic::Subtract,
+                left: one.id,
+                right: two.id,
+            };
+            return Ok(Some(f.push(one.ty, operation, trace)));
+        }
         self.date_function(f, span, &date, values).map(Some)
     }
 

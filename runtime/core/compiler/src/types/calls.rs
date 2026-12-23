@@ -284,7 +284,10 @@ impl<'a> Checker<'a, '_> {
                 let t = self.expr(x, None)?;
                 match n.as_str() {
                     _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
-                    "Boolean" => Ok(T::Bool),
+                    "Boolean" => match t.present() {
+                        T::Temporal(kind) => Err(self.error(s, &kind.always_true())),
+                        _ => Ok(T::Bool),
+                    },
                     "Number" | "BigInt" | "String"
                         if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
                     {
@@ -871,24 +874,26 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
             }
+            ("decode", [T::Temporal(kind)], [x]) => {
+                self.checked(x, &T::String)?;
+                let result = decoded(T::Temporal(*kind));
+                self.facts.dates.insert(
+                    (self.file.clone(), s.start, s.end),
+                    DateUse {
+                        function: format!("{}_decode", kind.name()),
+                        arguments: vec![x],
+                        parameters: vec![T::String],
+                        result: result.clone(),
+                    },
+                );
+                result
+            }
             ("decode", [ty], [x]) => {
                 self.checked(x, &T::Opaque)?;
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }
-                T::Union(
-                    vec![
-                        T::record([
-                            ("status", T::Literal("fulfilled".into())),
-                            ("value", plain(ty)),
-                        ]),
-                        T::record([
-                            ("reason", T::String),
-                            ("status", T::Literal("rejected".into())),
-                        ]),
-                    ]
-                    .into(),
-                )
+                decoded(plain(ty))
             }
             ("decode", [], [_]) => {
                 return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
@@ -1305,6 +1310,13 @@ impl<'a> Checker<'a, '_> {
             T::Map(_, v) => Some((**v).clone()),
             _ => obj.item(),
         };
+        if let Some(T::Temporal(kind)) = item.as_ref().map(T::present)
+            && matches!(obj, T::Array(..))
+            && (matches!(n, "includes" | "indexOf" | "lastIndexOf" | "join")
+                || matches!(n, "sort" | "toSorted") && args.is_empty())
+        {
+            return Err(self.error(s, &kind.in_array(n)));
+        }
         obj.check_collection_key(|_| true)
             .map_err(|msg| self.error(s, msg))?;
         let key = match obj {
@@ -1711,6 +1723,20 @@ impl<'a> Checker<'a, '_> {
 
 /// The end of a message about a type that JSON text cannot hold.
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
+
+/// The result of `decode` for a value of a type.
+fn decoded(value: Ty) -> Ty {
+    T::Union(
+        vec![
+            T::record([("status", T::Literal("fulfilled".into())), ("value", value)]),
+            T::record([
+                ("reason", T::String),
+                ("status", T::Literal("rejected".into())),
+            ]),
+        ]
+        .into(),
+    )
+}
 
 /// Returns the type of a decoded value. It holds copies of a row's fields, and
 /// no row.

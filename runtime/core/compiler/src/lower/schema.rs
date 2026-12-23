@@ -1146,14 +1146,16 @@ impl Lower<'_, '_> {
                     cases.insert(i as u32, self.scalar(item)?);
                 }
                 let definition = TypeDef::Union { cases };
+                // The functions of `dates.ts` use the plain types.
+                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if variants == items.as_ref() {
+                    if *variants == items {
                         return Ok(*id);
                     }
                 }
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
-                self.variants.insert(id, items.as_ref().clone());
+                self.variants.insert(id, items);
                 return Ok(id);
             }
             Ty::Row(key, fields) if !self.row_types.contains_key(key) => {

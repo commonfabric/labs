@@ -142,6 +142,29 @@ pub(crate) struct Member {
     pub result: Ty,
 }
 
+impl Ty {
+    /// The type with every value of `Temporal` as the plan holds it. A row or a
+    /// reference keeps its name and is not looked into.
+    pub(crate) fn undated(&self) -> Self {
+        match self {
+            T::Temporal(kind) => kind.plain(),
+            T::Record(fields) => {
+                let mut fields = Fields::clone(fields);
+                for field in fields.values_mut() {
+                    field.ty = field.ty.undated();
+                }
+                T::Record(fields.into())
+            }
+            T::Tuple(items) => T::Tuple(items.iter().map(Self::undated).collect::<Vec<_>>().into()),
+            T::Union(items) => T::Union(items.iter().map(Self::undated).collect::<Vec<_>>().into()),
+            T::Array(ty, mode) => T::Array(ty.undated().into(), *mode),
+            T::Optional(ty) => T::Optional(ty.undated().into()),
+            T::Nullable(ty) => T::Nullable(ty.undated().into()),
+            ty => ty.clone(),
+        }
+    }
+}
+
 impl Temporal {
     const ALL: [Self; 4] = [Instant, PlainDate, PlainDateTime, ZonedDateTime];
 
@@ -262,6 +285,32 @@ pub(super) fn missing(name: &str) -> String {
 }
 
 impl Temporal {
+    /// Why a value cannot be a condition. The plan's number can be zero.
+    pub(super) fn always_true(self) -> String {
+        format!(
+            "a value of Temporal.{} is always true. Compare one that can be absent with \
+             `undefined`",
+            self.name()
+        )
+    }
+
+    /// Why a method of an array that compares or writes its elements refuses
+    /// these.
+    pub(super) fn in_array(self, method: &str) -> String {
+        let instead = match method {
+            "sort" | "toSorted" => format!(
+                "`{method}((a, b) => Temporal.{}.compare(a, b))`",
+                self.name()
+            ),
+            "join" => "`map` with `toString()` first".into(),
+            _ => "`some` with `equals`".into(),
+        };
+        format!(
+            "`{method}` cannot use values of Temporal.{}. Use {instead}",
+            self.name()
+        )
+    }
+
     /// Why a member does not exist here, with what to write instead.
     pub(super) fn unknown(self, name: &str) -> String {
         let name = name.trim_start_matches('.');
