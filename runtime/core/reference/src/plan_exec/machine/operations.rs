@@ -49,17 +49,15 @@ impl Machine<'_, '_, '_> {
     fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
         let types = &self.plan.types;
         let (Some(TypeDef::Record { fields }), Value::Some(content)) =
-            (ty.map(|ty| &types[ty.0 as usize]), &*value.value)
+            (ty.and_then(|ty| types.get(ty.0 as usize)), &*value.value)
         else {
             return Ok(value);
         };
-        let field = &fields[&id];
-        if !field.optional
-            || matches!(
-                types[field.ty.0 as usize],
-                TypeDef::Optional { .. } | TypeDef::Available { .. }
-            )
-        {
+        let field = fields.get(&id).ok_or(RunFault::InvalidPlan)?;
+        let ty = types
+            .get(field.ty.0 as usize)
+            .ok_or(RunFault::InvalidPlan)?;
+        if !field.optional || matches!(ty, TypeDef::Optional { .. } | TypeDef::Available { .. }) {
             return Ok(value);
         }
         let mut content = self.child(&value, content)?;
