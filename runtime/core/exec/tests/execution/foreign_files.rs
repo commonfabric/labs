@@ -12,12 +12,11 @@ const HERE: [u8; 32] = [1; 32];
 const ELSEWHERE: [u8; 32] = [3; 32];
 
 const SOURCE: &str = r#"
-import {handler, pattern, type BlobRef, type PatternState, type PerSession} from '@commonfabric/pattern-language';
-type State = {file?: BlobRef, open?: PerSession<BlobRef>};
+import {handler, pattern, type BlobRef, type PatternState} from '@commonfabric/pattern-language';
+type State = {file?: BlobRef};
 const store = handler<{file: BlobRef}, State>(({file}, s) => { s.file = file; });
-const show = handler<{file: BlobRef}, State>(({file}, s) => { s.open = file; });
 const clear = handler<{file: BlobRef}, State>(({file}, s) => { s.file = file; s.file = undefined; });
-export default pattern((s: PatternState<State>) => ({file: s.file, store: store(s), show: show(s), clear: clear(s)}));
+export default pattern((s: PatternState<State>) => ({file: s.file, store: store(s), clear: clear(s)}));
 "#;
 
 fn run(app: &mut App, handler: &str, space: [u8; 32]) -> Run {
@@ -53,9 +52,6 @@ fn a_run_stores_only_the_files_that_its_changes_leave() {
     let stored = run(&mut app, "store", ELSEWHERE);
     let own = run(&mut app, "store", HERE);
     let cleared = run(&mut app, "clear", ELSEWHERE);
-    // A session's own value is never stored.
-    let shown = run(&mut app, "show", ELSEWHERE);
-    assert_eq!(shown.changes.len(), 1);
     assert_eq!(cleared.changes.len(), 2);
     let Edit::Set(key, field, file) = &stored.changes[0].change else {
         panic!("{:?}", stored.changes)
@@ -73,13 +69,27 @@ fn a_run_stores_only_the_files_that_its_changes_leave() {
         ("stored", &stored, 1),
         ("own", &own, 0),
         ("cleared", &cleared, 0),
-        ("shown", &shown, 0),
         ("created", &created, 1),
         ("created and emptied", &emptied, 0),
         ("created and removed", &removed, 0),
     ] {
         let files = run.foreign_files(&HERE, app.plan()).count();
         assert_eq!(files, expected, "{name}");
+    }
+    // A session's own value is never stored.
+    let mut relation = app.plan().clone();
+    relation.relations.get_mut(&key.relation).unwrap().scope = Scope::PerSession;
+    let mut column = app.plan().clone();
+    let used = FieldUse {
+        relation: key.relation,
+        field: *field,
+    };
+    column
+        .interface
+        .field_scopes
+        .insert(used, Scope::PerSession);
+    for plan in [relation, column] {
+        assert_eq!(stored.foreign_files(&HERE, &plan).count(), 0);
     }
 }
 
