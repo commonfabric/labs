@@ -43,7 +43,7 @@ use commonfabric_core_store::{
     labels::{Grant, LabelStore},
     log::read_batch,
     members::{Role, Subject},
-    outbox::OutboxResponse,
+    outbox::{Failure, OutboxResponse},
     schema::{RelationKey, Value as Stored},
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};

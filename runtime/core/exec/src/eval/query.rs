@@ -1432,6 +1432,7 @@ impl Read<'_, '_> {
             ),
             Operator::Scan { relation } => self.scan(
                 *relation,
+                self.may_omit(NodeId(graph.len() as u32)),
                 matches!(
                     self.evaluator.plan.types[node.row_type.0 as usize],
                     TypeDef::Reference {
@@ -2025,11 +2026,27 @@ impl Read<'_, '_> {
         Ok(rows)
     }
 
-    fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
-        let skip = self.queries.last().is_some_and(|id| {
-            self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip
-                && !self.evaluator.plan.interface.listing_reads.contains_key(id)
-        });
+    /// Reports whether this source may leave out the rows its reader may not see.
+    /// A listing names the edge that omits. A scan ahead of that edge stays strict,
+    /// because its window would otherwise fill up with older rows.
+    fn may_omit(&self, source: NodeId) -> bool {
+        let plan = self.evaluator.plan();
+        self.queries.last().is_some_and(|id| {
+            plan.queries[id].row_set_mode == RowSetMode::Skip
+                && plan
+                    .interface
+                    .listing_reads
+                    .get(id)
+                    .is_none_or(|edge| *edge == source)
+        })
+    }
+
+    fn scan(
+        &mut self,
+        relation: RelationId,
+        skip: bool,
+        references: bool,
+    ) -> Result<Rows, Refusal> {
         if skip {
             if !self.evaluator.plan().relations[&relation].allow_skip {
                 return Err(Refusal::Refused);
