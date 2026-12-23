@@ -10,6 +10,7 @@ import { z } from "zod";
 
 import { minOf } from "@commonfabric/collections/math";
 
+import { type Cause, findCause } from "./bench-cause.ts";
 import baseline from "../bench/topics-timing-baseline.json" with {
   type: "json",
 };
@@ -17,13 +18,18 @@ import baseline from "../bench/topics-timing-baseline.json" with {
 const usage =
   `deno task bench-topics-guard [--baseline COMMIT] [--limit PERCENT]
   [--bytes-limit PERCENT] [--iterations 5] [--output FILE] [--report-only]
+  [--finding FILE] [--passed COMMIT] [--search-minutes 120]
 
 Compares this checkout with the commit in topics-timing-baseline.json. Each
 version is built and run once untimed, then runs twice, in mirrored order. Its
 lowest time and its lowest byte count are compared.
 --limit is the slowdown, in percent, that fails the run. --bytes-limit is the
 growth in socket bytes that does. With --report-only either one is printed and
-the run passes.`;
+the run passes.
+Otherwise a failed comparison is repeated once. With --finding, the actions that
+fail again are written to FILE, with the commits that can hold the cause. The
+search builds and times versions between the baseline and this checkout, first
+the one that --passed names, and starts none that would exceed --search-minutes.`;
 
 /** The delay and rate at which opening a Topic takes as long as on Watershed. */
 const rtt = 28, mbps = 15;
@@ -40,6 +46,10 @@ const actions = {
 };
 
 type Action = keyof typeof actions;
+
+function metricKey(action: Action) {
+  return `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
+}
 
 const recordSchema = z.object({
   gitSha: z.string(),
@@ -106,7 +116,7 @@ export function compareRuns(
     );
   }
   return (Object.keys(actions) as Action[]).map((action) => {
-    const key = `${rtt}ms-${mbps}mbps.topics.scale.${size}.${action}`;
+    const key = metricKey(action);
     // Other work on the machine only adds to a value, so the lowest is compared.
     const growth = (
       field: "medianMs" | "payloadBytes",
@@ -146,6 +156,124 @@ export function table(changes: Change[]): string {
   ].join("\n");
 }
 
+/** The changes that are over a limit in the comparison and in its repeat. */
+export function confirmed(first: Change[], repeat: Change[]): Change[] {
+  const failed = new Set(
+    first.filter(isOver).map(({ action }) => action),
+  );
+  return repeat.filter((change) => failed.has(change.action) && isOver(change));
+}
+
+function isOver({ ms, bytes }: Change) {
+  return ms.over || bytes.over;
+}
+
+/**
+ * Tells whether a version between the two that `change` compares has the
+ * slowdown. It has it when a value that is over its limit is nearer to the
+ * slow version's than to the fast one's.
+ */
+export function hasSlowdown(change: Change, timed: Run): boolean {
+  const metric = timed.browser[metricKey(change.action)];
+  if (!metric) throw new Error("Missing timing of " + change.action);
+  const nearer = (growth: Growth, value: number) =>
+    growth.over && value > (growth.before + growth.after) / 2;
+  return nearer(change.ms, metric.medianMs) ||
+    nearer(change.bytes, metric.payloadBytes);
+}
+
+/** A commit as a Topic shows it. */
+export interface Commit {
+  sha: string;
+  author: string;
+  title: string;
+}
+
+/**
+ * The slowdowns in the format that `tasks/benchmark-topic.ts` reads. `causes`
+ * holds the result of each search that has finished.
+ */
+export function finding(
+  versions: { accepted: string; tested: string; run: string },
+  changes: Change[],
+  limits: Limits,
+  commits: Commit[],
+  causes: Map<Action, Cause>,
+) {
+  const known = new Map(commits.map((commit) => [commit.sha, commit]));
+  return {
+    benchmark: "Topics page",
+    ...versions,
+    slowdowns: changes.map(({ action, ms, bytes }) => {
+      const cause = causes.get(action);
+      return {
+        action: actions[action],
+        measures: [
+          {
+            name: "time",
+            unit: "ms",
+            before: ms.before,
+            after: ms.after,
+            limitPercent: limits.ms,
+          },
+          {
+            name: "socket bytes",
+            unit: "B",
+            before: bytes.before,
+            after: bytes.after,
+            limitPercent: limits.bytes,
+          },
+        ],
+        ...(cause && {
+          cause: {
+            ...cause,
+            commits: cause.commits.map((sha) => known.get(sha)!),
+          },
+        }),
+      };
+    }),
+  };
+}
+
+/** The parts of the repository that cannot change the page's speed. */
+const unrelated = ["docs", "dashboard", "skills", ".github", "*.md"]
+  .map((path) => ":!" + path);
+
+async function git(root: string, ...args: string[]) {
+  const { success, stdout } = await new Deno.Command("git", {
+    args,
+    cwd: root,
+    stderr: "inherit",
+  }).output();
+  if (!success) throw new Error("git " + args[0] + " failed");
+  return new TextDecoder().decode(stdout).trim();
+}
+
+/** The commits after `from` that can change the page's speed, oldest first. */
+export async function commitsSince(
+  root: string,
+  from: string,
+): Promise<Commit[]> {
+  const log = await git(
+    root,
+    ...["log", "--first-parent", "--reverse", "--format=%H%x00%an%x00%s"],
+    ...[from + "..HEAD", "--", ".", ...unrelated],
+  );
+  return log.split("\n").filter(Boolean).map((line) => {
+    const [sha, author, title] = line.split("\0");
+    return { sha, author, title: title.slice(0, 200) };
+  });
+}
+
+/** The newest commit up to `commit` that can change the page's speed. */
+export function lastRelated(root: string, commit: string): Promise<string> {
+  return git(
+    root,
+    ...["log", "-1", "--first-parent", "--format=%H", commit],
+    ...["--", ".", ...unrelated],
+  );
+}
+
 async function run(cwd: string, command: string, args: string[]) {
   const { success } = await new Deno.Command(command, {
     args,
@@ -172,7 +300,10 @@ async function measure(root: string, iterations: number, history: string) {
 
 async function main() {
   const flags = parseArgs(Deno.args, {
-    string: ["baseline", "limit", "bytes-limit", "iterations", "output"],
+    string: [
+      ...["baseline", "limit", "bytes-limit", "iterations", "output"],
+      ...["finding", "passed", "search-minutes"],
+    ],
     boolean: ["report-only", "help"],
     unknown() {
       throw new Error(usage);
@@ -185,9 +316,13 @@ async function main() {
     bytes: Number(flags["bytes-limit"] ?? baseline.bytesLimitPercent),
   };
   const iterations = Number(flags.iterations ?? 5);
+  const minutes = Number(flags["search-minutes"] ?? 120);
   if (
     !/^[0-9a-f]{40}$/.test(commit) || !(limits.ms > 0) || !(limits.bytes > 0) ||
-    !Number.isSafeInteger(iterations) || iterations < 1 || flags.output === ""
+    !Number.isSafeInteger(iterations) || iterations < 1 ||
+    flags.output === "" ||
+    flags.finding === "" || !(minutes >= 0) ||
+    (flags.passed && !/^[0-9a-f]{40}$/.test(flags.passed))
   ) throw new Error(usage);
   checkEnvironment(Object.keys(Deno.env.toObject()));
   const root = resolve(fromFileUrl(import.meta.url), "../../../..");
@@ -225,10 +360,76 @@ async function main() {
     if (summary) {
       await Deno.writeTextFile(summary, text + "\n", { append: true });
     }
-    if (
-      changes.some((c) => c.ms.over || c.bytes.over) && !flags["report-only"]
-    ) {
-      Deno.exitCode = 1;
+    if (flags["report-only"] || !changes.some(isOver)) return;
+
+    const again = compareRuns(
+      [await measure(old, iterations, join(temp, "repeat-old.jsonl"))],
+      [await measure(root, iterations, join(temp, "repeat-new.jsonl"))],
+      limits,
+    );
+    const slow = confirmed(changes, again);
+    const repeated = "\nThe comparison was repeated because it failed. " +
+      (slow.length ? "It failed again." : "It passed.") + "\n\n" +
+      table(again) + "\n";
+    console.log(repeated);
+    if (summary) await Deno.writeTextFile(summary, repeated, { append: true });
+    if (!slow.length) return;
+    Deno.exitCode = 1;
+    if (!flags.finding) return;
+
+    const commits = await commitsSince(root, commit);
+    const versions = {
+      accepted: commit,
+      tested: await git(root, "rev-parse", "HEAD"),
+      run: Deno.env.get("GITHUB_SERVER_URL") + "/" +
+        Deno.env.get("GITHUB_REPOSITORY") + "/actions/runs/" +
+        Deno.env.get("GITHUB_RUN_ID"),
+    };
+    const causes = new Map<Action, Cause>();
+    const file = flags.finding;
+    const write = () =>
+      Deno.writeTextFile(
+        file,
+        JSON.stringify(finding(versions, slow, limits, commits, causes)),
+      );
+    // The slowdowns are reported even when the search is cut off.
+    await write();
+    if (!commits.length) return;
+
+    const started = Date.now();
+    let longest = 20 * 60_000;
+    const timed = new Map<string, Promise<Run>>();
+    const time = async (sha: string) => {
+      const begun = Date.now();
+      await run(old, "git", ["checkout", "--force", "--detach", sha]);
+      await measure(old, 1, join(temp, sha + "-discarded.jsonl"));
+      const result = await measure(old, iterations, join(temp, sha + ".jsonl"));
+      longest = Math.max(longest, Date.now() - begun);
+      if (result.snapshot.generated !== before[0].snapshot.generated) {
+        throw new Error("Version " + sha + " generates a different board");
+      }
+      return result;
+    };
+    const passed = flags.passed && await lastRelated(root, flags.passed);
+    for (const change of slow) {
+      causes.set(
+        change.action,
+        await findCause(
+          {
+            accepted: commit,
+            commits: commits.map(({ sha }) => sha),
+            ...(passed && { passed }),
+          },
+          async (sha) => {
+            if (!timed.has(sha)) timed.set(sha, time(sha));
+            return hasSlowdown(change, await timed.get(sha)!);
+          },
+          (sha) =>
+            timed.has(sha) ||
+            Date.now() - started + longest <= minutes * 60_000,
+        ),
+      );
+      await write();
     }
   } finally {
     await run(root, "git", ["worktree", "remove", "--force", old])

@@ -29,12 +29,12 @@ export interface Range {
 
 /**
  * Halves the range until one commit is left. Before each version is timed,
- * `mayContinue` tells whether there is time for it.
+ * `hasTime` tells whether there is time for it.
  */
 export async function findCause(
   { accepted, commits, passed }: Range,
   isSlow: Probe,
-  mayContinue: () => boolean,
+  hasTime: (commit: string) => boolean,
 ): Promise<Cause> {
   if (!commits.length) {
     throw new Error("No commits follow the accepted version");
@@ -46,7 +46,7 @@ export async function findCause(
   let unresolved: string | undefined;
   while (slow - fast > 1) {
     if (next <= fast || next >= slow) next = Math.floor((fast + slow) / 2);
-    if (!mayContinue()) {
+    if (!hasTime(commits[next])) {
       unresolved = "The time for the search ran out.";
       break;
     }
