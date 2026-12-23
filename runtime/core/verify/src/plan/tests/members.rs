@@ -309,6 +309,20 @@ fn a_list_needs_a_single_output_without_a_caller() {
 }
 
 #[test]
+fn only_an_unchanged_value_is_a_direct_copy() {
+    let copy = || Box::new(Translation::Copy);
+    assert!(Translation::Array(copy()).direct());
+    for changed in [
+        Translation::Optional(copy()),
+        Translation::OptionalColumn(copy()),
+        Translation::Record(vec![]),
+    ] {
+        assert!(!changed.direct());
+        assert!(!Translation::Array(Box::new(changed)).direct());
+    }
+}
+
+#[test]
 fn a_scalar_is_not_read_from_a_sequence() {
     let mut reader = fixture();
     let title = wants("title", field(STRING));
