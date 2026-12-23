@@ -557,7 +557,7 @@
       "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('Link')}})"
     ],
     [
-      "Type error",
+      "EFFECT-75",
       "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('ETag')??''}})"
     ],
     [
