@@ -267,6 +267,15 @@ impl Datum {
         }
     }
 
+    /// The same occurrence, with the same label, holding other data.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_data(&self, value: Value) -> Self {
+        Self {
+            query_cursor: self.query_cursor.clone(),
+            ..Self::new(value, self.label.clone())
+        }
+    }
+
     /// Record a projected occurrence without retaining provider sort fields.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_occurrence(&mut self, id: commonfabric_core_ir::identity::Id, position: u64) {

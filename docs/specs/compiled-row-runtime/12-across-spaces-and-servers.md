@@ -483,7 +483,9 @@ fields may carry.
   the match. After that a field is matched by its identifier. It is never
   taken by its position, and a missing field is never filled from another
   one. A record inside a value has names and no identifiers, so its fields
-  are matched by name at each of these checks and at each read.
+  are matched by name at each of these checks and at each read. Where one
+  of the two plans states no field names, such a record matches only a
+  record with the same field types in the same positions.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.

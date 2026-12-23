@@ -3137,14 +3137,21 @@ export const Page = pattern((s:PatternState<State>)=>({{
 }
 
 // DATA-34. A pattern computes an optional field as a value that is present or
-// `undefined`. A reader selects from it in the same way as from a stored one.
+// `undefined`. A reader takes it in the same way as a stored one, from a record
+// of its own shape and from a wider one.
 #[tokio::test]
-async fn a_reader_selects_from_an_optional_record_that_its_provider_computes() {
-    let provider = r#"
+async fn a_reader_takes_the_optional_fields_that_its_provider_computes() {
+    let wide = r#"
 import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
-type Room = {open?:{breaks:number;hours:number};size?:number};
+type Door = {kind:"key";code?:number}|{kind:"none"};
+type Room = {door:Door;open?:{breaks:number;hours:number};size?:number};
 type State = {title:string};
+const door = (title:string):Door => {
+    if (title==="") return {kind:"none"};
+    return {kind:"key",code: title==="shut" ? undefined : 5};
+};
 const room = (title:string):Room => ({
+    door: door(title),
     open: title==="shut" ? undefined : {breaks:1,hours:4},
     size: title==="shut" ? undefined : 9,
 });
@@ -3152,19 +3159,44 @@ export const Page = pattern((s:PatternState<State>)=>({
     room:room(s.title), [UI]: <p>{s.title}</p>
 }));
 "#;
+    let same = wide.replace("breaks:number;", "").replace("breaks:1,", "");
+    let reader = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Door = {kind:"key";code?:number}|{kind:"none"};
+type Room = {door:Door;open?:{hours:number};size?:number};
+const shown = (room:Room):string =>
+    `${room.door.kind==="key" ? room.door.code ?? 0 : -1} ${room.open?.hours ?? 0} ${room.size ?? 0}`;
+export const Page = pattern((s:PatternState<{card:InstanceRef<{room:Room}>}>)=>({
+    [UI]: <p>{shown(s.card.room)}</p>
+}));
+"#;
     let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
-    let shop = pattern(&mut owner, near, provider, 1).await;
+    let shop = pattern(&mut owner, near, wide, 1).await;
     let source = instance(&mut owner, near, &shop, 2, &[("title", text("B"))]).await;
-    let reader = page(
-        "{room:{open?:{hours:number},size?:number}}",
-        "<p>{`${s.card.room.open?.hours ?? 0} ${s.card.room.size ?? 0}`}</p>",
-    );
-    let lock = pattern(&mut owner, far, &reader, 3).await;
+    let local = pattern(&mut owner, near, reader, 3).await;
+    let bindings = [("card", Value::Ref(source.1))];
+    let local_page = instance(&mut owner, near, &local, 4, &bindings).await;
+    let remote = pattern(&mut owner, far, reader, 5).await;
     let bindings = [("card", address(&server, source))];
-    let app = instance(&mut owner, far, &lock, 4, &bindings).await;
-    let mut live = watch(&server, 2, app, &lock, "4 9").await;
-    bind_title(&mut owner, near, source.1, &shop, 20, text("shut")).await;
-    assert_value(&direct_delta(&mut live).await, text("0 0"));
+    let remote_page = instance(&mut owner, far, &remote, 6, &bindings).await;
+    let pages = [(local_page, &local), (remote_page, &remote)];
+    for (n, step) in (20..).step_by(3).zip([None, Some(same.as_str())]) {
+        if let Some(changed) = step {
+            let updated = upgrade(&mut owner, near, changed, &shop, n, 1).await;
+            assert!(
+                matches!(updated, SaveResult::Accepted { .. }),
+                "{updated:?}"
+            );
+        }
+        for (app, lock) in pages {
+            shows(open(&server, 2, app, lock).await, "5 4 9");
+        }
+        bind_title(&mut owner, near, source.1, &shop, n + 1, text("shut")).await;
+        for (app, lock) in pages {
+            shows(open(&server, 2, app, lock).await, "0 0 0");
+        }
+        bind_title(&mut owner, near, source.1, &shop, n + 2, text("B")).await;
+    }
     server.stop().await;
 }
 

@@ -538,7 +538,7 @@ impl Frame {
         if self.hash != decl.plan.hash() {
             return Err("Plan changed".into());
         }
-        let output = match Evaluator::new(
+        let mut output = match Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -561,6 +561,12 @@ impl Frame {
                 return Ok(Err(unavailable.label));
             }
         };
+        checked(commonfabric_core_exec::eval::member::bare_fields(
+            decl.plan.executable(),
+            decl.plan.views[&view].query,
+            &mut output,
+            labels,
+        ))?;
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {

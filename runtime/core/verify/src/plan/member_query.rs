@@ -26,7 +26,7 @@ pub struct MemberColumn {
 
 impl Translation {
     /// A projection can retain direct-copy evidence only when it leaves the
-    /// original scalar or scalar array intact.
+    /// original value intact.
     pub fn direct(&self) -> bool {
         match self {
             Self::Copy => true,
@@ -376,6 +376,9 @@ fn translate(
                 (Some(ours), Some(theirs)) => (ours, theirs),
                 // A tuple has no names. It is matched whole.
                 (None, None) if target.names_records(source) => {
+                    for (a, b) in required.values().zip(provided.values()) {
+                        translate(target, a.ty, source, b.ty, depth + 1, budget)?;
+                    }
                     return target
                         .accepts_export(to, source, from)
                         .then_some(Translation::Copy);
@@ -441,9 +444,14 @@ fn translate(
             .then_some(Translation::Copy),
         // A plan does not state the tag of a case, so a field added to one
         // case could make it match another. The union is matched whole.
-        (TypeDef::Union { .. }, TypeDef::Union { .. }) => target
-            .accepts_export(to, source, from)
-            .then_some(Translation::Copy),
+        (TypeDef::Union { cases: a }, TypeDef::Union { cases: b }) => {
+            for (&a, &b) in a.values().zip(b.values()) {
+                translate(target, a, source, b, depth + 1, budget)?;
+            }
+            target
+                .accepts_export(to, source, from)
+                .then_some(Translation::Copy)
+        }
         // These shapes need their own identity translation. Equal numbers in
         // two plans do not name the same column.
         (
