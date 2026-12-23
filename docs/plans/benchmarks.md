@@ -122,8 +122,8 @@ After a failed comparison, the workflow does these steps:
    left. A page timing runs a server, a compiler, a browser module and a loader
    for its data, all built from the version that it times. Only `cf` is published,
    and not for every commit. When it cannot narrow the range further,
-   for example because the time for the search has run out, the Topic gives the
-   remaining range and says why.
+   for example because the time for the search has run out, the Topic says
+   that the cause was not found, and why, and gives the range that remains.
 3. It files a Topic on the team board. The Topic names the action, the timings
    before and after, the commits with their authors, and the run.
 

@@ -1867,9 +1867,12 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
-test("the Topics comparison skips the upload of its finding only without one", async () => {
+test("the Topics comparison runs without a passing version, and skips its upload only without a finding", async () => {
   const { jobs } = await parsedWorkflow("topics-timing.yml");
   const job = jobs["topics-timing"];
+  // An empty value in an argument of its own is refused.
+  const compare = job.steps!.find((s) => s.run?.includes("bench-topics-guard"));
+  assertStringIncludes(compare!.run!, '--passed="$PASSED"');
   const look = job.steps!.find((step) => step.id === "slowdowns")!;
   assertEquals(look.if, "always()");
   assertStringIncludes(look.run!, '! -e "$RUNNER_TEMP/finding.json"');

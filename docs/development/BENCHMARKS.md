@@ -126,7 +126,7 @@ each version twice. It compares each version's lowest time and lowest byte count
 the limits: one for time, and a smaller one for the bytes an action moves over
 the socket, which hardly vary between runs. The workflow only reports. Without
 `--report-only`, the task repeats a comparison in which an action exceeds either
-limit, and fails when the action exceeds a limit again.
+limit, and fails when the same action exceeds the same limit again.
 
 It then searches for the cause. It builds and times versions between the baseline
 and `main`, starting at the last version that passed, and halves the range each

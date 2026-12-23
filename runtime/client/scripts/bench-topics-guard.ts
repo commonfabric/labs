@@ -342,7 +342,7 @@ async function main() {
     !/^[0-9a-f]{40}$/.test(commit) || !(limits.ms > 0) || !(limits.bytes > 0) ||
     !Number.isSafeInteger(iterations) || iterations < 1 ||
     flags.output === "" ||
-    flags.finding === "" || !(minutes >= 0) ||
+    flags.finding === "" || !(minutes >= 0 && minutes < Infinity) ||
     (flags.passed && !/^[0-9a-f]{40}$/.test(flags.passed))
   ) throw new Error(usage);
   checkEnvironment(Object.keys(Deno.env.toObject()));

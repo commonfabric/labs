@@ -71,7 +71,7 @@ jobs:
         run: >
           deno task bench-topics-guard --report-only
           --output "$RUNNER_TEMP/topics-timing.json"
-          --finding "$RUNNER_TEMP/finding.json" --passed "$PASSED"
+          --finding "$RUNNER_TEMP/finding.json" --passed="$PASSED"
 
       - name: 📤 Upload the comparison
         if: always()
