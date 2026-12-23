@@ -3,26 +3,6 @@
 use super::{reasons::*, *};
 use schema::Fields;
 
-fn operator_work(operator: &Operator) -> usize {
-    match operator {
-        Operator::Input { arguments, .. } => arguments.len(),
-        Operator::Project {
-            sources, arguments, ..
-        }
-        | Operator::ApplyWithArguments {
-            sources, arguments, ..
-        } => sources.len() + arguments.len(),
-        Operator::IndexedSearch { sources, .. } => {
-            sources.iter().map(|source| 1 + source.parts.len()).sum()
-        }
-        Operator::Join { on, .. } => on.len(),
-        Operator::Group { aggregates, .. } => aggregates.len(),
-        Operator::Window { spec, .. } => spec.order.len(),
-        Operator::Union { sources } | Operator::Apply { sources, .. } => sources.len(),
-        _ => 0,
-    }
-}
-
 /// Compares all operator fields except node numbers. Each corresponding
 /// edge contributes a pair of nodes to the same identity walk.
 fn corresponding(
@@ -252,12 +232,8 @@ impl Schema<'_> {
                 interface: *interface,
             },
         };
-        self.plan
-            .types
-            .iter()
-            .position(|ty| *ty == member)
-            .map(|index| TypeId(index as u32))
-            .ok_or(InvalidReferenceKind)
+        self.find_type(|ty| *ty == member)
+            .map_err(|_| InvalidReferenceKind)
     }
 
     fn view_input(&self, input: &ViewInput) -> Check {
@@ -396,9 +372,9 @@ impl QueryCheck<'_, '_> {
 
     // A guard list alone cannot account for refusal. The output must
     // actually pass the availability argument to the named consumer.
-    fn guarded_wish(&self, input: InputId) -> bool {
+    fn guarded_wish(&self, input: InputId) -> Check<bool> {
         let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
-            return false;
+            return Ok(false);
         };
         let (function, arguments) = match &output.operator {
             Operator::ApplyWithArguments {
@@ -411,9 +387,12 @@ impl QueryCheck<'_, '_> {
                 arguments,
                 ..
             } => (function, arguments),
-            _ => return false,
+            _ => return Ok(false),
         };
-        arguments.iter().any(|arg| {
+        let entries = self.query.guards.len() + self.query.parameters.len();
+        self.schema
+            .charge_scan(arguments.len().saturating_mul(entries))?;
+        Ok(arguments.iter().any(|arg| {
             let QueryArgument::GuardedParameter {
                 id,
                 path,
@@ -433,7 +412,14 @@ impl QueryCheck<'_, '_> {
                     .parameters
                     .iter()
                     .any(|p| p.id == *id && p.source == ParameterSource::Input { input })
-        })
+        }))
+    }
+
+    /// Checks that this query declares every input of a query that it reads.
+    fn covers_inputs(&self, query: QueryId) -> Check {
+        let inputs = &self.schema.query(query)?.inputs;
+        self.schema.charge(inputs.len())?;
+        require(inputs.is_subset(&self.query.inputs), UndeclaredQueryInput)
     }
 
     fn dependencies(&self) -> Check {
@@ -452,7 +438,7 @@ impl QueryCheck<'_, '_> {
                                     kind: RefKind::Collection { .. } | RefKind::Output { .. }
                                 }
                         ) {
-                            require(self.guarded_wish(input), InvalidInputKind)?;
+                            require(self.guarded_wish(input)?, InvalidInputKind)?;
                         }
                     }
                 }
@@ -515,6 +501,7 @@ impl QueryCheck<'_, '_> {
         }
         let effects = &self.schema.function(id)?.effects;
         if effects.context.contains(&ContextValue::Time) {
+            self.schema.charge_scan(self.query.inputs.len())?;
             require(
                 self.query
                     .inputs
@@ -540,13 +527,7 @@ impl QueryCheck<'_, '_> {
             self.input(ViewInput::Binding { input })?;
         }
         for &query in &reads.queries {
-            require(
-                self.schema
-                    .query(query)?
-                    .inputs
-                    .is_subset(&self.query.inputs),
-                UndeclaredQueryInput,
-            )?;
+            self.covers_inputs(query)?;
         }
         Ok(())
     }
@@ -600,6 +581,9 @@ impl QueryCheck<'_, '_> {
                 path,
                 available,
             } => {
+                let guards = self.query.guards.len();
+                self.schema
+                    .charge_scan(guards.saturating_mul(1 + path.len()))?;
                 require(
                     self.query.guards.iter().any(|guard| {
                         guard.consumer == function && guard.parameter == *id && guard.path == *path
@@ -642,6 +626,7 @@ impl QueryCheck<'_, '_> {
     }
 
     fn parameter_path(&self, id: ParameterId, path: &[FieldId]) -> Check<TypeId> {
+        self.schema.charge_scan(self.query.parameters.len())?;
         let mut ty = self
             .query
             .parameters
@@ -670,6 +655,7 @@ impl QueryCheck<'_, '_> {
         let caller = params
             .iter()
             .filter(|param| param.source == ParameterSource::Caller);
+        self.schema.charge_scan(params.len())?;
         let mut count = 0;
         for param in caller {
             let arg = arguments.get(&param.id).ok_or(UnknownParameter(param.id))?;
@@ -878,7 +864,7 @@ impl QueryCheck<'_, '_> {
             let producer = source.nodes.get(producer.0 as usize).ok_or(QueryIdentity)?;
             require(consumer.row_type == producer.row_type, QueryIdentity)?;
             self.schema
-                .charge(operator_work(&consumer.operator) + operator_work(&producer.operator))?;
+                .charge(consumer.operator.entries() + producer.operator.entries())?;
             require(
                 corresponding(&consumer.operator, &producer.operator, &mut pending),
                 QueryIdentity,
@@ -985,7 +971,7 @@ impl QueryCheck<'_, '_> {
             Operator::Input { input, arguments } => {
                 let binding = s.input(*input)?;
                 if binding.wish.is_some() {
-                    require(self.guarded_wish(*input), InvalidInputKind)?;
+                    require(self.guarded_wish(*input)?, InvalidInputKind)?;
                 }
                 self.input(ViewInput::Binding { input: *input })?;
                 match s.ty(binding.ty)? {
@@ -1021,13 +1007,8 @@ impl QueryCheck<'_, '_> {
                     return Err(InvalidReferenceKind);
                 };
                 equal(*row_type)?;
-                s.charge(
-                    s.relations_for(source)
-                        .len()
-                        .saturating_mul(s.relations_for(*row_type).len()),
-                )?;
-                for &relation in s.relations_for(source) {
-                    for &target in s.relations_for(*row_type) {
+                for &relation in s.relations_for(source)? {
+                    for &target in s.relations_for(*row_type)? {
                         self.input(ViewInput::ThroughField {
                             field: FieldUse {
                                 relation,
@@ -1037,7 +1018,8 @@ impl QueryCheck<'_, '_> {
                         })?;
                     }
                 }
-                for &target in s.relations_for(*row_type) {
+                for &target in s.relations_for(*row_type)? {
+                    s.charge_scan(self.query.inputs.len())?;
                     require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
                         || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
                 }
@@ -1218,6 +1200,7 @@ impl QueryCheck<'_, '_> {
                 )?;
                 let columns = s.row(out)?;
                 require(contract.outputs.len() == columns.len(), QueryOperatorType)?;
+                s.charge(columns.len())?;
                 for (id, field) in &contract.outputs {
                     require(
                         s.row_field(out, FieldId(id.0))? == &field.ty,
@@ -1412,10 +1395,7 @@ impl QueryCheck<'_, '_> {
                     CollectionSource::Binding { input } => {
                         self.input(ViewInput::Binding { input: *input })?
                     }
-                    CollectionSource::Query { query } => require(
-                        s.query(*query)?.inputs.is_subset(&self.query.inputs),
-                        UndeclaredQueryInput,
-                    )?,
+                    CollectionSource::Query { query } => self.covers_inputs(*query)?,
                     CollectionSource::Field { field } => {
                         self.collection_field_inputs(field, out)?
                     }
@@ -1429,9 +1409,8 @@ impl QueryCheck<'_, '_> {
         self.input(ViewInput::Relation {
             relation: field.relation,
         })?;
-        let targets = self.schema.relations_for(row);
+        let targets = self.schema.relations_for(row)?;
         require(!targets.is_empty(), UndeclaredQueryInput)?;
-        self.schema.charge(targets.len())?;
         for &target in targets {
             self.input(ViewInput::ThroughField {
                 field: field.clone(),
@@ -1458,8 +1437,13 @@ impl QueryCheck<'_, '_> {
         sources: &[Option<RelationId>],
         operator: &Operator,
     ) -> Check {
-        let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
+        // Each index of the source can compare its keys with that many columns.
+        let source = |edge: &QueryEdge, columns: usize| -> Check<_> {
+            let source = s.relation(sources[edge.node.0 as usize].ok_or(QueryIncremental)?)?;
+            s.charge_scan(source.indexes.len().saturating_mul(columns))?;
+            Ok(source)
+        };
         match operator {
             Operator::FirstRows { .. }
             | Operator::Sort { .. }
@@ -1469,14 +1453,14 @@ impl QueryCheck<'_, '_> {
             | Operator::IndexedSearch { .. }
             | Operator::RecomputedSearch { .. } => Err(QueryIncremental),
             Operator::Lookup { from, field } => {
-                let source = s.relation(source(from)?)?;
+                let source = source(from, 1)?;
                 require(source.indexes.values().any(|index| matches!(index, IndexDef::Inverse { reference } if reference == field)), QueryIncremental)
             }
             Operator::Join {
                 left, right, on, ..
             } => {
                 for (side, is_left) in [(left, true), (right, false)] {
-                    let source = s.relation(source(side)?)?;
+                    let source = source(side, on.len())?;
                     require(
                         source.indexes.values().any(|index| {
                             let IndexDef::Ordered { keys } = index else {
@@ -1496,7 +1480,7 @@ impl QueryCheck<'_, '_> {
                 Ok(())
             }
             Operator::Window { from, spec } => {
-                let source = s.relation(source(from)?)?;
+                let source = source(from, spec.order.len())?;
                 let implicit = spec.order.len() == 1
                     || (spec.order.len() == 2
                         && spec.order[0].column == OrderColumn::InputOrder
@@ -1557,6 +1541,7 @@ impl QueryCheck<'_, '_> {
             output.len() == left.len() + right.len() + usize::from(matched.is_some()),
             QueryOperatorType,
         )?;
+        self.schema.charge(output.len())?;
         for (fields, optional) in [(left, false), (right, matched.is_some())] {
             for (&id, field) in fields {
                 let mut field = field.clone();

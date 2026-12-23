@@ -7975,21 +7975,32 @@ export default pattern((s:PatternState<State>)=>{
 }
 
 #[test]
-fn keyed_filters_keep_state_and_row_reads_inside_the_predicate() {
+fn a_lookup_reads_its_key_once_before_it_runs() {
+    use commonfabric_core_ir::plan::Operation;
     let source = r#"
 import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface State { items:Default<{a:number,b:number}[],[]>; wanted:Default<number,0> }
-const byState=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.b===s.wanted).length);
-const byRow=handler<void,State>((_,s)=>{
-    for(const other of s.items) {
-        const matches=s.items.filter(r=>r.a===0 && r.b===other.b);
-        if(matches.length>1) throw new Error("duplicate");
-    }
-});
-export default pattern((s:PatternState<State>)=>({byState:byState(s),byRow:byRow(s)}));
+const count=handler<{ row:{a:number,b:number} },State>((e,s)=>s.items.filter(r=>r.a===0 && KEY).length);
+export default pattern((s:PatternState<State>)=>({count:count(s)}));
 "#;
-    let (_, plan) = accepted(&request(source));
-    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+    for (key, seeks) in [
+        ("r.b===s.wanted", true),
+        ("r.b===e.row.b", true),
+        // These would read the row, or do work, for each row that is tested.
+        ("r.b===r.a", false),
+        ("r.b===e.row.b+1", false),
+        ("r.b===s.items.length", false),
+        ("r.b!==s.wanted", false),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("KEY", key)));
+        let handler = plan.handlers.values().next().unwrap().function;
+        let body = &plan.functions[handler.0 as usize].body.instructions;
+        let at = |wanted: fn(&Operation) -> bool| body.iter().position(|i| wanted(&i.operation));
+        let seek = at(|o| matches!(o, Operation::RowSeek { .. }));
+        assert_eq!(seek.is_some(), seeks, "{key}");
+        let read = at(|o| matches!(o, Operation::RowGet { .. } | Operation::RecordGet { .. }));
+        assert!(!seeks || read < seek, "{key}");
+    }
 }
 
 #[test]

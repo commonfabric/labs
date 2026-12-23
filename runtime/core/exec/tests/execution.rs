@@ -16,7 +16,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
-use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interpret};
+use commonfabric_core_reference::plan_exec::{
+    self as oracle, Environment, LibraryOp, interpret, interpret_query,
+};
 
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
@@ -4727,6 +4729,44 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
+/// The library operations that the compared queries call.
+fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_verify::BootstrapLibraryOp::*;
+    [
+        (StringConcat, LibraryOp::String("concat")),
+        (StringLess, LibraryOp::String("less")),
+        (StringGreater, LibraryOp::String("greater")),
+        (StringRepeat, LibraryOp::String("repeat")),
+    ]
+    .map(|(id, operation)| (LibraryOpId(id as u32), operation))
+    .into()
+}
+
+fn oracle_query(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> oracle::Run {
+    interpret_query(
+        evaluator.plan(),
+        query,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            origin: Default::default(),
+            world: &oracle_world(evaluator.world),
+            clearance: evaluator.session.clearance(),
+            reader: None,
+            library: &oracle_library(),
+            identity: evaluator.identity,
+            ingress: 0,
+        },
+        labels,
+        1_000_000,
+    )
+    .unwrap()
+}
+
 fn oracle_run(
     evaluator: &Evaluator<'_>,
     function: FunctionId,
@@ -4762,12 +4802,19 @@ fn assert_query_matches(
     let output = evaluator
         .query(query, args, labels, 1_000_000, &mut Default::default())
         .unwrap();
-    let expected = oracle_run(evaluator, reader, args, labels).result.unwrap();
-    let actual = Datum::new(
-        Value::Array(output.rows.iter().map(|row| row.record.clone()).collect()),
-        output.existence,
-    );
-    assert_eq!(oracle_value(&actual), expected);
+    let mut records: Vec<_> = output.rows.iter().map(|row| row.record.clone()).collect();
+    let list = |records: &Vec<Datum>| {
+        let list = Value::Array(records.clone());
+        oracle_value(&Datum::new(list, output.existence.clone()))
+    };
+    let expected = oracle_query(evaluator, query, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
+    // A function that reads the list gives each row the label of all of it.
+    for record in &mut records {
+        record.label = labels.join_ids(&output.existence, &record.label).unwrap();
+    }
+    let expected = oracle_run(evaluator, reader, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
     output.rows
 }
 
@@ -8101,3 +8148,7 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_labels.rs"]
+mod row_labels;
