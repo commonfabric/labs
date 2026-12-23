@@ -60,7 +60,8 @@ impl<'a> Lower<'a, '_> {
         source: &str,
     ) -> Option<String> {
         let list = &self.state[source];
-        let stored = |row: &&schema::Row| self.lock.relations.active[&row.path] == list.relation.0;
+        let relations = &self.lock.relations.active;
+        let stored = |row: &&schema::Row| relations.get(&row.path) == Some(&list.relation.0);
         let interface = |row: &schema::Row| {
             let (file, symbol) = row.key.as_ref()?;
             match self.graph.sources[file.as_str()].decls.get(symbol)? {
