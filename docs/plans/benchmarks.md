@@ -52,9 +52,10 @@ So a pull request is judged by work and not by time:
    reviewer sees it. A change that needs less work lowers it.
 
 Rows, steps, syncs and messages have exact limits. Bytes have a margin of 2%,
-because identifiers and compression change them slightly. The size limit of the
-browser's WebAssembly module (`runtime/core/wasm-size-ceiling.txt`) already
-works this way.
+because identifiers and compression change them slightly. The browser's
+WebAssembly module also has its limit in a file
+(`runtime/core/wasm-size-ceiling.txt`), but a change does not raise that one to
+make itself pass. The owner sets it for planned work together (CORE-17).
 
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.
@@ -157,7 +158,7 @@ The order puts first what people use most and what nothing measures today.
 | ---: | --- | --- | --- | --- |
 | 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages and syncs of each request (`CF_WORK_LOG`). Database steps and messages must be added. |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
-| 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI takes the first set today, but nothing reads it. | Runtime developers | Small: the programs exist. |
+| 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
 | 5 | **A person's first visit.** Create a Home, a profile and a first room, from an empty browser. | It is every new person's first impression. The old report had it at 11.4 s for the Home alone. No page timing covers it now, although a target does. | The onboarding work | Medium: the steps must be scripted in the published page. |
 | 6 | **Compile, check and install a pattern.** One small and one large pattern. | Pattern authors and agents wait for this many times a day. Nothing times it. | Pattern authors, agents | Small: it runs `cf` commands. |
@@ -186,10 +187,8 @@ and the lower-bound programs as they are, run on request.
 
 Each step is one item. Steps on one line can be built at the same time.
 
-1. Make the scheduled Rust job keep a build cache, and write its timings into the
-   charted report.
-   In parallel, let CI file a Topic: the network login in `commonfabric/infra`, the
-   signing key, and the job that posts. A test post to a test board proves it.
+1. Let CI file a Topic: the network login in `commonfabric/infra`, the signing
+   key, and the job that posts. A test post to a test board proves it.
 2. Work limits for the four apps (1). Nightly server timings (3). Compile and
    install timings (6).
 3. Nightly page timings (2), after the Topics check lands. Information-flow
