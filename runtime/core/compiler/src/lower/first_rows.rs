@@ -224,7 +224,7 @@ impl<'a> Lower<'a, '_> {
                 )));
             };
             let default = schema::attribute(field, "Default")
-                .map(|value| schema::default_literal(&self.plan.types[ty.0 as usize], value))
+                .map(|value| self.default_value(ty, value))
                 .transpose()?
                 .map(|literal| self.constant(ty, literal));
             let id = self.lock.fields[&relation.0].active[name];
