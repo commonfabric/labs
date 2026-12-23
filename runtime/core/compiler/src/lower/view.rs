@@ -1666,7 +1666,8 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src" && self.stored_file(value.ty) {
+                        let sink = if key == "src" {
+                            // The verifier refuses anything but a stored file.
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1687,8 +1688,6 @@ impl<'a> Lower<'a, '_> {
                                     );
                                 }
                             }
-                        } else if key == "src" {
-                            return Err(f.fail("expected a stored file for src"));
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
                                 property: key.into(),

@@ -147,17 +147,18 @@ impl Schema<'_> {
             for hole in template.holes.values() {
                 let ty = self.row_field(view.row_type, hole.field)?;
                 self.binding_type(hole.ty, ty)?;
-                let file = match self.ty(hole.ty)? {
+                let ty = self.ty(hole.ty)?;
+                let file = match ty {
                     TypeDef::Optional { value } => self.ty(*value)?,
                     ty => ty,
                 } == &TypeDef::Blob;
-                // An optional file can also go to a guest frame. A stored plan
-                // can hold one as an address, which the renderer never loads.
+                // An optional file can have another sink: a guest binding has
+                // its own, and the display check refuses a file as an address.
                 require(
                     if hole.sink == SinkClass::BlobSource {
                         file
                     } else {
-                        self.ty(hole.ty)? != &TypeDef::Blob
+                        ty != &TypeDef::Blob
                     },
                     InvalidTemplate,
                 )?;
