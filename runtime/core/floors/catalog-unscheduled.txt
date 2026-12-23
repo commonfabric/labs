@@ -33,6 +33,10 @@ T-CLIENT-38
 # runtime/client/test, runtime/core/verify and runtime/core/exec.
 T-CLIENT-39
 
+# Client and rendering: drawings. Its tests are in runtime/client/test,
+# runtime/core/verify and runtime/core/compiler.
+T-CLIENT-40
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-45
 

@@ -501,7 +501,9 @@ names at most a supported property. The Rust JSX compiler accepts literal style
 attributes. For a state-dependent style, use a conditional view with a literal
 on each branch. The renderer also accepts a verified `Style` hole.
 
-Static SVG templates accept only geometry and literal presentation attributes.
+SVG templates accept only shapes, with geometry and paint from
+`src/render/svg.ts`. An `Attribute` hole can fill each attribute except `role`.
+A refused value removes that attribute, and the issue names it in `declaration`.
 Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
 display renders headings, emphasis, code, lists, quotes and HTTP(S) links
 through DOM constructors. Raw HTML remains text. The display wrappers

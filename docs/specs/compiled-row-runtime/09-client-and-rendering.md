@@ -443,6 +443,19 @@ A template holds:
   `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
   on an `area`. A component takes its remaining values as properties, and
   the renderer lists those for each component.
+- **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
+  `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
+  list of attributes: geometry, paint, opacity, `role`, `aria-label` and
+  `aria-hidden`. It has no event, link, style, text or reference to another
+  resource. A region and a list inside a drawing hold shapes only, and no
+  template is used both inside and outside a drawing. Every attribute except
+  `role` can have a computed value.
+  - The compiler and the verifier check a literal, and the renderer checks every
+    value with the same rules. One list of examples tests both.
+  - A computed value passes the clearance check of CLIENT-62 like any other
+    attribute. If the renderer then refuses the value, it leaves out that one
+    attribute and names it. The rest of the drawing stays.
+  - A computed `d` or `points` has at most 16,384 characters.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -1708,6 +1721,7 @@ presence.
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
+| A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-40 | |
 
 ## Tests
 
@@ -2149,6 +2163,12 @@ run in a native application in place of a browser.
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the
   same list.
+- **T-CLIENT-40. Drawings.** The verifier and the renderer accept and refuse the
+  same literals, and the renderer the same computed values. A refused value
+  removes its attribute, and the other attributes and shapes keep theirs. A
+  value that the viewer may not read is refused in a drawing as it is in a
+  style. A region or a list in a drawing that holds an HTML element, a text or a
+  child pattern is refused, and so is a shape outside a drawing.
 
 ## Interfaces to other modules
 

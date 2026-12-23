@@ -1303,6 +1303,9 @@ impl<'a> Lower<'a, '_> {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if !value.is_empty() {
+                        if self.drawing && !value.trim().is_empty() {
+                            return Err(self.only_shapes(f, t.span));
+                        }
                         p.nodes += 1;
                         nodes.push(TemplateNode::Text {
                             value: crate::frontend::jsx_text(&value).as_str().into(),
@@ -1312,13 +1315,23 @@ impl<'a> Lower<'a, '_> {
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
                         let inner = e.get_inner_expression();
+                        let site = (f.file.clone(), inner.span().start);
+                        if self.drawing
+                            && !self.regions.contains_key(&site)
+                            && !self.lists.contains_key(&site)
+                            && !matches!(
+                                inner,
+                                Expression::JSXElement(_) | Expression::JSXFragment(_)
+                            )
+                        {
+                            return Err(self.only_shapes(f, inner.span()));
+                        }
                         if let Expression::StaticMemberExpression(m) = inner
                             && let Some(output) = self.slot_output(f, p, m)?
                         {
                             nodes.push(output);
                             continue;
                         }
-                        let site = (f.file.clone(), inner.span().start);
                         if matches!(
                             self.graph.checked(&f.file, inner.span())?,
                             Ty::View | Ty::Instance(_)
@@ -1366,6 +1379,19 @@ impl<'a> Lower<'a, '_> {
         x: &'a JSXElement<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        let shape = matches!(&open.name, JSXElementName::Identifier(id)
+            if id.name != "svg" && crate::types::jsx::drawing(&id.name));
+        if self.drawing && !shape {
+            return Err(self.only_shapes(f, open.name.span()));
+        }
+        if shape && !self.drawing {
+            return Err(self.graph.error(
+                &f.file,
+                open.name.span(),
+                "PLAN-7",
+                "A shape belongs to a drawing. Put it inside an `svg`.",
+            ));
+        }
         if let Some((declaration, contract)) = self
             .graph
             .facts
@@ -1609,7 +1635,6 @@ impl<'a> Lower<'a, '_> {
         let open = &x.opening_element;
         let mut principal = None;
         let component = tag.starts_with("cf-");
-        // The verifier accepts only constants in static vector graphics.
         let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
@@ -1631,6 +1656,8 @@ impl<'a> Lower<'a, '_> {
                 "strokeLinecap" => "stroke-linecap",
                 "strokeLinejoin" => "stroke-linejoin",
                 "fillRule" => "fill-rule",
+                "fillOpacity" => "fill-opacity",
+                "strokeOpacity" => "stroke-opacity",
                 _ => key,
             };
             let value = match &a.value {
@@ -1704,12 +1731,16 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" && !vector {
                         self.style(f, p, e)?
-                    } else if vector {
-                        let (ty, value) = drawn(e)
-                            .ok_or_else(|| self.refused_drawing(f, e.span(), (tag, key), None))?;
+                    } else if vector && let Some((ty, value)) = drawn(e) {
                         let ty = self.ty(ty);
                         Attribute::Constant {
                             value: self.constant(ty, value),
+                        }
+                    } else if vector {
+                        self.check_drawn(f, (tag, key), e)?;
+                        let value = self.expr(f, e)?;
+                        Attribute::Hole {
+                            hole: p.hole(value, SinkClass::Attribute),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -1829,7 +1860,7 @@ impl<'a> Lower<'a, '_> {
                 && let Constant::Value { value, .. } = &self.plan.constants[value.0 as usize]
                 && commonfabric_core_verify::drawing_attribute(&key.into(), value) != Some(true)
             {
-                return Err(self.refused_drawing(f, a.span, (tag, key), Some(value)));
+                return Err(self.refused_drawing(f, a.span, (tag, key), value));
             }
             if attributes.insert(key.into(), value).is_some() {
                 return Err(f.fail("duplicate attribute"));
@@ -1859,7 +1890,10 @@ impl<'a> Lower<'a, '_> {
         let children = if let Some(hole) = principal {
             vec![TemplateNode::Hole { hole }]
         } else {
-            self.children(f, p, &x.children)?
+            let outer = std::mem::replace(&mut self.drawing, vector);
+            let children = self.children(f, p, &x.children);
+            self.drawing = outer;
+            children?
         };
         if tag == "cf-cfc-render-boundary" {
             let policy = PolicyId(self.lock.policies.active["render:public"]);

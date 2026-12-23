@@ -3,6 +3,7 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
+import { refusedGeometry, svgTags, updateGeometry } from "./svg.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -77,7 +78,10 @@ interface Writer {
   /** Releases resources held by the sink. */
   readonly dispose?: () => void;
 
-  /** Names the declaration a style sink refuses, as `refusedDeclaration()`. */
+  /**
+   * Names what the sink refuses: a style declaration, as
+   * `refusedDeclaration()`, or an attribute of a drawing.
+   */
   readonly refused?: (value: unknown, constant: boolean) => string | undefined;
 }
 
@@ -319,6 +323,14 @@ export function makeWriter(
   component: boolean,
   styleChanged?: (element: DomElement) => void,
 ): Writer {
+  if (
+    name !== undefined && svgTags.has((node as DomElement).localName)
+  ) {
+    return {
+      write: (value) => updateGeometry(node as DomElement, name, value),
+      refused: (value) => refusedGeometry(name, value),
+    };
+  }
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
