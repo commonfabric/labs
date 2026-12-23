@@ -690,23 +690,28 @@ impl Machine<'_, '_, '_> {
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         let member = (
                             handle,
                             interface,
-                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            (kind != LibraryOpId::VIEW_UNAVAILABLE).then_some(field),
                         );
                         world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
                             .get(&member)
                             .ok_or_else(Failure::read_refused)?;
-                        if !matches!(*status.value, Value::Bool(_)) {
-                            return Err(Failure::invalid_value());
-                        }
+                        let answer = match *status.value {
+                            Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
+                            Value::Reason(UnavailableReason::Syncing) => true,
+                            _ => return Err(Failure::invalid_value()),
+                        };
                         self.use_read_label(&status.label)?;
-                        return self.select(&arguments[0], status);
+                        let answer = Datum::new(Value::Bool(answer), status.label.clone());
+                        return self.select(&arguments[0], &answer);
                     }
                     let slot = (
                         handle,

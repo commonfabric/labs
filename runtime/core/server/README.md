@@ -412,6 +412,17 @@ session cannot see. The router renews the client's session, so a renewal on a
 stream ends it. A session that ends for another reason ends the stream without a
 CRAB `closing`, since the router's client session goes on.
 
+A revoked delegation is the exception. The router knows no revocations, so when
+the server ends or refuses a session and has the revocation of one of its
+delegations on record, the stream's last frame is the CRAB message `closing`
+with the reason `authority`, and the router ends the client's session for good.
+When the gate refuses the space of such a session, this `closing` takes the
+place of the refusal. The server does not send it when the revocation records
+are unavailable. It then resets a new stream and ends an open one without a
+`closing`, and the client can open its session again once the records are back.
+A delegation that has expired and is not revoked gets no `closing` either,
+because the router ends the client's session at that time itself.
+
 A client may name only an identifier the server has sent to its session
 ([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
 The router splits one client session into a stream for each space, so the server
@@ -430,8 +441,8 @@ there is one. It logs at most 32 for each client session.
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
 whenever the gate reports a change for the space, so an idle stream is refused
-too. A refused stream receives the refusal and ends; other streams on the
-connection carry on.
+too. A refused stream receives the refusal, or the `closing` of a revoked
+delegation in its place, and ends; other streams on the connection carry on.
 
 Every other path to a space answers to the same gate, at whatever epoch the host
 serves the space: the session socket, uploads and downloads, followers'

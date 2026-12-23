@@ -27,7 +27,11 @@ import {
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
 import type { EngineSession } from "../../../client/src/driver/engine.ts";
-import { RowDriver, RowUnavailable } from "../../../client/src/driver/mod.ts";
+import {
+  DirectoryBusy,
+  RowDriver,
+  RowUnavailable,
+} from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   detachDelegation,
@@ -67,7 +71,7 @@ export function spaceDigest(did: string) {
   return bytes.toHex();
 }
 
-export { didFromDigest, RowDriver, RowUnavailable };
+export { didFromDigest, DirectoryBusy, RowDriver, RowUnavailable };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
