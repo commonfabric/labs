@@ -53,8 +53,8 @@ the same pull request.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
    no rule sets the due time, and the wake fires nothing. An event of `once` can
-   depend on `time` (LANG-47), but the end of a period does not wake the space
-   either. Add one time per row, written
+   depend on `time` (LANG-47), but the end of a period does not send the event.
+   Add one time per row, written
    `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.

@@ -744,8 +744,7 @@ controls bound to `RequiresOwner` handlers.
 ## Show what depends on the time of day
 
 A page gets the time from the second argument of the pattern body. This page
-lists the slots that have not started yet. They all start on a quarter of an
-hour:
+lists the slots that start after the current quarter of an hour began:
 
 ```tsx
 // Shown as a compiled pattern.

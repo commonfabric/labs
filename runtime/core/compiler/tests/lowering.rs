@@ -1856,11 +1856,13 @@ fn each_output_reads_the_context_that_it_uses() {
         ("next", vec![bucket(900)]),
         ("[UI]", vec![bucket(900)]),
     ]);
-    let outputs = p.interface.outputs.iter().map(|(id, o)| (id, &o.name));
-    let views = p.interface.queries.iter().map(|(id, q)| (id, &q.name));
-    for (id, name) in outputs.chain(views) {
+    let outputs = p.interface.outputs.iter();
+    let outputs = outputs.map(|(id, output)| (p.views[id].query, &output.name));
+    let views = p.interface.queries.values();
+    let views = views.map(|view| (view.query, &view.name));
+    for (query, name) in outputs.chain(views) {
         let name = std::str::from_utf8(name.current.index_key()).unwrap();
-        let context = p.queries[&p.views[id].query].inputs.iter();
+        let context = p.queries[&query].inputs.iter();
         let context: BTreeSet<_> = context
             .filter(|input| {
                 matches!(
@@ -1946,6 +1948,8 @@ export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
         "({now:s.count>time})",
         "({now:time-60})",
         "({now:time===s.count})",
+        "({now:time===time})",
+        "({now:time!==time})",
         "({now:`${time}`})",
     ] {
         refused_with(&source(body), "Call `time`", body);

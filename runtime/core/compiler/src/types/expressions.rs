@@ -918,11 +918,11 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
-            if l.is_time() || r.is_time() {
-                return c.error(s, TIME);
-            }
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
