@@ -2,9 +2,10 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, Block, Cardinality, ExecutablePlan, Exit, ExportName, ExportQuery, ExportQueryId,
-    FunctionKind, Instruction, Operation, Operator, QueryId, Scope, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
+    ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
+    QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts,
+    decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -359,6 +360,79 @@ export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(
             error.message.contains("Declare each record with `type`"),
             "{ty}: {error:?}"
         );
+    }
+}
+
+/// Writes a JSON shape as a type. `_` stands for a scalar of any value.
+fn json_shape(plan: &ExecutablePlan, id: ConstantId) -> String {
+    let Constant::Json { shape, .. } = &plan.constants[id.0 as usize] else {
+        panic!("{id:?} has no JSON shape")
+    };
+    let text = |text: &Text| String::from_utf16(&text.to_utf16()).unwrap();
+    let all = |ids: &[ConstantId], between: &str| {
+        let shapes = ids.iter().map(|&id| json_shape(plan, id));
+        shapes.collect::<Vec<_>>().join(between)
+    };
+    match shape {
+        JsonShape::Scalar => "_".into(),
+        JsonShape::Literals { values } => {
+            let values = values.iter().map(|value| match value {
+                Literal::String { value } => format!("'{}'", text(value)),
+                Literal::Number { value } => f64::from_bits(value.bits()).to_string(),
+                Literal::Bool { value } => value.to_string(),
+                value => panic!("{value:?}"),
+            });
+            values.collect::<Vec<_>>().join("|")
+        }
+        JsonShape::Array { element } => format!("{}[]", json_shape(plan, *element)),
+        JsonShape::Tuple { elements } => format!("[{}]", all(elements, ", ")),
+        JsonShape::Optional { value } => format!("{}?", json_shape(plan, *value)),
+        JsonShape::Nullable { value } => format!("{} or null", json_shape(plan, *value)),
+        JsonShape::Record { fields } => {
+            let fields = fields
+                .iter()
+                .map(|field| format!("{}: {}", text(&field.name), json_shape(plan, field.shape)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(", "))
+        }
+        JsonShape::Union { cases } => all(cases, " or "),
+        JsonShape::Tagged { tag, cases } => format!("by {}: {}", text(tag), all(cases, " or ")),
+    }
+}
+
+#[test]
+fn json_keeps_the_literals_and_the_tag_of_a_declared_type() {
+    for (ty, expected) in [
+        ("number[]", "_[]"),
+        ("[number, boolean]", "[_, _]"),
+        ("string | null", "_ or null"),
+        ("'all'", "'all'"),
+        ("10 | 20", "10|20"),
+        ("true", "true"),
+        // Literals of one primitive are one case. Any other value of that
+        // primitive makes the case accept all of its values.
+        ("'all' | number", "'all' or _"),
+        ("'all' | 1 | 'none' | 2", "'all'|'none' or 1|2"),
+        (
+            "Note",
+            "by type: {body: _, type: 'text'} or {type: 'image', width: _}",
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&format!(
+            r#"
+import {{handler,pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Note = {{ type: "text"; body: string }} | {{ type: "image"; width: number }};
+type Held = {{ value: {ty} }};
+type State = {{ text: Default<string, ""> }};
+const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+    const held: Held = JSON.parse(text);
+    s.text = JSON.stringify(held);
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, load: load(s) }}));"#
+        )));
+        // The shape of the whole value follows the shapes of its parts.
+        let whole = ConstantId(plan.constants.len() as u32 - 1);
+        let expected = format!("{{value: {expected}}}");
+        assert_eq!(json_shape(&plan, whole), expected, "{ty}");
     }
 }
 
