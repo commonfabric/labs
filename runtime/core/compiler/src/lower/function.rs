@@ -553,6 +553,15 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// The input `label` that only the handler `id` has, beside the state of its
+    /// pattern.
+    fn capture(&self, id: HandlerId, label: &str) -> Option<InputId> {
+        let mut handlers = self.lock.handlers.active.iter();
+        let (owner, _) = handlers.find(|(_, handler)| **handler == id.0)?;
+        let path = format!("capture:{owner}.{label}");
+        self.lock.exports.active.get(&path).copied().map(InputId)
+    }
+
     /// Represents a possibly absent column by its payload type and presence bit.
     pub(super) fn sparse_field(&self, ty: TypeId) -> FieldType {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
@@ -816,24 +825,10 @@ impl<'a> Lower<'a, '_> {
                         .ok_or_else(|| f.fail("expected handler state"))?
                         .keys()
                     {
-                        let Some(slot) = self.state.get(name) else {
-                            let owner = self
-                                .lock
-                                .handlers
-                                .active
-                                .iter()
-                                .find(|(_, v)| **v == id.0)
-                                .ok_or_else(|| f.fail("unknown handler"))?
-                                .0
-                                .clone();
-                            let input = InputId(
-                                *self
-                                    .lock
-                                    .exports
-                                    .active
-                                    .get(&format!("capture:{owner}.{name}"))
-                                    .ok_or_else(|| f.fail("unknown handler state field"))?,
-                            );
+                        let Some(slot) = &self.state.get(name).copied() else {
+                            let input = self
+                                .capture(id, name)
+                                .ok_or_else(|| f.fail("unknown handler state field"))?;
                             let ty = self.scalar(&args[1].fields().unwrap()[name].ty)?;
                             let relation = self.relation(ty)?;
                             let fields: Set<_> = self.plan.relations[&relation]
@@ -860,24 +855,42 @@ impl<'a> Lower<'a, '_> {
                             f.snapshots.insert(name.clone(), v);
                             continue;
                         };
-                        if slot.writable.is_none()
-                            && self
-                                .applications
-                                .range(
-                                    (f.file.clone(), body.body.span.start)
-                                        ..(f.file.clone(), body.body.span.end),
-                                )
-                                .next()
-                                .is_some()
-                            && matches!(
-                                self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                        let span = body.body.span;
+                        let calls = (f.file.clone(), span.start)..(f.file.clone(), span.end);
+                        let list = if slot.field.is_some() {
+                            None
+                        } else if let Some(input) = self.capture(id, name) {
+                            let row_type = self.plan.relations[&slot.relation].row_type;
+                            let ty = self.ty(TypeDef::Reference {
+                                kind: RefKind::Collection { row_type },
+                            });
+                            let reference = InputDef {
+                                ty,
+                                kind: InputKind::Reference {
+                                    reads: Set::new(),
+                                    writes: Set::new(),
+                                },
+                                default: None,
+                                wish: None,
+                                scope: None,
+                                requires_integrity: None,
+                            };
+                            self.plan.inputs.insert(input, reference);
+                            Some(input)
+                        } else {
+                            let ty = self.plan.inputs[&slot.input].ty;
+                            let stored = matches!(
+                                self.plan.types[ty.0 as usize],
                                 TypeDef::Reference {
                                     kind: RefKind::Collection { .. }
                                 }
-                            )
-                        {
-                            let value = f.param(self.plan.inputs[&slot.input].ty);
-                            state.insert(ParameterId(value.id.0), slot.input);
+                            );
+                            let creates = self.applications.range(calls).next().is_some();
+                            (stored && creates).then_some(slot.input)
+                        };
+                        if let Some(input) = list {
+                            let value = f.param(self.plan.inputs[&input].ty);
+                            state.insert(ParameterId(value.id.0), input);
                             f.slots.insert(name.clone(), value);
                         }
                         if let Some(input) = slot.writable {

@@ -109,6 +109,29 @@ fn path(graph: &Graph, module: &str, call: &CallExpression) -> String {
     format!("{scope}#{}", graph.declaration(module, call))
 }
 
+/// Whether the inputs in `arguments` name a stored list of the row type `row`.
+fn passes_list(
+    graph: &Graph,
+    module: &str,
+    arguments: &[Argument],
+    row: &crate::types::Key,
+) -> bool {
+    let inputs = arguments.iter().filter_map(|argument| match argument {
+        Argument::ObjectExpression(inputs) => Some(&inputs.properties),
+        _ => None,
+    });
+    inputs.flatten().any(|property| {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return false;
+        };
+        matches!(
+            graph.checked(module, property.value.span()),
+            Ok(Ty::Array(ty, crate::types::Mode::Collection))
+                if matches!(ty.as_ref(), Ty::Row(key, _) if key == row)
+        )
+    })
+}
+
 /// Selects an explicit default or the unique top-level entry.
 pub(super) fn entry(graph: &Graph, patterns: &Map<String, Pattern>) -> Result<String> {
     let file = &graph.request.entry;
@@ -818,6 +841,20 @@ pub(super) fn declarations<'a>(
                         let pattern = Ty::Pattern(Ty::Record(full.into()).into(), o.clone().into());
                         interface::declare(&pattern, decl)?;
                         contract = Some(pattern);
+                    }
+                    // A list with a default is an array to its pattern. To pass
+                    // it, the handler takes a reference to it as well.
+                    for (label, field) in ts[1].fields().into_iter().flatten() {
+                        let capture = format!("capture:{name}.{label}");
+                        let defaulted = |field| schema::attribute(field, "Default").is_some();
+                        if let Ty::Array(row, _) = &field.ty
+                            && let Ty::Row(row, _) = row.as_ref()
+                            && state.get(label).is_some_and(defaulted)
+                            && passes_list(graph, module, arguments, row)
+                            && !decl.exports.contains(&capture)
+                        {
+                            decl.exports.push(capture);
+                        }
                     }
                     applications.insert(
                         (module.clone(), key.1),

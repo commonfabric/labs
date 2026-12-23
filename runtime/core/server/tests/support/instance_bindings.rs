@@ -291,12 +291,19 @@ async fn refused_call(socket: &mut Socket, target: Space, name: &str, nonce: u8)
     }
 }
 
+/// The editors over a list that the page declares with a default.
+fn defaulted() -> String {
+    EDITORS.replace("type State=Rows&{", "type State={items:Default<Row[],[]>;")
+}
+
 /// Changes the list of `page` through `editor`, an instance that was passed it.
+/// The page runs `source`.
 async fn change_passed_list(
     server: &Server,
     owner: &mut Socket,
     page: (Space, &PlanLock),
     editor: Space,
+    source: &str,
 ) {
     invoke_unit(owner, editor, "add", 20).await;
     titles(server, page, &[("source", true), ("added", true)]).await;
@@ -313,7 +320,7 @@ async fn change_passed_list(
     assert_eq!(refused_call(&mut reader, editor, "add", 25).await, direct);
     titles(server, page, &[("added", false)]).await;
 
-    let source = EDITORS.replace("<p>{row.title}</p>", "<b>{row.title}</b>");
+    let source = source.replace("<p>{row.title}</p>", "<b>{row.title}</b>");
     let lock = page.1.to_json().unwrap().into_bytes();
     let saved = save(
         owner,
@@ -344,18 +351,24 @@ async fn an_instance_changes_a_list_that_another_instance_passed_to_it() {
     let list = [("items", items(&page, "source"))];
     let a = instance(&mut owner, target, &page, 2, &list).await;
     let b = instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await;
-    change_passed_list(&server, &mut owner, (a, &page), b).await;
+    change_passed_list(&server, &mut owner, (a, &page), b, EDITORS).await;
     server.stop().await;
 }
 
 /// The parent owns the list, or was passed it itself.
 #[tokio::test]
 async fn a_created_child_changes_the_list_that_its_parent_passed_to_it() {
-    for borrowed in [false, true] {
+    let defaulted = defaulted();
+    for (source, borrowed) in [
+        (EDITORS, false),
+        (EDITORS, true),
+        (&defaulted, false),
+        (&defaulted, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
-        let page = pattern(&mut owner, target, EDITORS, 1).await;
+        let page = pattern(&mut owner, target, source, 1).await;
         let list = [("items", items(&page, "source"))];
         let a = instance(&mut owner, target, &page, 2, &list).await;
         let parent = if borrowed {
@@ -368,9 +381,91 @@ async fn a_created_child_changes_the_list_that_its_parent_passed_to_it() {
         let editor = created_editor(dir.path(), target, &page);
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
-        change_passed_list(&server, &mut owner, (a, &page), editor).await;
+        change_passed_list(&server, &mut owner, (a, &page), editor, source).await;
         server.stop().await;
     }
+}
+
+/// An update can start to pass a list that has a default. The instance gets
+/// the reference to its list without a value for it.
+#[tokio::test]
+async fn an_instance_passes_its_list_after_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let updated = defaulted();
+    let source = updated.replace("Editor({items:s.items})", "Editor({items:[]})");
+    let page = pattern(&mut owner, target, &source, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    let lock = page.to_json().unwrap().into_bytes();
+    let update = options(3, Condition::ExpectedRevision(1));
+    let saved = save(&mut owner, target, &updated, Some(lock), update).await;
+    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+    invoke_unit(&mut owner, a, "make", 4).await;
+    server.stop().await;
+    let editor = created_editor(dir.path(), target, &page);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, editor, "rename", 5).await;
+    titles(&server, (a, &page), &[("source!", true)]).await;
+    server.stop().await;
+}
+
+/// LABEL-46, LABEL-47. A passed list takes no value that its owner's own
+/// handler could not store in it.
+#[tokio::test]
+async fn a_created_child_stores_nothing_private_in_a_passed_list() {
+    let source = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type PerUser,type Verb} from "@commonfabric/pattern-language";
+interface Row {title:string}
+interface Tools {keep:Verb<{}>;add:Verb<{}>;copy:Verb<{}>;mark:Verb<{}>}
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Rows={items:Row[];secret:PerUser<Confidential<Default<string,"empty">,Own>>};
+const keep=handler<{},Rows>((_,s)=>{s.secret="hidden";});
+const add=handler<{},Rows>((_,s)=>{s.items.push({title:"added"});});
+const copy=handler<{},Rows>((_,s)=>{s.items.push({title:s.secret});});
+const mark=handler<{},Rows>((_,s)=>{if(s.secret==="hidden") for(const row of s.items) row.title="marked";});
+export const Editor=pattern<Rows,Tools>((s:PatternState<Rows>)=>({
+    keep:keep(s), add:add(s), copy:copy(s), mark:mark(s), [UI]:<div>{s.items.map(row=><p>{row.title}</p>)}</div>
+}));
+type State=Rows&{editors:Default<{editor:InstanceRef<Tools>}[],[]>};
+const make=handler<{},State>((_,s)=>{
+    const editor:InstanceRef<Tools>=Editor({items:s.items});
+    s.editors.push({editor});
+});
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), keep:keep(s), add:add(s), copy:copy(s), mark:mark(s), [UI]:<div>{s.items.map(row=><p>{row.title}</p>)}</div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    invoke_unit(&mut owner, a, "make", 3).await;
+    server.stop().await;
+    let editor = created_editor(dir.path(), target, &page);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut nonces = 4..;
+    for app in [a, editor] {
+        invoke_unit(&mut owner, app, "keep", nonces.next().unwrap()).await;
+        for verb in ["copy", "mark"] {
+            let reason = refused_call(&mut owner, app, verb, nonces.next().unwrap()).await;
+            assert_eq!(reason, ReasonClass::Policy, "{verb}");
+        }
+        invoke_unit(&mut owner, app, "add", nonces.next().unwrap()).await;
+    }
+    let shown = [
+        ("source", true),
+        ("added", true),
+        ("hidden", false),
+        ("marked", false),
+    ];
+    titles(&server, (a, &page), &shown).await;
+    server.stop().await;
 }
 
 /// A created child keeps its plan, which has the policies that the list had

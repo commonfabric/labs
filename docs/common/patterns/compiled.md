@@ -160,12 +160,12 @@ you can leave out a column that has a default. The list can also come from a
 the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
 
 To share a collection instead, pass it by name, as in
-`Bakery({ name, reviews: state.reviews })`. Both instances then read the same
-rows, also the ones that you add later. Only the instance that owns the
-collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
-declare it as a list of the same `interface`. The creating pattern can have only
-one list of that `interface`.
+`Bakery({ name, reviews: state.reviews })`. Both instances then read and change
+the same rows, as
+[Pass a list or a field to another instance](#pass-a-list-or-a-field-to-another-instance)
+describes. The new instance's pattern declares the collection without a default,
+and both patterns declare it as a list of the same `interface`. The creating
+pattern can have only one list of that `interface`.
 
 A new instance starts with public data only:
 
@@ -283,9 +283,10 @@ other's own fields, and what the other reads back from it is unavailable.
 
 A handler can create an instance and pass it a list of its own pattern, as in
 `const editor: InstanceRef<Tools> = Editor({ items: s.items })`. Declare the row
-type as an `interface`, and the list without a `Default`. Both instances read
-and write the same rows. A row that the new instance adds belongs to the owner
-of the list, so it stays when the new instance is removed.
+type as an `interface`. `Editor` declares the list without a `Default`, because
+a list with one keeps rows of its own. Both instances read and write the same
+rows. A row that the new instance adds belongs to the owner of the list, so it
+stays when the new instance is removed.
 
 A change through the new instance needs the access that a change in the owner
 needs, and a `WriteAuthorizedBy` condition holds in both. A created instance

@@ -341,7 +341,7 @@ pub(super) fn open<'a>(
             .map_err(debug)?,
             Setup::Standalone(space) => {
                 // A caller cannot supply an input that reads another
-                // instance's member, or the row that a handler captures.
+                // instance's member, or the row or list that a handler captures.
                 let derived = source.names[&ScopeName::Export]
                     .iter()
                     .filter(|&(path, id)| {
@@ -352,6 +352,7 @@ pub(super) fn open<'a>(
                                         root.types[input.ty.0 as usize],
                                         TypeDef::Reference {
                                             kind: RefKind::RowRef { .. }
+                                                | RefKind::Collection { .. }
                                         }
                                     )
                                 })

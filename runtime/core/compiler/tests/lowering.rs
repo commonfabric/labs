@@ -13114,16 +13114,20 @@ fn a_creation_takes_each_form_of_a_list() {
             true,
         ),
         ("Rating[]", "[{ text }]", true),
+        // The creating pattern shares a list that has a default or none.
         ("Review[]", "s.mine", false),
+        ("Review[]", "s.plain", false),
     ] {
         let call = format!(
             r#"const bakery: InstanceRef<Shown> = Bakery({{ name: "Rye", reviews: {reviews} }});
   s.bakeries.push({{ bakery }});"#
         );
         let mut shop = bakery(list, &call);
-        if !written {
+        if reviews == "s.plain" {
             let source = shop.modules.values_mut().next().unwrap();
-            *source = source.replace("mine: Default<Review[], []>", "mine: Review[]");
+            *source = source
+                .replace("mine: Default<Review[], []>", "plain: Review[]")
+                .replace("s.mine", "s.plain");
         }
         let (compiled, plan) = linked(&shop);
         let lock = &compiled.updated_lock;
@@ -13253,13 +13257,6 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             create("s.mine"),
             "PLAN-61",
             "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
-                .into(),
-        ),
-        (
-            "Review[]",
-            create("s.mine"),
-            "PLAN-61",
-            "a handler cannot pass `mine` by reference, because it has a default. To copy the rows, write `mine.map("
                 .into(),
         ),
         (

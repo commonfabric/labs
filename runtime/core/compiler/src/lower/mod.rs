@@ -107,6 +107,7 @@ struct Lower<'a, 'b> {
     style_work: usize,
 }
 
+#[derive(Clone, Copy)]
 struct Slot {
     explicit_ref: bool,
     input: InputId,
