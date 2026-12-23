@@ -536,15 +536,16 @@ impl Live {
         })
     }
 
-    /// Whether this server serves every space whose turn was taken when an
-    /// event needed it.
-    pub(super) fn busy_sources_are_here(&self) -> bool {
+    /// Whether an event found the turns of other spaces taken, and this
+    /// server serves all of those spaces.
+    pub(super) fn found_local_turns_taken(&self) -> bool {
         let busy = self.application.busy_sources.borrow();
         let directory = self.application.directory.upgrade();
-        directory.is_some_and(|directory| {
-            busy.iter()
-                .all(|&space| directory.admit_local(space).is_ok())
-        })
+        !busy.is_empty()
+            && directory.is_some_and(|directory| {
+                busy.iter()
+                    .all(|&space| directory.admit_local(space).is_ok())
+            })
     }
 
     /// The handle that an event's handler finds at `source`.
