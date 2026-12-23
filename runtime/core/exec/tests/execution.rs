@@ -4706,6 +4706,13 @@ fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
     function
 }
 
+fn oracle_key(key: &RowKey) -> oracle::RowKey {
+    oracle::RowKey {
+        relation: key.relation,
+        id: key.id,
+    }
+}
+
 fn oracle_value(datum: &Datum) -> oracle::Datum {
     let value = match &*datum.value {
         Value::Undefined => oracle::Value::Undefined,
@@ -4732,23 +4739,19 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
             })
         }
         Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
-            oracle::Value::Reference(oracle::Reference::Row(oracle::RowKey {
-                relation: row.relation,
-                id: row.id,
-            }))
+            oracle::Value::Reference(oracle::Reference::Row(oracle_key(row)))
         }
         Value::Reference(commonfabric_core_exec::Reference::Field {
             row,
             field,
             writable,
         }) => oracle::Value::Reference(oracle::Reference::Field {
-            row: oracle::RowKey {
-                relation: row.relation,
-                id: row.id,
-            },
+            row: oracle_key(row),
             field: *field,
             writable: *writable,
         }),
+        Value::Principal(value) => oracle::Value::Principal(value.clone()),
+        Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
@@ -4760,16 +4763,16 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
     oracle::Datum::new(value, datum.label.clone())
 }
 
-/// The library operations that the compared queries call.
+/// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
     use commonfabric_core_verify::BootstrapLibraryOp::*;
     [
         (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
-        (StringLength, LibraryOp::String("length")),
     ]
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
     .into()
@@ -4815,7 +4818,7 @@ fn oracle_run(
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -6429,6 +6432,14 @@ mod loops;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/lookups.rs"]
+mod lookups;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
@@ -8182,6 +8193,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_events.rs"]
+mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
