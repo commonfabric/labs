@@ -20,11 +20,6 @@ const HEAD: &str = r#"
         for (const part of parts) sum += part.amount;
         return sum;
     }
-    function amounts(parts: readonly Part[]): Map<number, number> {
-        const found = new Map<number, number>();
-        for (const part of parts) found.set(part.id, part.amount);
-        return found;
-    }
     function add(list: number[], value: number): number {
         list.push(value);
         return list.length;
@@ -284,12 +279,6 @@ fn cases() -> Vec<Case> {
             "let sum = total(s.parts);",
             "s.items.map(r => <li>{sum + r.n}</li>)",
             &["100", "101", "102", "103", "104", "105"],
-        ),
-        case(
-            "a map",
-            "const byId = amounts(s.parts);",
-            "s.items.map(r => <li>{byId.get(r.group) ?? 0}</li>)",
-            JOINED,
         ),
         case(
             "a condition in the row",

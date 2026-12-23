@@ -115,8 +115,7 @@ total or a lookup table made above the list. When that work contains a loop, a
 read of a collection or a search, the compiler moves everything that does not
 depend on the row into one function. The query calls it when it reaches the
 first row and passes its results to each row, so an empty list calculates
-nothing. Work written directly in the callback counts too, up to the callback's
-first early return.
+nothing. Work written directly in the callback counts too.
 
 Each value reaches the row as if the row had calculated it. It keeps its label,
 and an array of references can hold more rows than an array value may. Every row
@@ -134,7 +133,7 @@ These stay with the row:
   direct uses of an input visible to editors, links and index reads.
 - Work written inside a condition, a loop or a nested callback that depends on
   the row.
-- A new array, map or set that the callback changes while it handles a row.
+- A new array that the callback passes to a function that changes it.
 - All work, when the pattern's body asks for an embedding or files an issue.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two

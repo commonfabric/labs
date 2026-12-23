@@ -21,19 +21,6 @@ enum Work {
     Share,
 }
 
-/// Instructions that must stay with the row for the rest to be shared.
-#[derive(Default)]
-struct Pinned {
-    instructions: Set<usize>,
-    locals: Set<LocalId>,
-}
-
-impl Pinned {
-    fn count(&self) -> usize {
-        self.instructions.len() + self.locals.len()
-    }
-}
-
 struct Split {
     /// Whether the rows share each instruction.
     shared: Vec<bool>,
@@ -230,13 +217,13 @@ impl Lower<'_, '_> {
             operands(&mut ins.operation, |id| used.push(*id))?;
             operands_of.push(used);
         }
-        let mut pinned = Pinned::default();
+        let mut pinned = Set::new();
         let end = f.block.instructions.len();
         let mut limit = end;
         let mut attempts = 0;
         let Split { shared, locals } = loop {
             self.graph.budget.charge(&f.file, 4 * size)?;
-            let known = pinned.count();
+            let known = pinned.len();
             if let Some(split) = self.split(&f.block, &operands_of, (callback, limit), &mut pinned)
             {
                 break split;
@@ -245,7 +232,7 @@ impl Lower<'_, '_> {
                 return Ok(None);
             }
             attempts += 1;
-            if attempts == MAX_ATTEMPTS || pinned.count() == known {
+            if attempts == MAX_ATTEMPTS || pinned.len() == known {
                 limit = callback;
             }
         };
@@ -454,14 +441,15 @@ impl Lower<'_, '_> {
         ]
     }
 
-    /// Chooses the instructions to share, or pins what prevents this choice.
+    /// Chooses the instructions to share. If a row changes a collection that
+    /// this choice shares, pins the instruction that made it instead.
     /// Instructions from `limit` on stay with the row.
     fn split(
         &self,
         block: &Block,
         operands_of: &[Vec<ValueId>],
         (callback, limit): (usize, usize),
-        pinned: &mut Pinned,
+        pinned: &mut Set<usize>,
     ) -> Option<Split> {
         let mut effects = ProjectionEffects::writes(&self.plan.functions);
         let item = block.parameters.len() as u32 - 1;
@@ -476,7 +464,6 @@ impl Lower<'_, '_> {
         let mut assigned = Map::new();
         let mut read = Map::new();
         let mut row_assigned = Set::new();
-        let mut row_leaves = false;
         let mut writes = false;
         let mut exposed = false;
         let mut retry = false;
@@ -487,18 +474,16 @@ impl Lower<'_, '_> {
             let own = i >= callback;
             let returned =
                 matches!(block.exit, Exit::Return { value } if value.is_some() && value == result);
-            let leaves = nested(op)
-                .iter()
-                .any(|b| matches!(b.exit, Exit::Return { .. }));
+            // Work after an early return might not run for any row.
+            let mut inner = nested(op).into_iter();
+            if inner.any(|block| matches!(block.exit, Exit::Return { .. })) {
+                return None;
+            }
             let (reads, sets) = locals(op);
-            let mut row = row_leaves
-                || leaves
-                || i >= limit
+            let mut row = i >= limit
                 || own && returned
-                || pinned.instructions.contains(&i)
-                || reads
-                    .union(&sets)
-                    .any(|local| pinned.locals.contains(local))
+                || pinned.contains(&i)
+                || reads.iter().any(|local| row_assigned.contains(local))
                 || operands_of[i].iter().any(|id| row_values.contains(id))
                 || matches!(op, Operation::Embedding { .. } | Operation::Issue { .. });
             // A later write would change what an earlier row instruction read.
@@ -522,12 +507,11 @@ impl Lower<'_, '_> {
                         writes = true;
                         for id in &operands_of[i] {
                             if let Some(&at) = allocations.get(id) {
-                                retry |= pinned.instructions.insert(at);
+                                retry |= pinned.insert(at);
                             }
                         }
                     }
                 }
-                row_leaves |= leaves;
                 row_values.extend(result);
                 for local in reads {
                     read.entry(local).or_insert(i);
@@ -547,17 +531,13 @@ impl Lower<'_, '_> {
             }
             shared.push(!row);
         }
-        // A row can read a shared variable after its last assignment.
-        for (local, last) in &assigned {
-            if row_assigned.contains(local)
-                || read.get(local).is_some_and(|first| *last > Some(*first))
-            {
-                pinned.locals.insert(*local);
-                retry = true;
-            }
-        }
+        // A row can read a shared variable only after its last assignment.
+        let shareable = assigned.iter().all(|(local, last)| {
+            let first = read.get(local).copied();
+            !row_assigned.contains(local) && first.is_none_or(|first| *last < Some(first))
+        });
         // A write to an unknown collection could reach one the rows share.
-        if retry || writes && exposed {
+        if retry || !shareable || writes && exposed {
             return None;
         }
         let locals = assigned
