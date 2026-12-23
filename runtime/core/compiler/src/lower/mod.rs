@@ -245,9 +245,9 @@ pub(crate) fn build(
         return Ok(None);
     }
     for pattern in patterns.values() {
-        let state = pattern.state.iter();
-        let state = state.find_map(|(name, field)| interface::unmatched(name, &field.ty));
-        let state = (&pattern.body_file, &pattern.body, state);
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
         let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
             let member = interface::unmatched("", &types[0]);
             (file, body, member)
