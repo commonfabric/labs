@@ -128,6 +128,11 @@ all five visitors, the first included. This stops every pattern that is shared b
 
 Test patterns: [`cases/1-new-visitors/profile-wish`](cases/1-new-visitors/profile-wish).
 
+**Files:** `exec/src/wish/mod.rs`, `exec/src/eval/query.rs`, `server/src/exec_core.rs`, `server/src/exec_core/roots.rs`,
+`outbox.rs`, `projection.rs`, `diagnostics.rs`, `server/src/directory/application/event.rs`, the tests
+`exec/tests/execution/wishes.rs` and `server/tests/space_admin_wire.rs`, DATA-93 and T-DATA-24 in
+`docs/specs/compiled-row-runtime/05-data-model.md`, LANG-114 in `02-pattern-language.md`, and `docs/common/patterns/compiled.md`.
+
 **Fault.** The page declares a profile with two fields, and Home's record has a third, `picture?`. The shapes do not match, and
 the whole page is refused with "Pattern subscription refused", for people with and without a profile. The log says only
 `HostError`.
