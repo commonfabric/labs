@@ -14943,21 +14943,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let shared = &directory.shared;
         let code = r#"
 import {pattern,handler,once,agent,fetch,generateText,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
-interface Task {text:string; topic?:string}
+interface Task {text:string; kind?:string}
 interface State {tasks:Default<Task[],[]>}
 const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"fig"});});
-const save=handler<{task:Task;topic:string},State>(({task,topic})=>{
- task.topic=topic;
- fetch({method:"POST",url:"/save",body:topic,sink:"save"});
+const save=handler<{task:Task;kind:string},State>(({task,kind})=>{
+ task.kind=kind;
+ fetch({method:"POST",url:"/save",body:kind,sink:"save"});
 });
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
  return {add:add(s),send,
- topics:s.tasks.map(task=>{
-  const topic=generateText({prompt:task.text}).result;
-  return {pending:once(send,topic?{task,topic}:undefined,task.text).pending};
+ kinds:s.tasks.map(task=>{
+  const kind=generateText({prompt:task.text}).result;
+  return {pending:once(send,kind?{task,kind}:undefined,task.text).pending};
  }),
- runs:s.tasks.map(task=>({pending:agent<string>(task.topic?{prompt:task.topic}:undefined).pending}))};
+ runs:s.tasks.map(task=>({pending:agent<string>(task.kind?{prompt:task.kind}:undefined).pending}))};
 });"#;
         let space = RuleSpace::install(&directory, &creator, code, |_| {}).await?;
         let mut turn = shared.turn(space.id).await.unwrap();

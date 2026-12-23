@@ -764,16 +764,18 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   through those of the creator, while VIEW-70 counts from each answer anew. The
   host records with a request that a rule or one of its events waits for who
   began the chain, so the answer makes `agent` calls due for that person and
-  not for the creator. Where several people's chains wait for one answer, it is
-  the first of them who may write. The answer to a request that only a view
-  reads makes them due for the principal of the request. A chain that was begun
-  by someone who may not write to the space sends no event of an `agent` call
-  in it. The record that fixes the principal (LABEL-99) is the record of the
-  instance's creation, or the causing event's own record, beside which the
-  firing is written (VIEW-65), so no party chooses it afterwards. The check of
-  VIEW-67 is made for that principal when the firing runs. A person whose
-  access ended between the write and the firing causes a refusal, which is
-  recorded. Where the instance's creator may no longer write to the space or
+  not for the creator. An evaluation starts every `agent` call that is due in
+  the instance for one person, also a call that somebody else's event made due
+  and that has not started. Where several people's chains wait for one answer,
+  that person is the first of them who may write. The answer to a request that
+  only a view reads makes them due for the principal of the request. A chain
+  that was begun by someone who may not write to the space sends no event of an
+  `agent` call in it. The record that fixes the principal (LABEL-99) is the
+  record of the instance's creation, or the causing event's own record, beside
+  which the firing is written (VIEW-65), so no party chooses it afterwards. The
+  check of VIEW-67 is made for that principal when the firing runs. A person
+  whose access ended between the write and the firing causes a refusal, which
+  is recorded. Where the instance's creator may no longer write to the space or
   read the instance, an event that would run as the creator is refused at the
   next evaluation that a person who may write causes and in which the trigger
   has the event for that person. The call then reads as the error
