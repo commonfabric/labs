@@ -37,6 +37,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 });"#;
 const HOUR: u64 = 3_600_000;
 
+/// Each check adds a row, and so does whoever may send. A row asks an agent.
+const RUNS: &str = r#"
+import {agent,every,handler,pattern,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {rows:Default<{topic:string}[],[]>}
+const offer=handler<AdmitsSender<void>,State>((_,s)=>{s.rows.push({topic:"offered"});});
+const check=handler<{},State>((_,s)=>{s.rows.push({topic:"now"});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=check(s);
+ return {offer:offer(s),send,last:every({hours:1},send,{}).pending,
+ runs:s.rows.map(row=>({pending:agent<string>({prompt:row.topic}).pending}))};
+});"#;
+
 fn time(ms: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms)
 }
@@ -85,6 +97,7 @@ impl Reminders {
     fn open(path: &std::path::Path) -> HostResult<super::super::super::Directory> {
         let policy = super::super::super::CreationPolicy {
             default: Some(1),
+            sender_role: true,
             ..Default::default()
         };
         super::super::super::Directory::open(path, policy)
@@ -205,6 +218,22 @@ impl Reminders {
             .collect();
         told.sort();
         Ok(told)
+    }
+
+    /// The people for whom an agent works.
+    fn runs(&self) -> HostResult<Vec<Vec<u8>>> {
+        use commonfabric_core_ir::plan::RulePrincipal;
+        let store = Store::open(self.path())?;
+        let mut rules = self.space.plan.rules.iter();
+        let agent = rules
+            .find(|(_, r)| matches!(r.principal, RulePrincipal::Writer { agent, .. } if agent));
+        let markers = self.space.key(agent.unwrap().0.0);
+        let rows = store.read(|s| s.scan_relation(markers))?;
+        let actors = rows.iter().map(|row| match &row.fields[&7] {
+            Value::Bytes(actor) => actor.to_vec(),
+            other => panic!("{other:?}"),
+        });
+        Ok(actors.collect())
     }
 
     /// The people whose events have a marker, and whether each was refused.
@@ -417,6 +446,23 @@ async fn a_period_waits_for_the_access_of_the_creator() -> HostResult<()> {
     r.set_role(&r.first, Some(Role::Writer))?;
     r.wake(at + HOUR).await?;
     assert_eq!(r.told()?.len(), 1);
+    Ok(())
+}
+
+/// The run of the sender's row waits for a person who may write.
+#[tokio::test]
+async fn a_time_starts_only_the_agents_that_it_makes_due() -> HostResult<()> {
+    let r = Reminders::with(RUNS).await?;
+    r.set_role(&r.second, Some(Role::Sender))?;
+    r.call(&r.second, "offer").await?;
+    assert!(r.runs()?.is_empty());
+    let at = r.earliest()?.expect("a period starts with its instance");
+    let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    r.wake(at).await?;
+    let first = r.first.session.principal.0.to_vec();
+    assert_eq!(r.runs()?, [first.clone()]);
+    r.call(&r.first, "offer").await?;
+    assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
     Ok(())
 }
 
