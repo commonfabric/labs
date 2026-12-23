@@ -347,6 +347,18 @@ impl<'a> Lower<'a, '_> {
             })?;
             return self.convert_value(f, converted, ty);
         }
+        // One scalar case, or a union of fewer cases, becomes the union first and
+        // then the optional value.
+        if payload != ty
+            && source != payload
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Union { .. })
+            && !self.variants.contains_key(&payload)
+        {
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_value(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
