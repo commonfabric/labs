@@ -408,6 +408,7 @@ export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s
         let missing: Vec<_> = missing.filter(|d| d["part"] == "linked plan").collect();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0]["plan"], "label.tsx#Label");
+        assert_eq!(missing[0]["urgent"], true);
     }
 
     // A plan that this build cannot read, and the page that needs it.

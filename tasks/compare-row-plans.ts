@@ -4,7 +4,8 @@
  * same on both sides, so every difference comes from the compiler.
  *
  * The report fails nothing. A compiler change may relax a label, and a
- * reviewer has to see that it does.
+ * reviewer has to see that it does. The task fails only where it cannot
+ * compare.
  *
  *   deno task compare-row-plans [BASE]
  *
@@ -18,6 +19,7 @@ import { dirname, join } from "@std/path";
 import { encodeHex } from "@std/encoding/hex";
 
 import { appendSummary } from "@commonfabric/ci/step-summary";
+import { sha256 } from "@commonfabric/content-hash";
 
 import {
   buildCompiler,
@@ -35,6 +37,9 @@ export interface Difference {
   /** The plan's declaration, or `null` for a number of the shared lock. */
   plan: string | null;
   kind: string;
+
+  /** Whether a reviewer has to look at this kind first. */
+  urgent: boolean;
   part: string;
   at: string | null;
 }
@@ -47,7 +52,16 @@ export interface Compared {
   /** The earlier plans that this checkout's verifier refuses, and why. */
   refused: { plan: string; reason: string }[];
 
-  /** The later compiler's diagnostic, where it refuses the source. */
+  /** The base compiler's diagnostic. Then nothing was compared. */
+  uncompared?: string;
+
+  /**
+   * The later compiler's diagnostic for the source with the earlier lock
+   * unchanged, as a server compiles the bundle of an installed pattern.
+   */
+  relocked?: string;
+
+  /** The later compiler's diagnostic where it may also add to the lock. */
   failure?: string;
 }
 
@@ -60,21 +74,8 @@ export interface Compilers {
   comparer: string;
 }
 
-/**
- * What a reader looks at first. A label that became looser by accident, or a
- * field with other writers, is a security fault, and the other two stop
- * installed patterns.
- */
-const URGENT = [
-  "confidentiality relaxed",
-  "integrity relaxed",
-  "writers",
-  "no longer compiles",
-  "installed plan refused",
-];
-
-/** The most places that the report lists for one group of differences. */
-const LISTED = 20;
+/** The kind of a difference that the comparison did not look into. */
+const CODE = "code";
 
 async function run(
   command: string,
@@ -106,9 +107,13 @@ async function compareEntry(
   temp: string,
 ): Promise<Compared> {
   const [old, next] = ["before", "after"].map((side) => join(temp, side, file));
+  const nothing: Compared = { file, differences: [], refused: [] };
   const first = [...args, "--out-dir", old];
   if (lock !== undefined) first.push("--check-lock", lock);
-  await must(before, first);
+  const earlier = await run(before, first);
+  if (!earlier.success) {
+    return { ...nothing, uncompared: earlier.stderr.trim() };
+  }
   // The later compile starts from the lock that the earlier one wrote. Without
   // it, two compilers that number declarations differently would differ in
   // everything. A server compiles a stored bundle with its lock unchanged. Only
@@ -119,13 +124,16 @@ async function compareEntry(
   const later = (mode: string) =>
     run(after, [...args, "--out-dir", next, mode, shared]);
   let compiled = await later("--check-lock");
-  if (!compiled.success) compiled = await later("--lock");
+  let relocked;
   if (!compiled.success) {
-    const failure = compiled.stderr.trim();
-    return { file, differences: [], refused: [], failure };
+    relocked = { relocked: compiled.stderr.trim() };
+    compiled = await later("--lock");
+    if (!compiled.success) {
+      return { ...nothing, failure: compiled.stderr.trim() };
+    }
   }
   const found = JSON.parse(await must(comparer, ["--compare", old, next]));
-  return { file, differences: found.differences, refused: found.refused };
+  return { ...nothing, ...found, ...relocked };
 }
 
 /** Compares every entry of the source tree at `root`. */
@@ -144,7 +152,17 @@ export async function compareRowPlans(
       }
     };
     const workers = Math.min(navigator.hardwareConcurrency, 4);
-    await Promise.all(Array.from({ length: workers }, worker));
+    // Each one has to end before its files can be removed.
+    const ended = await Promise.allSettled(
+      Array.from({ length: workers }, worker),
+    );
+    for (const end of ended) if (end.status === "rejected") throw end.reason;
+    const [first] = compared;
+    if (compared.every(({ uncompared }) => uncompared !== undefined)) {
+      throw new Error(
+        `The base compiler refuses every pattern\n${first?.uncompared}`,
+      );
+    }
     return compared.sort((a, b) => a.file < b.file ? -1 : 1);
   } finally {
     await Deno.remove(temp, { recursive: true });
@@ -154,6 +172,7 @@ export async function compareRowPlans(
 /** The differences of one kind in one part of a plan. */
 interface Group {
   kind: string;
+  urgent: boolean;
   part: string;
 
   /** The places of the differences, by the entry they are in. */
@@ -163,37 +182,56 @@ interface Group {
 /** Groups the differences, with the kinds to look at first in front. */
 function groups(compared: Compared[]): Group[] {
   const found = new Map<string, Group>();
-  const add = (kind: string, part: string, file: string, place: string) => {
+  const add = (
+    kind: string,
+    urgent: boolean,
+    part: string,
+    file: string,
+    place: string,
+  ) => {
     const { files } = found.getOrInsertComputed(
       `${kind}\n${part}`,
-      () => ({ kind, part, files: new Map() }),
+      () => ({ kind, urgent, part, files: new Map() }),
     );
     files.getOrInsertComputed(file, () => []).push(place);
   };
-  for (const { file, differences, refused, failure } of compared) {
-    if (failure !== undefined) {
-      add("no longer compiles", "", file, failure.split("\n")[0]);
+  for (const entry of compared) {
+    const { file, differences, refused } = entry;
+    for (
+      const [kind, diagnostic] of [
+        ["not compared, refused by the base compiler", entry.uncompared],
+        ["refused by the new compiler", entry.failure],
+        ["refused with the lock of an installed pattern", entry.relocked],
+      ]
+    ) {
+      if (kind !== undefined && diagnostic !== undefined) {
+        add(kind, true, "", file, diagnostic.split("\n")[0]);
+      }
     }
     for (const { plan, reason } of refused) {
-      add("installed plan refused", "", file, `${plan}: ${reason}`);
+      add("installed plan refused", true, "", file, `${plan}: ${reason}`);
     }
-    for (const { plan, kind, part, at } of differences) {
+    for (const { plan, kind, urgent, part, at } of differences) {
       const place = [plan, at].filter((name) => name !== null).join(", ");
-      add(kind, part, file, place);
+      add(kind, urgent, part, file, place);
     }
   }
-  const rank = ({ kind }: Group) => {
-    const index = URGENT.indexOf(kind);
-    return index < 0 ? URGENT.length : index;
-  };
+  const rank = ({ kind, urgent }: Group) => urgent ? 0 : kind === CODE ? 2 : 1;
   return [...found.values()].sort((a, b) =>
     rank(a) - rank(b) || a.kind.localeCompare(b.kind) ||
     b.files.size - a.files.size
   );
 }
 
-/** Writes the comparison as Markdown, with the kinds to look at first on top. */
-export function report(compared: Compared[], base: string): string {
+/**
+ * Writes the comparison as Markdown, with the kinds to look at first on top.
+ * It lists all places of those, and at most `listed` of every other group.
+ */
+export function report(
+  compared: Compared[],
+  base: string,
+  listed = Infinity,
+): string {
   const found = groups(compared);
   const changed = new Set(found.flatMap(({ files }) => [...files.keys()]));
   const lines = [
@@ -213,20 +251,30 @@ export function report(compared: Compared[], base: string): string {
     "| Difference | Part of the plan | Patterns | Places |",
     "| --- | --- | --- | --- |",
   );
-  for (const { kind, part, files } of found) {
+  for (const { kind, urgent, part, files } of found) {
     const places = [...files.values()].flat().length;
-    const name = URGENT.includes(kind) ? `**${kind}**` : kind;
+    const name = urgent ? `**${kind}**` : kind;
     lines.push(`| ${name} | ${part} | ${files.size} | ${places} |`);
   }
-  for (const { kind, part, files } of found) {
-    if (kind === "generated code only") continue;
+  if (found.some(({ kind }) => kind === CODE)) {
+    lines.push(
+      "",
+      "`code` means that the bytes of this part differ and that the " +
+        "comparison did not look into it. It can be another numbering, or " +
+        "another value that a function computes or that a page shows, sends " +
+        "or passes on.",
+    );
+  }
+  for (const { kind, urgent, part, files } of found) {
+    if (kind === CODE) continue;
     const places = [...files].flatMap(([file, places]) =>
       places.map((place) => `- \`${file}\`: ${place}`)
     );
     const title = part === "" ? kind : `${kind}: ${part}`;
-    lines.push("", `### ${title}`, "", places.slice(0, LISTED).join("\n"));
-    if (places.length > LISTED) {
-      lines.push(`- and ${places.length - LISTED} more`);
+    const shown = places.slice(0, urgent ? Infinity : listed);
+    lines.push("", `### ${title}`, "", shown.join("\n"));
+    if (places.length > shown.length) {
+      lines.push(`- and ${places.length - shown.length} more, in the log`);
     }
   }
   return lines.join("\n") + "\n";
@@ -235,7 +283,7 @@ export function report(compared: Compared[], base: string): string {
 /** Returns a warning for each group that a reviewer has to look at. */
 export function warnings(compared: Compared[]): string[] {
   return groups(compared)
-    .filter(({ kind }) => URGENT.includes(kind))
+    .filter(({ urgent }) => urgent)
     .map(({ kind, part, files }) =>
       `${kind}${part === "" ? "" : ` (${part})`} in ${files.size} unchanged ` +
       `${files.size === 1 ? "pattern" : "patterns"}: ` +
@@ -249,24 +297,20 @@ export function warnings(compared: Compared[]): string[] {
  * The program is kept under a hash of what it is built from, so a base commit
  * with the same compiler needs no build.
  */
-async function baseCompiler(
-  base: string,
-  sources: string[],
-  tree: string,
-): Promise<string> {
+async function baseCompiler(base: string, tree: string): Promise<string> {
+  // The base's own list, which can name a crate that this checkout moved.
+  const sources = await compilerSources(tree);
   const listing = await git("ls-tree", "-r", base, "--", ...sources);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(listing),
-  );
+  const key = encodeHex(sha256(new TextEncoder().encode(listing)));
   const kept = join(REPO_ROOT, ".ci-cache/build/row-compiler-base");
-  const program = join(kept, encodeHex(digest), "commonfabric-compiler");
+  const program = join(kept, key, "commonfabric-compiler");
   if (await exists(program)) return program;
-  const target = join(tree, "target");
-  const built = await buildCompiler(tree, target);
+  const built = await buildCompiler(tree, join(tree, "target"));
   if (await exists(kept)) await Deno.remove(kept, { recursive: true });
   await Deno.mkdir(dirname(program), { recursive: true });
-  await Deno.copyFile(built, program);
+  // An interrupted copy must not be taken for the program.
+  await Deno.copyFile(built, `${program}.part`);
+  await Deno.rename(`${program}.part`, program);
   return program;
 }
 
@@ -293,15 +337,17 @@ async function main() {
     await must("tar", ["-xf", archive, "-C", tree]);
     await Deno.remove(archive);
     const after = await compilerPath();
-    const before = await baseCompiler(base, sources, tree);
+    const before = await baseCompiler(base, tree).catch((error) => {
+      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
+    });
     const compared = await compareRowPlans(tree, {
       before,
       after,
       comparer: after,
     });
-    const text = report(compared, base.slice(0, 10));
-    console.log(text);
-    appendSummary(text);
+    const name = base.slice(0, 10);
+    console.log(report(compared, name));
+    appendSummary(report(compared, name, 20));
     if (Deno.env.get("GITHUB_ACTIONS") === "true") {
       for (const warning of warnings(compared)) {
         console.log(`::warning title=Plans of unchanged patterns::${warning}`);

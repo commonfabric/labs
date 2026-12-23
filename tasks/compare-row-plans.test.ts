@@ -92,6 +92,7 @@ const compared = (
   differences: differences.map((difference) => ({
     plan: "main.ts#Shelf",
     kind: "reads",
+    urgent: false,
     part: "query",
     at: null,
     ...difference,
@@ -126,8 +127,10 @@ describe("compare-row-plans", () => {
           comparer: compiler,
         });
         const kinds = new Set(shelf.differences.map(({ kind }) => kind));
-        expect(kinds).toEqual(new Set(["interface", "stored data"]));
+        expect(kinds).toEqual(new Set(["code", "interface", "stored data"]));
+        expect(shelf.differences.some(({ urgent }) => urgent)).toBe(false);
         expect(shelf.failure).toBeUndefined();
+        expect(shelf.relocked).toBeUndefined();
       });
     });
 
@@ -148,6 +151,7 @@ describe("compare-row-plans", () => {
         for (const direction of ["relaxed", "tightened"]) {
           const [reader] = await changed(readers, direction);
           expect(reader.kind).toBe(`confidentiality ${direction}`);
+          expect(reader.urgent).toBe(direction === "relaxed");
           expect(reader.at).toMatch(/^field .*\.secret$/);
           const kinds = (await changed(checked, direction))
             .map(({ kind }) => kind);
@@ -170,7 +174,44 @@ describe("compare-row-plans", () => {
       });
     });
 
-    it("fails where the base compiler refuses its own source", async () => {
+    it("says where only another lock lets the source compile", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const after = await editing(root, "s/boxes/crates/g", compiler);
+        const [shelf] = await compareRowPlans(root, {
+          before: compiler,
+          after,
+          comparer: compiler,
+        });
+        expect(shelf.relocked).toContain("PLAN-11");
+        const kinds = shelf.differences.filter(({ urgent }) => urgent)
+          .map(({ kind }) => kind);
+        expect(kinds).toContain("identifier retired");
+      });
+    });
+
+    it("compares the rest where the base compiler refuses one source", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const other = join(root, "patterns/dev/crate/main.ts");
+        await Deno.mkdir(dirname(other), { recursive: true });
+        await Deno.writeTextFile(other, SHELF.replaceAll("boxes", "lids"));
+        const before = await editing(root, "s/s.boxes/s.crates/", compiler);
+        const [crate, shelf] = await compareRowPlans(root, {
+          before,
+          after: compiler,
+          comparer: compiler,
+        });
+        expect(crate).toEqual({
+          file: "patterns/dev/crate/main.ts",
+          differences: [],
+          refused: [],
+        });
+        expect(shelf.uncompared).toContain("crates");
+      });
+    });
+
+    it("fails where the base compiler refuses every source", async () => {
       const compiler = await compilerPath();
       await withTree(async (root) => {
         const before = await editing(root, "s/s.boxes/s.crates/", compiler);
@@ -180,7 +221,7 @@ describe("compare-row-plans", () => {
             after: compiler,
             comparer: compiler,
           }),
-        ).rejects.toThrow("crates");
+        ).rejects.toThrow("refuses every pattern");
       });
     });
   });
@@ -196,6 +237,7 @@ describe("compare-row-plans", () => {
       const text = report([
         compared("a/main.ts", [{ at: "view shelf" }, {
           kind: "integrity relaxed",
+          urgent: true,
           part: "caller",
           at: "export taste",
         }]),
@@ -213,12 +255,14 @@ describe("compare-row-plans", () => {
       );
     });
 
-    it("leaves out the places of a plan that differs only in its code", () => {
+    it("says of code that it was not looked into, and where that is", () => {
       const text = report([
-        compared("a/main.ts", [{ kind: "generated code only", part: "plan" }]),
+        compared("a/main.ts", [{ kind: "code", part: "page" }, {}]),
       ], "abc");
-      expect(text).toContain("| generated code only | plan | 1 | 1 |");
-      expect(text).not.toContain("### generated code only");
+      expect(text).toContain("| code | page | 1 | 1 |");
+      expect(text).toContain("did not look into it");
+      expect(text).not.toContain("### code");
+      expect(text.indexOf("| reads")).toBeLessThan(text.indexOf("| code"));
     });
 
     it("lists the first places of a kind and counts the others", () => {
@@ -226,10 +270,22 @@ describe("compare-row-plans", () => {
         { length: 50 },
         (_, n) => ({ at: `view ${n}` }),
       );
-      const text = report([compared("a/main.ts", places)], "abc");
+      const text = report([compared("a/main.ts", places)], "abc", 20);
       expect(text).toContain("view 19\n");
       expect(text).not.toContain("view 20\n");
       expect(text).toContain("- and 30 more");
+      expect(report([compared("a/main.ts", places)], "abc"))
+        .toContain("view 49\n");
+    });
+
+    it("lists every place of an urgent kind", () => {
+      const places = Array.from({ length: 50 }, (_, n) => ({
+        kind: "writers",
+        urgent: true,
+        at: `view ${n}`,
+      }));
+      expect(report([compared("a/main.ts", places)], "abc", 20))
+        .toContain("view 49\n");
     });
   });
 
@@ -241,7 +297,11 @@ describe("compare-row-plans", () => {
     });
 
     it("names the patterns of each relaxed label, failure and refusal", () => {
-      const relaxed = { kind: "confidentiality relaxed", part: "floor" };
+      const relaxed = {
+        kind: "confidentiality relaxed",
+        urgent: true,
+        part: "floor",
+      };
       expect(warnings([
         compared("a/main.ts", [relaxed, relaxed]),
         compared("b/main.ts", [relaxed]),
@@ -249,10 +309,14 @@ describe("compare-row-plans", () => {
         compared("d/main.ts", [], {
           refused: [{ plan: "main.ts#Shelf", reason: "InvalidRule" }],
         }),
+        compared("e/main.ts", [], { relocked: "[PLAN-11] lock" }),
+        compared("f/main.ts", [], { uncompared: "[D18] refused" }),
       ])).toEqual([
         "confidentiality relaxed (floor) in 2 unchanged patterns: a/main.ts, b/main.ts",
-        "no longer compiles in 1 unchanged pattern: c/main.ts",
         "installed plan refused in 1 unchanged pattern: d/main.ts",
+        "not compared, refused by the base compiler in 1 unchanged pattern: f/main.ts",
+        "refused by the new compiler in 1 unchanged pattern: c/main.ts",
+        "refused with the lock of an installed pattern in 1 unchanged pattern: e/main.ts",
       ]);
     });
   });

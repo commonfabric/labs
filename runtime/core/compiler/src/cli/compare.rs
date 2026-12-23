@@ -95,6 +95,7 @@ pub fn run(before: &Path, after: &Path) -> Result<()> {
             json!({
                 "plan": plan,
                 "kind": difference.kind.name(),
+                "urgent": difference.kind.urgent(),
                 "part": difference.part,
                 "at": difference.at.and_then(|id| place([&new, &old], id)),
             })
@@ -103,7 +104,7 @@ pub fn run(before: &Path, after: &Path) -> Result<()> {
     // The two compilers may divide a pattern into other linked plans.
     let unmatched = || {
         BTreeSet::from([Difference {
-            kind: Kind::Interface,
+            kind: Kind::Unpaired,
             part: "linked plan",
             at: None,
         }])

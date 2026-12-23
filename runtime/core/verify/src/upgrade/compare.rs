@@ -4,9 +4,13 @@
 //! the first refusal. This comparison decides nothing. It shows what a change
 //! of the compiler does to a plan whose source stayed the same.
 //!
-//! Types, constants and functions are numbered by position, which a compiler
-//! is free to change, so they are compared by what they hold. Everything else
-//! has a permanent number from the lock.
+//! A compiler is free to number types, constants, functions, parameters, holes,
+//! query nodes and the columns of a projection differently, so what refers to
+//! them is compared without the number. Everything else has a permanent number
+//! from the lock. Structures are taken apart field by field, so that a new
+//! field of the plan does not compile until this comparison handles it.
+
+use std::cmp::Ordering;
 
 use super::*;
 
@@ -43,7 +47,12 @@ pub enum Kind {
     /// A permanent number that the earlier lock does not hold.
     IdentifierAdded,
 
-    /// The plans differ in nothing above.
+    /// Only one side has a plan, so nothing was compared with it.
+    Unpaired,
+
+    /// The bytes differ in a part whose content was not compared: what a
+    /// function computes, and which value a page shows, sends or passes on. It
+    /// can be a difference in numbering only.
     Code,
 }
 
@@ -62,8 +71,23 @@ impl Kind {
             Self::Reads => "reads",
             Self::IdentifierRetired => "identifier retired",
             Self::IdentifierAdded => "identifier added",
-            Self::Code => "generated code only",
+            Self::Unpaired => "only on one side",
+            Self::Code => "code",
         }
+    }
+
+    /// Whether a reviewer has to look at it first. A label that became looser
+    /// by accident, or a field with other writers, is a security fault, and
+    /// stored data under a retired number is lost to the pattern.
+    pub fn urgent(self) -> bool {
+        matches!(
+            self,
+            Self::ConfidentialityRelaxed
+                | Self::IntegrityRelaxed
+                | Self::Writers
+                | Self::IdentifierRetired
+                | Self::Unpaired
+        )
     }
 }
 
@@ -110,9 +134,6 @@ pub fn identifiers(old: &LockSnapshot<'_>, new: &LockSnapshot<'_>) -> BTreeSet<D
 
 /// Lists what differs between two plans compiled from one bundle. The build
 /// that compiled a plan has to have verified it. This build may refuse it.
-///
-/// The labels that a plan states for places inside a function or a query count
-/// as code. The verifier derives them again and refuses one that is too low.
 pub fn differences(old: &ExecutablePlan, new: &ExecutablePlan) -> BTreeSet<Difference> {
     // A plan names its sub-plans by hash. A child is compared on its own, and
     // its new hash is no difference of the plan that uses it.
@@ -140,6 +161,38 @@ pub fn differences(old: &ExecutablePlan, new: &ExecutablePlan) -> BTreeSet<Diffe
     pair.queries();
     pair.interface();
     pair.page();
+
+    // What the comparison above does not look into is listed beside the rest.
+    let ExecutablePlan {
+        header,
+        constants,
+        functions,
+        policies,
+        queries,
+        templates,
+        types: _,
+        relations: _,
+        inputs: _,
+        views: _,
+        handlers: _,
+        rules: _,
+        effects: _,
+        sub_plans: _,
+        labels: _,
+        interface: _,
+    } = &old;
+    let same_functions = *functions == new.functions && *constants == new.constants;
+    for (part, same) in [
+        ("header", *header == new.header),
+        ("functions", same_functions),
+        ("policies", *policies == new.policies),
+        ("queries", *queries == new.queries),
+        ("page", *templates == new.templates),
+    ] {
+        if !same {
+            pair.note(Kind::Code, part, None);
+        }
+    }
     if pair.found.is_empty() {
         pair.note(Kind::Code, "plan", None);
     }
@@ -197,6 +250,20 @@ impl<'a> Pair<'a> {
             }
         }
         found
+    }
+
+    // Notes each entry that differs or that only one table holds.
+    fn each<'b, K: Clone + Ord + 'b, V: PartialEq + 'b>(
+        &mut self,
+        kind: Kind,
+        part: &'static str,
+        at: impl Fn(&K) -> u32,
+        old: impl IntoIterator<Item = (&'b K, &'b V)>,
+        new: impl IntoIterator<Item = (&'b K, &'b V)>,
+    ) {
+        for (key, (old, new)) in zip(old, new) {
+            self.same(kind, part, at(&key), old, new);
+        }
     }
 
     // Compares both axes in both directions. Two sets that do not contain each
@@ -309,6 +376,43 @@ impl<'a> Pair<'a> {
         let ((a, x), (b, y)) = (rule(self.old, old), rule(self.new, new));
         self.ceiling("write ceiling", at, &a, &b);
         self.integrity("write ceiling", at, x, y);
+    }
+
+    // A narrower scope has fewer readers. An input that names no scope reads
+    // what its parent hands over.
+    fn scope(&mut self, kind: Kind, at: u32, old: Option<Scope>, new: Option<Scope>) {
+        let readers = |scope| match scope {
+            Some(Scope::PerSession) => 0,
+            Some(Scope::PerUser) => 1,
+            Some(Scope::PerSpace) | None => 2,
+        };
+        self.same(kind, "scope", at, old, new);
+        let kind = match readers(new).cmp(&readers(old)) {
+            Ordering::Greater => Kind::ConfidentialityRelaxed,
+            Ordering::Less => Kind::ConfidentialityTightened,
+            Ordering::Equal => return,
+        };
+        self.note(kind, "scope", Some(at));
+    }
+
+    // Compares the policies that values are checked against. `None` stands for
+    // a check that refuses the value.
+    fn required(
+        &mut self,
+        part: &'static str,
+        at: u32,
+        old: &BTreeSet<Option<PolicyId>>,
+        new: &BTreeSet<Option<PolicyId>>,
+    ) {
+        if !old.is_subset(new) {
+            self.note(Kind::IntegrityRelaxed, part, Some(at));
+        }
+        if !new.is_subset(old) {
+            self.note(Kind::IntegrityTightened, part, Some(at));
+        }
+        for &id in old.intersection(new) {
+            self.policies(part, at, id, id);
+        }
     }
 
     // A read that leaves out the rows withheld from its reader succeeds where a
@@ -479,79 +583,115 @@ impl<'a> Pair<'a> {
     fn stored(&mut self) {
         let (old, new) = (&self.old.relations, &self.new.relations);
         for (at, a, b) in self.both(Kind::Stored, "relation", |id| id.0, old, new) {
-            self.same(Kind::Stored, "kind", at, &a.kind, &b.kind);
-            self.same(Kind::Stored, "scope", at, a.scope, b.scope);
-            self.same(Kind::Stored, "owner", at, a.owner_column, b.owner_column);
-            self.same(Kind::Stored, "source", at, &a.source, &b.source);
-            let (p, q) = (&a.policies, &b.policies);
+            let RelationDef {
+                row_type: _, // The types of the fields.
+                kind,
+                scope,
+                fields,
+                owner_column,
+                policies: p,
+                allow_skip,
+                indexes,
+                source,
+            } = a;
+            // Only the person that the owner column names can change a statement.
+            self.same(Kind::Writers, "statement", at, kind, &b.kind);
+            self.same(Kind::Writers, "owner", at, owner_column, &b.owner_column);
+            self.scope(Kind::Stored, at, Some(*scope), Some(b.scope));
+            self.same(Kind::Stored, "source", at, source, &b.source);
+            let RelationPolicies {
+                existence,
+                declared_floor,
+                write_ceiling: _, // Compared as what it and the floors allow.
+                authorship,
+                represented_principal,
+                authorized_writers,
+            } = *p;
+            let q = &b.policies;
             for (part, x, y) in [
-                ("existence", p.existence, q.existence),
-                ("floor", p.declared_floor, q.declared_floor),
-                ("authorship", p.authorship, q.authorship),
+                ("existence", existence, q.existence),
+                ("floor", declared_floor, q.declared_floor),
+                ("authorship", authorship, q.authorship),
                 (
                     "represented principal",
-                    p.represented_principal,
+                    represented_principal,
                     q.represented_principal,
                 ),
                 (
                     "authorized writers",
-                    p.authorized_writers,
+                    authorized_writers,
                     q.authorized_writers,
                 ),
             ] {
                 self.policies(part, at, x, y);
             }
             self.write_ceiling(at, (p, None), (q, None));
-            self.skipped(at, a.allow_skip, b.allow_skip);
+            self.skipped(at, *allow_skip, b.allow_skip);
             // The marker of a request numbers its fields within the relation.
             let fixed = fixed_response(self.old, RelationId(at));
             let number = |id: &FieldId| if fixed { at } else { id.0 };
-            for (at, x, y) in self.both(Kind::Stored, "field", number, &a.fields, &b.fields) {
-                self.typed(Kind::Stored, "field type", at, &x.ty, &y.ty);
-                self.same(
-                    Kind::Stored,
-                    "nested path",
-                    at,
-                    &x.nested_path,
-                    &y.nested_path,
-                );
-                self.same(Kind::Stored, "storage", at, &x.storage, &y.storage);
-                self.default(Kind::Stored, at, x.default, y.default);
-                self.policies("floor", at, x.floor, y.floor);
+            for (at, x, y) in self.both(Kind::Stored, "field", number, fields, &b.fields) {
+                let FieldDef {
+                    ty,
+                    nested_path,
+                    storage,
+                    default,
+                    floor,
+                    write_ceiling: _,
+                } = x;
+                self.typed(Kind::Stored, "field type", at, ty, &y.ty);
+                self.same(Kind::Stored, "nested path", at, nested_path, &y.nested_path);
+                self.same(Kind::Stored, "storage", at, storage, &y.storage);
+                self.default(Kind::Stored, at, *default, y.default);
+                self.policies("floor", at, *floor, y.floor);
                 self.write_ceiling(at, (p, Some(x)), (q, Some(y)));
             }
-            let indexes = |r: &RelationDef| -> Vec<_> {
-                r.indexes
-                    .iter()
-                    .map(|(&id, def)| (id, index(def)))
-                    .collect()
+            // An ordered index is numbered by position too.
+            let described = |indexes: &PlanTable<SearchIndexId, IndexDef>| -> BTreeSet<String> {
+                let indexes = indexes.values();
+                indexes.map(|def| format!("{:?}", index(def))).collect()
             };
-            self.same(Kind::Stored, "index", at, indexes(a), indexes(b));
+            let (x, y) = (described(indexes), described(&b.indexes));
+            self.same(Kind::Stored, "index", at, x, y);
         }
         let (a, b) = (&self.old.interface, &self.new.interface);
-        for (used, pair) in zip(a.field_scopes.iter(), b.field_scopes.iter()) {
-            self.same(Kind::Stored, "scope", used.field.0, pair.0, pair.1);
+        let scope = |plan: &ExecutablePlan, used: &FieldUse| {
+            let stated = plan.interface.field_scopes.get(used).copied();
+            stated.or_else(|| Some(plan.relations.get(&used.relation)?.scope))
+        };
+        for used in zip(a.field_scopes.iter(), b.field_scopes.iter()).keys() {
+            if let (Some(x), Some(y)) = (scope(self.old, used), scope(self.new, used)) {
+                self.scope(Kind::Stored, used.field.0, Some(x), Some(y));
+            }
         }
-        for (id, pair) in zip(a.collection_defaults.iter(), b.collection_defaults.iter()) {
-            self.same(Kind::Stored, "first rows", id.0, pair.0, pair.1);
-        }
+        let (x, y) = (a.collection_defaults.iter(), b.collection_defaults.iter());
+        self.each(Kind::Stored, "first rows", |id| id.0, x, y);
     }
 
     fn inputs(&mut self) {
         let (old, new) = (&self.old.inputs, &self.new.inputs);
         for (at, a, b) in self.both(Kind::Interface, "input", |id| id.0, old, new) {
-            self.types(Kind::Interface, "input", at, a.ty, b.ty);
-            let same = match (&a.kind, &b.kind) {
+            let InputDef {
+                ty,
+                kind,
+                default,
+                requires_integrity,
+                wish,
+                scope,
+            } = a;
+            self.types(Kind::Interface, "input", at, *ty, b.ty);
+            let same = match (kind, &b.kind) {
                 (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) => {
                     self.parameters(at, x, y)
                 }
                 (x, y) => x == y,
             };
-            if !same || a.wish != b.wish || a.scope != b.scope {
+            if !same || *wish != b.wish {
                 self.note(Kind::Interface, "input", Some(at));
             }
-            self.default(Kind::Interface, at, a.default, b.default);
-            self.policies("input", at, a.requires_integrity, b.requires_integrity);
+            self.scope(Kind::Interface, at, *scope, b.scope);
+            self.default(Kind::Interface, at, *default, b.default);
+            self.policies("input", at, *requires_integrity, b.requires_integrity);
         }
     }
 
@@ -568,14 +708,33 @@ impl<'a> Pair<'a> {
     fn handlers(&mut self) {
         let (old, new) = (&self.old.handlers, &self.new.handlers);
         for (at, a, b) in self.both(Kind::Interface, "handler", |id| id.0, old, new) {
-            let (x, y) = (a.argument_row_type, b.argument_row_type);
+            let HandlerDef {
+                function,
+                argument_row_type,
+                result,
+                state,
+                exported_verb,
+                bound,
+                effects: _, // Compared by the inputs of the parameters.
+            } = a;
+            let (x, y) = (*argument_row_type, b.argument_row_type);
             self.types(Kind::Interface, "event", at, x, y);
-            self.types(Kind::Interface, "result", at, a.result, b.result);
-            let (x, y) = (a.exported_verb, b.exported_verb);
-            self.same(Kind::Interface, "verb", at, x, y);
-            self.same(Kind::Interface, "bound to the page", at, a.bound, b.bound);
+            self.types(Kind::Interface, "result", at, *result, b.result);
+            self.same(Kind::Interface, "verb", at, exported_verb, &b.exported_verb);
+            self.same(Kind::Interface, "bound to the page", at, *bound, b.bound);
+            let checked = checks(self.new, vec![b.function]);
+            self.required(
+                "checked value",
+                at,
+                &checks(self.old, vec![*function]),
+                &checked,
+            );
+            let inputs = |state: &PlanTable<ParameterId, InputId>| -> BTreeSet<InputId> {
+                state.values().copied().collect()
+            };
+            let (p, q) = (inputs(state), inputs(&b.state));
             let (x, y) = (effects(a), effects(b));
-            if x.reads != y.reads || x.context != y.context {
+            if p != q || x.reads != y.reads || x.context != y.context {
                 self.note(Kind::Reads, "handler", Some(at));
             }
             if x.writes != y.writes
@@ -635,10 +794,25 @@ impl<'a> Pair<'a> {
     fn requests(&mut self) {
         let (old, new) = (&self.old.effects, &self.new.effects);
         for (at, a, b) in self.both(Kind::Sends, "request", |id| id.0, old, new) {
-            self.same(Kind::Sends, "sink", at, &a.sink, &b.sink);
-            self.same(Kind::Sends, "repeatable", at, a.repeatable, b.repeatable);
-            self.same(Kind::Sends, "receiver", at, a.receiver, b.receiver);
-            self.types(Kind::Sends, "response", at, a.response, b.response);
+            let EffectDef {
+                sink,
+                request,
+                response,
+                repeatable,
+                receiver,
+                request_label: _, // One of the stated labels below.
+            } = a;
+            self.same(Kind::Sends, "sink", at, sink, &b.sink);
+            self.same(Kind::Sends, "repeatable", at, *repeatable, b.repeatable);
+            self.same(Kind::Sends, "receiver", at, *receiver, b.receiver);
+            self.types(Kind::Sends, "response", at, *response, b.response);
+            let checked = checks(self.new, vec![b.request]);
+            self.required(
+                "checked value",
+                at,
+                &checks(self.old, vec![*request]),
+                &checked,
+            );
             let result = |plan: &ExecutablePlan, id: FunctionId| {
                 let function = plan.functions.get(id.0 as usize)?;
                 match plan.types.get(function.signature.0 as usize)? {
@@ -646,20 +820,24 @@ impl<'a> Pair<'a> {
                     _ => None,
                 }
             };
-            match (result(self.old, a.request), result(self.new, b.request)) {
+            match (result(self.old, *request), result(self.new, b.request)) {
                 (Some(x), Some(y)) => self.types(Kind::Sends, "request type", at, x, y),
                 (x, y) => self.same(Kind::Sends, "request type", at, x, y),
             }
         }
         let (old, new) = (&self.old.rules, &self.new.rules);
         for (at, a, b) in self.both(Kind::Sends, "rule", |id| id.0, old, new) {
-            if a.trigger != b.trigger
-                || a.handler != b.handler
-                || a.mode != b.mode
-                || a.budget != b.budget
-            {
-                self.note(Kind::Sends, "rule", Some(at));
-            }
+            let RuleDef {
+                query,
+                trigger,
+                handler,
+                principal,
+                mode,
+                budget,
+            } = a;
+            let x = (query, trigger, handler, mode, budget);
+            let y = (&b.query, &b.trigger, &b.handler, &b.mode, &b.budget);
+            self.same(Kind::Sends, "rule", at, x, y);
             use RulePrincipal::Writer;
             if let (
                 Writer {
@@ -676,7 +854,7 @@ impl<'a> Pair<'a> {
                     agent: h,
                     ceiling: n,
                 },
-            ) = (&a.principal, &b.principal)
+            ) = (principal, &b.principal)
             {
                 self.same(Kind::Writers, "rule", at, (s, c, g), (t, d, h));
                 self.types(Kind::Sends, "response", at, *x, *y);
@@ -695,7 +873,7 @@ impl<'a> Pair<'a> {
                     (None, None) => {}
                 }
             } else {
-                self.same(Kind::Writers, "rule", at, &a.principal, &b.principal);
+                self.same(Kind::Writers, "rule", at, principal, &b.principal);
             }
         }
         // An embedding request has no entry of its own, only its sink's name.
@@ -715,21 +893,20 @@ impl<'a> Pair<'a> {
         }
         let (a, b) = (&self.old.interface, &self.new.interface);
         // A rule of a module policy, or a transformation that one names, can
-        // only release more.
+        // only release more. The hash of its code covers numbers by position,
+        // so another body counts as code.
         let policies = zip(a.module_policies.iter(), b.module_policies.iter());
         let mut pairs: Vec<_> = policies
             .into_values()
             .filter(|(x, y)| x != y)
             .map(|(x, y)| (x.is_some(), y.is_some()))
             .collect();
-        let transformations = |interface: &InterfaceDef| -> Vec<Transformation> {
-            interface.transformations.values().cloned().collect()
+        let exports = |interface: &'a InterfaceDef| -> BTreeSet<(&'a [u8; 32], &'a Text)> {
+            let all = interface.transformations.values();
+            all.map(|t| (&t.module, &t.symbol)).collect()
         };
-        let (x, y) = (transformations(a), transformations(b));
-        pairs.push((
-            x.iter().any(|t| !y.contains(t)),
-            y.iter().any(|t| !x.contains(t)),
-        ));
+        let (x, y) = (exports(a), exports(b));
+        pairs.push((!x.is_subset(&y), !y.is_subset(&x)));
         for (gone, added) in pairs {
             if added {
                 self.note(Kind::ConfidentialityRelaxed, "exchange rule", None);
@@ -738,13 +915,44 @@ impl<'a> Pair<'a> {
                 self.note(Kind::ConfidentialityTightened, "exchange rule", None);
             }
         }
+        // The runtime takes a stated label in place of the one it computes
+        // only where all of it is declared. Outside of views, the compiler
+        // states none.
+        let stated = |plan: &'a ExecutablePlan| -> BTreeSet<PolicyId> {
+            let functions = plan.functions.iter().map(|f| &f.result_label);
+            let requests = plan.effects.values().map(|e| &e.request_label);
+            let labels = plan.labels.values().chain(functions).chain(requests);
+            labels.flat_map(|label| terms(label).0).collect()
+        };
+        if stated(self.old) != stated(self.new) {
+            self.note(Kind::ConfidentialityRelaxed, "stated label", None);
+        }
     }
 
     fn queries(&mut self) {
         let (old, new) = (&self.old.queries, &self.new.queries);
         for (at, a, b) in self.both(Kind::Reads, "query", |id| id.0, old, new) {
-            self.same(Kind::Reads, "query", at, &a.inputs, &b.inputs);
-            let (x, y) = (a.viewer_dependent, b.viewer_dependent);
+            let QueryDef {
+                parameters,
+                viewer_dependent,
+                inputs,
+                row_set_mode: _, // One of the two ways to skip rows.
+                // How the rows are computed.
+                nodes: _,
+                output: _,
+                identity: _,
+                evaluation: _,
+                guards: _,
+            } = a;
+            let sources = |parameters: &'a [Parameter]| -> Vec<&'a ParameterSource> {
+                parameters.iter().map(|p| &p.source).collect()
+            };
+            let ((x, p), (y, q)) = (reads(self.old, a), reads(self.new, b));
+            if *inputs != b.inputs || sources(parameters) != sources(&b.parameters) || x != y {
+                self.note(Kind::Reads, "query", Some(at));
+            }
+            self.required("checked value", at, &p, &q);
+            let (x, y) = (*viewer_dependent, b.viewer_dependent);
             self.same(Kind::Reads, "viewer", at, x, y);
             let skips = |plan: &ExecutablePlan, query: &QueryDef| {
                 query.row_set_mode == RowSetMode::Skip
@@ -754,90 +962,218 @@ impl<'a> Pair<'a> {
         }
         let (old, new) = (&self.old.sub_plans, &self.new.sub_plans);
         for (at, a, b) in self.both(Kind::Reads, "embedded pattern", |id| id.0, old, new) {
-            let bound = |sub: &SubPlanUse| -> BTreeMap<InputId, Binding> {
-                let bindings = sub.bindings.iter();
-                bindings.map(|(&id, value)| (id, binding(value))).collect()
-            };
-            if a.target != b.target || a.mode != b.mode || bound(a) != bound(b) {
+            let SubPlanUse {
+                site: _, // The number of the use stands for it.
+                target,
+                bindings: x,
+                mode,
+            } = a;
+            if *target != b.target || *mode != b.mode || bindings(x) != bindings(&b.bindings) {
                 self.note(Kind::Reads, "embedded pattern", Some(at));
             }
         }
-        for (id, (a, b)) in zip(&self.old.views, &self.new.views) {
-            if let (Some(a), Some(b)) = (a, b) {
-                self.floor(id.0, &a.label, &b.label);
-            }
+        let (old, new) = (&self.old.views, &self.new.views);
+        for (at, a, b) in self.both(Kind::Reads, "view", |id| id.0, old, new) {
+            let ViewDef {
+                query,
+                template,
+                kept,
+                label,
+                row_type: _, // The outputs compare it by the names of its fields.
+                demand: _,   // When the server computes the view.
+                inputs: _,   // Those of the query.
+            } = a;
+            let (x, y) = ((query, template), (&b.query, &b.template));
+            self.same(Kind::Reads, "view", at, x, y);
+            self.same(Kind::Stored, "kept rows", at, kept, &b.kept);
+            self.floor(at, label, &b.label);
         }
     }
 
     // A view's label is a floor that the core joins to what the view reads.
-    // `Dynamic` declares none.
+    // `Dynamic` declares none, and the verifier refuses one with integrity.
     fn floor(&mut self, at: u32, old: &LabelExpr, new: &LabelExpr) {
-        if let (LabelExpr::Declared { policy: a }, LabelExpr::Declared { policy: b }) = (old, new) {
-            return self.policies("view", at, Some(*a), Some(*b));
-        }
-        let (a, b) = (Floor::new(self.old, old), Floor::new(self.new, new));
-        self.policy("view", at, a.declared.as_ref(), b.declared.as_ref());
-        if a.terms.iter().any(|term| !b.terms.contains(term)) {
+        let declared = |plan: &ExecutablePlan, ids: Vec<PolicyId>| {
+            let mut all = Confidentiality {
+                clauses: Default::default(),
+            };
+            for id in ids {
+                let clauses = &plan.policies[&id].confidentiality.clauses;
+                all.clauses.extend(clauses.iter().cloned());
+            }
+            all
+        };
+        let ((x, a), (y, b)) = (terms(old), terms(new));
+        let (x, y) = (declared(self.old, x), declared(self.new, y));
+        if !restricts(Some(&x), Some(&y)) || a.iter().any(|term| !b.contains(term)) {
             self.note(Kind::ConfidentialityRelaxed, "view", Some(at));
         }
-        if b.terms.iter().any(|term| !a.terms.contains(term)) {
+        if !restricts(Some(&y), Some(&x)) || b.iter().any(|term| !a.contains(term)) {
             self.note(Kind::ConfidentialityTightened, "view", Some(at));
         }
     }
 
     fn interface(&mut self) {
         let (a, b) = (&self.old.interface, &self.new.interface);
+        let InterfaceDef {
+            delegate,
+            delegate_mount,
+            presentations,
+            record_names,
+            sequences,
+            outputs,
+            queries,
+            verbs,
+            text_exports,
+            verb_captures,
+            member_inputs,
+            ref_sites,
+            ref_outputs,
+            ref_inputs,
+            member_setters,
+            listing_relations,
+            listing_exports,
+            region_editors,
+            text_editors,
+            text_contracts,
+            provides,
+            requires,
+            // Compared with the declarations that they are about.
+            module_policies: _,
+            transformations: _,
+            owner_handlers: _,
+            opened_handlers: _,
+            collection_defaults: _,
+            sender_handlers: _,
+            member_requirements: _,
+            trusted_actions: _,
+            reviewed_writers: _,
+            listing_reads: _,
+            event_floors: _,
+            field_scopes: _,
+            // What a read costs.
+            index_reads: _,
+            relation_work: _,
+            collection_reads: _,
+            collection_read_sites: _,
+            relation_work_sites: _,
+        } = a;
         let part = "output";
-        for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, &a.outputs, &b.outputs) {
-            self.same(Kind::Interface, part, at, &x.name, &y.name);
-            for (_, x, y) in self.both(Kind::Interface, part, |_| at, &x.fields, &y.fields) {
-                self.same(Kind::Interface, part, at, &x.name, &y.name);
-                self.typed(Kind::Interface, part, at, &x.ty, &y.ty);
+        for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, outputs, &b.outputs) {
+            let ExportOutput {
+                name,
+                row_type: _, // The types of the fields.
+                fields,
+                label,
+            } = x;
+            self.same(Kind::Interface, part, at, name, &y.name);
+            for (_, x, y) in self.both(Kind::Interface, part, |_| at, fields, &y.fields) {
+                let ExportField {
+                    name,
+                    field: _, // A column of the projection.
+                    ty,
+                } = x;
+                self.same(Kind::Interface, part, at, name, &y.name);
+                self.typed(Kind::Interface, part, at, ty, &y.ty);
             }
-            self.floor(at, &x.label, &y.label);
+            self.floor(at, label, &y.label);
         }
         let part = "exported query";
-        let (x, y) = (a.queries.iter(), b.queries.iter());
+        // The rows of a page are the values of its holes, by position.
+        let page = |plan: &ExecutablePlan, query: QueryId| {
+            let mut views = plan.views.values();
+            views.any(|view| view.query == query && view.template.is_some())
+        };
+        let (x, y) = (queries.iter(), b.queries.iter());
         for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, x, y) {
-            let x = (&x.name, &*x.parameters, x.row_type);
-            self.query(part, at, x, (&y.name, &y.parameters, y.row_type));
+            let ExportQuery {
+                name,
+                query,
+                parameters,
+                row_type,
+                work: _, // What a read costs.
+            } = x;
+            self.same(Kind::Interface, part, at, *query, y.query);
+            let pages = page(self.old, *query) && page(self.new, y.query);
+            let rows = |ty: TypeId| (!pages).then_some(ty);
+            let x = (name, &**parameters, rows(*row_type));
+            self.query(part, at, x, (&y.name, &y.parameters, rows(y.row_type)));
         }
-        for (at, x, y) in self.both(Kind::Interface, "verb", |id| id.0, &a.verbs, &b.verbs) {
-            let x = (
-                &x.name,
-                x.argument_row_type,
-                x.result,
-                x.caller_requirements,
-            );
-            let y = (
-                &y.name,
-                y.argument_row_type,
-                y.result,
-                y.caller_requirements,
-            );
-            self.verb("verb", at, x, y);
+        for (at, x, y) in self.both(Kind::Interface, "verb", |id| id.0, verbs, &b.verbs) {
+            let ExportVerb {
+                name,
+                handler,
+                argument_row_type,
+                result,
+                effects: _, // Those of the handler.
+                caller_requirements,
+                work: _,
+            } = x;
+            self.same(Kind::Interface, "verb", at, *handler, y.handler);
+            let x = (name, *argument_row_type, *result, *caller_requirements);
+            let (p, r) = (y.argument_row_type, y.result);
+            self.verb("verb", at, x, (&y.name, p, r, y.caller_requirements));
         }
         for (part, x, y) in [
-            ("provided interface", &a.provides, &b.provides),
-            ("required interface", &a.requires, &b.requires),
+            ("provided interface", provides, &b.provides),
+            ("required interface", requires, &b.requires),
         ] {
             for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, x, y) {
                 self.contract(part, at, x, y);
             }
         }
         let exported = [Kind::Interface; 2];
-        self.members("sequence", &a.sequences, &b.sequences, |id| id.0, exported);
+        self.members("sequence", sequences, &b.sequences, |id| id.0, exported);
         let skips = [Kind::ConfidentialityRelaxed, Kind::ConfidentialityTightened];
-        let (x, y) = (&a.listing_exports, &b.listing_exports);
+        let (x, y) = (listing_exports, &b.listing_exports);
         self.members("skipped rows", x, y, |id| id.0, skips);
-        let (x, y) = (&a.listing_relations, &b.listing_relations);
+        let (x, y) = (listing_relations, &b.listing_relations);
         self.members("skipped rows", x, y, |id| id.0, skips);
-        if a.delegate != b.delegate
-            || a.presentations != b.presentations
-            || a.text_exports != b.text_exports
-            || a.text_contracts != b.text_contracts
+        // Another plan finds the fields of a record by these names.
+        let names = |table: &'a PlanMap<TypeId, Vec<Text>>| -> BTreeSet<&'a Vec<Text>> {
+            table.values().collect()
+        };
+        if *delegate != b.delegate
+            || *delegate_mount != b.delegate_mount
+            || *presentations != b.presentations
+            || *text_exports != b.text_exports
+            || *text_contracts != b.text_contracts
+            || names(record_names) != names(&b.record_names)
         {
             self.note(Kind::Interface, "exports", None);
+        }
+
+        let part = "embedded pattern";
+        let (x, y) = (verb_captures.iter(), b.verb_captures.iter());
+        self.each(Kind::Writers, part, |id| id.0, x, y);
+        let (x, y) = (ref_outputs.iter(), b.ref_outputs.iter());
+        self.each(Kind::Reads, part, |id| id.0, x, y);
+        let (x, y) = (member_inputs.iter(), b.member_inputs.iter());
+        self.each(Kind::Reads, part, |id| id.0, x, y);
+        let (x, y) = (ref_inputs.iter(), b.ref_inputs.iter());
+        self.each(Kind::Reads, part, |id| id.0, x, y);
+        let (x, y) = (bindings(ref_sites.iter()), bindings(b.ref_sites.iter()));
+        self.each(Kind::Reads, part, |id| id.0, &x, &y);
+
+        // What an editor on the page, or an assignment to a member, writes.
+        fn editors<'b, K: Copy + Ord + 'b>(
+            table: impl Iterator<Item = (&'b K, &'b PlanMap<HoleId, InputId>)>,
+        ) -> BTreeMap<K, BTreeSet<InputId>> {
+            let inputs = |holes: &PlanMap<HoleId, InputId>| holes.values().copied().collect();
+            table.map(|(&at, holes)| (at, inputs(holes))).collect()
+        }
+        let (x, y) = (editors(text_editors.iter()), editors(b.text_editors.iter()));
+        self.each(Kind::Writers, "editor", |id| id.0, &x, &y);
+        let (x, y) = (&region_editors, &b.region_editors);
+        let (x, y) = (editors(x.iter()), editors(y.iter()));
+        self.each(Kind::Writers, "editor", |id| id.0, &x, &y);
+        let (x, y) = (member_setters.iter(), b.member_setters.iter());
+        for (at, x, y) in self.both(Kind::Writers, "setter", |id| id.0, x, y) {
+            for (_, x, y) in self.both(Kind::Writers, "setter", |_| at, x.iter(), y.iter()) {
+                let MemberSetter { field, verb } = x;
+                self.same(Kind::Writers, "setter", at, *field, y.field);
+                self.contract_verb("setter", at, verb, &y.verb);
+            }
         }
     }
 
@@ -845,14 +1181,16 @@ impl<'a> Pair<'a> {
         &mut self,
         part: &'static str,
         at: u32,
-        old: (&ExportName, &[Parameter], TypeId),
-        new: (&ExportName, &[Parameter], TypeId),
+        old: (&ExportName, &[Parameter], Option<TypeId>),
+        new: (&ExportName, &[Parameter], Option<TypeId>),
     ) {
         self.same(Kind::Interface, part, at, old.0, new.0);
         if !self.parameters(at, old.1, new.1) {
             self.note(Kind::Interface, part, Some(at));
         }
-        self.types(Kind::Interface, part, at, old.2, new.2);
+        if let (Some(x), Some(y)) = (old.2, new.2) {
+            self.types(Kind::Interface, part, at, x, y);
+        }
     }
 
     fn verb(
@@ -868,6 +1206,24 @@ impl<'a> Pair<'a> {
         self.policies("caller", at, old.3, new.3);
     }
 
+    fn contract_verb(
+        &mut self,
+        part: &'static str,
+        at: u32,
+        old: &ContractVerb,
+        new: &ContractVerb,
+    ) {
+        let ContractVerb {
+            name,
+            argument_row_type,
+            result,
+            caller_requirements,
+        } = old;
+        let old = (name, *argument_row_type, *result, *caller_requirements);
+        let (p, r) = (new.argument_row_type, new.result);
+        self.verb(part, at, old, (&new.name, p, r, new.caller_requirements));
+    }
+
     fn contract(
         &mut self,
         part: &'static str,
@@ -875,30 +1231,45 @@ impl<'a> Pair<'a> {
         old: &MinimumInterface,
         new: &MinimumInterface,
     ) {
-        for (x, y) in [(&old.inputs, &new.inputs), (&old.outputs, &new.outputs)] {
+        let MinimumInterface {
+            inputs,
+            outputs,
+            queries,
+            verbs,
+            allow_skip,
+        } = old;
+        for (x, y) in [(inputs, &new.inputs), (outputs, &new.outputs)] {
             for (_, x, y) in self.both(Kind::Interface, part, |_| at, x, y) {
                 self.same(Kind::Interface, part, at, &x.name, &y.name);
                 self.typed(Kind::Interface, part, at, &x.ty, &y.ty);
             }
         }
-        for (_, x, y) in self.both(Kind::Interface, part, |_| at, &old.queries, &new.queries) {
-            let x = (&x.name, &*x.parameters, x.row_type);
-            self.query(part, at, x, (&y.name, &y.parameters, y.row_type));
+        for (_, x, y) in self.both(Kind::Interface, part, |_| at, queries, &new.queries) {
+            let rows = |ty: TypeId| Some(ty);
+            let x = (&x.name, &*x.parameters, rows(x.row_type));
+            self.query(part, at, x, (&y.name, &y.parameters, rows(y.row_type)));
         }
-        for (_, x, y) in self.both(Kind::Interface, part, |_| at, &old.verbs, &new.verbs) {
-            let signature = |verb: &ContractVerb| (verb.argument_row_type, verb.result);
-            let ((p, r), (q, s)) = (signature(x), signature(y));
-            let x = (&x.name, p, r, x.caller_requirements);
-            self.verb(part, at, x, (&y.name, q, s, y.caller_requirements));
+        for (_, x, y) in self.both(Kind::Interface, part, |_| at, verbs, &new.verbs) {
+            self.contract_verb(part, at, x, y);
         }
-        self.same(Kind::Interface, part, at, old.allow_skip, new.allow_skip);
+        self.skipped(at, *allow_skip, new.allow_skip);
     }
 
     fn page(&mut self) {
         for (id, (a, b)) in zip(&self.old.templates, &self.new.templates) {
-            let (x, y) = (Page::new(a), Page::new(b));
-            self.same(Kind::Sends, "page sink", id.0, x.sinks, y.sinks);
-            self.same(Kind::Sends, "page event", id.0, x.events, y.events);
+            let at = id.0;
+            let (x, y) = (Page::new(self.old, a), Page::new(self.new, b));
+            self.same(Kind::Sends, "page sink", at, &x.sinks, &y.sinks);
+            self.required("page sink", at, &x.trusted, &y.trusted);
+            self.same(Kind::Sends, "page event", at, &x.events, &y.events);
+            if !x.reviewed.is_subset(&y.reviewed) {
+                self.note(Kind::IntegrityRelaxed, "reviewed event", Some(at));
+            }
+            if !y.reviewed.is_subset(&x.reviewed) {
+                self.note(Kind::IntegrityTightened, "reviewed event", Some(at));
+            }
+            let (part, number) = ("embedded pattern", |id: &SubPlanUseId| id.0);
+            self.each(Kind::Reads, part, number, &x.embedded, &y.embedded);
             // The type of a binding is a position in its own plan.
             let same = x.guests.len() == y.guests.len()
                 && x.guests.iter().zip(&y.guests).all(|(x, y)| {
@@ -910,10 +1281,70 @@ impl<'a> Pair<'a> {
                         })
                 });
             if !same {
-                self.note(Kind::Sends, "guest", Some(id.0));
+                self.note(Kind::Sends, "guest", Some(at));
             }
         }
     }
+}
+
+// The policies that a function, or one that it calls, checks a value against.
+fn checks(plan: &ExecutablePlan, mut pending: Vec<FunctionId>) -> BTreeSet<Option<PolicyId>> {
+    let (mut seen, mut found) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(id) = pending.pop() {
+        let Some(function) = plan.functions.get(id.0 as usize) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        pending.extend(function.calls.iter().copied());
+        function.body.operations(&mut |op| {
+            found.extend(match op {
+                Operation::LabelMeets { requirement, .. } => Some(Some(*requirement)),
+                Operation::RequireIntegrity { .. } => Some(None),
+                _ => None,
+            });
+        });
+    }
+    found
+}
+
+type Reads = (BTreeSet<FieldUse>, BTreeSet<RelationId>, BTreeSet<InputId>);
+
+// What the functions of a query read, and the policies they check values
+// against. The nodes name columns by position, so this is what shows that a
+// view returns another field.
+fn reads(plan: &ExecutablePlan, query: &QueryDef) -> (Reads, BTreeSet<Option<PolicyId>>) {
+    let Dependencies {
+        presence,
+        functions,
+        work: _,
+    } = query.dependencies(plan);
+    let mut reads = Reads::default();
+    reads.0.extend(presence.iter().cloned());
+    for id in functions.iter() {
+        let summary = &plan.functions[id.0 as usize].effects.reads;
+        reads.0.extend(summary.fields.iter().cloned());
+        reads.1.extend(summary.relations.iter().copied());
+        reads.2.extend(summary.inputs.iter().copied());
+    }
+    (reads, checks(plan, functions.iter().copied().collect()))
+}
+
+// The declared policies of a label expression, and its terms that the runtime
+// computes.
+fn terms(label: &LabelExpr) -> (Vec<PolicyId>, Vec<&LabelExpr>) {
+    let (mut declared, mut computed) = (Vec::new(), Vec::new());
+    let mut pending = vec![label];
+    while let Some(term) = pending.pop() {
+        match term {
+            LabelExpr::Join { terms } => pending.extend(terms),
+            LabelExpr::Dynamic => {}
+            LabelExpr::Declared { policy } => declared.push(*policy),
+            term => computed.push(term),
+        }
+    }
+    (declared, computed)
 }
 
 // Splits off the type that a reference points to. The rest holds only
@@ -956,8 +1387,9 @@ fn index(def: &IndexDef) -> IndexDef {
     def
 }
 
-// What a parent hands to a child, without the positions of constants, functions
-// and parameters. A literal and a computed value count as code.
+// What a parent hands to a child, without the positions of columns, constants,
+// functions and parameters. Which column, literal or function it is counts as
+// code.
 fn binding(value: &Binding) -> Binding {
     let ordered = |state: &PlanMap<ParameterId, Binding>| {
         let mut values: Vec<_> = state.values().map(binding).collect();
@@ -972,6 +1404,11 @@ fn binding(value: &Binding) -> Binding {
         Binding::Compute { .. } => Binding::Compute {
             function: FunctionId(0),
         },
+        Binding::Column { .. } => Binding::Column { field: FieldId(0) },
+        Binding::FieldRef { field, .. } => Binding::FieldRef {
+            row: FieldId(0),
+            field: *field,
+        },
         Binding::Query { query, captured } => Binding::Query {
             query: *query,
             captured: ordered(captured),
@@ -980,8 +1417,44 @@ fn binding(value: &Binding) -> Binding {
             handler: *handler,
             state: ordered(state),
         },
-        value => value.clone(),
+        Binding::Input { .. } | Binding::Collection { .. } | Binding::Output { .. } => {
+            value.clone()
+        }
     }
+}
+
+fn bindings<'a, K: Copy + Ord + 'a>(
+    table: impl IntoIterator<Item = (&'a K, &'a Binding)>,
+) -> BTreeMap<K, Binding> {
+    let table = table.into_iter();
+    table.map(|(&at, value)| (at, binding(value))).collect()
+}
+
+// An event of the page without the positions in it. The values it carries count
+// as code.
+fn event(event: &EventBinding) -> EventBinding {
+    let mut event = event.clone();
+    match &mut event.target {
+        EventBindingTarget::Handler { .. } => {}
+        EventBindingTarget::VerbRef { reference } | EventBindingTarget::FieldRef { reference } => {
+            *reference = binding(reference);
+        }
+        EventBindingTarget::Reviewed {
+            node, discloses, ..
+        } => {
+            *node = 0;
+            *discloses = (0..discloses.len() as u32).map(HoleId).collect();
+        }
+    }
+    event.argument_row_type = TypeId(0);
+    event.arguments = Default::default();
+    for lookup in &mut event.lookups {
+        lookup.parameters = Default::default();
+    }
+    if let Prediction::Predict { holes } = &mut event.prediction {
+        *holes = Default::default();
+    }
+    event
 }
 
 /// A handler's summary with each parameter numbered as the input bound to it.
@@ -1013,50 +1486,27 @@ fn effects(handler: &HandlerDef) -> EffectSummary {
     effects
 }
 
-/// The declared part of a label expression as one policy, and its other terms.
-struct Floor<'a> {
-    declared: Option<PolicyDef>,
-    terms: Vec<&'a LabelExpr>,
-}
-
-impl<'a> Floor<'a> {
-    fn new(plan: &ExecutablePlan, label: &'a LabelExpr) -> Self {
-        let mut floor = Self {
-            declared: None,
-            terms: Vec::new(),
-        };
-        let mut pending = vec![label];
-        while let Some(term) = pending.pop() {
-            match term {
-                LabelExpr::Join { terms } => pending.extend(terms),
-                LabelExpr::Dynamic => {}
-                LabelExpr::Declared { policy } => {
-                    let next = &plan.policies[policy];
-                    if let Some(all) = &mut floor.declared {
-                        let clauses = next.confidentiality.clauses.iter().cloned();
-                        all.confidentiality.clauses.extend(clauses);
-                    } else {
-                        floor.declared = Some(next.clone());
-                    }
-                }
-                term => floor.terms.push(term),
-            }
-        }
-        floor
-    }
-}
-
 /// What a template can load, open, style, run or trigger.
 #[derive(Default)]
 struct Page<'a> {
     /// A count for each class of sink that shows more than text.
     sinks: BTreeMap<String, usize>,
-    events: Vec<(&'a Text, &'a str, Option<HandlerId>, usize)>,
+
+    /// What the values of the other sinks are checked against.
+    trusted: BTreeSet<Option<PolicyId>>,
+
+    /// Each event by its name and what `event` leaves of it, in order.
+    events: Vec<String>,
+
+    /// The handler and the declared contract of each reviewed event.
+    reviewed: BTreeSet<String>,
+
+    embedded: BTreeMap<SubPlanUseId, BTreeMap<InputId, Binding>>,
     guests: Vec<&'a GuestFrame>,
 }
 
 impl<'a> Page<'a> {
-    fn new(template: Option<&'a PlanTemplate>) -> Self {
+    fn new(plan: &ExecutablePlan, template: Option<&'a PlanTemplate>) -> Self {
         let mut page = Self::default();
         let Some(template) = template else {
             return page;
@@ -1067,8 +1517,22 @@ impl<'a> Page<'a> {
                 | SinkClass::Attribute
                 | SinkClass::Title
                 | SinkClass::ComponentProperty { .. } => {}
-                sink => *page.sinks.entry(format!("{sink:?}")).or_default() += 1,
+                SinkClass::Trusted { policy } => {
+                    page.trusted.insert(Some(*policy));
+                }
+                sink @ (SinkClass::Url
+                | SinkClass::Style
+                | SinkClass::BlobSource
+                | SinkClass::InsideLink
+                | SinkClass::OutsideLink) => {
+                    *page.sinks.entry(format!("{sink:?}")).or_default() += 1;
+                }
             }
+        }
+        for site in template.reviewed_sites().values() {
+            let target = event(site.event).target;
+            let contract = site.contract(&plan.constants);
+            page.reviewed.insert(format!("{target:?} {contract:?}"));
         }
         let mut pending = vec![&template.root];
         while let Some(node) = pending.pop() {
@@ -1090,19 +1554,22 @@ impl<'a> Page<'a> {
                     page.guests.push(frame);
                     events
                 }
-                _ => continue,
+                TemplateNode::Application {
+                    sub_plan,
+                    bindings: all,
+                } => {
+                    page.embedded.insert(*sub_plan, bindings(all));
+                    continue;
+                }
+                // Which value or template is shown where counts as code.
+                TemplateNode::Region { .. }
+                | TemplateNode::List { .. }
+                | TemplateNode::MemberView { .. }
+                | TemplateNode::Text { .. }
+                | TemplateNode::Hole { .. } => continue,
             };
-            for (name, event) in events {
-                use EventBindingTarget::*;
-                let (target, handler, discloses) = match &event.target {
-                    Handler { handler } => ("handler", Some(*handler), 0),
-                    Reviewed {
-                        handler, discloses, ..
-                    } => ("reviewed", Some(*handler), discloses.len()),
-                    VerbRef { .. } => ("verb", None, 0),
-                    FieldRef { .. } => ("field", None, 0),
-                };
-                page.events.push((name, target, handler, discloses));
+            for (name, binding) in events {
+                page.events.push(format!("{name:?} {:?}", event(binding)));
             }
         }
         page.events.sort();
