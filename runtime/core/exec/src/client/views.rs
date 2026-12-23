@@ -85,6 +85,8 @@ pub struct Row {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub wrapped: bool,
+    /// Why the column has no value. It then has one label and no `value`.
+    pub reason: Option<UnavailableReason>,
     pub value: Option<Stored>,
     pub labels: Vec<Label>,
     pub references: PlanTable<[u8; 32], RelationId>,
@@ -185,19 +187,35 @@ impl Field {
         if let Value::Reference(Reference::Pattern { use_id, .. }) = &*inner.value {
             return Ok(Self {
                 wrapped: matches!(*datum.value, Value::Some(_)),
+                reason: None,
                 value: Some(Stored::Opaque(use_id.0.to_le_bytes().to_vec())),
                 labels: vec![joined(datum, labels)?],
                 references: Default::default(),
             });
         }
         let mut field = Self {
+            reason: None,
             wrapped: ty.optional
                 && matches!(*datum.value, Value::Some(_))
                 && !matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. }),
             value: if *datum.value == Value::Undefined {
                 None
             } else {
-                Some(encode_field(plan, ty.ty, datum)?)
+                match encode_field(plan, ty.ty, datum) {
+                    Ok(value) => Some(value),
+                    // No type holds a reason. A value that contains one is
+                    // unavailable as a whole (VIEW-80).
+                    Err(error) => {
+                        let reason = datum.reason().ok_or(error)?;
+                        return Ok(Self {
+                            wrapped: false,
+                            reason: Some(reason),
+                            value: None,
+                            labels: vec![joined(datum, labels)?],
+                            references: Default::default(),
+                        });
+                    }
+                }
             },
             labels: vec![],
             references: Default::default(),
@@ -212,6 +230,13 @@ impl Field {
         ty: &FieldType,
         labels: &mut LabelDictionary,
     ) -> Result<Datum, Refusal> {
+        if let Some(reason) = self.reason {
+            let ([label], None) = (self.labels.as_slice(), &self.value) else {
+                return Err(Refusal::InvalidInput);
+            };
+            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            return Ok(Datum::new(Value::Reason(reason), label));
+        }
         let optional = matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. });
         let inner = match plan.types[ty.ty.0 as usize] {
             TypeDef::Optional { value } => value,
@@ -340,6 +365,7 @@ pub fn pack_window(
 fn withheld() -> Field {
     Field {
         wrapped: false,
+        reason: None,
         value: Some(Stored::Opaque(vec![])),
         labels: vec![Label::default()],
         references: Default::default(),
@@ -486,6 +512,10 @@ pub fn release_links(
                 let Some(field) = row.fields.get_mut(&hole.field.0) else {
                     continue;
                 };
+                // The viewer may read the reason, which holds no address.
+                if field.reason.is_some() {
+                    continue;
+                }
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
@@ -2027,6 +2057,7 @@ impl From<commonfabric_core_store::schema::projection::Field> for Field {
     fn from(f: commonfabric_core_store::schema::projection::Field) -> Self {
         Self {
             wrapped: f.wrapped,
+            reason: f.reason,
             value: f.value,
             labels: f.labels,
             references: f.references,

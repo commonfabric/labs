@@ -6,7 +6,7 @@ impl<'a> Checker<'a, '_> {
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, e: &Expression) -> Option<Path> {
+    pub(super) fn path(&self, e: &Expression) -> Option<Path> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
@@ -31,10 +31,10 @@ impl<'a> Checker<'a, '_> {
     /// the call can change every field. A function that changes a variable of
     /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::PURE {
+        self.change(effect, span);
+        if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
-        self.change(effect, span);
         self.forget_fields(span);
         if effect.has(Effect::LOCAL) {
             self.changes.insert((self.file.clone(), span.start), true);
@@ -230,30 +230,59 @@ impl<'a> Checker<'a, '_> {
         error
     }
 
-    /// Forgets what is known about a value and about the records around it.
-    fn forget_value(&mut self, (root, path): &Path) {
-        self.flow
-            .facts
-            .retain(|(other, fields), _| other != root || !path.starts_with(fields));
+    /// The type of `e` after a test that finds a value which the known type
+    /// `ty` can exclude. Then the code after the test never runs, or it runs in
+    /// a later round of a loop, which starts from the declared type. So this
+    /// forgets what is known about the value, and then about the records around
+    /// it, until the type has such a value.
+    fn found(
+        &mut self,
+        e: &'a Expression<'a>,
+        (root, fields): &Path,
+        mut ty: Ty,
+        excluded: impl Fn(&mut Self, &Ty) -> Result<bool>,
+    ) -> Result<Ty> {
+        for length in (0..=fields.len()).rev() {
+            if !excluded(self, &ty)? {
+                break;
+            }
+            self.flow.facts.unreachable = true;
+            let path = (root.clone(), fields[..length].to_vec());
+            let Some(known) = self.flow.facts.remove(&path) else {
+                continue;
+            };
+            if let Ok(found) = self.expr(e, None) {
+                ty = found;
+                continue;
+            }
+            // The declared record can be absent, or have no such field.
+            let record = (length..fields.len())
+                .fold(e, |e, _| e.as_member_expression().map_or(e, |m| m.object()));
+            let declared = self.expr(record, None)?.present();
+            self.flow.facts.insert(path.clone(), declared);
+            if let Ok(found) = self.expr(e, None) {
+                ty = found;
+                continue;
+            }
+            // What is known about the records around it does not change `ty`.
+            self.flow.facts.insert(path, known);
+            break;
+        }
+        Ok(ty)
     }
 
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
         let Some(path) = self.path(e) else {
             return Ok(());
         };
-        let mut ty = self.expr(e, None)?;
-        // The test finds a value that the known type excludes. That happens in
-        // a later round of a loop, which starts from the declared type.
-        let excluded = if equal {
-            !self.equality_overlap(&ty, v)?
-        } else {
-            ty == *v && matches!(v, T::Undefined | T::Null | T::Literal(_))
-        };
-        if excluded {
-            self.flow.facts.unreachable = true;
-            self.forget_value(&path);
-            ty = self.expr(e, None)?;
-        }
+        let ty = self.expr(e, None)?;
+        let ty = self.found(e, &path, ty, |checker, ty| {
+            Ok(if equal {
+                !checker.equality_overlap(ty, v)?
+            } else {
+                ty == v && matches!(v, T::Undefined | T::Null | T::Literal(_))
+            })
+        })?;
         let narrowed = match (&ty, v) {
             (T::Optional(t), T::Undefined) | (T::Nullable(t), T::Null) => {
                 if equal {
@@ -385,12 +414,9 @@ impl<'a> Checker<'a, '_> {
             }
             _ => {
                 if yes && let Some(p) = self.path(e) {
-                    let mut ty = self.expr(e, None)?;
-                    if matches!(ty, T::Undefined | T::Null) {
-                        self.flow.facts.unreachable = true;
-                        self.forget_value(&p);
-                        ty = self.expr(e, None)?;
-                    }
+                    let ty = self.expr(e, None)?;
+                    let ty =
+                        self.found(e, &p, ty, |_, ty| Ok(matches!(ty, T::Undefined | T::Null)))?;
                     self.flow.facts.insert(p, ty.present());
                 }
             }
@@ -462,6 +488,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -524,7 +553,7 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.
@@ -780,7 +809,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,
@@ -893,6 +924,15 @@ impl<'a> Checker<'a, '_> {
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
         match op {
+            "===" | "!=="
+                if [&l, &r].iter().any(|t| t.present() == T::Opaque)
+                    && !matches!(
+                        (&l, &r),
+                        (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+                    ) =>
+            {
+                Err(self.error(s, UNKNOWN))
+            }
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" => {
                 let error = if a == b {
@@ -986,11 +1026,14 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = if ty.present() == T::Opaque {
+                            UNKNOWN
+                        } else {
+                            "expected printable scalar. Use cf-principal to display a principal"
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String
