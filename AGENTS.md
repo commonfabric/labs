@@ -71,17 +71,19 @@ between two instances in one space therefore works across spaces and servers,
 under the same label and role checks. A crossing needs infrastructure that
 passes things around, and nothing else.
 
-Before you add a refusal, a check or a limit to something that crosses a space
-or a server, ask whether you would add it between two instances in one space. If
-not, leave it out. These are the usual reasons for adding one, and why they do
-not hold:
+Before you add a refusal or a check to protect something that crosses a space or
+a server, ask whether you would add it between two instances in one space. If
+not, leave it out. Limits that keep the infrastructure working, such as those on
+hops, retries and message sizes, are not meant here. These are the usual reasons
+for adding a protection, and why they do not hold:
 
 - **"The value leaves its space, so people there could read it."** Sending a
   value does not disclose it. Its label travels with it, and the other space
   shows it only to people whom the label allows.
-- **"The other space might not respect the label."** Every server applies the
-  same label rules, and servers authenticate each other. A server that does not
-  is a defect in that infrastructure, which a check on one operation cannot fix.
+- **"The other space might not respect the label."** The runtime relies on every
+  server that holds data to apply the label rules. Authentication shows which
+  server it is, not that it does so. Whether to trust a server is a question
+  about the whole server, and a check on one operation does not answer it.
 - **"The receiving field declares no label for this."** The field accepts or
   refuses the value by the rule that applies inside one space.
 - **"That the call happened at all reveals something."** What decided about a
