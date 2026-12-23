@@ -2146,7 +2146,9 @@ impl Writer<'_> {
                         .map_err(invalid)
                 })?;
                 let lineage = item.plan.header.lineage;
-                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog)?;
+                // A save copies the values of the rows that it moves.
+                let copies = source.is_some();
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog, copies)?;
                 if source.is_some() {
                     self.advance_instances(item.plan, hash)?;
                 }

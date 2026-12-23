@@ -1004,7 +1004,7 @@ pub(crate) fn retire_bindings(
     relation: RelationKey,
     previous: &crate::schema::Schema,
     schema: &crate::schema::Schema,
-) -> Result<()> {
+) -> crate::binding::Result<()> {
     let positions = db.query(
         "SELECT DISTINCT position FROM label_deadlines WHERE lineage = ? AND relation = ?",
         params![relation.lineage.0, relation.relation.0],
