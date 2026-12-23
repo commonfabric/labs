@@ -1683,9 +1683,7 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src"
-                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
-                        {
+                        let sink = if key == "src" && self.stored_file(value.ty) {
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
