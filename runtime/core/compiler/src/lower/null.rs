@@ -45,6 +45,14 @@ impl<'a> Lower<'a, '_> {
             .then(|| cases[&VALUE])
     }
 
+    /// Reports whether the type's only values are `null` and absence.
+    pub(super) fn only_null(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => self.is_null(value),
+            _ => self.is_null(ty),
+        }
+    }
+
     /// Reports whether `null` is one of the type's values.
     pub(super) fn admits_null(&self, ty: TypeId) -> bool {
         let ty = match self.plan.types[ty.0 as usize] {
@@ -276,6 +284,9 @@ impl<'a> Lower<'a, '_> {
             })
             .cloned();
         let Some(payload) = self.nullable_payload(ty) else {
+            if self.is_null(v.ty) {
+                return Err(f.fail("expected a value that is not `null`"));
+            }
             let value = self.not_null(f, v)?;
             return self
                 .convert_checked_value(f, value, ty, checked.as_ref())

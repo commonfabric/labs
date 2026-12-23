@@ -1081,10 +1081,9 @@ impl<'a> Checker<'a, '_> {
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
-                if matches!((op, &a), ("||" | "??", T::Undefined) | ("||", T::Null)) {
-                    b
-                } else if op == "??" {
+                if op == "??" {
                     match a {
+                        T::Undefined => b,
                         T::Optional(value) => c.join((*value).clone(), b, s)?,
                         // The fallback is never used.
                         value => value,
@@ -1106,7 +1105,11 @@ impl<'a> Checker<'a, '_> {
                         c.union(parts, s)?
                     }
                 } else if op == "||" {
-                    c.join(a.present(), b, s)?
+                    match a.present() {
+                        // The left side is never truthy.
+                        T::Undefined | T::Null => b,
+                        value => c.join(value, b, s)?,
+                    }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
                 }
