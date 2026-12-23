@@ -47,6 +47,7 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Instance(t) => format!("instance({})", contract_shape(t)),
         Ty::Pattern(i, o) => contract_path(Some(i), o),
         Ty::Optional(t) => format!("optional({})", contract_shape(t)),
+        Ty::Nullable(t) => format!("nullable({})", contract_shape(t)),
         Ty::Array(t, _) => format!("array({})", contract_shape(t)),
         _ => t.shape(),
     }
@@ -142,6 +143,7 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
         Ty::Instance(t) => (None, &**t),
         Ty::Pattern(i, o) => (Some(&**i), &**o),
         Ty::Optional(t)
+        | Ty::Nullable(t)
         | Ty::Array(t, _)
         | Ty::Set(t)
         | Ty::Available(t)

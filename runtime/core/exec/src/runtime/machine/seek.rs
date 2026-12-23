@@ -106,11 +106,7 @@ impl Machine<'_, '_, '_> {
             })?;
             self.use_read_label(&joined)?;
         }
-        if range
-            .values
-            .iter()
-            .any(|v| matches!(&*v.value,Value::Number(n) if f64::from_bits(n.bits()).is_nan()))
-        {
+        if range.values.iter().any(|v| v.value.is_nan()) {
             rows.clear();
         }
         if first {

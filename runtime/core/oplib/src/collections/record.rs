@@ -6,7 +6,7 @@ use super::{Data, Error, Positions, Result, UNDEFINED, VALUE_HEADER, bytes_add, 
 
 pub(super) type Fields = Vec<(Vec<u16>, Data)>;
 
-fn array_index(key: &[u16]) -> Option<u32> {
+pub(super) fn array_index(key: &[u16]) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || key[0] == u16::from(b'0') && key.len() > 1 {
         return None;
     }
@@ -26,7 +26,7 @@ pub(super) fn enumerate(fields: &mut Fields, fuel: &mut Fuel) -> Result<()> {
 }
 
 /// Puts the fields in the order in which JavaScript enumerates them.
-pub(super) fn order(fields: &mut Fields) {
+pub(super) fn order<T>(fields: &mut [(Vec<u16>, T)]) {
     super::stable_sort_by(fields, |(a, _), (b, _)| {
         array_index(a)
             .unwrap_or(u32::MAX)

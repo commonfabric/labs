@@ -488,6 +488,9 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -550,7 +553,7 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.
@@ -806,7 +809,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,
@@ -919,6 +924,15 @@ impl<'a> Checker<'a, '_> {
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
         match op {
+            "===" | "!=="
+                if [&l, &r].iter().any(|t| t.present() == T::Opaque)
+                    && !matches!(
+                        (&l, &r),
+                        (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+                    ) =>
+            {
+                Err(self.error(s, UNKNOWN))
+            }
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" => {
                 let error = if a == b {
@@ -1012,11 +1026,14 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = if ty.present() == T::Opaque {
+                            UNKNOWN
+                        } else {
+                            "expected printable scalar. Use cf-principal to display a principal"
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String
