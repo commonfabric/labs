@@ -10,6 +10,24 @@ pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<
     check_bound(plan, ty, value, None, false)
 }
 
+/// Returns the content of an optional field that a pattern computed as `Some`.
+/// A type that has a tag of its own keeps it, since that tag is part of the
+/// value.
+pub(crate) fn content<'a>(
+    plan: &ExecutablePlan,
+    field: &FieldType,
+    value: &'a Datum,
+) -> Option<&'a Datum> {
+    let Value::Some(content) = &*value.value else {
+        return None;
+    };
+    let tagged = matches!(
+        plan.types[field.ty.0 as usize],
+        TypeDef::Optional { .. } | TypeDef::Available { .. }
+    );
+    (field.optional && !tagged).then_some(content)
+}
+
 /// With `isolated`, a failure passes in place of a value of any type. Only the
 /// read of a view may set it, since each use of the value then fails too.
 pub(super) fn check_bound(

@@ -627,6 +627,58 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({
     server.stop().await;
 }
 
+// A record holds the bare value of an optional field, at every depth. The
+// provider's value arrives in another form.
+#[tokio::test]
+async fn a_reader_passes_an_optional_export_on_in_the_records_of_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let provider = r#"
+import {pattern,handler,type PatternState} from "@commonfabric/pattern-language";
+type State = {picture?:string};
+const clear = handler<void,State>((_,s)=>{s.picture=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({clear:clear(s), picture:s.picture}));
+"#;
+    let reader = r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type File = {file?:string};
+type Item = {kind:"file";file?:string} | {kind:"none"};
+type Shown = {file?:string;inner:File;all:File[];item:Item};
+type Book = {cover:InstanceRef<{picture?:string}>};
+export const Page = pattern((s:PatternState<{books:Book[]}>)=>{
+    const shown = s.books.map(({cover}): Shown=>({
+        file:cover.picture, inner:{file:cover.picture}, all:[{file:cover.picture}],
+        item:{kind:"file",file:cover.picture},
+    }));
+    return {shown, [UI]: <div>{shown.map(b=><p>{
+        `${b.file ?? "none"}, ${b.inner.file ?? "none"}, ${b.all[0]?.file ?? "none"}, ${b.item.kind==="file" ? b.item.file ?? "none" : ""}`
+    }</p>)}</div>};
+});
+"#;
+    let cover = pattern(&mut owner, target, provider, 1).await;
+    let page = pattern(&mut owner, target, reader, 2).await;
+    let relation = page.relations.active["entry#Page.books"];
+    let field = page.fields[&relation].active["cover"];
+    let source = instance(&mut owner, target, &cover, 3, &[("picture", text("a.png"))]).await;
+    let books = Value::Array(vec![Some(Value::Record(
+        [(field, Value::Ref(source.1))].into(),
+    ))]);
+    let app = instance(&mut owner, target, &page, 4, &[("books", books)]).await;
+    let shown = page.views.active["entry#Page.shown"];
+    let read = rows(&mut owner, app, shown, None).await;
+    let count = |rows: &[u8]| rows.windows(5).filter(|part| part == b"a.png").count();
+    assert_eq!(count(&read), 4, "{read:?}");
+    shows(
+        open(&server, 1, app, &page).await,
+        "a.png, a.png, a.png, a.png",
+    );
+    invoke_unit(&mut owner, source, "clear", 5).await;
+    assert_eq!(count(&rows(&mut owner, app, shown, None).await), 0);
+    shows(open(&server, 1, app, &page).await, "none, none, none, none");
+    server.stop().await;
+}
+
 // A computed value has no author, even if it equals the stored one.
 #[tokio::test]
 async fn an_optional_export_keeps_its_author_only_if_it_is_unchanged() {

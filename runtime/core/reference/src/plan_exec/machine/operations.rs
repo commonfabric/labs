@@ -43,16 +43,41 @@ impl Machine<'_, '_, '_> {
         Ok(Datum::new(Value::literal(value, &label), label))
     }
 
+    /// An optional field of a record holds the value itself, or no value. Its
+    /// one label covers the presence and the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let types = &self.plan.types;
+        let (Some(TypeDef::Record { fields }), Value::Some(content)) =
+            (ty.map(|ty| &types[ty.0 as usize]), &*value.value)
+        else {
+            return Ok(value);
+        };
+        let field = &fields[&id];
+        if !field.optional
+            || matches!(
+                types[field.ty.0 as usize],
+                TypeDef::Optional { .. } | TypeDef::Available { .. }
+            )
+        {
+            return Ok(value);
+        }
+        let mut content = self.child(&value, content)?;
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn record_entries(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         fields: &[RecordEntry],
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
         let shape = self.operands.clone();
         for field in fields {
-            entries.insert(field.field, self.arg(frame, field.value)?);
+            let value = self.arg(frame, field.value)?;
+            entries.insert(field.field, self.record_field(ty, field.field, value)?);
         }
         self.operands = shape;
         Ok(entries)
@@ -184,9 +209,12 @@ impl Machine<'_, '_, '_> {
                 let mutable = matches!(value, Value::Array(_));
                 return self.result(value, mutable).map(Some);
             }
-            RecordNew { fields } => {
-                Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)
-            }
+            RecordNew { fields } => Value::Record(self.record_entries(
+                frame,
+                instruction.result,
+                fields,
+                BTreeMap::new(),
+            )?),
             RecordGet { record, field } => {
                 let value = self.arg(frame, *record)?;
                 let Value::Record(fields) = &*value.value else {
@@ -209,7 +237,7 @@ impl Machine<'_, '_, '_> {
                     .iter()
                     .map(|(&key, value)| Ok((key, self.child(&record, value)?)))
                     .collect::<Step<_>>()?;
-                Value::Record(self.record_entries(frame, fields, previous)?)
+                Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
             OptionalSome { value } => {

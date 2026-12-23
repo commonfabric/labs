@@ -1013,3 +1013,69 @@ fn markdown_keeps_the_label_of_the_html() {
         assert_eq!(refused.label, private);
     }
 }
+
+const RECORDS: &str = r#"
+    import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+    type State = { raw: Default<string, "">; out: Default<string, ""> };
+    type Item = { mark?: string };
+    type Card = { note?: string; item?: Item; items: Item[] };
+    const card = (text: string): Card => ({
+        note: text === "a" ? text : undefined,
+        item: text === "" ? undefined : { mark: text },
+        items: [{ mark: text }, {}],
+    });
+    const changed = (text: string): Card => ({ ...card(text), note: text });
+    const read = (text: string): Card => JSON.parse(text);
+    const load = handler<{text: string}, State>(({text}, s) => {
+        s.out = (card(text).note ?? "none") + (changed(text).note ?? "none") + JSON.stringify(read(text));
+    });
+    const reveal = handler<void, State>((_, s) => {
+        const item: Item = { mark: s.raw === "" ? undefined : "x" };
+        s.out = item.mark === undefined ? "absent" : "present";
+    });
+    export default pattern((s: PatternState<State>) => ({
+        raw: s.raw, out: s.out, load: load(s), reveal: reveal(s),
+    }));
+"#;
+
+#[test]
+fn a_computed_record_has_the_form_of_the_same_record_in_json() {
+    fn wrapped(value: &Datum) -> bool {
+        matches!(&*value.value, Value::Some(_)) || value.children().any(wrapped)
+    }
+    let mut app = App::new(RECORDS);
+    let json = r#"{"note":"a","item":{"mark":"b"},"items":[{"mark":"c"},{}]}"#;
+    // The other texts are not JSON, so only two functions return a record.
+    for (text, count) in [("a", 2), ("b", 2), ("", 2), (json, 3)] {
+        let results = app.compare_executors(text);
+        let records: Vec<_> = results.iter().flatten().collect();
+        assert_eq!(records.len(), count, "{text}: {results:?}");
+        assert!(!records.iter().any(|record| wrapped(record)), "{records:?}");
+    }
+}
+
+#[test]
+fn an_optional_field_of_a_record_carries_the_label_of_its_presence() {
+    let mut app = App::new(RECORDS);
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let raw = app.field("raw");
+    for stored in ["", "x"] {
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        let secret = Datum::new(Value::Text(stored.into()), private.clone());
+        row.fields.insert(raw, secret);
+        // `out` is public, so what the presence tells cannot be written there.
+        let (run, _) = app.send("reveal", Value::Record(BTreeMap::new()), "alice");
+        let refused = run.result.unwrap_err();
+        assert!(
+            matches!(refused.fault, RunFault::WriteRefused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.label, private, "{stored:?}");
+    }
+}
