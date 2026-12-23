@@ -160,8 +160,23 @@ impl Core {
         }
         if fragment == 0x47 {
             read.finish()?;
+            let mut edits = Vec::new();
+            for (sub, values) in self.browser.resume_session() {
+                let values = session_values(&values, &Default::default())?;
+                if values.len() <= commonfabric_core_protocol::MAX_SESSION_VALUES {
+                    edits.push((sub, values));
+                }
+            }
             self.browser.reconnect();
-            return Ok(Writer::success());
+            let mut output = Writer::success();
+            if !edits.is_empty() {
+                count(&mut output, edits.len())?;
+                for (sub, values) in &edits {
+                    output.u32(*sub)?;
+                    blob_out(&mut output, values)?;
+                }
+            }
+            return Ok(output);
         }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
@@ -952,16 +967,10 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         output_record(&mut args, &event.arguments, &event.causes)?;
     }
     blob_out(&mut output, &args.finish())?;
-    let mut session = Writer::payload();
-    if !event.session_values.is_empty() {
-        count(&mut session, event.session_values.len())?;
-        for ((row, field), value) in &event.session_values {
-            row_target(&mut session, row, &event.causes)?;
-            session.u32(field.0)?;
-            encode_value(&mut session, &value.value, 0, &event.causes, true)?;
-        }
-    }
-    blob_out(&mut output, &session.finish())?;
+    blob_out(
+        &mut output,
+        &session_values(&event.session_values, &event.causes)?,
+    )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
@@ -976,6 +985,22 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     let length = (bytes.len() - body) as u32;
     bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
+}
+
+fn session_values(
+    values: &commonfabric_core_exec::client::SessionFields,
+    causes: &Causes,
+) -> Result<Vec<u8>> {
+    let mut output = Writer::payload();
+    if !values.is_empty() {
+        count(&mut output, values.len())?;
+        for ((row, field), value) in values {
+            row_target(&mut output, row, causes)?;
+            output.u32(field.0)?;
+            encode_value(&mut output, &value.value, 0, causes, true)?;
+        }
+    }
+    Ok(output.finish())
 }
 
 fn output_record(

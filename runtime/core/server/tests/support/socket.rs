@@ -389,6 +389,7 @@ pub(super) async fn subscription(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: paint,
+        session_values: vec![],
     });
     socket
         .send(Message::Binary(request.encode().unwrap().into()))

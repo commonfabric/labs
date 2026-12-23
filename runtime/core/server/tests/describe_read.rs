@@ -303,6 +303,7 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     };
     let reference = |n| {
         let mut bytes = 1u32.to_le_bytes().to_vec();
@@ -444,6 +445,8 @@ impl Server {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
+            session_values: vec![],
         }
     }
 }

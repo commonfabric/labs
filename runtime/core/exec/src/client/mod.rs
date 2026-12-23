@@ -242,6 +242,14 @@ fn session_payload(
     Ok(fields)
 }
 
+/// The values of a tab's own fields.
+pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
+
+/// Whether a value contains a reference to a row or an instance.
+pub fn names_row(value: &Datum) -> bool {
+    matches!(*value.value, Value::Reference(_)) || value.children().any(names_row)
+}
+
 /// The immediate effect of entering one gesture.
 #[derive(Default)]
 pub struct Submission {
@@ -259,6 +267,12 @@ struct SessionOverlay {
 }
 
 impl SessionOverlay {
+    fn belongs(&self, request: &BrowserSubscription) -> bool {
+        self.space == request.space
+            && self.instance == request.instance
+            && self.plan == request.plan
+    }
+
     /// A later gesture owns the fields it edited, even if a pending
     /// submission settles after it or the user typed the same text again.
     fn replaces(&self, older: &Staged) -> bool {
@@ -474,6 +488,97 @@ impl BrowserCore {
         } else {
             Refusal::Refused
         })
+    }
+
+    /// Returns the values that this tab gave to its own fields, for each
+    /// subscription whose views read them. The server computes those views, and
+    /// a new session starts without the values (CLIENT-7). A value that the new
+    /// session cannot be given is forgotten here too, so that a handler does not
+    /// act on something that the page no longer shows.
+    pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
+        let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| {
+                let values = self.resume_fields(id).ok()?;
+                (!values.is_empty()).then_some((id, values))
+            })
+            .collect()
+    }
+
+    fn resume_fields(&mut self, id: u32) -> Result<SessionFields, Refusal> {
+        let snapshot = &self.snapshots[&id];
+        let request = snapshot.request.clone();
+        let installed = self.plans[&request.plan].clone();
+        let verified = installed.verified();
+        let views = views::controllers(
+            verified.executable(),
+            request.view,
+            snapshot.views.keys().map(|key| key.0),
+        );
+        let policy = self.delivery_policy(id)?;
+        let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
+        let input = |edit: &Staged| match &edit.change {
+            RowChange::Set(key, field, _) => {
+                let input = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                inputs.contains(&input).then(|| (key.clone(), *field))
+            }
+            _ => None,
+        };
+        let edited = self
+            .session_local
+            .iter()
+            .filter(|overlay| overlay.belongs(&request))
+            .flat_map(|overlay| overlay.edits.iter().filter_map(input))
+            .collect::<PlanKeys<_>>();
+        let mut values = PlanTable::new();
+        if edited.is_empty() {
+            return Ok(values);
+        }
+        let browser = self.session.clone().ok_or(Refusal::Missing)?;
+        let identity = prediction_identity(&browser);
+        let (session, _) = policy.session(&browser, 0, &self.labels)?;
+        let world = self.world(&request, &policy)?;
+        let authority = PlanTable::new();
+        let bindings = PlanTable::new();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let mut lost = PlanKeys::new();
+        for (key, field) in edited {
+            let input = FieldUse {
+                relation: key.relation,
+                field,
+            };
+            let Some(value) = world.rows.get(&key).and_then(|row| row.fields.get(&field)) else {
+                continue;
+            };
+            // The browser alone shows the draft of such an editor.
+            if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
+                continue;
+            }
+            // The message carries no labels. A row that the value names has not
+            // been sent to the new session yet.
+            let label = views::joined(value, &self.labels)?;
+            if names_row(value) || !label.confidentiality.is_empty() {
+                lost.insert((key, field));
+            } else {
+                values.insert((key, field), value.clone());
+            }
+        }
+        if !lost.is_empty() {
+            for overlay in &mut self.session_local {
+                if overlay.belongs(&request) {
+                    overlay
+                        .edits
+                        .retain(|edit| input(edit).is_none_or(|slot| !lost.contains(&slot)));
+                }
+            }
+            self.session_local.retain(|state| !state.edits.is_empty());
+        }
+        session_payload(verified.executable(), values, &mut self.labels)
     }
 
     /// Marks the start of a new socket session before its first delivery.

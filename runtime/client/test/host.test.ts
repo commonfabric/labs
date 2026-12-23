@@ -338,6 +338,7 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
@@ -374,7 +375,17 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
-      if (readEnvelope(bytes).kind === 0x47) return success();
+      if (readEnvelope(bytes).kind === 0x47) {
+        const writer = new FrameWriter();
+        writer.u8(0);
+        if (!resumed.size) return writer.finish();
+        writer.u32(resumed.size);
+        for (const [subId, values] of resumed) {
+          writer.u32(subId);
+          writer.blob(values);
+        }
+        return writer.finish();
+      }
       const message = decodeServerMessage(bytes);
       if (message.kind === "unknown") throw new Error("Unexpected delivery");
       deliveries.push(message);
@@ -505,6 +516,7 @@ function fixture(
     submissions,
     committedReply,
     deliveries,
+    resumed,
     modes,
     targets,
     notices,
@@ -599,6 +611,38 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
       await f.host.close();
     });
+  });
+
+  it("gives a new session the values of the tab once", async () => {
+    const f = fixture();
+    f.show();
+    f.open(2);
+    f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+    f.scheduler.paint();
+    const values = Uint8Array.of(1, 2, 3);
+    f.resumed.set(1, values);
+    const reconnect = () => {
+      const before = f.transport.subscriptions().length;
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      return f.transport.subscriptions().slice(before);
+    };
+    expect(reconnect().map((s) => s.sessionValues)).toEqual([
+      values,
+      undefined,
+    ]);
+    // This connection drops too, before the server has answered.
+    const [again, other] = reconnect();
+    expect(again!.sessionValues).toEqual(values);
+    f.transport.receive(first(again!, 1n));
+    f.transport.receive(first(other!, 2n));
+    f.resumed.clear();
+    expect(reconnect().map((s) => s.sessionValues)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(f.errors).toEqual([]);
+    await f.host.close();
   });
 
   it("keeps only a single declared session text refresh local", () => {

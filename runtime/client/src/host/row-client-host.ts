@@ -213,6 +213,8 @@ interface Subscription {
   retryAt?: number;
   loading: boolean;
   includeChanges: boolean;
+  /** The tab's values that the next session needs for this view. */
+  sessionValues?: Bytes;
 }
 
 function compareBytes(a: object, b: object) {
@@ -1141,7 +1143,19 @@ export class RowClientHost {
           return this.#enter(
             "deliver",
             () => core.deliver(control.finish()),
-            () => {},
+            (payload) => {
+              for (const sub of this.#subscriptions.values()) {
+                sub.sessionValues = undefined;
+              }
+              if (!payload.length) return;
+              const read = new FrameReader(payload, "payload");
+              read.list(() => {
+                const sub = this.#subscriptions.get(read.u32());
+                const values = read.blob().slice();
+                if (sub) sub.sessionValues = values;
+              });
+              read.end();
+            },
           );
         });
       }
@@ -1949,6 +1963,7 @@ export class RowClientHost {
   /** Helper for completing recovery, which releases a view from the fences. */
   #finishBaseline(sub: Subscription): void {
     this.#options.renderer?.guests?.resume();
+    sub.sessionValues = undefined;
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
@@ -2103,6 +2118,7 @@ export class RowClientHost {
         positions,
         includeChanges: sub.includeChanges,
         heldPlanHashes: this.#heldPlanHashes,
+        sessionValues: sub.sessionValues,
       }
       : { kind, requestId, subId, window };
     sub.request = request;

@@ -64,7 +64,14 @@ dedicated worker.
   installed, by hash. A mounted view keeps all of this when its connection
   ends, and continues with it on the next session (CONN-15), so a draft in
   a session-scope field survives a lost connection for as long as the page
-  stays open. A view of a branch does not continue, because its branch ends
+  stays open. The server evaluates some of the views that read such a field,
+  and a new session starts without its value. The `subscribe` that continues a
+  view therefore carries the values that the tab gave to the session-scope
+  fields that the view reads, encoded as in an `event`, and the `first` is
+  evaluated with them. They carry no labels, so the client leaves out a value
+  that has a confidentiality label or refers to a row, and forgets it. The
+  server drops a value that an edit of the same view could not have sent. A
+  view of a branch does not continue, because its branch ends
   with the connection. A client that keeps a replica holds the confirmed
   rows, the plans, the pending events, and the session-scope partitions in
   it as well, across sessions ([Client replica](30-client-replica.md)).
@@ -222,7 +229,7 @@ that a reader can skip
 
 | Message | Direction | Carries |
 | --- | --- | --- |
-| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
+| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds; from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |

@@ -937,6 +937,7 @@ async fn t_label_40_copied_evidence_and_tighter_field_release() {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 });
                 socket
                     .send(Message::Binary(subscribe.encode().unwrap().into()))

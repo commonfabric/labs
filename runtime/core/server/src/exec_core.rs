@@ -1113,42 +1113,17 @@ impl BrowserBindings {
                         views::controllers(plan, d.subscription.view, d.remote.iter().copied())
                     }),
             );
-            let Some(values) = commonfabric_core_abi::Core::session_inputs(
+            let edits = crate::directory::application::checked_controls(
+                plan,
+                &policy,
+                &fields,
                 &request.message.session_values,
-                &labels.dictionary().public(),
-                &Default::default(),
-            ) else {
+                labels.dictionary(),
+                false,
+            );
+            let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
                 return decline(ReasonClass::Invalid);
             };
-            if values.is_empty()
-                || values.iter().any(|((key, field), value)| {
-                    !fields.contains(&FieldUse {
-                        relation: key.relation,
-                        field: *field,
-                    }) || key
-                        != &client::session_key(policy.instance, key.relation, policy.partition)
-                        || !crate::resolve::valid_principals(value)
-                        || !client::valid_input(
-                            plan,
-                            &plan.relations[&key.relation].fields[field].ty,
-                            value,
-                        )
-                })
-            {
-                return decline(ReasonClass::Invalid);
-            }
-            let mut edits = BTreeMap::new();
-            for ((key, field), value) in values {
-                let ty = &plan.relations[&key.relation].fields[&field].ty;
-                let packed = checked(views::Field::pack(plan, ty, &value, labels.dictionary()))?;
-                edits.insert(
-                    FieldUse {
-                        relation: key.relation,
-                        field,
-                    },
-                    packed,
-                );
-            }
             self.session_edits.insert(request.ingress(), edits);
             return finish(Disposition::Committed {
                 positions: call::Positions {
@@ -1749,12 +1724,24 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
+        let batch = read.sequencer.durable().batch;
+        let resumed = crate::directory::application::resumed_controls(
+            plan,
+            &policy,
+            &request.session_values,
+            read.labels.dictionary(),
+        );
+        let resumed = resumed
+            .into_iter()
+            .map(|(field, value)| (field, (batch, value)));
+        demand.controls.extend(resumed);
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer
                 .demand
                 .values()
                 .filter(|d| d.subscription.instance == subscription.instance)
             {
+                // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
             }
         }
@@ -3110,7 +3097,7 @@ impl Bindings for BrowserBindings {
                 if message.evidence.is_some()
                     || message.owning_row.is_some()
                     || !message.dependencies.is_empty()
-                    || message.session_values.len() > 65536
+                    || message.session_values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
                     || message.session_values.is_empty()
                 {
                     return Err(ReasonClass::Invalid);
@@ -3855,6 +3842,7 @@ impl ExecSpaceCore {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 },
                 file: file.clone(),
             })

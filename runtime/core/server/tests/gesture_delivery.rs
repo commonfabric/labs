@@ -939,6 +939,50 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
     app.shutdown().await;
 }
 
+/// CLIENT-7: the server computes the texts from the tab's own field, and a new
+/// session starts without it.
+#[tokio::test]
+async fn a_computed_text_shows_the_draft_of_a_tab_that_reconnects() {
+    let drafts = include_str!("../../../shell/test/optional-draft.fixture.tsx");
+    // A view that can show an answer is delivered by the directory.
+    let answers = drafts
+        .replace("  handler,\n", "  generateText,\n  handler,\n")
+        .replace(
+            "<p>{s.saved}</p>",
+            r#"<p>{s.saved}</p><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+        );
+    assert_ne!(answers, drafts);
+    for source in [drafts, &answers] {
+        let mut app = Harness::install(compile(source), &[1]).await;
+        let shows = |app: &Harness, draft: &str| {
+            assert_eq!(app.view(0).one("span").text, draft);
+            assert_eq!(app.view(0).one("cf-input").value, draft);
+        };
+        app.fire(0, edit("Bread")).await;
+        shows(&app, "Bread");
+        app.reconnect(0).await;
+        shows(&app, "Bread");
+
+        // The session has the value from now on, and the tab can change it.
+        app.fire(0, edit("Rolls")).await;
+        shows(&app, "Rolls");
+        app.reconnect(0).await;
+        shows(&app, "Rolls");
+        let saved = app.fire(0, click("Save draft")).await;
+        assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(0).one("p").text, "Rolls");
+        shows(&app, "");
+        app.reconnect(0).await;
+        shows(&app, "");
+
+        // A new page has no draft.
+        app.fire(0, edit("Bread")).await;
+        app.reload(0).await;
+        shows(&app, "");
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn guarded_edit_submits_the_visible_draft_as_an_explicit_argument() {
     let source = r#"
@@ -1766,6 +1810,7 @@ async fn reviewed_commit(case: Reception) {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: true,
+                    session_values: vec![],
                 });
                 let reply = exchange(&mut ws, subscribe.encode().unwrap()).await;
                 let first = ServerMessage::decode(&reply).unwrap();
@@ -2454,6 +2499,7 @@ async fn exercise_generation(source: &str) {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         browser
             .send(Message::Binary(second.encode().unwrap().into()))
@@ -3093,6 +3139,7 @@ async fn subscribed_answer(
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         ws.send(tokio_tungstenite::tungstenite::Message::Binary(
             subscribe.encode().unwrap().into(),

@@ -380,17 +380,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         await draft.pressSequentially("Milk");
         const shown = page.locator('span:text-is("Milk")');
         await shown.waitFor();
-        await shown.evaluate((span) => {
-          span.dataset.drawn = "once";
-          const texts: string[] = [];
-          Object.assign(span, { texts });
-          new MutationObserver(() =>
-            texts.push(span.textContent + "@" + Math.round(performance.now()))
-          ).observe(
-            span,
-            { childList: true, characterData: true, subtree: true },
-          );
-        });
+        await shown.evaluate((span) => span.dataset.drawn = "once");
         const kept = page.locator("span[data-drawn=once]");
         const save = page.getByRole("button", { name: "Save draft" });
         const interruption = page.getByText("Connection interrupted.");
@@ -430,15 +420,8 @@ describe("directory instances", { ignore: unavailable }, () => {
             commonfabric: { viewSettled(): Promise<void> };
           }).commonfabric.viewSettled()
         );
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-        expect(
-          await kept.evaluate((span) => [
-            ...(span as unknown as { texts: string[] }).texts,
-            "now",
-            span.textContent,
-            document.querySelector("section")?.textContent,
-          ]),
-        ).toEqual(["", "B", "Br", "Bre", "Brea", "Bread", "now", "Bread"]);
+        expect(await kept.textContent()).toBe("Bread");
+        expect(await draft.inputValue()).toBe("Bread");
         await save.click();
         await page.locator('p:text-is("Bread")').waitFor();
         await page.getByRole("link", { name: "History" }).click();

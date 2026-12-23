@@ -291,6 +291,7 @@ fn subscription(space: [u8; 32], instance: [u8; 32], view: u32) -> Vec<u8> {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap()
