@@ -168,6 +168,23 @@ pub const CONVERGENCE: &str = "three attached viewers must receive a vote withou
 /// The rank, including the tied winner, must match the recomputation.
 pub const RANK: &str = "tally counts, order, labels and winner must match recomputation";
 
+/// Returns the syncs of a turn without the sync of a restarted WAL's header.
+///
+/// A passive checkpoint runs on another thread and can finish before any
+/// commit. SQLite then restarts the WAL at that commit and syncs the log's new
+/// header as well as the commit's frames, so one transaction syncs once or
+/// twice. A turn with any other number of transactions keeps its own count.
+fn commit_syncs(reason: &'static str, commit: &Commit) -> Check<u64> {
+    match (commit.transactions, commit.syncs) {
+        (1, 1 | 2) => Ok(1),
+        (1, syncs) => Err(Failure {
+            reason,
+            detail: format!("expected 1 or 2 syncs for one transaction, got {syncs}"),
+        }),
+        (_, syncs) => Ok(syncs),
+    }
+}
+
 /// Compares the full low trace in each world, including a subsequent live cast.
 pub fn paired_worlds(
     left: &mut dyn LunchPollSubject,
@@ -221,31 +238,12 @@ pub fn paired_worlds(
         )?;
         let after_later = observe(PAIRED_WORLDS, subject.read_observations(ALEX))?;
         equal(PAIRED_WORLDS, after_later.view.winner, Some(TACOS))?;
-        // An asynchronous passive WAL checkpoint can finish between commits on
-        // one world, causing SQLite's walRestartLog to sync both the restarted
-        // header and the commit frame (2 syncs vs 1). Verify durable syncing
-        // when a transaction ran, then normalize 2 -> 1 so OS checkpoint timing
-        // does not flake T-LABEL-1, without disturbing SkipProbe (0 tx / 0 syncs).
+        // One world can restart its WAL where the other does not, so the traces
+        // compare the syncs of the commits alone.
         let mut trial = trial;
         let mut later = later;
-        if trial.transactions == 1 {
-            if !(1..=2).contains(&trial.syncs) {
-                return Err(Failure {
-                    reason: PAIRED_WORLDS,
-                    detail: format!("expected trial.syncs in 1..=2, got {}", trial.syncs),
-                });
-            }
-            trial.syncs = 1;
-        }
-        if later.transactions == 1 {
-            if !(1..=2).contains(&later.syncs) {
-                return Err(Failure {
-                    reason: PAIRED_WORLDS,
-                    detail: format!("expected later.syncs in 1..=2, got {}", later.syncs),
-                });
-            }
-            later.syncs = 1;
-        }
+        trial.syncs = commit_syncs(PAIRED_WORLDS, &trial)?;
+        later.syncs = commit_syncs(PAIRED_WORLDS, &later)?;
         Ok(Trace {
             before,
             trial,
@@ -740,11 +738,12 @@ pub fn batch_equivalence(
         .collect();
     let batch = observe(BATCH, batched.submit_batch(&events))?;
     equal(BATCH, batch.receipts.len(), 100)?;
+    let boundaries = "T-STORE-2 durable commit boundaries";
     equal(
-        "T-STORE-2 durable commit boundaries",
+        boundaries,
         (
             batch.transactions,
-            batch.syncs,
+            commit_syncs(boundaries, &batch)?,
             batch.batch_records,
             batch.logged_events,
             batch.handler_row_writes,
@@ -815,11 +814,13 @@ pub fn batch_equivalence(
         outcomes(&batch.receipts),
         vec![&Outcome::Accepted; 100],
     )?;
+    let boundaries =
+        "T-STORE-2 a reopened batch writes one relation row per distinct handler target";
     equal(
-        "T-STORE-2 a reopened batch writes one relation row per distinct handler target",
+        boundaries,
         (
             batch.transactions,
-            batch.syncs,
+            commit_syncs(boundaries, &batch)?,
             batch.batch_records,
             batch.logged_events,
             batch.recorded_events,

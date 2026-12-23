@@ -2024,7 +2024,7 @@ impl Execution<'_> {
         event: &QueuedEvent,
         registry: &Registry,
     ) -> Result<Prepared, ReasonClass> {
-        let time = event.admitted_at_ms.max(0) as u64 / 1000;
+        let time = event.admitted_at_seconds();
         binding::Reader::with_snapshot(self.reader, time, || {
             let prepare = |full| {
                 self.prepare(
@@ -3335,11 +3335,8 @@ impl Execution<'_> {
             relation,
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
-            let clearance = crate::describe::clearance_at(
-                actor,
-                &classes,
-                event.admitted_at_ms.max(0) as u64 / 1000,
-            );
+            let clearance =
+                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))

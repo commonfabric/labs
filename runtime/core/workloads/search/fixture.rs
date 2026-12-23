@@ -237,7 +237,7 @@ impl Space {
 
     pub fn read(&self, outbox: &Outbox, n: u32, now: u64) -> EmbeddingState {
         self.index
-            .read(id(n), outbox, &make_principal(now, &[secret()]), now)
+            .read(id(n), outbox, &make_principal(now / 1000, &[secret()]), now)
             .unwrap()
             .unwrap()
     }
@@ -250,7 +250,7 @@ impl Space {
     ) -> Vec<commonfabric_core_store::vectors::Entry> {
         let classes = LabelStore::open(outbox.store()).unwrap();
         let facts = [secret()];
-        let principal = make_principal(now, &facts);
+        let principal = make_principal(now / 1000, &facts);
         rows.into_iter()
             .map(|n| {
                 self.index

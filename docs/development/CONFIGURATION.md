@@ -15,8 +15,8 @@ credentials and timeouts. Keep credentials outside browser assets.
 ## Agents and tests
 
 - [Harness configuration](../../runtime/core/harness/cf-harness/README.md)
-  covers the harness home. `bin/cf dev --agent` prints the delegation
-  settings for a local session.
+  covers the harness home. `bin/cf dev --agent` writes the Fabric
+  provider entry for a local session.
 - [UI tests](UI_TESTING.md#environment-variables) use a dedicated loopback
   origin. Set `CF_INTEGRATION_ENGINE=row` for a direct harness run.
 - [Test records](test-records.md#the-environment-surface) lists reporting

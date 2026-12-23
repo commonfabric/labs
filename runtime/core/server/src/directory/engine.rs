@@ -215,7 +215,12 @@ impl Drop for EngineWorlds {
 /// Checked browser deltas awaiting a receipt or row exports on the same socket.
 pub(super) type BrowserFrames = BTreeMap<SpaceId, FrameDelivery>;
 
+// A reader can reach different sources through the same wrapper. Retain
+// only edges of handles still used by that reader's subscriptions.
+type Upstream = BTreeMap<(SpaceId, SpaceId), std::collections::BTreeSet<SpaceId>>;
+
 pub(super) struct Engine {
+    upstream: Upstream,
     id: SpaceId,
     journal_gap_gen: u64,
     membership_reply: Option<(SpaceId, FrameDelivery)>,
@@ -402,14 +407,21 @@ impl Engine {
     ) {
         let core = self.core.borrow();
         for (&peer, client) in &self.clients {
-            for source in core
-                .session_targets(client.session.acting.id)
-                .filter_map(|target| leases.get(target))
-            {
-                watchers
-                    .entry(*source)
-                    .or_default()
-                    .insert((id, peer), client.peer.clone());
+            for target in core.session_targets(client.session.acting.id) {
+                let mut watch = |&source: &SpaceId| {
+                    watchers
+                        .entry(source)
+                        .or_default()
+                        .insert((id, peer), client.peer.clone());
+                };
+                if let Some(source) = leases.get(target) {
+                    watch(source);
+                }
+                if let crate::exec_core::Target::Handle(handle) = target
+                    && let Some(sources) = self.upstream.get(&(peer, *handle))
+                {
+                    sources.iter().for_each(watch);
+                }
             }
         }
     }
@@ -424,6 +436,7 @@ impl Engine {
 
 #[derive(Default)]
 struct LinkReads {
+    upstream: Upstream,
     reserved: BTreeMap<SpaceId, super::create::Turn>,
     observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
     busy: std::collections::BTreeSet<SpaceId>,
@@ -597,8 +610,23 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
 
 impl Live {
     pub(super) fn finish_links(&mut self) {
-        let Some(engine) = &self.engine else { return };
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
         let reads = std::mem::take(&mut *engine.link_reads.lock().unwrap());
+        engine.upstream.extend(reads.upstream);
+        let core = engine.core.get_mut();
+        let mut active = Upstream::new();
+        for (&peer, client) in &engine.clients {
+            for target in core.session_targets(client.session.acting.id) {
+                if let crate::exec_core::Target::Handle(handle) = target
+                    && let Some(sources) = engine.upstream.remove(&(peer, *handle))
+                {
+                    active.insert((peer, *handle), sources);
+                }
+            }
+        }
+        engine.upstream = active;
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
@@ -737,18 +765,59 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         let Some(remote) = turn.slot.live.as_ref() else {
             return Ok(None);
         };
-        if remote
-            .project_external_handle(
-                &peer,
-                reader,
-                world,
-                session,
-                (handle, interface, mark),
-                target,
-                labels,
-            )
-            .is_none()
-        {
+        // Both the primary projection and inherited owners can consult
+        // another space. Return their exact observations to the reader.
+        let worker = &remote.application;
+        let previous = worker.observed.take();
+        let busy = worker.busy_sources.take();
+        let dependencies = worker.remote_dependencies.take();
+        let reserved = worker
+            .sources
+            .replace(std::mem::take(&mut self.reads.lock().unwrap().reserved));
+        let path = worker.held.replace(vec![self.space]);
+        let cuts = worker.cuts.take();
+        let result = remote.project_external_handle(
+            &peer,
+            reader,
+            world,
+            session,
+            (handle, interface, mark),
+            target,
+            labels,
+        );
+        let mut reads = self.reads.lock().unwrap();
+        reads.reserved.extend(worker.sources.replace(reserved));
+        worker.held.replace(path);
+        worker.cuts.replace(cuts);
+        let observed = worker.observed.replace(previous);
+        let nested_busy = worker.busy_sources.replace(busy);
+        let dependencies = worker.remote_dependencies.replace(dependencies);
+        let sources = reads
+            .upstream
+            .entry((peer.id, *handle.as_bytes()))
+            .or_default();
+        sources.extend(observed.keys().copied());
+        sources.extend(dependencies);
+        sources.extend(nested_busy.iter().copied());
+        sources.remove(&self.space);
+        let mut ready = nested_busy.is_empty();
+        reads
+            .busy
+            .extend(nested_busy.into_iter().filter(|&s| s != self.space));
+        for (space, cut) in observed {
+            if let Some(head) = cut.head.upgrade()
+                && reads
+                    .observed
+                    .get(&space)
+                    .is_none_or(|prior| Arc::ptr_eq(prior, &head))
+            {
+                reads.observed.insert(space, head);
+            } else {
+                reads.busy.insert(space);
+                ready = false;
+            }
+        }
+        if !ready || result.is_none() {
             return Ok(None);
         }
         Ok(Some(target))
@@ -1452,22 +1521,73 @@ impl Live {
         _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
-            for c in engine.clients.values() {
-                if c.peer.upgrade().is_some_and(|p| {
-                    p.active()
-                        && (homes.iter().any(|&home| p.uses_home(home))
-                            || engine
-                                .core
-                                .borrow()
-                                .session_targets(c.session.acting.id)
-                                .any(|t| {
-                                    self.application
-                                        .leases
-                                        .get(t)
-                                        .is_some_and(|s| homes.contains(s))
-                                }))
-                }) {
-                    engine.queue.source_changed(c.session.acting.id);
+            // A source may still hold its writer turn when its notification
+            // arrives. Reserve changed instance sources before rendering so
+            // contention cannot publish a temporary withdrawal. finish_sources
+            // schedules the retry in space order.
+            let mut waiting = std::collections::BTreeSet::new();
+            let mut changed = std::collections::BTreeSet::new();
+            for (target, source) in &self.application.leases {
+                if matches!(target, crate::exec_core::Target::Handle(_)) && homes.contains(source) {
+                    changed.insert(*source);
+                }
+            }
+            for sources in engine.upstream.values() {
+                changed.extend(sources.intersection(&homes).copied());
+            }
+            if let Some(directory) = self.application.directory.upgrade() {
+                for source in changed {
+                    if self.application.sources.get_mut().contains_key(&source) {
+                        continue;
+                    }
+                    match directory.available(source) {
+                        Ok(turn) => {
+                            self.application.sources.get_mut().insert(source, turn);
+                        }
+                        Err(super::create::Unavailable::Busy) => {
+                            waiting.insert(source);
+                        }
+                        Err(super::create::Unavailable::Refused(_)) => {}
+                    }
+                }
+            }
+            self.application.busy_sources.get_mut().extend(&waiting);
+            self.application
+                .remote_dependencies
+                .get_mut()
+                .extend(&waiting);
+            for (&id, client) in &engine.clients {
+                let Some(peer) = client.peer.upgrade().filter(|p| p.active()) else {
+                    continue;
+                };
+                let interested = |sources: &std::collections::BTreeSet<SpaceId>| {
+                    if sources.iter().any(|&s| peer.uses_home(s)) {
+                        return true;
+                    }
+                    engine
+                        .core
+                        .borrow()
+                        .session_targets(client.session.acting.id)
+                        .any(|target| {
+                            if self
+                                .application
+                                .leases
+                                .get(target)
+                                .is_some_and(|s| sources.contains(s))
+                            {
+                                return true;
+                            }
+                            let crate::exec_core::Target::Handle(handle) = target else {
+                                return false;
+                            };
+                            engine
+                                .upstream
+                                .get(&(id, *handle))
+                                .is_some_and(|deps| !deps.is_disjoint(sources))
+                        })
+                };
+                if interested(&homes) && (waiting.is_empty() || !interested(&waiting)) {
+                    engine.queue.source_changed(client.session.acting.id);
                 }
             }
             let (store, resume) = self.core.pause_rows()?;
@@ -1609,6 +1729,7 @@ impl Engine {
                 publication: None,
                 clients: BTreeMap::new(),
                 link_reads: Default::default(),
+                upstream: Default::default(),
             },
             writer,
         ))
@@ -1877,6 +1998,19 @@ impl Engine {
                             }
                             pending.deltas.append(&mut frame.deltas);
                             continue;
+                        }
+                        match &message {
+                            Ok(ServerMessage::Frame(frame)) => peer.log_refusals(&self.id, frame),
+                            Ok(_) => {}
+                            // A frame that also ends subscriptions decodes
+                            // only as a batch.
+                            Err(_) => {
+                                if let Ok((frame, _)) =
+                                    crate::protocol::FrameMessage::decode_batch(&bytes)
+                                {
+                                    peer.log_refusals(&self.id, &frame);
+                                }
+                            }
                         }
                         if let Ok(message) = &mut message {
                             // A catch-up delta ends at the checked head. Its starting
@@ -2386,6 +2520,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         queue: queue.clone(),
         clients: Default::default(),
         link_reads: Default::default(),
+        upstream: Default::default(),
         core: core.into(),
         worlds: pool.attach([1; 32])?,
         members: None,
@@ -2502,6 +2637,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
         queue: queue.clone(),
         clients,
         link_reads: Default::default(),
+        upstream: Default::default(),
         core: core.into(),
         worlds: pool.attach(space_id)?,
         members: None,

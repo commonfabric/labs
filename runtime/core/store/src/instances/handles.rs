@@ -62,9 +62,30 @@ fn validate(
     Ok(())
 }
 
+// An external address carries no local authority. The directory checks
+// the remote plan during binding and opens it again for each reader.
+fn validate_instance(
+    db: &Database,
+    child: Instance,
+    input: InputId,
+    target: &InstanceSource,
+    base: Option<u64>,
+) -> Result<()> {
+    if target.consumer == child.plan.0
+        && target.input == input.0
+        && target.instance != *child.id.as_bytes()
+    {
+        let handle = Id::from_bytes(target.instance);
+        if external_instance(db, handle)?.is_some() {
+            return Ok(());
+        }
+    }
+    validate(db, child, input, target, base)
+}
+
 pub(super) fn admit(db: &Database, child: Instance, input: InputId, source: &Source) -> Result<()> {
     match source {
-        Source::Instance(target) => validate(db, child, input, target, None),
+        Source::Instance(target) => validate_instance(db, child, input, target, None),
         Source::Verb(v) => {
             validate(db, child, input, &v.target, None)?;
             if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
@@ -91,7 +112,7 @@ pub(super) fn authenticate(
     base: Option<u64>,
 ) -> Result<()> {
     match &b.source {
-        Source::Instance(t) => validate(db, child, input, t, base)?,
+        Source::Instance(t) => validate_instance(db, child, input, t, base)?,
         Source::Verb(v) => {
             validate(db, child, input, &v.target, base)?;
             if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
@@ -167,16 +188,7 @@ impl ExternalInstance {
 
 impl Snapshot<'_> {
     pub fn external_instance(&self, handle: Id) -> Result<Option<ExternalInstance>> {
-        let mut target = None;
-        self.db().scan(
-            "SELECT handle,space,instance FROM external_instances WHERE handle=?",
-            [handle.as_bytes()],
-            |row| {
-                target = Some(external_target(handle, row)?);
-                Ok(false)
-            },
-        )?;
-        Ok(target)
+        external_instance(self.db(), handle)
     }
 
     /// Resolve new dependency candidates in one snapshot. Local references
@@ -200,6 +212,19 @@ impl Snapshot<'_> {
     }
 }
 
+fn external_instance(db: &Database, handle: Id) -> Result<Option<ExternalInstance>> {
+    let mut target = None;
+    db.scan(
+        "SELECT handle,space,instance FROM external_instances WHERE handle=?",
+        [handle.as_bytes()],
+        |row| {
+            target = Some(external_target(handle, row)?);
+            Ok(false)
+        },
+    )?;
+    Ok(target)
+}
+
 fn external_target(handle: Id, row: &rusqlite::Row<'_>) -> Result<ExternalInstance> {
     let target = ExternalInstance {
         space: row.get(1)?,
@@ -213,6 +238,12 @@ fn external_target(handle: Id, row: &rusqlite::Row<'_>) -> Result<ExternalInstan
 
 impl Writer<'_> {
     pub fn bind_external_instance(&self, target: ExternalInstance) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::ExternalInstance(
+                target.space,
+                *target.instance.as_bytes(),
+            )
+        });
         self.write_op(|db| {
             db.execute(
                 "INSERT INTO external_instances VALUES(?,?,?) ON CONFLICT(handle) DO NOTHING",

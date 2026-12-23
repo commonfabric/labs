@@ -5,7 +5,11 @@ use crate::directory::{
     restore::{self, DeferredScan},
     routing::RuleWriter,
 };
-use commonfabric_core_exec::{issues::Candidates, outbox::idempotency_key};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::{
+    issues::{self, Failure},
+    outbox::idempotency_key,
+};
 use commonfabric_core_store::schema::Value as Stored;
 use std::collections::BTreeSet;
 
@@ -14,6 +18,7 @@ struct LocalScan {
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
+    failed: BTreeSet<u32>,
 }
 
 impl super::super::Subscription {
@@ -131,6 +136,10 @@ impl Live {
                     .as_ref()
                     .map(|s| s.targets.clone())
                     .unwrap_or_default(),
+                failed: retained
+                    .as_ref()
+                    .map(|s| s.failed.clone())
+                    .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
             };
@@ -164,6 +173,11 @@ impl Live {
                 if !scan.unseen.is_empty() {
                     restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
                 }
+                outcome = if scan.failed.is_empty() {
+                    "delivered"
+                } else {
+                    "failed"
+                };
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
                         self.core.store().path(),
@@ -172,6 +186,7 @@ impl Live {
                             writer,
                             deadline,
                             targets: scan.deferred,
+                            failed: scan.failed,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -196,7 +211,6 @@ impl Live {
                 if deferred.is_some() {
                     continue;
                 }
-                outcome = "delivered";
             }
             // A refusal settles the scan but cannot establish withdrawal.
             // Keep its source and writer pinned to the triggering event.
@@ -358,6 +372,46 @@ impl Live {
         Ok((live, changed))
     }
 
+    /// Tells the operator that a rule did not run for this writer (VIEW-95).
+    /// Later commits evaluate the same query, so only a new cause is logged.
+    fn report_trigger(
+        &mut self,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        rule: RuleId,
+        (actor, full): (PrincipalId, bool),
+        cause: impl std::fmt::Display,
+    ) {
+        // An author names the modules of the site.
+        const SITE: usize = 200;
+        let key = (instance, rule, actor, full);
+        let failure = (installed.hash, cause.to_string());
+        let reported = &mut self.application.failed_triggers;
+        if reported.get(&key) == Some(&failure) {
+            return;
+        }
+        let site = installed
+            .lock
+            .as_deref()
+            .and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok())
+            .and_then(|lock| {
+                let mut paths = lock.relations.active.into_iter();
+                paths.find_map(|(path, number)| (number == rule.0).then_some(path))
+            })
+            .unwrap_or_else(|| format!("rule {}", rule.0));
+        let site = site.chars().take(SITE).collect::<String>();
+        let space = crate::auth::redacted_space(&self.core.space_id());
+        crate::auth::log_error(
+            &format!("Rule did not run for a writer in {space}"),
+            format!(
+                "The trigger query of {site} in plan {} failed: {}",
+                crate::auth::hex(&installed.hash.0),
+                failure.1
+            ),
+        );
+        reported.insert(key, failure);
+    }
+
     fn evaluate_issues(
         mut self,
         peer: Option<&Peer>,
@@ -391,6 +445,8 @@ impl Live {
         let mut changed = false;
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
+        // Some inputs load only for a session that acts as the writer alone.
+        let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
             let mut fired = false;
@@ -413,40 +469,56 @@ impl Live {
                     *count += 1;
                     count
                 });
-                let Some(mut projected) = (match peer {
+                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                    live.report_trigger(instance, installed, id, (actor, full), cause);
+                    if let Some(scan) = local.as_mut() {
+                        scan.failed.insert(id.0);
+                    }
+                };
+                let projected = match peer {
                     Some(peer) => self.projection(peer, instance, installed, false),
                     None => self
                         .execution()
                         .project_for(actor, None, instance, installed, false),
+                };
+                let Some((mut projected, caller)) = projected.and_then(|p| {
+                    let session = p.policy.session(&p.session, 0, &p.labels);
+                    let (caller, _) = session.ok()?;
+                    Some((p, caller))
                 }) else {
+                    let cause = if full {
+                        "the rows could not be loaded for the writer"
+                    } else {
+                        "the rows could not be loaded without the writer's own session"
+                    };
+                    failed(&mut self, &cause);
                     continue;
                 };
-                let Ok((caller, _)) =
-                    projected
-                        .policy
-                        .session(&projected.session, 0, &projected.labels)
-                else {
-                    continue;
-                };
-                let candidates = Candidates::new(id);
-                projected.world.issues = Some(candidates.clone());
-                let Ok(result) = Evaluator::new(
+                let events = match issues::trigger(
                     &verified,
-                    &projected.world,
+                    &mut projected.world,
                     &caller,
                     &self.application.identity,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .query(
-                    rule.query,
-                    &[],
+                    id,
                     &mut projected.labels,
-                    rule.budget.fuel,
-                    &mut Default::default(),
-                ) else {
-                    continue;
+                ) {
+                    Ok(events) => events,
+                    Err(Failure::Waiting) => continue,
+                    Err(failure) => {
+                        failed(&mut self, &failure);
+                        continue;
+                    }
                 };
+                self.application
+                    .failed_triggers
+                    .remove(&(instance, id, actor, full));
+                // A retry considers only the events it was kept for, so it
+                // does not make up for a query that failed in the first run.
+                if let Some(scan) = local.as_mut()
+                    && scan.retained.is_none()
+                {
+                    scan.failed.remove(&id.0);
+                }
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
@@ -472,15 +544,16 @@ impl Live {
                     }
                 }
                 let mut unmarked = Vec::new();
-                for (key, (row_owner, mut arg)) in candidates.events.take() {
-                    let marker = *key.as_bytes();
+                for event in events {
+                    let marker = *event.marker.as_bytes();
+                    let mut arg = event.value;
                     let target = EventTarget {
                         instance,
                         handler: rule.handler.0,
                         owning_row: Some(marker),
                     };
-                    // A returned candidate remains present even if disclosure
-                    // or admission later prevents it from firing.
+                    // A returned candidate remains present even if admission
+                    // later prevents it from firing.
                     if let Some(scan) = local.as_mut()
                         && let Some(retained) = &scan.retained
                     {
@@ -498,13 +571,6 @@ impl Live {
                     {
                         continue;
                     }
-                    let Some(label) = commonfabric_core_exec::outbox::native::disclosure(
-                        &arg,
-                        &mut projected.labels,
-                    ) else {
-                        continue;
-                    };
-                    arg.label = projected.labels.join_ids(&result.existence, &label)?;
                     // RULING-PENDING(IDENT-26) Account for the same floor on
                     // the trigger, the marker and the handler invocation.
                     if let Some(floor) = peer.and_then(|p| p.verified.write_bound()) {
@@ -512,7 +578,7 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, row_owner, arg, shape));
+                    unmarked.push((target, marker, event.owner, arg, shape));
                 }
                 if unmarked.is_empty() {
                     continue;

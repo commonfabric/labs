@@ -19,6 +19,8 @@ use crate::{HostResult, protocol::ReasonClass};
 /// RULING-PENDING(IDENT-18) The home-space owner supplies a monotone view
 /// and appends records outside reversible row history. An unavailable view
 /// returns None. Implementations must not call back into the session registry.
+/// [`Self::revoked`] can block on I/O that the caller's runtime drives, so a
+/// caller holds no lock that a runtime worker could wait for.
 pub trait Revocations: Send + Sync {
     /// Whether this provider needs the directory to establish local authority.
     fn local_only(&self) -> bool {
@@ -813,9 +815,8 @@ impl Verified {
 impl super::Lease {
     /// Captures only facts already authenticated by the lease registry.
     pub(crate) fn verified(&self) -> Option<Verified> {
-        let registry = self.sessions.0.lock().ok()?;
-        let session = registry.sessions.get(&self.token)?;
-        session.live(super::now()).ok()?;
-        Some(session.verified.clone())
+        self.with_live(|session, _| session.verified.clone())
+            .ok()
+            .map(Arc::unwrap_or_clone)
     }
 }
