@@ -13821,6 +13821,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 })
             })?);
             assert_eq!(sent(&turn)?, if refused { 1 } else { 2 });
+            let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+            let unloaded = |line: &&String| line.contains("the rows could not be loaded");
+            assert_eq!(lines.iter().filter(unloaded).count(), usize::from(refused));
             loads.push(rows);
         }
         if !crate::exec_core::cursor::check_loads() {
