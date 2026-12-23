@@ -2141,13 +2141,32 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
 
 #[test]
 fn svg_geometry_requires_static_attributes() {
-    refused(
-        &request(
-            r#"import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
-        export const App=pattern((s:PatternState<{n:number}>)=>({[UI]:<svg><line x1={s.n}/></svg>}));"#,
-        ),
-        "PLAN-7",
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    let line = |attributes: &str| {
+        request(&format!(
+            r#"import {{pattern,UI,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{n:number}}>)=>({{[UI]:<svg><line {attributes}/></svg>}}));"#,
+        ))
+    };
+    let diagnostic = refused(&line("x1={s.n}"), "PLAN-7");
+    assert!(
+        diagnostic
+            .message
+            .starts_with("`x1` on `line` takes only a literal"),
+        "{diagnostic:?}"
     );
+    assert_eq!(diagnostic.line, 2);
+    let (_, plan) = accepted(&line(
+        r#"x1={6} y1={-1.5} x2={1e-7} y2={"50%"} strokeWidth={0.25}"#,
+    ));
+    for text in ["6", "-1.5", "1e-7", "50%", "0.25"] {
+        let written = |c: &Constant| {
+            matches!(c, Constant::Value { value: Literal::String { value }, .. }
+                if value.index_key() == text.as_bytes())
+        };
+        assert!(plan.constants.iter().any(written), "{text}");
+    }
+    refused(&line("strokeWidth={true}"), "Type error");
 }
 
 #[test]
@@ -2243,7 +2262,7 @@ fn svg_numbers_are_finite_decimals() {
     };
     let rect = |attributes: &str| svg(&format!("<svg><rect {attributes}/></svg>"));
     for attributes in [
-        r#"width="1e2" height="+.5" x="-3." y="1E-2px" rx="50%""#,
+        r#"width="1e2" height="+.5" x="-3.0" y="1E-2px" rx="50%""#,
         r#"opacity="0""#,
         r#"opacity="1.0""#,
     ] {
@@ -2252,6 +2271,7 @@ fn svg_numbers_are_finite_decimals() {
     for attributes in [
         r#"width="""#,
         r#"width="1e""#,
+        r#"width="-3.""#,
         r#"width="0x10""#,
         r#"width="inf""#,
         r#"width="Infinity""#,

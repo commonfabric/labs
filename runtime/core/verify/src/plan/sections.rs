@@ -1416,7 +1416,7 @@ impl Schema<'_> {
                         }
                         b"stroke-linecap" => matches!(text.as_str(), "butt" | "round" | "square"),
                         b"stroke-linejoin" => matches!(text.as_str(), "round" | "bevel" | "miter"),
-                        b"opacity" => is_unit_decimal(&text),
+                        b"opacity" => is_svg_number(&text) && is_unit_decimal(&text),
                         b"viewBox" | b"points" => {
                             let mut values = text
                                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -1426,7 +1426,7 @@ impl Schema<'_> {
                                 n == 4
                             } else {
                                 n > 0 && n.is_multiple_of(2)
-                            }) && values.all(is_finite_decimal)
+                            }) && values.all(is_svg_number)
                         }
                         b"d" => {
                             text.starts_with(['M', 'm'])
@@ -1436,13 +1436,11 @@ impl Schema<'_> {
                                 })
                         }
                         b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x"
-                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => {
-                            is_finite_decimal(
-                                text.strip_suffix('%')
-                                    .or_else(|| text.strip_suffix("px"))
-                                    .unwrap_or(&text),
-                            )
-                        }
+                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => is_svg_number(
+                            text.strip_suffix('%')
+                                .or_else(|| text.strip_suffix("px"))
+                                .unwrap_or(&text),
+                        ),
                         _ => false,
                     };
                     require(valid, InvalidTemplate)?;
@@ -2796,6 +2794,13 @@ pub(super) fn instruction_site<'a>(
         .get(site.instruction as usize)
         .ok_or(InvalidLabelTarget)?
         .operation)
+}
+
+/// Accepts a finite CSS number. A browser ignores one with a dot that no digit
+/// follows.
+fn is_svg_number(text: &str) -> bool {
+    let digit_follows = |(_, after): (&str, &str)| after.starts_with(|c: char| c.is_ascii_digit());
+    is_finite_decimal(text) && text.split_once('.').is_none_or(digit_follows)
 }
 
 /// Accepts the renderer's HTML surface and declared row components. SVG

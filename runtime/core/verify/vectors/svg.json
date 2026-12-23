@@ -1,0 +1,200 @@
+{
+  "cx": {
+    "accepted": [
+      "0",
+      "-2.5",
+      "+.5",
+      ".5",
+      "3e2",
+      "1E-3",
+      "007",
+      "1.7976931348623157e308",
+      "50%",
+      "+1.5px"
+    ],
+    "refused": [
+      "",
+      "-3.",
+      "3.e2",
+      ".",
+      "e2",
+      "1e309",
+      "--1",
+      "+-1",
+      "1 2",
+      "0x10",
+      "Infinity",
+      "NaN",
+      "x",
+      "1\u00a0",
+      "\u0661",
+      "%",
+      "1.%",
+      "1em",
+      "1PX",
+      " 1"
+    ]
+  },
+  "stroke-width": {
+    "accepted": [
+      "2",
+      "2px"
+    ],
+    "refused": [
+      "2.",
+      "calc(1px)"
+    ]
+  },
+  "opacity": {
+    "accepted": [
+      "0",
+      "1",
+      "+.5",
+      "-0",
+      "1e-400",
+      "1.00000000000000011"
+    ],
+    "refused": [
+      "1.",
+      "0.",
+      "1.1",
+      "-0.1",
+      "-1e-400",
+      "50%",
+      ""
+    ]
+  },
+  "viewBox": {
+    "accepted": [
+      "0 0 12 12",
+      "0,0,12,12",
+      " -1 +.5\t1e2,, 12 "
+    ],
+    "refused": [
+      "0 0 12",
+      "0 0 12 12 12",
+      "0 0 12 12.",
+      "0 0 12 1e309",
+      "0 0 12 12px",
+      "0\u00a00 12 12",
+      ""
+    ]
+  },
+  "points": {
+    "accepted": [
+      "0,1 -2.5,3e2",
+      "+.5 1",
+      " ,0 1,"
+    ],
+    "refused": [
+      "",
+      ",",
+      "0,1 2",
+      "0,1 2,1e309",
+      "0,1 2,x",
+      "0,1 2,-3."
+    ]
+  },
+  "d": {
+    "accepted": [
+      "M0 0L1.5-2e1z",
+      "m0,0\nh+.5",
+      "M"
+    ],
+    "refused": [
+      "",
+      "L0 0",
+      " M0 0",
+      "M0 0x",
+      "M0\u00a00",
+      "M0\u000b0"
+    ]
+  },
+  "fill": {
+    "accepted": [
+      "none",
+      "currentColor",
+      "#fff",
+      "#FFF8",
+      "#a1b2c3",
+      "#a1b2c3d4"
+    ],
+    "refused": [
+      "",
+      "#ff",
+      "#ffggff",
+      "url(#a)",
+      "rgb(0,0,0)",
+      "red;"
+    ]
+  },
+  "stroke-linecap": {
+    "accepted": [
+      "butt",
+      "round",
+      "square"
+    ],
+    "refused": [
+      "Round",
+      ""
+    ]
+  },
+  "stroke-linejoin": {
+    "accepted": [
+      "round",
+      "bevel",
+      "miter"
+    ],
+    "refused": [
+      "arcs",
+      ""
+    ]
+  },
+  "role": {
+    "accepted": [
+      "img",
+      "none",
+      "presentation"
+    ],
+    "refused": [
+      "button",
+      "IMG",
+      ""
+    ]
+  },
+  "aria-label": {
+    "accepted": [
+      "Full moon",
+      ""
+    ],
+    "refused": []
+  },
+  "aria-hidden": {
+    "accepted": [
+      "true",
+      "false"
+    ],
+    "refused": [
+      "yes",
+      ""
+    ]
+  },
+  "aria-expanded": {
+    "accepted": [],
+    "refused": [
+      "true"
+    ]
+  },
+  "href": {
+    "accepted": [],
+    "refused": [
+      "#a"
+    ]
+  },
+  "style": {
+    "accepted": [],
+    "refused": [
+      "fill:red"
+    ]
+  }
+}

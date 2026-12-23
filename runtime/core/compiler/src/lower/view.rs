@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
+use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
 mod guest;
 mod list;
@@ -1556,14 +1557,21 @@ impl<'a> Lower<'a, '_> {
                     }
                     if key == "style" {
                         self.style(f, p, e)?
-                    } else if vector
-                        && matches!(key, "aria-label" | "aria-hidden" | "role")
-                        && let Expression::StringLiteral(s) = e.get_inner_expression()
-                    {
-                        let ty = self.ty(TypeDef::String);
-                        let value = crate::frontend::literal(s);
+                    } else if vector {
+                        let (ty, value) = drawn(e).ok_or_else(|| {
+                            self.graph.error(
+                                &f.file,
+                                e.span(),
+                                "PLAN-7",
+                                format!(
+                                    "`{key}` on `{tag}` takes only a literal, because a drawing \
+                                     cannot change. Choose between two drawings instead."
+                                ),
+                            )
+                        })?;
+                        let ty = self.ty(ty);
                         Attribute::Constant {
-                            value: self.constant(ty, Literal::String { value }),
+                            value: self.constant(ty, value),
                         }
                     } else if (component || key.starts_with("aria-"))
                         && let Some((ty, value)) = scalar(e)
@@ -3680,6 +3688,18 @@ fn block_operands(
         }
     }
     Ok(())
+}
+
+/// Reads a literal attribute of a drawing. The template holds a number as text.
+fn drawn(e: &Expression<'_>) -> Option<(TypeDef, Literal)> {
+    let value = match (e.get_inner_expression(), scalar(e)) {
+        (Expression::StringLiteral(s), _) => crate::frontend::literal(s),
+        (_, Some((_, Literal::Number { value }))) => {
+            to_decimal(f64::from_bits(value.bits()), &mut Fuel::new(1000)).ok()?
+        }
+        (_, literal) => return literal,
+    };
+    Some((TypeDef::String, Literal::String { value }))
 }
 
 /// Reads a number or a boolean written directly as a component property.
