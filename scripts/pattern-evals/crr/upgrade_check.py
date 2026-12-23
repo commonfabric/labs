@@ -20,12 +20,17 @@ def upgrade_error(diagnostic):
                     for k in ("line", "column")))
 
 
+def notice(diagnostic):
+    """A candidate that the server accepts can still carry notices."""
+    return isinstance(diagnostic, dict) and diagnostic.get("severity") == "Notice"
+
+
 def verdict(code, reply, plan):
     if not isinstance(reply, dict) or reply.get("plan_hash") != plan or reply.get("check") is not True:
         raise RuntimeError("The server did not check the candidate plan")
     diagnostics = reply.get("diagnostics")
     if (code == 0 and reply.get("status") == "checked" and reply.get("class") is None
-            and diagnostics == []):
+            and isinstance(diagnostics, list) and all(map(notice, diagnostics))):
         return dict(passed=True, infra=False)
     if (code == 4 and reply.get("status") == "rejected" and reply.get("class") == "incompatible"
             and isinstance(diagnostics, list) and len(diagnostics) == 1 and upgrade_error(diagnostics[0])):
