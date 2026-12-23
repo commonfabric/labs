@@ -121,7 +121,33 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting.
+  once, without recursion or waiting. A read that follows references between
+  the instances of one space has a similar rule. A reference is unavailable
+  to it when it leads back to an instance that is already on the path of the
+  read, or when the path would exceed 12 references. A page that would
+  contain itself is left out at that place, and so is a pattern that would be
+  the thirteenth mounted one on its path. References and mounted patterns
+  count apart. The rest of the read has its values, so instances that refer to
+  each other stay readable. A wish for an instance is a reference in this rule.
+
+  A read also limits how often it computes the values of an instance again.
+  It keeps complete values and uses them again on every path that would give
+  the same ones, and this does not count. The first two computations of an
+  instance do not count either, and a read that has left nothing out may
+  repeat 4,096 more. Once a read has left out a reference, it may repeat
+  1,024. The second computation of an instance then counts too, and so does
+  the first one of an instance that is four or more references from a shown
+  page. A shown page is one that is mounted, or the instance of a row in the
+  page that is read. Most of the 1,024 belong to what the shown pages
+  themselves refer to: the read repeats what is one reference farther only up
+  to 256, and the rest only up to 128. What the page that is read itself
+  refers to is always computed. The values of a page and the pages that are
+  mounted inside it are one read, and so are the arguments of one event.
+
+  A reference that a limit leaves out looks like one that closes a cycle.
+  Which references these are follows the order of the instances' identifiers,
+  not the order of a list. The host writes one diagnostic for each limit that
+  a read reaches, with the limit and the first instance that it left out.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,

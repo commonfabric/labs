@@ -2645,6 +2645,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                let path = crate::exec_core::composition::ReadPath::arguments();
                 for ((id, interface), mut mark) in edge_marks {
                     if let Some(&target) = external.get(&id)
                         && let Some(directory) = self.application.directory.upgrade()
@@ -2670,6 +2671,7 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             external.get(&id).copied(),
                             (&mut labels, &mut Default::default()),
+                            Some(&path),
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -3199,7 +3201,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, 0)
+                .composed(peer, id, forwarded, false, labels, None)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
@@ -5176,7 +5178,7 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        let projection = self.projection(peer, instance, installed, false, None)?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

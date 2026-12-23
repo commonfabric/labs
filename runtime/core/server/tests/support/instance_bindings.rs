@@ -6,6 +6,9 @@ use commonfabric_core_ir::{identity::Id, plan::HandlerId};
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::{binding::Store, labels::LabelStore};
 
+#[path = "shown_instances.rs"]
+mod shown_instances;
+
 const LIST: &str = r#"
 import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
@@ -25,12 +28,23 @@ fn text(s: &str) -> Value {
 }
 
 async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
-    let (saved, _) = if source == CARD {
+    let lineage = (source == CARD).then_some([42; 32]);
+    pattern_of(owner, target, source, n, lineage).await
+}
+
+async fn pattern_of(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lineage: Option<[u8; 32]>,
+) -> PlanLock {
+    let (saved, _) = if let Some(lineage) = lineage {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
             lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
+                PlanLock::new(hex::encode(lineage))
                     .unwrap()
                     .to_json()
                     .unwrap()

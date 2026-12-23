@@ -10,6 +10,7 @@ use commonfabric_core_exec::{
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
+use composition::ReadPath;
 
 /// A required input is unavailable or the viewer lost clearance for the projection.
 #[derive(Debug)]
@@ -390,6 +391,8 @@ impl Read<'_> {
             None,
         )?;
         demand.begin(self.policy.time);
+        // The pages that are mounted inside this one belong to the same read.
+        let path = ReadPath::new(self.policy.instance);
         if self.host.has_instances(self.policy.instance) {
             demand.cache.park();
             self.host.compose_inputs(
@@ -401,7 +404,7 @@ impl Read<'_> {
                 columns::Source::Store(self.store),
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
-                0,
+                &path,
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -421,7 +424,8 @@ impl Read<'_> {
         loop {
             let mut needed = BTreeSet::new();
             let (current, worlds) = projection.split();
-            let output = self.evaluate_at(verified, demand, current, worlds, mode, &mut needed);
+            let output =
+                self.evaluate_at(verified, demand, current, worlds, mode, &path, &mut needed);
             if needed.is_empty() {
                 return output;
             }
@@ -447,10 +451,12 @@ impl Read<'_> {
             projection,
             worlds,
             ProjectionMode::Live,
+            &ReadPath::new(self.policy.instance),
             &mut BTreeSet::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_at(
         &self,
         verified: &commonfabric_core_exec::VerifiedPlan,
@@ -458,6 +464,7 @@ impl Read<'_> {
         projection: &mut world::Projection,
         worlds: &mut Worlds,
         mode: ProjectionMode,
+        path: &ReadPath<'_>,
         needed: &mut BTreeSet<RelationId>,
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
@@ -991,7 +998,7 @@ impl Read<'_> {
                     &result,
                     dictionary,
                     0,
-                    0,
+                    path,
                     audience,
                     &with_members,
                 )

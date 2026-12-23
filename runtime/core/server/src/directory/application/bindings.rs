@@ -1292,8 +1292,7 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
+                    projection.path.take(),
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );

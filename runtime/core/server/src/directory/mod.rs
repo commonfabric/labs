@@ -363,6 +363,10 @@ pub mod measurement {
         ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
+        /// A read of this instance through a reference to it.
+        Composed([u8; 32]),
+        /// The first instance that a read left out at the named limit.
+        LeftOut([u8; 32], &'static str),
         Checkpoint(usize),
         JournalAppend(bool),
         JournalMaintenance(bool),

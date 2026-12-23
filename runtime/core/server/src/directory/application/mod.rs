@@ -604,6 +604,9 @@ struct Projection {
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
+    /// Where the read of this page started, if it follows references. The
+    /// pages that are mounted inside it belong to the same read.
+    path: Option<crate::exec_core::composition::ReadPath<'static>>,
     narrowed: bool,
     pins: crate::exec_core::WindowTargets,
     handles: Vec<commonfabric_core_exec::RowKey>,
@@ -781,9 +784,16 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
+        path: Option<&crate::exec_core::composition::ReadPath<'_>>,
     ) -> Option<Projection> {
-        self.execution()
-            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution().composed(
+            peer,
+            instance,
+            installed,
+            skip,
+            LabelDictionary::new(),
+            path,
+        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -810,7 +820,7 @@ impl Live {
             LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, 0)
+        self.compose_projection(peer, installed, skip, current, None)
     }
 }
 
@@ -2114,6 +2124,7 @@ impl Execution<'_> {
             member_branch,
             provider_rows,
             provider_expiry,
+            path: None,
             narrowed: loaded.is_some(),
             pins,
             handles,

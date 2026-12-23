@@ -109,6 +109,16 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Names the limit at which a read left `instance` out (XSPACE-59).
+pub(super) fn left_out(instance: &[u8; 32], limit: &'static str) {
+    #[cfg(feature = "measure")]
+    crate::directory::measurement::record(crate::directory::measurement::Observation::LeftOut(
+        *instance, limit,
+    ));
+    let instance = crate::auth::redacted_space(instance).replace("space#", "instance#");
+    eprintln!("Read limit reached limit={limit} at {instance}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

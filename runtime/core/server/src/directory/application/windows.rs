@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    exec_core::mounts,
+    exec_core::{composition::ReadPath, mounts},
     http::{PlanAssets, root_view},
 };
 use commonfabric_core_exec::{
@@ -61,11 +61,11 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        parent: u32,
-        depth: usize,
+        path: Option<ReadPath<'_>>,
         audience: views::LinkAudience,
         with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<()> {
+        let instance = request.instance.as_slice().try_into().ok()?;
         let mut host = DirectoryWindows {
             live,
             peer,
@@ -78,8 +78,8 @@ impl Windows {
             display,
             image,
             labels,
-            parent,
-            depth,
+            0,
+            &path.unwrap_or_else(|| ReadPath::new(instance)),
             audience,
             with_members,
         )
@@ -100,7 +100,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         id: Id,
         labels: &mut LabelDictionary,
-        depth: usize,
+        path: &ReadPath<'_>,
     ) -> Option<mounts::Member> {
         let (live, peer) = (self.live, self.peer);
         // The instance's row decides which plan it runs. The set at hand can
@@ -125,7 +125,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             &installed,
             true,
             std::mem::take(labels),
-            depth + 1,
+            Some(&path.alone()),
         )?;
         self.windows.dependencies.insert(*id.as_bytes());
         self.windows.dependencies.extend(projection.dependencies);
@@ -392,8 +392,14 @@ impl Live {
     ) -> Option<Action> {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
-        let mut original =
-            execution.composed(peer, instance, installed, true, LabelDictionary::new(), 0)?;
+        let mut original = execution.composed(
+            peer,
+            instance,
+            installed,
+            true,
+            LabelDictionary::new(),
+            None,
+        )?;
         self.review_action(
             peer,
             instance,
@@ -445,7 +451,7 @@ impl Live {
                     &installed,
                     true,
                     std::mem::take(dictionary),
-                    0,
+                    None,
                 )?;
                 (&mut fresh, Some(dictionary))
             }
