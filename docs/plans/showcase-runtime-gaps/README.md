@@ -19,11 +19,12 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ☐ | | | ☐ | ☐ | building in #10989, a draft; cause found: nobody who is let in later has rows for `PerUser` values |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
+| 22 | An embedded view stays inside its own area | SHOW-39 | Showcase builder | | ☐ | | | ☐ | ☐ | not started; before 4 and 5; starts from #10891 or from `main` once that is merged |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ☐ | #10995 | `b547360a92` | ☐ | ☐ | in review; contains #10891, which has to merge first |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | waiting for an answer from the confirmer (Topic, comment 3): an embedded view is not confined today, which was passed on to #10891 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
-| 21 | A page with a required wish can be the root of a space | SHOW-39 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
+| 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 
 ### Items that already have an owner
 
@@ -170,6 +171,29 @@ the check has succeeded. A file of *another* space is other work and not part of
 - [ ] A file whose row is removed is refused afterwards.
 - [ ] In Bar 42, a second person plays a recording that the first uploaded.
 
+### 22. An embedded view stays inside its own area
+
+**Files:** `shell/src/row/space-view.ts` as in #10891, its browser tests, and CLIENT-134 in
+`docs/specs/compiled-row-runtime/09-client-and-rendering.md`. Its own pull request, on the branch of #10891 until that merges
+and on `main` afterwards. It merges before items 4 and 5. The runtime review session also reviews it.
+
+**Fault.** An embedded instance with a button of `position:absolute;left:0;top:0;width:3000px;height:3000px;z-index:1000`
+covers the pattern around it and takes its presses. `main` has the fault too, in `mountInlineSpaces` in
+`shell/src/row/panels.ts`. #10891 moves that code to `space-view.ts`, so check that no other place embeds a view there.
+
+**Build.**
+- `contain: paint` on the container that the shell makes.
+- CLIENT-134 says that an embedded view cannot draw over what surrounds it or take a gesture from it.
+- The browser's top layer (`showModal`, `popover`) is not clipped by this. Find out whether a pattern can open something there
+  without a gesture in its own view. If it can, it still covers the parent: say so in the pull request and in the Topic.
+
+**Confirm.**
+- [ ] A browser test in which the inner button is larger than its view and the outer pattern gets its own press. The test
+  fails without the clip.
+- [ ] The same with `position:fixed`, and with a view inside an embedded view.
+- [ ] A select, a menu, a popover, a dialog and a review dialog inside an embedded view open where they should and can be used,
+  both the kind drawn in the page and the kind in the top layer. What is cut off is listed.
+
 ### 4. Shapes and colors in a drawing follow data
 
 Test patterns: [`cases/4-drawing`](cases/4-drawing).
@@ -233,9 +257,8 @@ Test patterns: [`cases/5-transform`](cases/5-transform).
 - `transform` is allowed in `transition`. With reduced motion it is dropped, as `left` is today.
 - **Safety.** Nothing confines `left` and `top` today: an embedded view can cover the pattern around it and take its presses.
   Two changes, decided on 23 December:
-  - **A. Every embedded view is clipped to its own area,** with `contain: paint` on the container that the shell makes. This
-    fault does not need `transform`, so the change belongs in #10891, which adds these views, if its owner agrees. Item 5
-    does not merge before it.
+  - **A. Every embedded view is clipped to its own area.** This fault does not need `transform` and is item 22. Item 5 does
+    not merge before it.
   - **B. An embedded view takes no gesture while an element around it is scaled, turned or skewed.** Only a plain move is
     allowed, at any depth, and scaling up is refused too. This goes into `unobscured` in `runtime/shell/src/row/seen.ts`, so
     it also covers guest frames, and it reads the computed style, so it holds during a transition. CLIENT-134 changes with
