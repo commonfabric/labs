@@ -774,6 +774,17 @@ them: the owner has ruled on it (D37), and it is a row of
   revoked it at the profile's home on another. It has to be revoked at each,
   and a statement that is to hold on every server needs a revocation that
   every server learns of.
+- **A device that signs a read from another server.** A viewer can sign a
+  request that one server, the consumer, sends to another, the source
+  ([XSPACE-17](12-across-spaces-and-servers.md#messages-between-servers)).
+  The source takes the viewer's own signature and no chain, so a device
+  with a delegation cannot sign one. IDENT-30 does not decide what a chain
+  there would have to name. The proposal is that each link names the
+  consumer that the request names, where the device has its session. The
+  source then has to learn of a revocation, or bound its exposure by a
+  short expiry and by the consumer dropping the requests it holds. The rule
+  that an earlier signature stays valid after a revocation serves release
+  statements, and a live read needs a rule of its own.
 - **A server restored from an old copy of its disk.** Recovery keeps
   revocations ([SERVER-48](11-server-host.md)). A whole disk put back to an
   earlier state loses those recorded since, and the server that a
