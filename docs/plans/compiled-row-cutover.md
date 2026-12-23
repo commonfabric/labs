@@ -58,8 +58,8 @@ Checks on this revision do not cover follow-up patches.
       Report the 250,000-byte compressed WASM and 470,000-byte combined
       budgets even when the size checks only warn. Track CORE-17 until the
       bundle fits or the specification records an exception. For WebAssembly
-      it records one: a build may have up to 655,360 bytes. It records none
-      for the combined budget.
+      it records one: a build may have up to 655,360 gzip bytes. It records
+      none for the combined budget.
 - [ ] Refresh against `main`, verify the scope of any `base/ci/` changes,
       run the repository and Rust gates, and check all workflows on the
       candidate commit. Verify the published revision on Watershed, repeat
