@@ -1347,6 +1347,7 @@ fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
         bound: &a,
         verbs: [VERB].into(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     }];
     let mut store = fixture.populate(&a, 1);

@@ -272,7 +272,7 @@ async fn concurrent_calls_reads_and_two_follows_share_one_lease() {
     fs::remove_file(pending).unwrap();
     assert!(matches!(
         journal.clear([6; 32]),
-        Err(ClientError::Journal(_))
+        Err(ClientError::JournalPending(_))
     ));
     journal.clear([5; 32]).unwrap();
     assert!(matches!(

@@ -421,6 +421,15 @@ source therefore accepts it only from servers of its own deployment. The
 statement that XSPACE-17 describes has a place in the messages, and a source
 refuses it until the last ruling [below](#rulings-needed) is made.
 
+A consumer server keeps the images it watches in memory, as a mirror does. A
+confirmation takes the place of a signed lease. An image is shown for at most
+15 seconds after the consumer sent the renewal that the source confirmed, and
+the consumer renews every 5 seconds. Counting from the request needs no
+agreement between the two clocks, and a slow answer only shortens the time. All
+images on one stream take the cut of its latest confirmation. A lapsed or
+refused image is removed, and the views that used it are computed again. Only
+display uses an image. No commit depends on one, so these reads need no fence.
+
 ### Mirrors and leases
 
 A _mirror_ is a copy, on the reading server, of a projection that a remote
@@ -532,7 +541,12 @@ fields may carry.
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
   taken by its position, and a missing field is never filled from another
-  one.
+  one. A record inside a value has names and no identifiers, so its fields
+  are matched by name at each of these checks and at each read. Where one
+  of the two plans states no field names, such a record matches only a
+  record with the same field types in the same positions. That check does
+  not tell a tuple from a record: a plan whose only records are tuples
+  states no field names.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.
@@ -655,8 +669,11 @@ Label identifiers are local to a space
   server and on another server.
 - **T-XSPACE-2. Contract.** An export whose fields are reordered binds and
   reads correctly. An export that lacks a field, or changes a field's type,
-  or changes what identifies a row, fails the binding. A foreign left join
-  distinguishes no match from a match whose field is empty.
+  or changes what identifies a row, fails the binding. Replacing a field
+  of an exported record with another of the same type and position fails
+  it too, and a save that would do so is refused with the name of a consumer
+  bound in the provider's space. A foreign left join distinguishes no match
+  from a match whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the
@@ -865,8 +882,9 @@ milestone on two servers and the work on changes of access.
 
 ## Open questions
 
-- **The lease length.** It bounds exposure after a revocation and sets the
-  heartbeat rate. No value is chosen.
+- **The length of a signed lease.** It bounds exposure after a revocation and
+  sets the heartbeat rate. The consumer of `cf-peer/1` uses 15 seconds and 5
+  seconds. No value is chosen for the lease of XSPACE-21.
 - **The validity of a fence confirmation,** and the allowance for clock
   skew between servers.
 - **Mirrors and restarts.** XSPACE-25 keeps mirrors in memory. Whether a
